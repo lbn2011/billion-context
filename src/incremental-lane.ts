@@ -850,13 +850,11 @@ function applyTurn(
     // exactly the retouched wire message — so a host's rolling breakpoints
     // never accumulate past Anthropic's 4-breakpoint limit.
     let marksTouched = flat.cacheControls.size > 0;
-    if (resync) {
-        for (const m of deltaMsgs) if (entry.marks.delete(m.id)) marksTouched = true;
-        // #4868: also prune every mark whose id left the served history —
-        // the loop above only covers this turn's messages, so dead-branch
-        // marks would linger in the map forever otherwise.
-        const live = new Set(entry.msgs.map((m) => m.id));
-        for (const id of entry.marks.keys()) if (!live.has(id) && entry.marks.delete(id)) marksTouched = true;
+    if (resync && entry.marks.size > 0) {
+        // The replacement re-derives every live mark below. Clear dead-branch
+        // marks too, otherwise inc:cache-marks grows across every branch reset.
+        entry.marks.clear();
+        marksTouched = true;
     }
     for (const r of retouchMarks) {
         if (r.compact) {

@@ -44,6 +44,7 @@ interface Harness {
     dir: string;
     store: SessionStore;
     settle: () => Promise<void>;
+    store: SessionStore;
     close: () => Promise<void>;
 }
 
@@ -118,7 +119,7 @@ async function harness(storageMode: "full" | "legacy", opts: { upstreamDelayMs?:
         const body: unknown = await response.json().catch(() => null);
         return { status: response.status, body };
     };
-    return { proxyUrl, path, turn, probe, markerTurn, markerRaw, forwarded, forwardedUrls, dir, store, settle: async () => { await new Promise<void>((resolve) => setTimeout(resolve, (opts.debounceMs ?? 60000) + 40)); }, close: async () => { await new Promise<void>((resolve) => proxy.close(() => resolve())); store.closeQuietly(); await new Promise<void>((resolve) => upstream.close(() => resolve())); } };
+    return { proxyUrl, path, turn, probe, markerTurn, markerRaw, forwarded, dir, store, settle: async () => { await new Promise<void>((resolve) => setTimeout(resolve, (opts.debounceMs ?? 60000) + 40)); }, close: async () => { await new Promise<void>((resolve) => proxy.close(() => resolve())); store.closeQuietly(); await new Promise<void>((resolve) => upstream.close(() => resolve())); } };
 }
 
 const userTurn = (n: number, text = "hello") => ({ id: `u${n}`, role: "user", contentType: "text", content: text.repeat(400) });
@@ -660,6 +661,7 @@ test("#4868: alternating resync sources on one conversation warn once; same sour
         // exactly one clear warn naming both sides.
         const resync = await h.turn({ sinceSeq: 0, resync: true, messages: [userTurn(1), userTurn(9)], instanceId: "host-b" });
         assert.equal(resync.status, 200);
+        assert.equal(h.forwarded.at(-1)?.instanceId, undefined, "source fingerprint is loopback-only");
         const alarms = warnings.filter((w) => w.includes("dual writers"));
         assert.equal(alarms.length, 1, `expected exactly one dual-writer warn, got: ${JSON.stringify(warnings)}`);
         for (const needle of ["conv-inc-1", "host-a", "host-b"]) assert.ok(alarms[0].includes(needle), `warn must name ${needle}: ${alarms[0]}`);
