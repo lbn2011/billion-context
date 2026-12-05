@@ -544,24 +544,6 @@ function formatBodySize(bytes: number): string {
     return `${bytes}B`;
 }
 
-/**
- * #7587: one-line breakdown of the outbound top-level fields, so a body
- * bloated by transport-only telemetry (DSH's `dsh_session_log` is the
- * motivating case) is visible without reverse-engineering the inbound log.
- * `JSON.stringify` is used because it measures the bytes that actually go on
- * the wire; non-model fields are marked so they are not mistaken for prompt.
- */
-export function formatForwardFieldSizes(parsed: unknown): string | undefined {
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-    const entries = Object.entries(parsed as Record<string, unknown>);
-    if (entries.length === 0) return undefined;
-    return entries.map(([key, value]) => {
-        const text = JSON.stringify(value) ?? "";
-        const bytes = Buffer.byteLength(text, "utf8");
-        return `${key}=${formatBodySize(bytes)}${isNonModelTopLevelKey(key) ? " (non-prompt)" : ""}`;
-    }).join(", ");
-}
-
 // #6828: a dual-shape body carries the conversation under TWO top-level keys —
 // the lane's native field (messages[] on openai/anthropic, input[] on
 // responses, contents[] on google) plus another protocol's field (a
@@ -775,27 +757,30 @@ export const PROMPT_BODY_KEYS: Record<WireProtocol, ReadonlySet<string>> = {
     google: new Set(["contents", "systemInstruction", "tools"]),
 };
 
-/** #7589: one-line per-top-level-field byte sizes for the forward log, marking
- *  non-prompt fields (not in PROMPT_BODY_KEYS[protocol]) so a bloated body is
- *  attributable to telemetry vs real context. Each field's size is the wire
- *  caliber — Buffer.byteLength(JSON.stringify(value)) (UTF-8 bytes, the same
- *  measure formatBytes' callers use). Returns null for a non-object body
- *  (nothing to break down). Pure — safe to unit-test. */
-export function formatForwardFieldSizes(parsed: unknown, protocol?: WireProtocol): string | undefined {
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+/** #7587/#7589: one-line per-top-level-field byte sizes for the forward log.
+ *  With a protocol, use its prompt-field table and formatBytes units; without
+ *  one, preserve the legacy DSH-only markers, KB/MB units and undefined result.
+ *  Sizes measure JSON wire bytes, never field contents. */
+export function formatForwardFieldSizes(parsed: unknown): string | undefined;
+export function formatForwardFieldSizes(parsed: unknown, protocol: WireProtocol): string | null;
+export function formatForwardFieldSizes(parsed: unknown, protocol?: WireProtocol): string | null | undefined;
+export function formatForwardFieldSizes(parsed: unknown, protocol?: WireProtocol): string | null | undefined {
+    const empty = protocol === undefined ? undefined : null;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return empty;
     const promptKeys = protocol === undefined ? undefined : PROMPT_BODY_KEYS[protocol];
     const parts: string[] = [];
     for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
         let bytes: number;
         try {
-            bytes = Buffer.byteLength(JSON.stringify(value) ?? "null", "utf8");
+            bytes = Buffer.byteLength(JSON.stringify(value) ?? (protocol === undefined ? "" : "null"), "utf8");
         } catch {
-            bytes = -1; // defensive — JSON.parse output cannot be cyclic, but never throw from a log line
+            bytes = -1; // defensive — never throw from a log line
         }
-        const marker = promptKeys?.has(key) === true ? "" : " (non-prompt)";
-        parts.push(`${key}=${bytes < 0 ? "n/a" : formatBytes(bytes)}${marker}`);
+        const nonPrompt = promptKeys ? !promptKeys.has(key) : isNonModelTopLevelKey(key);
+        const size = bytes < 0 ? "n/a" : protocol === undefined ? formatBodySize(bytes) : formatBytes(bytes);
+        parts.push(`${key}=${size}${nonPrompt ? " (non-prompt)" : ""}`);
     }
-    return parts.length > 0 ? parts.join(", ") : null;
+    return parts.length > 0 ? parts.join(", ") : empty;
 }
 
 // #553: upper-bound variant of estimateCoreMessages — every character counts
