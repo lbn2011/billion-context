@@ -11,7 +11,7 @@ import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed
 import { storeUnpromptedGate } from "../unprompted-gate.js";
 import { FALLBACK_EFFECTIVE_WINDOW_FLOOR, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveDeclaredProtocol, resolveModelEntry, type ProxyOptions } from "../config.js";
 import { resolveProxyDecision } from "../upstream-proxy.js";
-import { bundledSnapshotOutputLimit, contextFromRegistry, peekRegistryContext, peekRegistryPriceProfile } from "../registry.js";
+import { bundledSnapshotOutputLimit, contextFromRegistry, peekRegistryContext, peekRegistryPriceProfile, peekRegistryPriceSourceRow } from "../registry.js";
 import { stampBillingPrice } from "../billing.js";
 import { recordClientUa } from "../client-ua-registry.js";
 import { codexAlignedWindow, codexWindowNetsOutputHeadroom } from "../codex-models.js";
@@ -97,7 +97,7 @@ import { handlePluginRender, PLUGIN_RENDER_PATH } from "../plugin-render.js";
 import { ccrPluginWireOk, storeEffectiveCcr, storeEffectiveImageRescale, type CcrSettings } from "../store.js";
 import { DEFAULT_DECIDE_MAX_TOKENS } from "../nudge-decide.js";
 import { featureEnabled } from "../rollout.js";
-import { BodyTooLargeError, buildForwardTarget, declPinConflictWarned, forward, forwardUpstreamUrl, googleModelFromPath, googlePathKind, headroomEffectiveLogged, headroomFallbackLogged, headerValue, imageBillingFor, imageReserveFor, imageTokenCapFor, isCountTokensRequest, isPreflightFailFast, NON_CONVERSATION_RELAY_WARN_CAP, nonConversationRelayWarned, prepareCountTokens, preflightCompressIfNeeded, readBody, resolveKnownOutputCeiling, resolveUpstream, resignSettingsFor, selfAddressedLocalPath, scrubAnthropicPck, scrubCompatDrop, scrubMsgIdFields, vertexAnthropicModelFromPath, warnModelNameMissIfNew, warnRouteMissIfNew, type Prepared } from "../server.js";
+import { absoluteProfileFromConfig, BodyTooLargeError, buildForwardTarget, declPinConflictWarned, forward, forwardUpstreamUrl, googleModelFromPath, googlePathKind, headroomEffectiveLogged, headroomFallbackLogged, headerValue, imageBillingFor, imageReserveFor, imageTokenCapFor, isCountTokensRequest, isPreflightFailFast, NON_CONVERSATION_RELAY_WARN_CAP, nonConversationRelayWarned, prepareCountTokens, preflightCompressIfNeeded, readBody, resolveKnownOutputCeiling, resolveUpstream, resignSettingsFor, selfAddressedLocalPath, scrubAnthropicPck, scrubCompatDrop, scrubMsgIdFields, vertexAnthropicModelFromPath, warnModelNameMissIfNew, warnRouteMissIfNew, type Prepared } from "../server.js";
 import { logRequestCost } from "./request-cost.js";
 import { normalizeVertexModelId } from "../vertex.js";
 import { CREDENTIAL_HEADER_NAMES } from "../cache-ledger.js";
@@ -3426,26 +3426,62 @@ async function handleRequest(
                     // model's models.dev price (absolute $/Mtok) so out-of-box
                     // reports read in real money instead of Anthropic-ratio
                     // guesses. Report-only — no trigger impact.
-                    // #4899 follow-up: the two sources carry DIFFERENT UNIT
-                    // SYSTEMS in one field — user-configured values are
-                    // dimensionless RATIOS (input ≡ 1), registry fallbacks are
-                    // absolute $/Mtok. The companion flag records which, so the
-                    // panel's dollar views can anchor ratios against the
-                    // session's stamped billing price (or stay tokens-only)
-                    // while every existing consumer keeps reading the profile
-                    // verbatim. The flag clears with the profile.
+                    // #2478: stamp the profile's SOURCE alongside it — faces must
+                    // tell absolute $/Mtok profiles (models.dev row or user
+                    // costPerMtok config) apart from input-ratio profiles
+                    // (w/r/q config / kernel default), and a ratio profile
+                    // additionally needs the input-price anchor to convert its
+                    // token-equivalent units into dollars. The raw cost row also
+                    // carries the display identity ("provider/model-id").
+                    // #2478 round 2: user-configured absolute $/Mtok unit prices
+                    // (inputPerMtok/outputPerMtok/cacheReadPerMtok/cacheWritePerMtok)
+                    // win over w/r/q when any are set — the profile is derived
+                    // with the same fill-ins as models.dev rows, so reports price
+                    // in real money without needing the model resolvable (relay
+                    // discounts, custom deployments).
                     const priceHost = (() => { try { return new URL(route?.rewrittenUrl ?? upstreamOrigin).host; } catch { return undefined; } })();
+                    const costRow = peekRegistryPriceSourceRow(requestModel, priceHost);
+                    const sourceStamp = costRow !== undefined
+                        ? {
+                            ...(costRow.key ? { modelKey: costRow.key } : {}),
+                            inputPerMtok: costRow.input,
+                            ...(costRow.output !== undefined ? { outputPerMtok: costRow.output } : {}),
+                            ...(costRow.cacheRead !== undefined ? { cacheReadPerMtok: costRow.cacheRead } : {}),
+                            ...(costRow.cacheWrite !== undefined ? { cacheWritePerMtok: costRow.cacheWrite } : {}),
+                        }
+                        : undefined;
                     if (cs.priceProfile !== undefined && Object.keys(cs.priceProfile).length > 0) {
-                        session.metadata.cachePriceProfile = cs.priceProfile;
-                        session.metadata.cachePriceProfileAbs = false;
+                        const cfgAbs = absoluteProfileFromConfig(cs.priceProfile);
+                        if (cfgAbs !== undefined) {
+                            session.metadata.cachePriceProfile = cfgAbs.profile;
+                            session.metadata.cachePriceProfileAbs = true;
+                            session.metadata.cachePriceSource = {
+                                kind: "config" as const,
+                                absolute: true,
+                                inputPerMtok: cfgAbs.input,
+                                ...(cfgAbs.output !== undefined ? { outputPerMtok: cfgAbs.output } : {}),
+                                ...(cfgAbs.cacheRead !== undefined ? { cacheReadPerMtok: cfgAbs.cacheRead } : {}),
+                                ...(cfgAbs.cacheWrite !== undefined ? { cacheWritePerMtok: cfgAbs.cacheWrite } : {}),
+                            };
+                        } else {
+                            // The stamp must mirror the profile actually applied: absolute
+                            // fields are inert here (ratio fallback), so strip them.
+                            session.metadata.cachePriceProfile = Object.fromEntries(
+                                Object.entries(cs.priceProfile).filter(([k]) => !k.endsWith("PerMtok")),
+                            );
+                            session.metadata.cachePriceProfileAbs = false;
+                            session.metadata.cachePriceSource = sourceStamp !== undefined ? { kind: "config" as const, ...sourceStamp } : { kind: "config" as const };
+                        }
                     } else {
                         const registryProfile = peekRegistryPriceProfile(requestModel, priceHost);
-                        if (registryProfile !== undefined) {
+                        if (registryProfile !== undefined && sourceStamp !== undefined) {
                             session.metadata.cachePriceProfile = registryProfile;
                             session.metadata.cachePriceProfileAbs = true;
+                            session.metadata.cachePriceSource = { kind: "registry" as const, ...sourceStamp };
                         } else {
                             delete session.metadata.cachePriceProfile;
                             delete session.metadata.cachePriceProfileAbs;
+                            delete session.metadata.cachePriceSource;
                         }
                     }
                     // #4899: stamp the billing price for this request's model

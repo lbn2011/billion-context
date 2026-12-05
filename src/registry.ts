@@ -528,6 +528,38 @@ export function scanRegistryCostRow(
     return undefined;
 }
 
+interface RegistryCostRow {
+    /** Catalog key that won the lookup ("provider/model-id") — display identity. */
+    key: string;
+    /** $/Mtok list price for plain (uncached) input tokens. */
+    input: number;
+    /** $/Mtok output price (absent when models.dev lists none). */
+    output?: number;
+    /** $/Mtok cache-read price (absent when models.dev lists none). */
+    cacheRead?: number;
+    /** $/Mtok cache-write price (absent when the provider charges no write premium). */
+    cacheWrite?: number;
+}
+
+/** #2478: synchronous cache-only RAW cost row ($/Mtok, models.dev) behind the
+ *  SAME name resolution as peekRegistryPriceProfile — lets the stamp site
+ *  record the display identity + the input-price anchor for ratio profiles
+ *  without re-resolving or diverging from the profile it just stamped.
+ *  Residency rules are identical (bundled floor → disk/live upgrade, never
+ *  fetches). */
+export function peekRegistryPriceSourceRow(model: string | undefined, host?: string): RegistryCostRow | undefined {
+    const hit = costCache !== null ? scanRegistryCostRow(costCache, model, host) : undefined;
+    if (!hit) return undefined;
+    const r = hit.row;
+    return {
+        key: hit.key,
+        input: r.input,
+        ...(typeof r.output === "number" && Number.isFinite(r.output) ? { output: r.output } : {}),
+        ...(typeof r.cache_read === "number" && Number.isFinite(r.cache_read) ? { cacheRead: r.cache_read } : {}),
+        ...(typeof r.cache_write === "number" && Number.isFinite(r.cache_write) ? { cacheWrite: r.cache_write } : {}),
+    };
+}
+
 function priceProfileFromRow(row: CostRow | undefined): PriceProfile | undefined {
     if (!row) return undefined;
     // Kernel contract (cache-report): w prices the cache-WRITE re-upload of
