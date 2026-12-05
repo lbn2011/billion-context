@@ -85,6 +85,8 @@ export function mergeCompress(
         rules: pick("rules"),
 
         visibilityMarkers: pick("visibilityMarkers"),
+        memoryToc: pick("memoryToc"),
+        memoryTocWindow: pick("memoryTocWindow"),
         // #4313 (PR #5236): display gate — global level only; provider/model
         // values are merged here but the consumer (resolveMessageTimestamps)
         // reads the GLOBAL setting, mirroring the single shared core.
@@ -286,7 +288,7 @@ export function hasCompressSettings(s: CompressSettings): boolean {
 // clone-safe DATA half of the isMessageProtected predicate: the stamp
 // (storeEffectiveConfig) strips function fields, and effectiveConfig rebuilds
 // the predicate from this list on the session-stamp read path.
-export type ResolvedKernelConfig = Config & { preserveRecentTools?: string[]; externalSummary?: ExternalSummarySettings; protectedUserPatterns?: string[] };
+export type ResolvedKernelConfig = Config & { compress: Config["compress"] & Pick<CompressSettings, "memoryToc" | "memoryTocWindow">; preserveRecentTools?: string[]; externalSummary?: ExternalSummarySettings; protectedUserPatterns?: string[] };
 
 /** User-text half of the host predicate: literal substring match on
  *  user-role text messages only. Both the resolve-time builder
@@ -409,6 +411,9 @@ export function applyCompressSettings(base: Config, limit: number, s: CompressSe
             // resolved kernel config (panel PUT and file edits were both inert).
             maxSummaryLength: s.maxSummaryLength ?? base.compress.maxSummaryLength,
             minSummaryLength: s.minSummaryLength ?? base.compress.minSummaryLength,
+            // Host-only memory index knobs follow the same per-request cascade.
+            memoryToc: s.memoryToc ?? (base as ResolvedKernelConfig).compress.memoryToc,
+            memoryTocWindow: s.memoryTocWindow ?? (base as ResolvedKernelConfig).compress.memoryTocWindow,
         },
         protectedLatestTools: s.protectedLatestTools ?? base.protectedLatestTools,
         protectedTools: s.protectedTools ?? base.protectedTools,
