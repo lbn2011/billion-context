@@ -24,6 +24,15 @@
 
 配置文件是一个纯粹的覆盖层 —— 每个字段都是可选的。任何未设置的字段都会回退到内置默认值。
 
+### 配置改动何时生效？
+
+helper 只在启动时把配置文件读入进程内存一次，之后不会自行重读。要让改动生效有两条路径：
+
+- **从 bili web 面板保存** —— 无需重启即可把一部分字段（路由 / providers、`compress.*`、`compat`、image billing & cap）热加载进运行中的进程。
+- **停掉 helper 让宿主重新派生**（`POST /__bili/shutdown`，或退出并重新打开客户端）—— 从磁盘*完整*重读。热加载集合之外的字段（如 `port`、`upstream`、`modelContextLimit`、`subagentSplit`、`persist`）必须走这条路径。
+
+一个常见坑（#4705）：**只重启客户端通常只是重新 attach 到已在跑的 helper**，所以在 helper 存活期间改的磁盘配置会一直不生效，直到上面两条路径之一执行。自 #4705 起，当 attach 落到的 helper 其启动时配置与磁盘文件不再一致时，bili 会在 attach 时打一条清晰的 `STALE config` 警告（并指明修法），而不是静默地继续用旧值。
+
 ---
 
 ## 快速开始
@@ -145,6 +154,8 @@
 | `dsh.contextTab` | boolean | true | BILI_DSH_CONTEXT_TAB | 是否注册 DSH 顶栏会话标签页（#3862/#4237，默认名 "billion-context"）：false 只移除该标签页——压缩、设置页一节及其余所有入口不受影响。隐藏绝不关闭压缩；账本仍可从设置页（会话子页）、插件 bundle 配置面、Web UI 与 /acp 命令查看。下次页面加载 / dsh 重启生效（槽位注册发生在页面加载时）；默认 true = 现状不变。 |
 | `dsh.contextTabLabel` | string | 未设置（显示 "billion-context"） | — | DSH 顶栏会话标签页的自定义显示名（#4237），例如另一插件已占用「上下文」时改为"压缩账本"。去空白后的非空字符串优先于默认显示名 "billion-context"；留空或缺省显示默认名。仅文件层（显示偏好，按 #2030 不设 env 开关）。 |
 | `dsh.settingsTab` | boolean | true | — | 是否在 DSH 设置页注册 bili 一节（#6436）：false 只移除该导航入口——压缩、上下文标签页、插件 bundle 配置面与 Web UI 均不受影响，设置面板仍可从插件详情页与 bili Web UI 打开。下次页面加载 / dsh 重启生效（槽位注册发生在页面加载时）。仅文件层（显示偏好，按 #2030 不设 env 开关）。默认 true = 现状不变。 |
+| `dsh.keepCommandCompact` | boolean | false | BILI_DSH_KEEP_COMMAND_COMPACT | 在 #3354 加载期 overlay 下保留 @deepseek-ai/dsh-command-compact **启用**：只禁用 compaction-basic，显式 /compact 命令得以保留，通过 DSH 官方 ctx.commands.find(agent, "compact") 通路桥接的第三方插件在 bili 持有压缩期间继续可用（#4872）。/compact 触发的压缩调用仍经 #1729 wire guard——会话有活跃折叠块时由 bili authored compaction 本地应答，否则拒绝——因此不会有检查点落在 bili 不知情处。默认关 = 现状两包同禁；下次 dsh 重启生效（bili-native 激活时解析）。 |
+| `dsh.autoReviewBlock` | boolean | true (on by default, #4634) | BILI_DSH_AUTOREVIEW_BLOCK | bili 本地应答 dsh auto-review 请求而非转发上游（#4634）：每次审查把主会话的自包含快照整段重发计费——稳态 miss O(历史)、切模型一次性重付整个累积量（事故实测 ~728K）。本地应答是协议合法的最小低风险裁决（{"risk":"low","decision":"allow"}、零 usage），能过 dsh 审查器解析（其他任何形状都 fail-closed——空响应会让 Auto 预设下每次工具调用都被拒）；工具照常执行，计费停止。按 owner 指示默认开启；false（或环境变量 BILI_DSH_AUTOREVIEW_BLOCK=0）恢复转发。每请求读取热生效；Web 配置页可设。载荷约束见 src/server/dsh-auto-review-block.ts。 |
 | `resign` | scheme → { enabled?, passthrough?, credentialRef? } | {} (armed; built-in scheme sdk-hmac-sha256) | BILI_RESIGN, BILI_RESIGN_PASSTHROUGH, BILI_CODEARTS_REF, BILI_RESIGN_BENEFIT | 按 Authorization 方案键控的重签名臂：可重签名的模型请求全程重签转发；无法重签的请求本地 403 拒绝，除非该方案经 passthrough 选择原文透传。 |
 | `promptCache.routing` | "auto" \| "enabled" \| "disabled" | disabled | ACP_PROMPT_CACHE_ROUTING | bili 自注入 `prompt_cache_key` 的姿态（两条 wire 同时生效）；客户端自带的 key 永远原样转发。 |
 | `cacheKeepalive.enabled` | boolean | false | BILI_CACHE_KEEPALIVE | Anthropic 线路空闲期提示缓存保活总开关（#3376）：会话空闲时按 TTL 推导的节奏以 max_tokens=1 重放最后一次转发的请求体，维持上游前缀缓存温热；以 usage.cache_read_input_tokens 验证命中，miss/429/连续错误/时长上限即停；支持逐 provider 路由与逐模型覆盖。 |
@@ -190,7 +201,8 @@
 | `network.streamKeepAliveMs` | number | 15000 (0 disables) | BILI_STREAM_KEEPALIVE_MS | 模型块之间的下游流保活心跳间隔；0 禁用心跳。 |
 | `network.preflightHoldMs` | number | 30000 | BILI_PREFLIGHT_HOLD_MS | preflight 失败后，允许请求未校准放行的持有时长。 |
 | `network.emergencyDigest` | boolean | false (env BILI_PREFLIGHT_EMERGENCY_DIGEST=1 overrides) | BILI_PREFLIGHT_EMERGENCY_DIGEST | 恢复 #2383 紧急摘要 regime（超窗 19.2× 以上时用确定性摘要块折叠）。自 PR #7549 起默认关闭：无法收敛的极端超窗现在会拒绝请求，而不是用模型可见的摘要块替换历史。设为 true 恢复旧行为。 |
-| `network.preflightDeadEndCooldownMs` | number | 300000 | BILI_PREFLIGHT_DEAD_END_COOLDOWN_MS | 死胡同 preflight 后，对同一会话重试校准的冷却时长。 |
+| `network.firstContentTimeoutMs` | number | 720000 (on by default) | — | 模型内容期限，阶段一（#3254）：上游一次尝试从响应开始到首个模型内容之间的最长毫秒数；超时则 bili 中止卡死流并以一条干净的带内错误结束回合（不做内部盲重取——回合干净失败：有重试梯的客户端退避后重试，没有的则直接停止）。默认以 720000ms 开启，让每个部署开箱即用即有界；设值可收紧/覆盖，或设 0 关闭（对内置值的显式豁免）。providers 内也可按线路/按模型设置；级联 model > route > global，显式 0 在所在层生效。线路积累 ≥8 次健康尝试后，解析值转为上限，有效期限收紧为 clamp(该线路近期健康首内容耗时的 3 × p95, 120s, 该解析上限)；卡死或被中止的尝试从不采样。按设计仅配置文件可设。 |
+| `network.contentGapTimeoutMs` | number | inherits firstContentTimeoutMs (720000 default) | — | 模型内容期限，阶段二（#3254）：首个内容到达之后，相邻两个模型内容事件之间的最长毫秒数；每个内容事件重新计时（ping/注释不算内容）。缺省继承解析后的 firstContentTimeoutMs；显式 0 仅禁用阶段二。三级级联、线路自适应上限（按阶段各自采样）与仅文件可设的理由同 firstContentTimeoutMs。 |
 | `network.replayRetryMax` | number | 3 (1 disables replays) | BILI_REPLAY_RETRY_MAX | 同一请求在向上游暴露错误前的最大传输失败重放次数。 |
 | `network.replayRetryBaseMs` | number | 1500 (0 disables the delay) | BILI_REPLAY_RETRY_BASE_MS | 重放之间的基础退避延迟（指数增长）。 |
 | `network.throttle429Enabled` | boolean | false | BILI_THROTTLE_429 | 出站 429 治理器（#4204），自 #6639/#5853 起默认关闭：上游 429 原样转发给客户端，bili 每观测到一次 429 打一条 [429-passthrough] warn 日志。设为 true（或 BILI_THROTTLE_429=1）重新启用，作为逃生舱：连续上游 429 会在本地应答而不再转发。账号限额及无法识别/格式错误的响应按 origin+凭据持有；只有 KeyRing 精确返回 `keyring_model_temporarily_unavailable` 且响应模型与请求模型完全相同时，才按 origin+凭据+模型持有，让其他模型继续可用。模型不匹配或缺失仍按账号级处理。 |
@@ -236,6 +248,9 @@
 | `sessions.gc.maxAgeDays` | number | 7 | BILI_SESSION_GC_MAX_AGE_DAYS | GC 年龄门（#1082）：会话文件仅在最后活动早于该天数时才可被清扫——阈值刻意远大于任何可能的恢复窗口，因为 id 永不复用，恢复的会话会从 m00001 重新编号。 |
 | `sessions.gc.maxTokens` | number | 1000000 | BILI_SESSION_GC_MAX_TOKENS | GC 大小门（#1082）：会话文件仅在重发大小（rawInputTokens，旧文件为 contextTokens）不超过该 token 数时才可被清扫——有折叠的会话上下文读起来很小却可能携带巨大原始历史，这类文件永远保留。 |
 | `sessions.gc.intervalMs` | number | 3600000 (1 h) | BILI_SESSION_GC_INTERVAL_MS | GC 清扫间隔（毫秒，#1082）。 |
+| `watchdog` | object | {} (all defaults) | — | 原生车道 proxy 重生看门狗节拍（每会话的 zcode/claude/kimi MCP entry，#4006）。 |
+| `watchdog.intervalMs` | number | 30000 (floor 1000) | BILI_WATCHDOG_INTERVAL_MS | 车道看门狗的健康探针节拍；车道 proxy 被外部杀死后的最坏恢复窗口 = interval × failureLimit（默认约 90 秒——#4006 实测 64 秒）。低于 1000 的值回退默认值（秒/毫秒笔误防护）。 |
+| `watchdog.failureLimit` | number | 3 | BILI_WATCHDOG_FAILURE_LIMIT | 车道看门狗重生 proxy 前允许的连续失败探针次数。 |
 | `storage` | object | {} (all defaults) | — | 统一 SQLite 存储边车设置（#2671）。 |
 | `storage.unified` | legacy\|shadow\|full\|sqlite | unset (sqlite) | BILI_STORAGE_UNIFIED | 分层存储迁移开关（#2671）：shadow = 统一 SQLite 双写干跑 + digest 对账；full = 平替读路径（unified-first 加载 + 有机导入 + legacy 兜底）；sqlite = 纯 SQLite 模式 —— 与 full 同一套存储机构，但 JSON 信封写入默认 OFF（SQLite 索引是唯一持久副本，不写 JSON 信封）。默认值（两处均未设置）现在是纯 SQLite：双写车队自 #3818 起运行、digest 对账稳定，因此 JSON 信封默认不再写入 —— 显式 full 保留 #3818 的历史双写默认，legacy 仍是一行逃生口（未来拼写沿用同形：mysql = 网络后端，json = 纯信封）。文件层只接受 legacy/shadow/full/sqlite；环境变量层还接受 1/true（=shadow）与 unified（=full）并优先于文件。每个 lane 启动时解析一次 —— 热改动需重启生效。加密（BILI_ENCRYPTION_KEY）会硬阻断边车。 |
 | `storage.backend` | sqlite\|mysql | unset (sqlite) | BILI_STORAGE_BACKEND | 存储后端选择（#3388 / #3931）：统一存储消费操作级的异步 StorageBackend 契约。sqlite 为默认（现有 UnifiedStore 套一层 Promise 包装适配器）。mysql 已完整接线（第二+三步）：openBackend("mysql", dsn) 打开真正的 MysqlBackend,对接 MySQL 8.0 —— 完整契约面（带 CAS 引用计数的 ingest、读取、session_ext、收割台账、归档/恢复/GC、checkpoint、会话绑定）,mysql2 作为常规依赖打包并按需懒加载（从不选 mysql 的启动永不加载它）。代理热路径经异步影子 facade 接线：保存进串行后端队列（水位 delta、孤儿/收割台账、digest 采样 —— sqlite 保持零 await 同步快车道不变）,同步读走 JSON 信封（sidecar 经 ready() 异步挂载;viewFor/importRecord 同步面按设计 miss）,replicas/ext/GC/export/fork 走异步孪生（#4911：fork 车道经它们 await lastLiveSeq + 行克隆；fold-anchor 回填/快照渲染用的同步窗口读按设计仍走信封）。writerOff 仅 sqlite（信封就是 mysql 的同步读路径）。未知名字回退 sqlite 并提示。每个 lane 启动时解析一次。 |
@@ -244,6 +259,7 @@
 | `storage.jsonWriter` | on\|off | unset (off for the pure-sqlite selection — absent/unified=sqlite — and on for explicit full) | BILI_STORAGE_JSON_WRITER | Phase 3 信封开关（#2960）—— 本次发布翻转缺省：UNSET（未设置）现在对纯 SQLite 选择（storage.unified 未设置或 "sqlite"）缺省为 OFF —— SQLite 索引成为唯一持久副本（读路径本就 unified-first；boot 枚举索引并集，纯索引会话可正常加载）。显式 full 保留 #3818 的历史双写缺省（除非本键另说，信封照写）。有效 full 模式下任一层的显式 on/off 总是生效：shadow/legacy（或加密激活）下请求的 off 会被忽略并警告一次，因为 JSON 文件仍是唯一事实源。环境变量层 0/false/off = off、1/true/on = on，优先于严格拼写的文件层（"off"/"on"）。失败安全：若边车运行中自禁用，下次保存即恢复信封写入。恢复双写：设 storage.jsonWriter=on（或 BILI_STORAGE_JSON_WRITER=1）—— 纯索引会话经 boot 并集继续可加载，replicas/restore 可重新物化可移植的 JSON 信封。降级二进制（或丢失 SQLite 引擎）会让纯索引会话在 v0.1.196 及更早版本上不可见，直到重新运行 >=v0.1.197 —— 数据在 index.db 中完好无损，只是旧代码不读它。jsonWriter=off 的 lane 必须是其会话目录的唯一写者：off lane 读路径 unified-first、永不回退到文件，因此同一目录上跑 legacy/shadow 的对等实例会静默分叉（它的 JSON 副本收不到更新，off lane 也看不到对等实例的写入）。 |
 | `storage.walJournalSizeLimitBytes` | number | 0 | BILI_STORAGE_WAL_JOURNAL_SIZE_LIMIT_BYTES | index.db-wal 的 WAL 回收上限（#3250），单位字节。0（默认，#7674）= 不限制 —— 引擎不在 checkpoint 后截断 WAL 文件；文件停留在历史高水位（现场 ~55 MiB 稳定），帧仍会在每次周期/收尾 checkpoint（PASSIVE —— 重放尾为零）收敛进 index.db。opencode 就是这么跑的（13 个并发写者、9.55 GB 库、零损坏）。#7674 之前的 8 MiB 默认让引擎在每次完成的 checkpoint 后内部截断 WAL —— 一条 JS 护栏都盖不住的隐式地板回收，把 WAL 从共享会话目录的活 peer 连接脚下抽走（#2671：5 个 daemon、kill-9 换代）—— 正是 #7156 的损伤形。正数 N：每次完成的 checkpoint 把 WAL 截回 N。不是每会话数据配额 —— 数据写入时就已落进 index.db。环境变量层（正整数）优先于配置文件层；env 值非法或非正数时静默落到文件/默认层，boot 不崩。lane 启动、store open 时生效 —— 热改动需重启。 |
 | `storage.archiveAfterDays` | integer | 365 | BILI_STORAGE_ARCHIVE_AFTER_DAYS | GC 年龄清扫窗口（天，#3463/#3901）：闲置超过该时长的会话被归档 —— 以单行 JSON 追加到单一归档日志（会话目录下的 archive/archive.jsonl——不撒每会话小文件），墓碑行保留标签与身份，释放内容/媒体引用，一条 POST 即可恢复。0 关闭年龄清扫；POST /__bili/storage/gc 始终可用并支持 ?vacuum=full 收缩存量 index.db（#8215 起新建 index.db 默认 auto_vacuum=0；--vacuum full 收缩空间并在同一次重写里把旧 INCREMENTAL 布局文件转成 0）。同一套操作另有 CLI 层（#3928）：bili storage gc [--days N] [--vacuum full\|incremental] [--dry-run]，以及 bili sessions ls/rm/archive/restore <id>（README「存储维护 CLI」一节）；还有 `bili storage migrate [--dry-run]`（#5599：一次性把 legacy JSON 会话批量导入统一索引并逐会话摘要对账——对 JSON 文件只读）。环境变量优先于配置文件层。 |
+| `audit.offline.enabled` | boolean | false | BILI_AUDIT_OFFLINE_ENABLED | 滥用审计通道（#2504）开关 A：对已持久化会话文件做仅计数的离线复查。启动时扫描加 loopback 管理端点读取；只报计数——无告警、无模型调用、内容不离开 sessions 目录。 |
 
 **更新与公告**
 
@@ -287,7 +303,7 @@
 | `fakeCompletion` | object | {} (all defaults) | — | 末块被截断时重新发起请求的重试环。 |
 | `fakeCompletion.retries` | number | 0 (opt-in) | BILI_FAKE_COMPLETION_RETRIES | 被截断的末块完成可被重新请求的次数；0 禁用该重试环。 |
 | `fakeCompletion.bufCapBytes` | number | 16777216 | BILI_FAKE_BUF_CAP | 重试环累积流缓冲的大小上限。 |
-| `codexCompact` | "intercept" \| "pass" | "intercept" | BILI_CODEX_COMPACT | 在 bili 内处理 Codex 的压缩请求（intercept，默认）还是转给上游（pass）：覆盖显式形态（compaction_trigger + /responses/compact）与以普通请求形态过线的内联自动压缩（按 SUMMARIZATION_PROMPT 模板检测，#3008）—— 用户自定义 compact_prompt 后锚点失配、按原样转发；bili 仅旁路观察到的压缩（pass/安全阀放行）走事后 rebase（#2372）。 |
+| `codexCompact` | "intercept" \| "pass" | "intercept" | BILI_CODEX_COMPACT | 在 bili 内处理 Codex 的压缩请求（intercept，默认）还是转给上游（pass）：覆盖显式形态（compaction_trigger + /responses/compact）与以普通请求形态过线的内联自动压缩（按 SUMMARIZATION_PROMPT 模板检测，#3008）—— 用户自定义 compact_prompt 后锚点失配、按原样转发；bili 仅旁路观察到的压缩（pass/安全阀放行）走事后 rebase（#2372）。伪造交接是覆盖完整的（#4035）：除活跃块摘要外，还携带上次折叠以来的近期工作（未压缩尾巴）——trigger 形态以结构化条目放进 v2 blob 信封（回显时展开），prompt 形态渲染进被采纳的摘要文本。 |
 | `decompressTmpCap` | number | 50 | BILI_DECOMPRESS_TMP_CAP | 会话内临时展开内容的大小上限（按块计）。 |
 
 **压缩（全局层级）**
@@ -329,9 +345,10 @@
 | `compress.messageTimestamps` | boolean | true | BILI_MESSAGE_TIMESTAMPS | 为压缩消息记录附加不可变墙钟时间戳：线上 ACP 标签的 time="…" 属性、压缩回执指纹行的 [start – end] 覆盖跨度、渲染摘要的 Occurred 行。默认开启：每条消息首次出现时铸不可变戳、确定性渲染（历史重发字节稳定）；设为 false 可精确复现特性前（pre-#4313）的线上字节。 |
 | `compress.memoryToc` | boolean | true | BILI_MEMORY_TOC | 向系统上下文中注入紧凑的活动内存块单行索引。 |
 | `compress.memoryTocWindow` | number | 10 | BILI_MEMORY_TOC_WINDOW | 内存索引中渲染的最近活动块数量；更早的块折叠为一条溢出提示。 |
-| `compress.rules` | boolean | false | — | 通过注入的 acp_rule 工具提供持久模型提醒——对折叠硬保护；pi/omp 提供 /acp-rule 命令。仅代理模式生效——插件模式下宿主自管工具面，此项无效。 |
+| `compress.rules` | boolean | false | — | 通过注入的 acp_rule 工具提供持久模型提醒——对折叠硬保护；pi/omp/opencode 提供 /acp-rule 命令。仅代理模式生效——插件模式下宿主自管工具面，此项无效。 |
 | `compress.injectTool` | boolean | true | ACP_COMPRESS_TOOL | 向客户端注册 acp_compress 工具（仅全局层级生效）。 |
 | `compress.injectNudge` | boolean | true | ACP_COMPRESS_NUDGE | 窗口填满过程中发送增长提醒（仅全局层级生效）。 |
+| `compress.timeoutSeconds` | number \| null | unset (advertised tool budget with a 60 s floor) | — | compress 工具调用的客户端侧硬超时（#2524）：正数 = N 秒后中止；0/null = 关闭上限；未设置 = 沿用代理公布的工具预算（至少 60 秒）（仅全局层级生效）。 |
 | `compress.reasoning` | { drop?, threshold?, tail? } | drop true · threshold 2048 · tail false | — | 丢弃超过 2048 字符的已结束轮次推理块（drop 默认 true）；严格推理上游需设 drop:false。 |
 | `compress.absorb` | object | opt-in (disabled) | — | 可选即时蒸馏：把工具结果蒸馏成短摘要，原文进内容库。默认仅图片类结果参与。 |
 | `compress.degenerateRetry` | object | 1 attempt (built-in nudge) | — | 零可见输出回合（退化终端回合）的重试预算与 nudge 句配置。续接 nudge 只附在重试请求体上——不写入会话状态，客户端下一轮不重放。 |
@@ -342,7 +359,7 @@
 | `compress.prompts` | Partial<Prompts> | unset (kernel doctrine) | — | 覆盖内核教条文本；对压缩质量承重要——受 acknowledgePromptsRisk 门控。 |
 | `compress.reasoningGuard` | object | off | — | gpt-5.x/6.x 推理格截断自动修复（最多 3 轮继续提示）。 |
 | `compress.outputSteering` | object { enabled?, verbosityLevel?, effortRouting? } | enabled false · verbosityLevel 2 | — | 向系统提示词尾部附加简洁度指令；只收紧机械延续请求。 |
-| `compress.priceProfile` | { w?, r?, q? } | unset (registry, kernel fallback {1, 0.1, 4}) | — | w/r/q 相对输入价的比率（写入/缓存读/输出）；仅供报告，不影响触发条件或线上行为。 |
+| `compress.priceProfile` | { w?, r?, q?, inputPerMtok?, outputPerMtok?, cacheReadPerMtok?, cacheWritePerMtok? } | unset (registry, kernel fallback {1, 0.1, 4}) | — | w/r/q 相对输入价的比率（写入/缓存读/输出），或绝对 $/Mtok 单价（任一 *PerMtok 存在即整体胜出）；仅供报告，不影响触发条件或线上行为。 |
 | `compress.externalSummary` | object | opt-in (disabled) | — | 把压缩摘要交给 providers 表引用的独立配置模型；三级 compress 均为整链替换语义。 |
 | `compress.acknowledgePromptsRisk` | boolean | false | — | 必须先置 true，自定义 prompts 才会生效。 |
 | `compress.absorb.enabled` | boolean | false | — | 启用 absorb 蒸馏块。 |
@@ -374,6 +391,10 @@
 | `compress.priceProfile.w` | number | unset (registry) | — | 写入价相对输入价的比率。 |
 | `compress.priceProfile.r` | number | unset (registry) | — | 缓存读价相对输入价的比率。 |
 | `compress.priceProfile.q` | number | unset (registry) | — | 输出价相对输入价的比率。 |
+| `compress.priceProfile.inputPerMtok` | number | unset (registry) | — | 绝对输入列表价（$/Mtok）；存在即切换到绝对价模式（整体胜出 w/r/q）。 |
+| `compress.priceProfile.outputPerMtok` | number | unset (registry) | — | 绝对输出列表价（$/Mtok，绝对价模式）。 |
+| `compress.priceProfile.cacheReadPerMtok` | number | unset (registry) | — | 绝对缓存读列表价（$/Mtok，绝对价模式）。 |
+| `compress.priceProfile.cacheWritePerMtok` | number | unset (registry) | — | 绝对缓存写列表价（$/Mtok，绝对价模式）。 |
 | `compress.reasoning.drop` | boolean | true | — | 丢弃超过阈值的已结束轮次推理块。 |
 | `compress.reasoning.threshold` | number | 2048 | — | 已结束推理块被丢弃的字符阈值。 |
 | `compress.reasoning.tail` | boolean | false | — | （#7144 后续）保护尾内不止 compress 轮次、任意已关闭轮次的推理块也丢弃——工具调用结果已到且其后还有消息，或助手文本不再是最后一条。这些轮次下次折叠时反正会连推理一起离开窗口，提前丢即回收 token；进行中的轮次绝不触碰。严格推理上游不受影响：#762/#2169 空回显归一化跑在丢弃之后。 |
@@ -406,6 +427,8 @@
 | `apiKeyEnv` | string (env var name) | unset | — | 通道凭据覆盖（#2336）：用该环境变量的值替换客户端凭据。与 credentialRef 二选一；见[通道凭据](#lane-credentials-apikeyenv--credentialref)。 |
 | `credentialRef` | string (store name) | unset | — | 经私有摘要凭据存储的通道凭据覆盖（secret:NAME 语义）。 |
 | `calibration` | { disabled?: boolean, max?: number } | unset (learned k̂ applies) | — | 按路由的 k̂ 校准策略（#3211）：对虚报报数线路做退出或钳制；见[线路级 k̂ 校准策略](#route-level-k-calibration-policy)。 |
+| `firstContentTimeoutMs` | number | unset (→ global, else 720000 builtin) | — | 按线路的模型内容期限，阶段一（#3254）：响应开始后无模型内容的上限毫秒数；超时则中止卡死上游并以带内错误结束回合。通过内置值默认开启（缺省落到 global 再到内置 720000）；在此按线路覆盖，或设 0 对该线路关闭。也可在 models[<m>] 按模型设置；级联 model > route > global network.*，显式 0 在所在层生效。线路积累 ≥8 次健康尝试后，解析值转为上限，有效期限收紧为 clamp(该线路近期健康首内容耗时的 3 × p95, 120s, 该解析上限)；卡死或被中止的尝试从不采样。仅配置文件可设（无 env）。 |
+| `contentGapTimeoutMs` | number | unset (inherits firstContentTimeoutMs) | — | 按线路的模型内容期限，阶段二（#3254）：首个内容之后相邻模型内容事件间的上限毫秒数，逐事件重新计时。缺省继承解析后的 firstContentTimeoutMs；显式 0 仅禁用阶段二。级联、线路自适应上限（用自己的内容间隔样本）与仅文件可设的理由同 firstContentTimeoutMs。 |
 | `compactionOptIn` | boolean | false | BILI_NON_HTTP_PROVIDERS | 仅命名条目：把非 http(s) baseUrl 供应商纳入压缩所有权（pi/omp 车道）；与 env BILI_NON_HTTP_PROVIDERS 取并集。 |
 
 **仅环境变量（无配置文件键）**
@@ -414,6 +437,8 @@
 |-----|------|---------|-----|-------------|
 | `BILI_DSH_AUTHORED_COMPACTION` | boolean | true (on, #3901 flip) | — | 让 bili 本地应答 dsh 压缩摘要请求（返回折叠快照而非拒绝，#3733）：身份头 + 内核渲染格式的块摘要，零出口流量；重放经 #2432 再基线识别。 |
 | `BILI_DSH_CONTEXT_TAB` | boolean | true | — | dsh.contextTab 的 env 层（#4237）：0/false 移除 DSH 顶栏会话标签页（默认名 "billion-context"，其余一切照常工作）；其他取值强制开启并覆盖文件层；缺省 = 按文件层取值（默认 true）。下次页面加载 / dsh 重启生效。 |
+| `BILI_DSH_KEEP_COMMAND_COMPACT` | boolean | false | — | dsh.keepCommandCompact 的 env 层（#4872）：1/true 在 #3354 加载期 overlay 下保留 @deepseek-ai/dsh-command-compact 启用（只禁自动压缩 compaction-basic），恢复显式 /compact 命令给通过 ctx.commands.find(agent, "compact") 桥接的第三方插件；0/false 或缺省 = 现状两包同禁。下次 dsh 重启生效。 |
+| `BILI_DSH_AUTOREVIEW_BLOCK` | boolean | true (on by default, #4634) | — | dsh.autoReviewBlock 的 env 层（#4634）：0/false 恢复把 dsh auto-review 流量转发上游；其他值强制开启本地拦截并覆盖文件层；未设 = 文件层生效（默认开）。每请求读取，无需重启。 |
 | `BILI_DSH_MAX_TESTED_VERSION` | string | 0.2.0-rc.2 (CI e2e anchor) | — | “dsh native lane 启动提示的“我们测过的最高版本”上限（#4545）：从注入包上方最近的 node_modules/@deepseek-ai/dsh/package.json 读出运行中的构建,**严格高于**上限才弹一条启动提示(持久日志 + 横幅),建议先回滚到上限版本。只覆盖"更新"一个方向:≤ 上限保持静默(旧版已知坏法有专门的失锁探测)。只提示、绝不拦截或阻断流量;新版本验证通过后抬高上限,空字符串 = 关闭本 lane 检查;读不到/解析不了的版本按静默处理。” |
 | `BILI_IDENTITY_HARVEST` | string | off | — | #5825 身份信道接线的采集开关（灰度门控下的回环本地转录/SQLite 采集）：缺省关闭、完全惰性；`all` 或逗号列表（`claude,codebuddy,mcode`）开启对应来源，且仅对回环身份请求生效，同时要求 pluginLaneServerHistory 灰度为开。任何无法判定的情形整轮退化为接线前路径，绝不做部分映射。设计上是开发/验证开关而非调参旋钮。 |
 | `BILI_STORAGE_BACKEND` | sqlite\|mysql | sqlite | — | storage.backend 的环境变量层（#3931）：sqlite（默认）或 mysql（已接线，#3388 第二+三步 —— 保存经异步影子队列入 mysql,同步读走 JSON 信封,replicas/ext/GC/fork 走异步孪生（#4911）;export 同样支持）。优先于文件层。 |
@@ -450,7 +475,7 @@
 | `BILI_UPGRADE_REPLACEMENT` | boolean-ish | unset | — | 派生通道：标记自重启替换进程——必须独占被释放的精确端口，否则直接退出而非跳端口（#3044）。 |
 | `BILI_OPENCODE_ACP_SPEC` | string | unset | — | 派生通道：opencode 原生车道的 ACP 规格标记。 |
 | `BILI_LAUNCHER_MODEL_WINDOWS` | string | unset | — | 启动器通道：传入被派生客户端的模型窗口覆盖。 |
-| `BILI_LAUNCHER_LANE` | string | unset | — | 启动器通道：派生方 bili 进程的车道身份。 |
+| `BILI_LAUNCHER_LANE` | string | unset | — | 启动器通道：派生方 bili 进程的车道身份；手动实例可用 bili start --lane <name> 声明（flag > env，#4368）。 |
 | `BILI_LAUNCHER_PLUGIN` | string | unset | — | 启动器通道：插件模式交接标记。 |
 | `BILI_LAUNCHER_DIRECT` | boolean-ish | off | — | 启动器通道：本次启动绕过注入的代理。 |
 | `BILI_INHERITED_HTTP_PROXY` | string | unset | — | 启动器通道：跨派生边界保留的 http_proxy 继承值。 |
@@ -473,6 +498,7 @@
 | `BILI_DSH_RETRY_INTERVAL_MS` | number | (built-in) | — | 测试钩子：dsh 车道操作的重试间隔。 |
 | `BILI_DSH_RECOVERY_INTERVAL_MS` | number | (built-in) | — | 测试钩子：dsh 车道恢复清扫间隔。 |
 | `BILI_TEST_FORCE_FULL_DDL` | boolean-ish | unset (egress-plane creation gate applies) | — | 测试专用逃生口（KDD #25 / #7735）：egressPlane 开启时**新建**库默认只建核心三件套（sessions/session_ext/kv_store）+ 四张 egress 表（7 表形态），12 张 legacy 表不创建。断言门禁前 legacy 表形状（l1_world/conversations/messages 行）的测试套件设 `=1` 强制建全表、模拟门禁前的库。生产永不设置；缺省 = egress-plane 创建门生效（读点 src/storage/shadow.ts 的 UnifiedShadow.maybeOpen）。 |
+| `BILI_CODEX_HOOK_ORIGIN` | string | unset (route origin, then lane discovery) | — | 测试钩子：Codex SessionStart 引导 hook 探测/上报的显式代理 origin；未设置时回退到 bili 写入 config.toml 的路由，再到粘性车道端口发现。 |
 | `ACP_DUMP_DIR` | string | unset | — | 线路转储输出基础目录覆盖（路径重定位）。 |
 | `BILI_STREAM_STALL_MS` | number | (built-in) | — | 已提交上游流的停滞检测超时（无字节静默多久后中止）。 |
 | `BILI_CLIENT_BIN` | string | unset (PATH lookup) | — | 被启动客户端二进制的显式覆盖（在 PATH 上解析）。 |
@@ -481,6 +507,7 @@
 | `BILI_LAUNCH_TOKEN` | string | unset (generated per launch) | — | 启动令牌，鉴权启动器与其派生代理之间的车道内部端点（机密）。 |
 | `BILI_MCP_DEFAULT_ORIGIN` | string | http://127.0.0.1:8787 | — | MCP 入口的兜底代理 origin 候选。 |
 | `BILI_MCP_NO_ORPHAN_ADOPT` | boolean-ish | off (=1 disables orphan adoption) | — | 多个宿主会话共享一个代理时，退出恢复会话的孤儿收养。 |
+| `BILI_MCP_NO_STALE_ADOPT` | boolean-ish | off (=1 disables stale-binding adoption) | — | 退出 #4661 的证据型过期绑定自动换绑：仅当代理证明所绑会话近期无模型流量时，MCP shim 才会换绑到代理指名的活跃会话。 |
 | `BILI_MITM_HOSTS` | string[] (csv) | unset | — | 启动器通道：传给被派生代理的 MITM 白名单主机（区别于配置文件对应项 BILI_MITM_DOMAINS）。 |
 | `BILI_PLUGIN_AGENT` | boolean-ish | off | — | 派生通道：标记插件 agent 进程。 |
 | `BILI_IMAGE_RESCALE_MAX_DIM` | integer | 1600 | — | 出站图片降采样 pass 的最长边触发阈值（像素，#3400）；非数字或低于 128 的取值按默认处理。设计上仅环境变量。 |
@@ -924,11 +951,12 @@
 - **类型：** `{ attachExternal?: boolean; attachLanePriority?: string[]; attachPolicy?: "own-lane" | "global-fallback"; attachUrl?: string }`
 - **默认值：** `{}`（own-lane 策略；lane'd 实例的 attach 门关闭；无外部 lane 列表）
 - **状态：** ACTIVE
-- **说明：** native hook 附着选择（#1335、#1660、#2905、#2877）。当 native hook 代码兼容且通过生命周期门禁（`watchdog.armed == true`，或 `attachExternal: true`）时，可搭车一个已在运行的代理而不是自行派生。四个独立开关决定它搭哪台：
+- **说明：** native hook 附着选择（#1335、#1660、#2905、#2877、#6257）。当 native hook 代码兼容且通过生命周期门禁（`watchdog.armed == true` 且守护进程声明的 owner 仍存活 —— #6257 起，孤儿武装守护（spawner 已死、无其他存活 watcher）被拒绝，因为 macOS 上它已失去 Local Network 授权 —— 或 `attachExternal: true`）时，可搭车一个已在运行的代理而不是自行派生。四个独立开关决定它搭哪台：
   - **`attachPolicy`**（默认 `"own-lane"`，env `BILI_NATIVE_ATTACH_POLICY`）—— lane 亲和，也是“是否发生跨 lane 搭车”的总闸。`"own-lane"`：lane 型 hook 只搭同 lane 的守护；没有时**自行派生**，而不是回落到无 lane / 手动启动的 `bili start` 守护或其他 lane 的守护（那种汇聚会把所有 agent 钉死在一台守护的版本上并双写会话，#2877）。一台**已武装**的无 lane 守护（受管共享代理，#1225）在两种策略下都可被搭车。`"global-fallback"` 恢复 #2877 之前的行为：先同 lane，再兼容的无 lane/用户区守护（配 `attachLanePriority` 时还含列出的外部 lane）。
   - **`attachLanePriority`**（#2905，仅配置文件，无 env）—— 本 hook 在没有自己 lane 的实例时可搭车的**外部 lane** 名字有序列表。当跨 lane 搭车被允许时（即 `global-fallback` 下），attach 优先级为：本 lane 第一 → 按列表顺序的外部 lane → 用户区**永远最后**。未列出的 lane 仍不可挂（泳道隔离 #1225/#1232）。默认 `[]` = 本 lane → 用户区 → spawn。刻意做成显式 opt-in：外部实例的 MITM 白名单未必覆盖你的 provider，否则模型流量会盲隧道、所有压缩工具调用都会失败。对所有 lane 感知的 attach 点生效（launcher 各 lane + hermes 原生插件的发现路径）。示例：`"native": { "attachLanePriority": ["dsh"] }`。
   - **`attachUrl`**（env `BILI_MCP_PROXY`，同样接受 `--origin`；env 优先）—— 显式目标 origin（任意本地或远程 URL）。设置后，发现只附着到该确切 origin（绕过策略过滤）；若它不可达或不兼容，hook 自行派生而非硬失败。这是宿主把自己钉到某台特定常驻守护的方式。
   - **`attachExternal`**（env `BILI_NATIVE_ATTACH_EXTERNAL`）—— 生命周期门禁逃生舱：`true` 时也附着到 *lane 型* 未武装 listener（任何 code/lane 兼容者无论看门狗状态，含 pre-#1330 构建），并整体绕过 `own-lane` 亲和过滤（完全宽松）。它不改变优先哪个 lane 的守护 —— 那是 `attachPolicy`。优先级：`1` 即使文件关闭也开门；`0` 即使文件宽松也关门。**仅附着（#8002）：** 找不到可附着实例时，车道降级为直连（不压缩）流量并持续重试附着 —— 绝不自行派生会话代理（在没有真实子进程的宿主上，例如 iOS dsh 运行时，派生可能直接崩溃宿主进程本身）。默认（未设置）行为不变。
+  - **行为变更（#6257）：** 生命周期门禁现在还会拒绝*已武装*但声明的 owner（`BILI_PARENT_PID`）已死、且无其他存活 watcher 的守护进程 —— 跨宿主存活的孤儿代理（如宿主重启后）在 macOS 上已失去 Local Network 授权，所有 LAN 上游都会 `EHOSTUNREACH`，而反复附着到它永远无法自愈。launcher 会收割这样的孤儿（经 `/__bili/shutdown` 的受监督优雅关闭，不做裸 kill），改在同一端口派生 session-owned 代理。若想保留旧行为，设 `attachExternal: true` 仍可附着到它。
   - **行为变更（#2877）：** 默认从「lane 型 hook 回落到搭乘兼容的无 lane/手动守护」翻转为「自行派生」。若你依赖一台手动 `bili start` 守护服务所有 native agent，请设 `native.attachPolicy: "global-fallback"`（或保留 `BILI_NATIVE_ATTACH_EXTERNAL=1`）。完整机制见 [technical-notes.zh-CN.md](technical-notes.zh-CN.md#代理复用与附着门禁122513351232)。
 
 ### `pi`
@@ -994,9 +1022,10 @@
     "exposureLogIntervalMs": 3600000,     // [exposure] 遥测间隔；0 禁用
     "streamKeepAliveMs": 15000,           // 上游静默期的 SSE 保活；0 禁用
     "preflightHoldMs": 30000,             // 长 preflight 开始 hold 前的宽限
-    "preflightDeadEndCooldownMs": 300000, // preflight 死路判定后的冷却
     "proxyKeepAliveMaxMs": 55000,         // 经上游代理的连接复用上限；0 不限
     "postResponseLingerMs": 5000,         // 响应后关闭的优雅关闭预算（#1982）
+    "firstContentTimeoutMs": 180000,      // #3254：响应开始后无模型内容的上限毫秒数；默认以 720000 开启（此处示例收紧）；显式 0 关闭；providers 内可按线路/模型覆盖
+    "contentGapTimeoutMs": 600000,        // #3254：首个内容之后相邻内容事件间的上限毫秒数；缺省继承 firstContentTimeoutMs（未设时其默认 720000）；显式 0 仅禁用本阶段
     "allowPrivateHttpProviders": false    // 私网明文 HTTP provider 可选放行（#2984）
   },
 
@@ -1055,10 +1084,10 @@
 
 ### `network`
 
-- **类型：** `{ upstreamTimeoutMs?: number; requestWatchdogMs?: number; replayRetryMax?: number; replayRetryBaseMs?: number; maxShrinkPerCompress?: number; keepAliveTimeoutMs?: number; clientErrorBackstopMs?: number; exposureLogIntervalMs?: number; streamKeepAliveMs?: number; preflightHoldMs?: number; preflightDeadEndCooldownMs?: number; proxyKeepAliveMaxMs?: number; postResponseLingerMs?: number; allowPrivateHttpProviders?: boolean }`
-- **默认：** `{}`（内置值依次为：`720000`、`2× 上游超时`、`3`、`1500`、未设置、`5000`、`30000`、`3600000`、`15000`、`30000`、`300000`、`55000`、`5000`、`false`）
+- **类型：** `{ upstreamTimeoutMs?: number; requestWatchdogMs?: number; replayRetryMax?: number; replayRetryBaseMs?: number; maxShrinkPerCompress?: number; keepAliveTimeoutMs?: number; clientErrorBackstopMs?: number; exposureLogIntervalMs?: number; streamKeepAliveMs?: number; preflightHoldMs?: number; proxyKeepAliveMaxMs?: number; postResponseLingerMs?: number; firstContentTimeoutMs?: number; contentGapTimeoutMs?: number; allowPrivateHttpProviders?: boolean }`
+- **默认：** `{}`（内置值依次为：`720000`、`2× 上游超时`、`3`、`1500`、未设置、`5000`、`30000`、`3600000`、`15000`、`30000`、`55000`、`5000`、`720000`、`720000`、`false`）
 - **状态：** ACTIVE
-- **说明：** 进程级传输与重试时序（毫秒）。每个键按 env > file > default 解析，对应环境变量分别为 `BILI_UPSTREAM_TIMEOUT_MS`、`BILI_REQUEST_WATCHDOG_MS`、`BILI_REPLAY_RETRY_MAX`、`BILI_REPLAY_RETRY_BASE_MS`、`BILI_MAX_SHRINK_PER_COMPRESS`、`BILI_KEEP_ALIVE_TIMEOUT_MS`、`BILI_CLIENT_ERROR_BACKSTOP_MS`、`BILI_EXPOSURE_LOG_INTERVAL_MS`、`BILI_STREAM_KEEPALIVE_MS`、`BILI_PREFLIGHT_HOLD_MS`、`BILI_PREFLIGHT_DEAD_END_COOLDOWN_MS`、`BILI_PROXY_KEEPALIVE_MAX_MS`、`BILI_POST_RESPONSE_LINGER_MS`、`BILI_ALLOW_PRIVATE_HTTP_PROVIDERS`、`BILI_CA_FILE`。要点：`upstreamTimeoutMs` 端到端约束首字节时间与 chunk 间静默（#551）；`requestWatchdogMs` 是单请求总预算（负值 = 退出该约束）；`replayRetryMax` 统计瞬态上游拒绝后的尝试次数（#189/#1688）；`maxShrinkPerCompress` 限制单次压缩对请求的最大缩减比例，超限则引导模型选择更小的范围（#189）；`streamKeepAliveMs` 在响应零字节写出超过该时长时发一条 SSE 注释行（#1647）；`proxyKeepAliveMaxMs` 把经上游代理的连接复用窗口压在上游回收周期之下（#1263），`0` 取消上限；`postResponseLingerMs` 是代理主动发起的响应后关闭的优雅关闭预算 —— socket 被挂起等待对端 FIN/TLS close_notify，到点销毁（`reason=linger-backstop`）（#1982）；`allowPrivateHttpProviders` 是可选开关（#2984）：为 true 时，私网（RFC1918、127/8、link-local、IPv6 ULA/link-local、`*.local`/`.lan`/`.internal`）上的明文 HTTP provider baseUrl 被 agent-registry 接收与摘要端点守卫放行——这些守卫默认只信任回环明文；公网 IP/域名与 CGNAT（100.64/10）无论如何都拒；默认 false 保持 #2984 之前的行为逐字不变；`caFile`（#3776）让 bili 自己的上游 fetch 额外信任一个根 CA PEM 文件——与内置根证书和 `NODE_EXTRA_CA_CERTS` 合并，从不替换——用于安全扫描软件/企业 MITM 重签的上游。完整细节见[环境变量表](#环境变量的配置键对照-2030)。
+- **说明：** 进程级传输与重试时序（毫秒）。除 `firstContentTimeoutMs`/`contentGapTimeoutMs`（#3254，仅文件可设——见下）外，每个键按 env > file > default 解析，对应环境变量分别为 `BILI_UPSTREAM_TIMEOUT_MS`、`BILI_REQUEST_WATCHDOG_MS`、`BILI_REPLAY_RETRY_MAX`、`BILI_REPLAY_RETRY_BASE_MS`、`BILI_MAX_SHRINK_PER_COMPRESS`、`BILI_KEEP_ALIVE_TIMEOUT_MS`、`BILI_CLIENT_ERROR_BACKSTOP_MS`、`BILI_EXPOSURE_LOG_INTERVAL_MS`、`BILI_STREAM_KEEPALIVE_MS`、`BILI_PREFLIGHT_HOLD_MS`、`BILI_PROXY_KEEPALIVE_MAX_MS`、`BILI_POST_RESPONSE_LINGER_MS`、`BILI_ALLOW_PRIVATE_HTTP_PROVIDERS`、`BILI_CA_FILE`。要点：`upstreamTimeoutMs` 端到端约束首字节时间与 chunk 间静默（#551）；`requestWatchdogMs` 是单请求总预算（负值 = 退出该约束）；`replayRetryMax` 统计瞬态上游拒绝后的尝试次数（#189/#1688）；`maxShrinkPerCompress` 限制单次压缩对请求的最大缩减比例，超限则引导模型选择更小的范围（#189）；`streamKeepAliveMs` 在响应零字节写出超过该时长时发一条 SSE 注释行（#1647）；`proxyKeepAliveMaxMs` 把经上游代理的连接复用窗口压在上游回收周期之下（#1263），`0` 取消上限；`postResponseLingerMs` 是代理主动发起的响应后关闭的优雅关闭预算 —— socket 被挂起等待对端 FIN/TLS close_notify，到点销毁（`reason=linger-backstop`）（#1982）；`allowPrivateHttpProviders` 是可选开关（#2984）：为 true 时，私网（RFC1918、127/8、link-local、IPv6 ULA/link-local、`*.local`/`.lan`/`.internal`）上的明文 HTTP provider baseUrl 被 agent-registry 接收与摘要端点守卫放行——这些守卫默认只信任回环明文；公网 IP/域名与 CGNAT（100.64/10）无论如何都拒；默认 false 保持 #2984 之前的行为逐字不变；`caFile`（#3776）让 bili 自己的上游 fetch 额外信任一个根 CA PEM 文件——与内置根证书和 `NODE_EXTRA_CA_CERTS` 合并，从不替换——用于安全扫描软件/企业 MITM 重签的上游；`firstContentTimeoutMs`/`contentGapTimeoutMs` 是仅文件可设的模型内容期限（#3254）：阶段一约束上游一次尝试从响应开始到首个模型内容（文本/推理增量、工具调用、签名）的最长等待，阶段二（`contentGapTimeoutMs`，每个内容事件重新计时——ping/注释不算内容）约束首个内容之后相邻内容事件间的静默；到期则 bili 中止卡死的上游流并以一条干净的带内错误结束回合（上下文完好，重发最后一条消息即可继续）——不做内部盲重取，回合干净失败：有重试梯的客户端退避后重试，没有的则直接停止；默认以 `720000` 内置值开启（任意层显式 `0` 即豁免）；级联 model > provider route > global `network.*`，显式 0 在所在层生效，gap 缺省继承解析后的 initial 上限；刻意不设 env 层，因为按线路/按模型的取值无法用单一进程级变量表达；**线路自适应收紧**（#3254 follow-up）：某线路积累 ≥8 次健康尝试（正常完成、无截断/错误——卡死或被期限中止的尝试从不采样）后，每个解析阶段值转为上限，有效期限按阶段收紧为 `clamp(该线路近期健康首内容耗时的 3 × p95, 120s, 该解析上限)`（gap 阶段用自己的内容间隔样本）；样本存于会话 metadata（跨重启持久化，环形窗口 32），触发日志记录 `source=config|builtin|adaptive`，可追溯触发值来自哪一类。完整细节见[环境变量表](#环境变量的配置键对照-2030)。
 
 ### `persist`
 
@@ -1145,14 +1174,28 @@
 - **说明：** 针对流中途被宿主掐断场景的 fake-completion 安全网（#371）—— **显式开启**，`retries: 0`（默认）即 #371 之前的透传行为。`bufCapBytes` 是缓冲响应的 OOM 护栏。对应 `BILI_FAKE_COMPLETION_RETRIES`、`BILI_FAKE_BUF_CAP`。
 - 响应超过 `bufCapBytes` 时，已读前缀和后续内容会继续进入正常流式处理。未完成的检查不会触发重试或改变会话的 fake-completion 连续计数；该上限不会截断回答。首次响应与附带纠正提示的重试响应都遵循此规则。
 
+### `watchdog`
+
+- **类型：** `{ intervalMs?: number; failureLimit?: number }`
+- **默认：** `{ intervalMs: 30000, failureLimit: 3 }`
+- **状态：** 生效（#4006）
+- **说明：** 每会话原生 lane「代理重生看门狗」的节拍——tick 跑在客户端派生的 MCP 入口进程里（zcode #1145、claude #1821、kimi #963），不在代理进程内。每次 tick 探测 lane 代理的本地健康端点（2 秒超时）；连续 `failureLimit` 次失败后，入口按会话启动时同一条 launcher 路径重生代理（按需重路由/重钉）。因此外部杀掉 lane 代理后的最坏恢复窗口 = 间隔 × 失败上限（默认约 90 秒——#4006 实测 64 秒）。两个键都按 env > 文件 > 默认解析：`intervalMs` 在看门狗装定时读取一次（下一会话的入口生效），`failureLimit` 每次 tick 读取（改配置文件一轮 tick 内对运行中的入口也生效）。`intervalMs` 低于 1000 回退默认——秒/毫秒笔误必须不会把探测变成热循环。对应 `BILI_WATCHDOG_INTERVAL_MS`、`BILI_WATCHDOG_FAILURE_LIMIT`。
+
 ### `codexCompact` / `decompressTmpCap`
 
 - **类型：** `string`（"intercept" | "pass"）/ `number` / `number`
 - **默认：** `"intercept"` / `600000` / `50`
 - **状态：** ACTIVE
-- **说明：** 顶层标量。`codexCompact`：bili 是否拦截 codex 原生 compaction 请求并本地伪造 ACP 交接，还是放行到上游（对应 `BILI_CODEX_COMPACT`；按请求读取，两层任一改动都无需重启）。作用范围（#3008）：覆盖显式形态（`/compact` 触发的 `compaction_trigger` 与 `POST /responses/compact`）与以普通请求形态过线的内联自动压缩（按 SUMMARIZATION_PROMPT 模板检测）；用户自定义 compact_prompt 后锚点失配、按原样转发。bili 仅旁路观察到的压缩（pass/安全阀放行）走事后 rebase（#2372）。`decompressTmpCap`：并发 decompress 临时文件上限（对应 `BILI_DECOMPRESS_TMP_CAP`）。
+- **说明：** 顶层标量。`codexCompact`：bili 是否拦截 codex 原生 compaction 请求并本地伪造 ACP 交接，还是放行到上游（对应 `BILI_CODEX_COMPACT`；按请求读取，两层任一改动都无需重启）。作用范围（#3008）：覆盖显式形态（`/compact` 触发的 `compaction_trigger` 与 `POST /responses/compact`）与以普通请求形态过线的内联自动压缩（按 SUMMARIZATION_PROMPT 模板检测）；用户自定义 compact_prompt 后锚点失配、按原样转发。bili 仅旁路观察到的压缩（pass/安全阀放行）走事后 rebase（#2372）。本地伪造交接是覆盖完整的（#4035）：除活跃块摘要外，上次折叠到压缩时刻之间的近期工作（未压缩尾巴——助手进展、工具草稿/结果）随伪造响应携带——trigger 形态作为结构化条目放进伪造的 compaction blob（v2 JSON 信封，回显时就地展开，并去重 codex 自身仍保留的副本），prompt 形态渲染为被采纳摘要文本中的带标签小节；#4035 之前只交接摘要，未折叠的尾巴会在本地伪造压缩后从模型视野中静默丢失。`decompressTmpCap`：并发 decompress 临时文件上限（对应 `BILI_DECOMPRESS_TMP_CAP`）。
 
 另有三个 #2030 键扩展了既有块：[`mitm.handshakeTimeoutMs`](#客户端接入)（默认 `10000`，对应 `BILI_MITM_HANDSHAKE_TIMEOUT_MS`）、[`compat.noCacheControl`](#compat)、[`compat.keepResponseId`](#compat)。
+
+### `audit` (#2504)
+
+- **Type:** `{ offline?: { enabled?: boolean } }`
+- **Default:** `{ offline: { enabled: false } }`
+- **Status:** ACTIVE（opt-in，默认 OFF）
+- **Description:** 运维侧对已持久化会话材料的滥用审计通道。开关 A（`offline.enabled`）在启动时对 sessions 目录执行一次 fire-and-forget 扫描，并在 loopback-only 管理端点 `GET /__bili/audit/offline` 提供仅计数报告（扫描完成前或开关关闭时返回 `202 pending`）。它读取与 SessionStore 持久化相同的文件——plain JSON / `BILIZSTD1` / `BILIENC1`，遵守 `BILI_ENCRYPTION_KEY` 与 `persist.zstd`——并报告文件/可读性计数、曾压缩 vs 从未压缩的会话、`blockContents` 中逐字保留的折叠原文 token、持久化尾快照 token、CCR 伴随存储 token。对话内容不会进入日志行或读取结果；无告警、无模型调用、无写入。覆盖模型：会话只要压缩过至少一次，其折叠范围就逐字保留在 `blockContents`；从未压缩的会话只保留有界的近期尾部（`persist.tailTokens`）。扫描失败降级为一条 warn 日志，从不延迟或破坏启动。
 
 ---
 
@@ -1752,7 +1795,7 @@ ACP 原生 agent（当前为 `pi` 扩展）会在每个进程内向代理上报�
 - **类型：** `boolean`
 - **默认值：** `false`
 - **状态：** ACTIVE
-- **说明：** **持久化模型提醒**（issue [ranxianglei/billion-context-pi#433](https://github.com/ranxianglei/billion-context-pi/issues/433)，经由 `acp-kernel` rules API），**默认关闭**——设 `compress.rules: true` 显式开启(#1399 定案:开启后模型对会话规则有全权,可未经提示自主调用,含 delete/clear)。启用后，一个 `acp_rule` 工具随 ACP 工具一同注入：传入简短的 `rule` 参数调用可记录一条**原则级提醒**，该提醒受**硬性保护**免于压缩（调用及结果在每次折叠中都保留在上下文中）；省略参数则列出已记录的规则。传入 `delete`(规则 id,如 `"rule3"`)删除该条规则(返回 `Removed ruleN: <text>`);传入 `clear: true` 清空全部规则。两者互斥,且均与 `rule` 互斥——一次调用只能执行一种操作——因此过时或误记的规则可以直接删除,而无需再写一条"作废声明"对冲。关于*何时*记录（用户强调的教训、用户要求记住的行为、遇到的重大陷阱）的指导完全写在工具描述里——不向系统提示词添加任何内容。受内核限制约束（50 条规则 × 每条 300 字符）；重复文本会被拒绝并指向已有的 id。注入跟随线上原生工具面，与 `absorb` 完全一致：代理模式在 anthropic/openai/responses 原生工具线上注入该工具，插件模式在插件清单中声明（执行按会话门控）。已记录的规则在会话状态中持久化，跨重启保留；删除同样持久化。要求 `acp-kernel` >= 0.0.70（delete/clear 需要 >= 0.0.84）。人也可以不经过模型执行全部操作：pi/omp 提供原生 `/acp-rule` 命令，语义与工具一致 —— 裸 `/acp-rule` 列出全部已记录规则，`/acp-rule <文本>` 直接记录一条，`/acp-rule remove <id>` 删除一条，裸 `/acp-rule clear` 清空全部（`clear <文本>` 是记录而非清空）（#1251；remove/clear 由 #1399 补齐）。
+- **说明：** **持久化模型提醒**（issue [ranxianglei/billion-context-pi#433](https://github.com/ranxianglei/billion-context-pi/issues/433)，经由 `acp-kernel` rules API），**默认关闭**——设 `compress.rules: true` 显式开启(#1399 定案:开启后模型对会话规则有全权,可未经提示自主调用,含 delete/clear)。启用后，一个 `acp_rule` 工具随 ACP 工具一同注入：传入简短的 `rule` 参数调用可记录一条**原则级提醒**，该提醒受**硬性保护**免于压缩（调用及结果在每次折叠中都保留在上下文中）；省略参数则列出已记录的规则。传入 `delete`(规则 id,如 `"rule3"`)删除该条规则(返回 `Removed ruleN: <text>`);传入 `clear: true` 清空全部规则。两者互斥,且均与 `rule` 互斥——一次调用只能执行一种操作——因此过时或误记的规则可以直接删除,而无需再写一条"作废声明"对冲。关于*何时*记录（用户强调的教训、用户要求记住的行为、遇到的重大陷阱）的指导完全写在工具描述里——不向系统提示词添加任何内容。受内核限制约束（50 条规则 × 每条 300 字符）；重复文本会被拒绝并指向已有的 id。注入跟随线上原生工具面，与 `absorb` 完全一致：代理模式在 anthropic/openai/responses 原生工具线上注入该工具，插件模式在插件清单中声明（执行按会话门控）。已记录的规则在会话状态中持久化，跨重启保留；删除同样持久化。要求 `acp-kernel` >= 0.0.70（delete/clear 需要 >= 0.0.84）。人也可以不经过模型执行全部操作：pi/omp/opencode 提供原生 `/acp-rule` 命令，语义与工具一致 —— 裸 `/acp-rule` 列出全部已记录规则，`/acp-rule <文本>` 直接记录一条，`/acp-rule remove <id>` 删除一条，裸 `/acp-rule clear` 清空全部（`clear <文本>` 是记录而非清空）（#1251；remove/clear 由 #1399 补齐；opencode 泳道由 #3594 补齐）。
 
 #### `reasoning`
 
@@ -1787,22 +1830,32 @@ ACP 原生 agent（当前为 `pi` 扩展）会在每个进程内向代理上报�
 
 #### `priceProfile`
 
-- **类型：** `object`（`{ w?, r?, q? }`，均为非负数）
+- **类型：** `object`（`{ w?, r?, q?, inputPerMtok?, outputPerMtok?, cacheReadPerMtok?, cacheWritePerMtok? }`，均为非负数）
 - **默认值：** *（未设置 —— 报告改用请求模型在 models.dev 的价格行计价（绝对 $/Mtok）；只有注册表解析不到的模型才回落到内核内置相对比例 `{ w: 1, r: 0.1, q: 4 }`）*
 - **状态：** ACTIVE
 - **说明：** 会话缓存报告（`acp_cache` 工具 / `/acp-cache` 命令 / `GET /__bili/cache-report`，#800/#1279）中**压缩经济学判定**所用的价格档。每个 fold 的损益字段（`oneTimeCostUnits`、`perTurnSavingUnits`、`breakevenTurns`、`paidBack`）由三个基于输入 token 单位的乘数计算得出：`w`（cache 写入成本）、`r`（cache 读取成本）、`q`（output 成本）。两种单位约定并存，且都会原样打印在报告头部（`FOLD ECONOMICS (N folds @ w=.. r=.. q=..)`）：
   - **用户配置**采用**相对输入价归一化（p_in = 1）的比例**：`w` = cacheWrite ÷ input，`r` = cacheRead ÷ input，`q` = output ÷ input。子字段与其他 CompressSettings 字段一样按“深层覆盖”三级合并（provider 层设 `q`、model 层精调单个字段均可）；部分配置中未设置的字段回落到内核比例 `w: 1`、`r: 0.1`、`q: 4`。
-  - **注册表默认**（任何层级都未设置该键时）：由请求模型在 models.dev 的价格行推导——**绝对 $/Mtok**，`w = cost.input`，`r = cost.cache_read ?? 0.1 × input`，`q = cost.output ?? 1.5 × input`（缺这些字段的行用惯例回落值）。直连供应商流量取该 host 自己的挂牌行；未知中转站取跨 host 第一个匹配行（挂牌冲突时一次性告警）。可达时实时注册表优先，随包快照为离线兜底（#282）。
+  - **绝对单价（#2478 round 2）**：设置 `inputPerMtok` / `outputPerMtok` / `cacheReadPerMtok` / `cacheWritePerMtok`（原始 $/Mtok）中的任一项，即**整体胜出**于 w/r/q 比例——中转站实际费率与挂牌价不同（折扣/加成）时用这个。缺失部分沿用 models.dev 行的同一套补全规则：`w = cacheWrite ?? input`，`r = cacheRead ?? 0.1 × w`，`q = output ?? 4 × w`；进入绝对模式必须有正的 `inputPerMtok`——只有其他绝对字段而没有它时回落到比例模式并一次性告警，而不是静默丢掉你的数字。
+   - **注册表默认**（任何层级都未设置该键时）：由请求模型在 models.dev 的价格行推导——**绝对 $/Mtok**，`w = cost.input`，`r = cost.cache_read ?? 0.1 × w`，`q = cost.output ?? 4 × w`（缺这些字段的行用惯例回落值）。直连供应商流量取该 host 自己的挂牌行；未知中转站取跨 host 第一个匹配行（挂牌冲突时一次性告警）。可达时实时注册表优先，随包快照为离线兜底（#282）。
   用户配置整体胜出——任何层级设置了 profile 都不会与注册表行逐字段混用。最近一次请求生效的值会被戳记到会话上，因此所有报告出口都用该会话最近一轮所适用的价格档计价。**纯报表面**：价格档绝不影响压缩触发、频率或任何 wire 行为。用户配置示例（覆盖注册表行，例如中转站有自定义加成时）：
   ```jsonc
   // DeepSeek-V3 ≈ output 倍数低
   { "providers": { "https://api.deepseek.com": { "compress": { "priceProfile": { "w": 1, "r": 0.1, "q": 1.5 } } } } }
   // OpenAI GPT-4o/o 系列：缓存读取五折、写入平价、output 4×
   { "providers": { "https://api.openai.com": { "compress": { "priceProfile": { "w": 1, "r": 0.5, "q": 4 } } } } }
-  // 自托管 / 免费额度：一切不消耗你的 token 预算
-  { "compress": { "priceProfile": { "w": 0, "r": 0, "q": 0 } } }
-  ```
-  请用同一模型正常输入价的相对挂牌价；有自定义加成的中转站应填实际生效费率。
+   // 自托管 / 免费额度：一切不消耗你的 token 预算
+   { "compress": { "priceProfile": { "w": 0, "r": 0, "q": 0 } } }
+   // 绝对 $/Mtok 单价（#2478 round 2）——中转站比 claude-sonnet-4-5 挂牌价便宜 30%：
+   // 绝对模式整体胜出，与是否同时写了 w/r/q 无关
+   { "providers": { "https://my-relay.example": { "compress": { "priceProfile": { "inputPerMtok": 2.1, "outputPerMtok": 10.5, "cacheReadPerMtok": 0.21 } } } } }
+   ```
+    请用同一模型正常输入价的相对挂牌价；有自定义加成的中转站应填实际生效费率（比例或绝对单价均可）。
+    **真实金额展示（#2478）。** 当会话最近一次请求能解析到 models.dev 价格行（或使用了绝对单价配置）时，bili 会把价格出处（`cachePriceSource`：目录键 + 原始 $/Mtok 字段，或绝对标记）与价格档一起戳记到会话上，所有报告出口都会在 token 口径的 FOLD ECONOMICS 旁增加 **PRICED ECONOMICS** 一节——以美元给出累计节省、一次性成本（复付溢价 + 摘要输出）与净节省，每个 $ 数字都配上对应的内核 token 数字：压缩省的钱和费的钱（如摘要输出）两种口径都算进去。约定：
+    - **注册表戳记**——价格档本身已是绝对 $/Mtok，单位数学即微美元（scale=1）；
+    - **用户配置（比例）**——锚定到解析行的输入价（μ$ = units × 锚点）；解析不到模型则无锚点，报告保持 token 口径；
+    - **用户配置（绝对单价）**——自带锚点（scale=1），不依赖 models.dev 行；
+    - **无戳记**（内核默认比例）——仅 token 口径。
+    Web UI 各面一律以 TOKEN 为主显示（金额是估算，可能不准），总览卡片的节省值下方、会话表 SAVED 列、详情卡各加一行小字 ≈$；`/acp-cache` 文本与 `GET /__bili/cache-report` JSON 新增 `priced` 字段。金额为**挂牌价估算**（或你配置的单价），非实际账单。纯报表面不变：均不影响触发条件或 wire。
 
 #### `outputSteering`
 
@@ -1841,9 +1894,9 @@ ACP 原生 agent（当前为 `pi` 扩展）会在每个进程内向代理上报�
 - **状态：** ACTIVE
 - **说明：** 消息时间戳（#4313，PR #5236；缓存审计跟进后改为默认开）：bili 在每条消息首次出现时铸一个不可变的本地时间戳并渲染出来——线上每条 `<acp>` 压缩标签带上 `time="yyyy-MM-dd HH:mm:ss"` 属性、每次 compress 回执的指纹行追加 `[start – end]` 覆盖跨度、渲染出的块摘要带 Occurred 行。可见成本约每条消息 8 token。存戳是确定性渲染输入（只读存储值、不读墙钟），历史重发逐轮字节稳定——生产会话审计显示开关前后提示词缓存命中率相同。设为 `false` 可精确复现特性前（pre-#4313）的线上字节（无 time 属性、原提示词文案、无指纹跨度）。存储层无论开关都会记录时间戳，之后翻开开关即可浮现全史、无需丢数据。标志首次解析为开的那个重启，每个活跃会话付一次冻结前缀缓存重写。解析顺序：env（`BILI_MESSAGE_TIMESTAMPS`；`0` 强制关，其他任何值强制开，约定同 BILI_RESIGN）＞配置文件，且在每个代理实例启动时一次性解析——改开关需要重启实例。
 
-### 注入开关（仅全局生效）
+### 仅全局生效的设置（注入开关 + compress 超时）
 
-这两个开关只在**全局**层级生效。在按 provider 或按模型的 `compress` 块中设置它们无效。
+以下设置只在**全局**层级生效。在按 provider 或按模型的 `compress` 块中设置它们无效。
 
 #### `injectTool`
 
@@ -1858,6 +1911,13 @@ ACP 原生 agent（当前为 `pi` 扩展）会在每个进程内向代理上报�
 - **默认值：** `true`
 - **状态：** ACTIVE
 - **说明：** 当使用率越过阈值时注入自动压缩 nudge 消息。设为 `false`（或 `ACP_COMPRESS_NUDGE=0`）可禁用 nudge 注入。同时禁用 `injectTool` 和 `injectNudge` 在功能上类似 `passthrough`，区别在于代理仍会跟踪 token 使用量。
+
+#### `timeoutSeconds`
+
+- **类型：** `number` \| `null`
+- **默认值：** 未设置（应用内置 60s 兜底）
+- **状态：** ACTIVE
+- **说明：** agent 侧 `compress` 工具调用的可配置硬超时（#2524）。设为正数时，通过 agent 扩展（pi / omp / dsh / opencode 各通道）转发的 `compress` 执行将在 N 秒后被中止，并以错误形式报告给宿主（`timeout after …ms (compress.timeoutSeconds)`）；`0` 或 `null` 完全关闭硬上限（宿主自身的回合取消仍然有效）；未设置保持现状 —— 固定 60s 兜底。仅适用于 plugin 模式的宿主：proxy 模式的压缩在服务端执行、不受影响；provider HTTP 流式超时（`httpIdleTimeoutMs`）是独立的机制。每次调用时实时读取配置文件 —— 无需重启。
 
 ### 为什么第一次压缩要到 200k 才触发？
 
@@ -2018,6 +2078,7 @@ ACP 原生 agent（当前为 `pi` 扩展）会在每个进程内向代理上报�
 | `BILI_ALLOW_DSH_COMPACTION` | `dsh` | {} |
 | `BILI_ALLOW_PRIVATE_HTTP_PROVIDERS` | `network.allowPrivateHttpProviders` | false |
 | `BILI_ANNOUNCEMENTS_URL` | `remoteAnnouncementsUrl` | unset (official feed: GitHub master announcements/remote.json) |
+| `BILI_AUDIT_OFFLINE_ENABLED` | `audit.offline.enabled` | false |
 | `BILI_AUTO_MODE_FORGE` | `autoModeForge.enabled` | true |
 | `BILI_CACHE_KEEPALIVE` | `cacheKeepalive.enabled` | false |
 | `BILI_CACHE_KEEPALIVE_ARM_WITHOUT_BREAKPOINTS` | `cacheKeepalive.armWithoutBreakpoints` | false |
@@ -2039,7 +2100,9 @@ ACP 原生 agent（当前为 `pi` 扩展）会在每个进程内向代理上报�
 | `BILI_DEGENERATE_RETRY` | `degenerateRetry` | false |
 | `BILI_DEGENERATE_TURN` | `compat.degenerateTurn` | error |
 | `BILI_DSH_AUTHORED_COMPACTION` | `dsh.authoredCompaction` | true (on, #3901 flip) |
+| `BILI_DSH_AUTOREVIEW_BLOCK` | `dsh.autoReviewBlock` | true (on by default, #4634) |
 | `BILI_DSH_CONTEXT_TAB` | `dsh.contextTab` | true |
+| `BILI_DSH_KEEP_COMMAND_COMPACT` | `dsh.keepCommandCompact` | false |
 | `BILI_DUMP_4XX` | `diagnostics.dump4xx` | false |
 | `BILI_DUMP_4XX_MAX_BYTES` | `diagnostics.dump4xxMaxBytes` | 2097152 (floor 1024) |
 | `BILI_DUMP_MAX_AGE_DAYS` | `diagnostics.maxAgeDays` | 3 |
@@ -2091,7 +2154,6 @@ ACP 原生 agent（当前为 `pi` 扩展）会在每个进程内向代理上报�
 | `BILI_PERSONA_SPLIT` | `personaSplit` | true |
 | `BILI_PI_INLINE` | `pi.inline` | true (unset env+file runs inline) |
 | `BILI_POST_RESPONSE_LINGER_MS` | `network.postResponseLingerMs` | 5000 |
-| `BILI_PREFLIGHT_DEAD_END_COOLDOWN_MS` | `network.preflightDeadEndCooldownMs` | 300000 |
 | `BILI_PREFLIGHT_EMERGENCY_DIGEST` | `network.emergencyDigest` | false (env BILI_PREFLIGHT_EMERGENCY_DIGEST=1 overrides) |
 | `BILI_PREFLIGHT_HOLD_MS` | `network.preflightHoldMs` | 30000 |
 | `BILI_PROXY_KEEPALIVE_MAX_MS` | `network.proxyKeepAliveMaxMs` | 55000 (0 = one-shot connections) |
@@ -2152,6 +2214,8 @@ ACP 原生 agent（当前为 `pi` 扩展）会在每个进程内向代理上报�
 | `BILI_UPSTREAM_PROXY_MODE` | `upstreamProxyMode` | auto (unset behaves as direct) |
 | `BILI_UPSTREAM_TIMEOUT_MS` | `network.upstreamTimeoutMs` | 720000 |
 | `BILI_WS_IDLE_TIMEOUT_MS` | `network.wsIdleTimeoutMs` | 600000 |
+| `BILI_WATCHDOG_FAILURE_LIMIT` | `watchdog.failureLimit` | 3 |
+| `BILI_WATCHDOG_INTERVAL_MS` | `watchdog.intervalMs` | 30000 (floor 1000) |
 | `PI_ACP_DELEGATE_ASYNC_TIMEOUT_MINUTES` | `pi.subagents` | {} (acp_delegate enabled with package defaults) |
 | `PI_ACP_DELEGATE_FORCE_ENABLE` | `pi.subagents` | {} (acp_delegate enabled with package defaults) |
 | `PI_ACP_DELEGATE_IDLE_TIMEOUT_MINUTES` | `pi.subagents` | {} (acp_delegate enabled with package defaults) |
@@ -2227,6 +2291,7 @@ ACP 原生 agent（当前为 `pi` 扩展）会在每个进程内向代理上报�
 | `BILI_ALLOW_DSH_COMPACTION` | **#3666 起移除**（取代 #2028）。原开关通过解除 wire 级拒绝（#1729）放行 dsh 内置自动压缩；由于落地的 dsh checkpoint 会永久覆盖原始会话历史——不可逆、摧毁代理的压缩基底——该逃生门已被整体删除：所有 bili 服务的线路上，dsh 原生压缩调用现在一律被无条件拦截，所有构建一致——默认拒绝（422），或在设置 `BILI_DSH_AUTHORED_COMPACTION`（下一行）时由 bili 本地应答。任何遗留取值——`"dsh": { "allowDshCompaction": true }`、旧文件里裸写在顶层的 `"allowDshCompaction"`、或旧环境变量——都会被忽略，并给出一条点名该键的一次性弃用警告。若要彻底避免 dsh 侧 checkpoint 落地，请改用宿主侧抑制：非 web profile 下随附 bundle patch（`auto: false`），web profile 下用 #3354 加载期 overlay 或 #2474 对 preset-standard 的完整快照覆盖。 |
 | `BILI_DSH_CONTEXT_TAB` | 设为 `0` **移除** DSH 顶栏会话标签页（默认名 "billion-context"，#4237）——旧内置名「上下文」与同机安装的 dsh-context 的同名标签页冲突，且此前没有用户侧开关。隐藏只移除该标签页：压缩、设置页一节（会话子页）、插件 bundle 配置面、Web UI 与 /acp 命令全部不受影响——账本仍可从这些入口查看。其他取值（`1`、`true`、…）强制开启并覆盖文件层；缺省则按配置文件 `dsh.contextTab` 布尔值取值（默认 true = 现状不变）。设置经既有的快照 + `/bili/origin` 载体送达 DSH 页面并在页面加载时读取，因此下次页面加载 / dsh 重启即生效，无需重启代理。标签页的显示**名称**是另一个仅文件层的键：`dsh.contextTabLabel`。 |
 | `BILI_DSH_AUTHORED_COMPACTION` | 设为 `1` 让 bili **本地应答** dsh 的压缩摘要调用，而不是拒绝它们（#3733）。每次调用的前置条件：#1729 守卫触发（由标记决定；#3651 起无条件）、会话至少持有一个 ACTIVE 折叠块。应答零出口流量构造（autoModeForge #2740 纪律）：一行身份头 `<bili-snapshot v1 conv="…" seq="…" blocks="…" />` 加上每个活跃块的内核渲染格式摘要——与模型在上游已读到的字节完全一致，客户端显示、上游上下文与服务端状态首次吻合，dsh 的 checkpoint 文件随之缩小（终结 #3723 的无界增长环）。原始历史随时可经 导出恢复；落地的检查点在重放时经同一 #2432 rebase 识别（与外部 checkpoint 同路径），但记为 `dshAuthoredCheckpointLanded`（info 而非 warn）。灰度窗口期 env-only（无配置文件键）；每请求读取，无需重启。 |
+| `BILI_DSH_KEEP_COMMAND_COMPACT` | 设为 `1` 在 #3354 加载期 overlay 下保留 `@deepseek-ai/dsh-command-compact` **启用**：只禁用自动压缩包（`compaction-basic`），显式 `/compact` 命令得以保留，经 DSH 官方 `ctx.commands.find(agent, "compact")` 通路桥接的第三方插件在 bili 持有该泳道期间继续可用（#4872）。`/compact` 触发的压缩调用**仍经** #1729 wire guard——会话有活跃折叠块时由 bili authored compaction 本地应答，否则拒绝——因此没有检查点落在 bili 不知情处；该开关恢复的是命令面，不放开自动路径。文件键：`dsh.keepCommandCompact`（取值相同）。默认关 = 现状两包同禁，零漂移。开关未设时，bili-native 另在 web profile（overlay 已挂上）注册一个可见的 `/compact` 占位命令：输入的 `/compact` 会得到指向 /acp 与该开关的明确答复——否则 dsh 会把未知命令静默降级为普通模型消息、无任何提示（#6814）。bili-native 激活时一次性解析，改动在下次 dsh/宿主重启生效。 |
 | `BILI_NO_CACHE_CONTROL` | 设为 `1` 关闭 bili 在 Anthropic 通道上的 `cache_control` 断点标注(#1637,随 #1639 落地)。默认开启:Anthropic 系上游只缓存被显式打断点的内容(每请求最多 4 个,按 system + tools + 消息块合并计数),因此 bili 会标注 system 块加上至多 3 个累积消息断点——被标注的消息保持标注(前缀字节稳定),断点只随折叠消亡,最近 3 条稳定消息承载推进前沿。客户端自设的任何 `cache_control`(消息块、tools 条目)都会完全抑制 bili 的标注——客户端自管缓存优先。断点随会话持久化。本开关是逃生阀:用于拒绝该字段的上游或有自己断点策略的中继。仅限 plain-proxy Anthropic 通道;OpenAI/Responses 通道隐式缓存,从不标注。配置文件对应项:[`compat.noCacheControl`](#compat) —— 环境变量优先。 |
 | `BILI_CACHE_KEEPALIVE` | 设为 `1` 开启 Anthropic 线路的空闲期提示缓存保活(#3376)——完整机制、停止规则与成本说明见 [`cacheKeepalive`](#cachekeepalive)。配置文件对应项:`"cacheKeepalive": { "enabled": true }`;环境变量优先。默认关闭。 |
 | `BILI_CACHE_KEEPALIVE_TTL_FACTOR` | 作用于检测/假定缓存 TTL 档位的节奏因子(默认 `0.9` → 5 分钟档约每 4.5 分钟一次,1 小时档约每 54 分钟一次)。取值须在 `(0, 1]`。配置文件对应项:`cacheKeepalive.ttlFactor`。 |
@@ -2268,21 +2333,23 @@ ACP 原生 agent（当前为 `pi` 扩展）会在每个进程内向代理上报�
 | `BILI_SESSION_GC_MAX_TOKENS` | 清理资格的大小上限（token 数，默认 `1000000` = 1M，#1082 owner 拍板）。按**解码后**的上下文判断，绝不看文件字节数（加密/zstd 文件在盘上小得多）：记录了最近一次请求体 token 估算值（`rawInputTokens`，每轮记录）时以它为准；未记录的旧文件用 `stats.contextTokens`；伴随的内容存储占用（#1097：唯一内容经内核 CJK-aware `defaultCountTokens` 计数，与 `rawInputTokens` 同一估算器，#1180）叠加其上，防止小会话携带大存储钻过上限。仅适用于从未被压缩过的会话 —— 含折叠块的文件无论多大都保留，因为其摘要无法从重新发送中无损重建。 |
 | `BILI_SESSION_GC_INTERVAL_MS` | 后台清理扫描间隔（毫秒，默认 `3600000` = 1 小时）。启动时会先扫一次。 |
 | `BILI_ENCRYPTION_KEY` | 会话文件静态加密（#708），适用于部署在不可信节点的场景。密钥必须恰好 32 字节，hex（64 字符）或 base64；未设置 = 不加密的纯 JSON 文件（设 `BILI_PERSIST_ZSTD=1` 时为 `BILIZSTD1`——参见 `BILI_PERSIST_ZSTD`）。设置后：每个会话文件均以 `BILIENC1` 格式写入，即对 JSON 施加 AES-256-GCM 加密，JSON 仅在 `BILI_PERSIST_ZSTD=1` 时以 zstd 压缩（Node ≥ 22.15 使用 zstd，其余情况写入原始数据）——启用压缩还可将文件体积缩小约 5–10 倍。加密与压缩现为独立的配置项（#1080）。密钥只从该环境变量读取——永不落盘、永不进日志——请确保它不受同一文件系统上的其他进程触及。非法值会导致启动中止（快速失败，绝不静默明文运行）。用错误的密钥启动时，受影响的会话按损坏文件跳过（有日志，不崩溃）。丢失密钥将使已加密的会话永久不可读。对称加密为刻意设计（同一进程既加密又解密）。已有的未编码文件从不在启动时改写——在其下一次保存时自然加密（降级安全；参见 `BILI_PERSIST_ZSTD`）。威胁模型（#708，owner 确认）：防的是**离线/机械性**的文件获取——云厂商换盘、节点镜像漂移后的离线磁盘快照、磁盘镜像失窃、备份泄露、被云同步的状态目录——离线第三方拿不到密钥即无法读取内容。不防御对活节点有访问权的定向攻击者；那一档应把信任根移出 proxy（KMS / TEE / 机密虚拟机 + 强化权限体系），而不是在 proxy 本身想办法——到了那个程度暴露的远不止密钥，proxy 层不是该守的边界（`BILI_PERSIST=0` 可彻底关闭持久化）。用同一进程/环境中的第二把密钥对密钥做二次加密不增加任何安全性：所有离线失窃场景里攻击者缺的始终只有一个工件——你的非落盘秘密——无论它叫数据密钥还是包裹密钥；只有把包裹密钥放进不同信任域（KMS/TPM/TEE）才能提高门槛，而那属于上面的场景 2。 |
+| `BILI_AUDIT_OFFLINE_ENABLED` | 设 `1`/`true` 启用滥用审计通道（#2504）的**开关 A**：启动时对持久化 sessions 目录做仅计数的扫描。复用会话持久化的同一套读取栈（遵守 `BILI_ENCRYPTION_KEY` 与 `BILI_PERSIST_ZSTD`），只报计数——扫描/可读/不可读文件数、CCR 伴随存储、曾压缩 vs 从未压缩会话、逐字保留内容的 token 合计（`blockContents` 折叠原文 + 持久化消息尾部）。无告警、无模型调用、无内容外发、无任何写入；扫描只读，失败降级为一条 warn 日志——绝不影响启动。读取方式：扫描完成时的 info 日志行 + `GET /__bili/audit/offline`（与其他 `/__bili/` 路由同受 loopback/trusted-origin 门禁；首次扫描完成前返回 `202 {"status":"pending"}`）。覆盖范围按设计有限：压缩过的会话把折叠原文逐字保留在 `blockContents`，但从未压缩的会话只持久化最新 `persist.tailTokens` 尾部——所以它度量的是持久化保留了什么，而非代理经手过的每一个字节。文件孪生键：`audit.offline.enabled`；环境变量优先。默认 OFF。 |
 | `BILLION_CONTEXT_PROXY` | launcher 会导出它；客户端侧 bili 插件/扩展检测到后自禁用自身压缩（避免双重压缩）。 |
 | `PI_PROXY_ANTHROPIC` | 由 `bili omp` launcher 导出（仅当 `PI_PROXY` 与 `PI_PROXY_ANTHROPIC` 均未来自用户环境时）：把 OMP 的 Cowork anthropic 传输指向代理，让这些请求走可压缩通道而非 node:https 直连（#2583/#3556）。用户设置的值始终优先。 |
 | `PI_ANTHROPIC_MESSAGE_THREADS` | 由 `bili omp` launcher 导出为 `0`，omp-native 扩展加载时同样设置（仅当用户未设置非空值时）：否则 OMP ≥ 18.18 会把官方 URL 的 Claude 轮次走 Anthropic message threads —— 每个请求只携带最新消息、历史由上游持有，bili 看不到会话内容、无从压缩（#6088）。用户设置的值始终优先；自行钉住该值可保留 threads，代理会对这类请求每个基础会话告警一次。 |
 | `BILLION_CONTEXT_PLUGIN` | 设 `0` 彻底关闭插件模式（恢复 wire 层工具注入）。 |
 | `BILI_LAUNCHER_MODEL_WINDOWS` | 内部使用：launcher 把客户端自身配置里的逐模型上下文窗口（pi `models.json`、omp `models.yml`、opencode `models.<id>.limit`、codex `model_context_window`）以 JSON 传给自己拉起的代理，让 nudge 分母对自托管模型也用真实窗口。只有 launcher 会设置，无需用户配置。 |
+| `BILI_LAUNCHER_LANE` | launcher 把自己客户端的车道名（pi / codex / claude / …）传给派生出的代理，代理记入实例文件（#1225）。复用基于身份：两个*不同声明*车道的实例永不互相附着；未声明车道的实例是手工拉起的用户主权区守护进程（#1660）。手动实例可用 **`bili start --lane <name>`** 声明自己的车道（#4368）：flag 为该服务进程设置此变量（flag > env），无 launch token 的手动守护——无论是否声明车道——都保留用户主权区生命周期门禁豁免，因此同车道 hook 会附着到它而不是另起重复实例。合法取值：所有 `bili <client>` 名加 `zcode`（未知名字启动即报错）。直接设置该环境变量仍可作为无法传 flag 的脚本的逃生舱。 |
 | `BILI_LAUNCHER_PLUGIN` | 设 `0` 关闭 launcher 为 claude/codex 注入 bili MCP 服务器（退回纯 wire 模式）；设 `1` 强制插件模式。默认注入——但 codex 上游为本地/私网地址时自动退回 wire 模式（sglang/vllm/ollama 不解析 codex 的 namespace 工具类型）。见[启动器参考](#启动器参考)。 |
 | `BILI_LAUNCHER_DIRECT` | 设 `1` 启用 launcher 直连 URL 路由（放弃 MITM/CA 信任）。见[启动器参考](#启动器参考)。 |
-| `BILI_NATIVE_ATTACH_EXTERNAL` | 附着门禁逃生舱（#1335）。lane 型原生 hook 只附着于报告了 armed 会话生命周期看门狗（`/__bili/health` 里 `watchdog.armed == true`）的代理——未武装的 lane 型代理（崩溃会话的孤儿、或生命周期状态无法核验的实例）被大声拒绝而不是被静默搭乘。#1660：**手工 `bili start` 守护进程**（无 lane、无 launch token）按定义属于用户主权区——一台**已武装**的用户区守护（受管共享代理，#1225）仍会被任何兼容 client lane 搭车；但一台**未武装**的手动守护在默认（`attachPolicy: "own-lane"`，#2877）下**不会**被 lane 型 hook 搭车 —— 它自行派生；设 `attachPolicy: "global-fallback"` 恢复 #2877 之前「原生 hook 默认附着手动守护」的行为。无论哪种情况，其寿命与版本都由你自己负责。设 `1`/`true` 可以连 lane 型未武装监听者也一并附着：任何 code/lane 兼容的监听者无论看门狗状态都可附着（包括根本不报 `watchdog` 字段的 pre-#1330 构建）。配置文件里 `"native": { "attachExternal": true }` 等效；环境变量优先于文件值。注意：`attachExternal` 只管辖 **lane 型**守护的*生命周期门禁* —— 它并不开/关对 user-zone（手动）守护的附着；那个轴是 `attachPolicy` / `attachUrl`。默认关闭（针对 lane 型实例）。**仅附着（#8002）：** 找不到可附着实例时降级为直连并持续重试，绝不自行派生（派生可能崩溃无真实子进程的宿主）。完整机制(复用规则、监听者表、逃生舱)见 [technical-notes.zh-CN.md](technical-notes.zh-CN.md#代理复用与附着门禁122513351232)。 |
+| `BILI_NATIVE_ATTACH_EXTERNAL` | 附着门禁逃生舱（#1335）。lane 型原生 hook 只附着于报告了 armed 会话生命周期看门狗（`/__bili/health` 里 `watchdog.armed == true`）的代理——未武装的 lane 型代理（崩溃会话的孤儿、或生命周期状态无法核验的实例）被大声拒绝而不是被静默搭乘。#1660/#4368：**手工 `bili start` 守护进程**（无 launch token）按定义属于用户主权区——一台**已武装**的用户区守护（受管共享代理，#1225）仍会被任何兼容 client lane 搭车；一台**未武装**但声明了 hook 自己车道的会被该车道附着（指定目标，#4368）；一台**未武装**且车道不匹配的在默认（`attachPolicy: "own-lane"`，#2877）下**不会**被 lane 型 hook 搭车 —— 它自行派生；设 `attachPolicy: "global-fallback"` 恢复 #2877 之前「原生 hook 默认附着手动守护」的行为。无论哪种情况，其寿命与版本都由你自己负责。设 `1`/`true` 可以连 lane 型未武装监听者也一并附着：任何 code/lane 兼容的监听者无论看门狗状态都可附着（包括根本不报 `watchdog` 字段的 pre-#1330 构建）。配置文件里 `"native": { "attachExternal": true }` 等效；环境变量优先于文件值。注意：`attachExternal` 只管辖 **lane 型**守护的*生命周期门禁* —— 它并不开/关对 user-zone（手动）守护的附着；那个轴是 `attachPolicy` / `attachUrl`。默认关闭（针对 lane 型实例）。**仅附着（#8002）：** 找不到可附着实例时降级为直连并持续重试，绝不自行派生（派生可能崩溃无真实子进程的宿主）。完整机制(复用规则、监听者表、逃生舱)见 [technical-notes.zh-CN.md](technical-notes.zh-CN.md#代理复用与附着门禁122513351232)。 |
 | `BILI_ZCODE_ROUTE` | zcode 原生插件路由范围（#1622）：`all`（默认 —— 每个有可用 http(s) baseURL 的 provider 条目都吃压缩，pi/dsh 对齐）、`plans`（#1622 前的 bigmodel coding-plan 白名单）、`none`（整体退出，bootstrap 不碰 store）。兼容逃生舱 —— **没有**文件等效项；路由默认即开启。 |
 | `BILI_ZONE_PORT` | 自管端口区基准（#1660，默认 `18787`）：所有 lane 拉起的代理（claude/zcode 原生 hook、跑 0 号口的 launcher lane）先试该 lane 的粘性记录，否则这个基准口；端口碰撞由子进程 +1 阶梯解决（例外：占用者是同 lane 的旧版本实例——升级重启重叠时——子进程最多等 5 秒让它释放并复用同一端口，而不是漂移，#1723），落定的口记录在 `<state>/port-zone.json` 粘性表里，后续拉起自动跟随漂移。手工 `bili start` 保持自己的默认口（`8787`）——lane 永不碰用户主权区。 |
 | `BILI_ZCODE_PORT` | 为 zcode 原生通道钉死**确切端口**（#1660）：启动变为严格端口——占用者被大声拒绝而不是跳口——共享 store 里的包装也因此跨会话重启存活，无需交接。不设则通道骑自管区（`BILI_ZONE_PORT` 基准 + 粘性漂移跟随）。 |
 | `BILI_ZCODE_SIGNING_FIXED` | `1`/`true` = 假设你的 ZCode 构建已修复 ClientRequestSigningV4（#1621）：v3.14+ personal store 上 coding-plan 账号的逐条跳过关闭，恢复路由。临时逃生舱 —— **没有**文件等效项。 |
 | `BILI_CLAUDE_UPSTREAM` | claude 直连模式：当 `ANTHROPIC_BASE_URL` 已指向某个 relay 时，用它指定你的 relay 端点（否则会被旁路）。 |
 | `BILI_CLAUDE_NATIVE_PORT` | 为 claude 原生通道 hook 拉起的代理钉死**确切端口**（#964/#1660）：严格端口语义——口上的占用者被大声拒绝而不是跳口——烘进受管 `ANTHROPIC_BASE_URL`。不设则 hook 骑自管区（`BILI_ZONE_PORT` 基准 + 每 lane 粘性），且每次会话把受管 URL 重钉到存活 origin，端口漂移自愈（#1660）。 |
-| `BILI_CODEX_COMPACT` | codex 原生压缩处理。默认 `intercept`：安全门通过时（transform 成功 + 稳态用量 < 窗口 90% + 至少一个活跃压缩块）拦截 codex 的压缩请求，在本地伪造向 ACP 状态的交接——trigger 形态伪造 2 帧 SSE，endpoint 形态伪造 `{output}`——且不接触上游。作用范围（#3008）：覆盖显式形态（compaction_trigger + /responses/compact）与以普通请求形态过线的内联自动压缩（按 SUMMARIZATION_PROMPT 模板检测）——用户自定义 compact_prompt 后锚点失配、按原样转发；bili 仅旁路观察到的压缩（pass/安全阀放行）走事后 rebase（#2372）。伪造的 ACP 摘要经历史承载交接消息注入（缺席时 developer 消息兜底），保证 codex 截断历史后压缩内容仍可见。设为 `pass` 可退出，把 codex 的压缩请求转发给上游（原生压缩兜底）。任一安全门失败则原样透传。codex 客户端判定（本项生效范围，同时用于窗口 clamp 与会话身份指纹）：User-Agent 须以已注册前缀开头（`codex_cli_rs/`、`codex_exec/`、`codex desktop/`——大小写不敏感，因 Codex Desktop 等变体首字母大写，#1169），或含某个以**小写** `codex` 开头的空白分隔组件（未知变体如 `codex_sdk_ts/…`，#645——#1641 起从裸子串收窄为 token 级前缀，UA 中仅在括号内/路径段提及 "codex" 的非 codex 客户端不再被误判；兜底有意保持大小写敏感，排除 "Codex"-形中继，#1106）。 |
+| `BILI_CODEX_COMPACT` | codex 原生压缩处理。默认 `intercept`：安全门通过时（transform 成功 + 稳态用量 < 窗口 90% + 至少一个活跃压缩块）拦截 codex 的压缩请求，在本地伪造向 ACP 状态的交接——trigger 形态伪造 2 帧 SSE，endpoint 形态伪造 `{output}`——且不接触上游。作用范围（#3008）：覆盖显式形态（compaction_trigger + /responses/compact）与以普通请求形态过线的内联自动压缩（按 SUMMARIZATION_PROMPT 模板检测）——用户自定义 compact_prompt 后锚点失配、按原样转发；bili 仅旁路观察到的压缩（pass/安全阀放行）走事后 rebase（#2372）。伪造的 ACP 摘要经历史承载交接消息注入（缺席时 developer 消息兜底），保证 codex 截断历史后压缩内容仍可见。伪造交接是覆盖完整的（#4035）：除活跃块摘要外，还携带上次折叠以来的近期工作（未压缩尾巴）——trigger 形态作为结构化条目放进伪造的 compaction blob（v2 信封，回显时展开），prompt 形态渲染进被采纳的摘要文本——本地伪造压缩不再把近期进展/草稿从模型视野中静默丢掉（codex 自身的保留机制只保留用户消息）。设为 `pass` 可退出，把 codex 的压缩请求转发给上游（原生压缩兜底）。任一安全门失败则原样透传。codex 客户端判定（本项生效范围，同时用于窗口 clamp 与会话身份指纹）：User-Agent 须以已注册前缀开头（`codex_cli_rs/`、`codex_exec/`、`codex desktop/`——大小写不敏感，因 Codex Desktop 等变体首字母大写，#1169），或含某个以**小写** `codex` 开头的空白分隔组件（未知变体如 `codex_sdk_ts/…`，#645——#1641 起从裸子串收窄为 token 级前缀，UA 中仅在括号内/路径段提及 "codex" 的非 codex 客户端不再被误判；兜底有意保持大小写敏感，排除 "Codex"-形中继，#1106）。 |
 
 ---
 
@@ -2599,7 +2666,7 @@ Claude Code 的 undici fetch 忽略 `HTTPS_PROXY`，所以证书 MITM 拦不到�
 启动器优先零文件注入（env > CLI 参数/扩展 API > 生成文件；见 [technical-notes.zh-CN.md —— 注入优先级](technical-notes.zh-CN.md)）。确实绕不开文件时写的都是**副本** —— 真实配置绝不编辑：
 
 - **pi / omp** —— 不写任何文件（#535）：provider baseUrl 走 `BILI_PROVIDER_REWRITES` env 清单，由 bili 扩展加载时消费（`registerProvider`）；自动原生压缩改由扩展内取消（`session_before_compact`，omp 按 `auto_compaction_start` 预告区分自动/手动，#851）——但仅在代理确实承载该会话有正证据时才取消（插件已为该会话 id 盖章 `x-bili-plugin-conversation`、omp 身份注册成功、或 `/__bili/plugin/status?conversationId=` 确认）；非 http(s) 的 provider baseUrl（如 pi-claude-bridge 的字面量 `"claude-bridge"`）默认永不取消，其自带的压缩接管继续生效（#1382）；可通过 `providers` 表里该 provider 的条目显式放行 —— 键 = provider id（非 URL 键对路由惰性无效），字段 `"compactionOptIn": true` —— 或 `BILI_NON_HTTP_PROVIDERS`（env，逗号分隔）—— 但放行只是扩大候选集，被放行的 provider 仍需上述同样的正证据才会被取消（#1392）——手动 `/compact` 无论如何都保持用户所有。真实 `~/.pi` / `~/.omp` 主目录原样不动。
-- **opencode** —— 临时 `opencode.json`（由 `OPENCODE_CONFIG` 指向，客户端退出时删除），明文 `baseURL` 重写为 `/bili/` 形式，**并追加了薄插件**（`/acp` + `/acp-cache` 命令）。OpenCode 1.x 下 `opencode-acp` 条目会从副本中移除（主机不得以激活状态加载它），改由薄插件把同一个包作为库导入、仅对 legacy 会话生效；首个被移除的 spec 经 `BILI_OPENCODE_ACP_SPEC` 传递，保证 bridge 导入的正是主机本会加载的那份拷贝（#920）。
+- **opencode** —— 临时 `opencode.json`（由 `OPENCODE_CONFIG` 指向，客户端退出时删除），明文 `baseURL` 重写为 `/bili/` 形式，**并追加了薄插件**（`/acp`、`/acp-cache` 与 `/acp-rule` 命令）。OpenCode 1.x 下 `opencode-acp` 条目会从副本中移除（主机不得以激活状态加载它），改由薄插件把同一个包作为库导入、仅对 legacy 会话生效；首个被移除的 spec 经 `BILI_OPENCODE_ACP_SPEC` 传递，保证 bridge 导入的正是主机本会加载的那份拷贝（#920）。
 - **hermes** —— 不写任何文件（#535）：其 httpx 栈走 `HTTPS_PROXY`（+ `SSL_CERT_FILE` → `combined-ca.pem`；旧版 `HERMES_CA_BUNDLE` 保留设置，#1375）—— https 经 CONNECT 证书 MITM，明文 http 经 absolute-form 正向代理请求。若没配置任何 provider，启动器打印警告，hermes 将**不经代理**运行（无压缩）。
 - **dsh** —— 按目的地分流（#535）：dsh 的 fetch 栈尊重代理 env，但对回环目标无条件绕过，所以**非回环**上游走 `HTTPS_PROXY`（证书 MITM）/ `HTTP_PROXY`（absolute-form 正向代理请求），`SSL_CERT_FILE` → `combined-ca.pem`；仅**回环**上游保留持久 overlay `DSH_HOME`（`~/.dsh-bili`），重写后的 `settings.yaml` 让它们走 `/bili/`。`profiles/`、凭据、会话符号链接共享；真实 `~/.dsh` 绝不触碰。home 顶层的 SQLite 数据库是唯一不共享的例外：每次启动在 overlay 内私有拷贝，退出时作为整体合并回去（文件链接的主库会让两条路径在同一 inode 上长出互不协调的 WAL —— #1917）。内置 `deepseek-official` 路由另行经 `$DEEPSEEK_BASE_URL` 接管（dsh 解析顺序为 settings `llm-deepseek.baseURL` ?? 环境变量 ?? 默认值，用户配置优先，环境变量作零配置兜底）—— 即便没有任何自定义 provider，内置 deepseek 路由也照样走代理。
 - **codex** —— 持久 overlay `CODEX_HOME`（`~/.codex-bili`，或 `<CODEX_HOME>-bili`），其余条目（凭据、会话、模型设置）保持指向真实主目录的共享链接。例外是 home 顶层的 SQLite 数据库（`*.db` / `*.sqlite` / `*.sqlite3` —— codex 的日志/状态库都在这里）：每次启动在 overlay 内私有拷贝，退出时作为**一个整体**合并回真实主目录（较新的主库代际胜出，败者完整保留为 `<name>.bili-conflict`）。把这些库文件链接到两个 home 之间会让两条路径在同一 inode 上长出互不协调的 WAL —— 已提交写入丢失或数据库损坏（#1917）。两个生成文件：(a) MCP 注入开启时，合并后的 `config.toml` —— 真实内容加上每次启动的 `[mcp_servers.bili]` 块（内联 `-c` 值在 Windows cmd.exe 引号处理下无法存活，#681）；(b) #1802 起，生成的 `.env`（权限 0600），把**本次启动**的 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` / `SSL_CERT_FILE` / `BILLION_CONTEXT_PROXY` 重新钉死：codex 自己的 `load_dotenv()` 会在启动**之后**用 `$CODEX_HOME/.env` 覆盖启动器注入的环境变量，否则用户 `.env` 里指向 socks5h 之类的代理会悄悄把 codex 重新路由出 bili（且 codex 自定义 CA 的 rustls HTTP 栈根本不支持 SOCKS）。你 `.env` 里的其他变量逐行原样保留；既有的共享 `.env` 链接会迁移为自有文件；真实主目录的 `.env` 及其他所有文件绝不触碰。direct-URL 模式（`BILI_LAUNCHER_DIRECT=1`）不生成 `.env`（没有需要保护的注入代理），且未开 MCP 时连 overlay 都不建。
@@ -2660,7 +2727,7 @@ bili plugin remove pi       # 撤销（原文件一次性备份为 *.bili-bak）
 
 总开关：`BILLION_CONTEXT_PLUGIN=0` 彻底关闭插件模式（恢复 wire 层注入）。
 
-**到底什么时候需要 `plugin install`？** 用启动器的基本都不需要（见[启动器参考](#启动器参考) —— pi/omp 自动 `-e`、opencode 自动注入、claude/codex 自动注入 MCP、dsh 经 `--patch` 自动获得原生 `/acp` 与 `/acp-cache` 命令、hermes 只能 wire）。它适用于手动配置客户端（`/bili/` 前缀或 MITM）又想要原生面板的场景：pi/omp/opencode 装后获得原生工具 + `/acp` 与 `/acp-cache`（pi/omp 另加 `/acp-rule`）；claude/codex 获得原生 MCP 工具（无 `/acp`；claude 获得模型中介的 `/acp-cache`）；dsh 的 `/acp` 与 `/acp-cache` 由启动器 `--patch` 注入（手动配置的 dsh 可自行添加同一 patch）；hermes 装不了（只能 wire）。不装任何插件一切照常工作 —— 压缩走 wire 注入的工具，让模型调 `acp_status` 即可查看实时用量。
+**到底什么时候需要 `plugin install`？** 用启动器的基本都不需要（见[启动器参考](#启动器参考) —— pi/omp 自动 `-e`、opencode 自动注入、claude/codex 自动注入 MCP、dsh 经 `--patch` 自动获得原生 `/acp` 与 `/acp-cache` 命令、hermes 只能 wire）。它适用于手动配置客户端（`/bili/` 前缀或 MITM）又想要原生面板的场景：pi/omp/opencode 装后获得原生工具 + `/acp`、`/acp-cache` 与 `/acp-rule`；claude/codex 获得原生 MCP 工具（无 `/acp`；claude 获得模型中介的 `/acp-cache`）；dsh 的 `/acp` 与 `/acp-cache` 由启动器 `--patch` 注入（手动配置的 dsh 可自行添加同一 patch）；hermes 装不了（只能 wire）。不装任何插件一切照常工作 —— 压缩走 wire 注入的工具，让模型调 `acp_status` 即可查看实时用量。
 
 ### 检测其他压缩插件（#1206）
 

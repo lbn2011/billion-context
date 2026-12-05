@@ -1,17 +1,21 @@
-import http from "node:http";
+import type http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import type { CompressionCore, Config } from "acp-kernel";
+import { getAuditOfflineReport } from "../audit-offline.js";
 import { APIG_RESIGN_SCHEME, KNOWN_SIGNATURE_SCHEMES, readPendingRefusals, unresolvedRefusals } from "../apig-resign.js";
 import { handleAcpCache, readKeySwitchStats, readModelSwitchStats, readProjSwitchStats, readPromptSwitchStats } from "../cache-ledger.js";
 import type { ProxyOptions } from "../config.js";
 import { loadConfigFile, loadNamedProviders, loadOptions, loadRoutes, resolveResignSettings } from "../config.js";
 import { resetEgressModuleCache } from "../egress-transforms.js";
 import { applyCompressSettings, listResolvedPacks, resolveCompressSurfaceDetailed } from "../compress-settings.js";
+import { externalSummaryMaxToolDurationMsAcross } from "../external-summary-surface.js";
 import { clearConflictEvents, summarizeConflicts } from "../conflict-watch.js";
 import { cannotResolveTarget, getAdvisoryState } from "../advisory.js";
 import { getResolverWedgeState } from "../resolver-wedge.js";
 import { detectCostAdvisories } from "../plugin-advisory.js";
+import { autoReviewBlockStats } from "./dsh-auto-review-block.js";
+import { dshAutoReviewBlockEnabled } from "../knobs.js";
 import { fetchWithTimeout } from "../fetch-util.js";
 import { log as loggerLog, getLogPath, logRetentionStatus } from "../logger.js";
 import { logGenerations } from "../log-retention.js";
@@ -24,6 +28,7 @@ import { clearPinAction, installVersionAction, pinCurrentAction, triggerManualCh
 import { getUnrecognizedPathStats } from "./observability.js";
 import { getStore } from "../persist.js";
 import { r3FaultTracker } from "../snapshot/plane.js";
+import { isCodexClient } from "../codex-compact.js";
 import { BodyTooLargeError, headerValue, readBody } from "../server.js";
 import { dismissHostPlugin, visibleHostPluginNotices } from "../host-plugin-notice.js";
 import { dismissUpgradeNotice } from "../pck-notice.js";
@@ -61,6 +66,10 @@ interface AdminCtx {
     log: (level: string, msg: string) => void;
     instanceId: string;
     instanceStartedAt: number;
+    /** #4705: boot-time config-file content epoch (optional — absent on contexts
+     *  built before #4705); served on /__bili/health for the launcher's attach-time
+     *  stale-config check. */
+    startupConfigEpoch?: string;
     proxyWatchers: Set<number>;
     initialWatcherPid: number | null;
     /** #3544: last-heartbeat timestamps for hb-opted watchers (optional —
@@ -202,7 +211,7 @@ function auxProxyShot(opts: ProxyOptions): { proxy: string | null; source: strin
 }
 
 export async function handleAdminRoute(req: http.IncomingMessage, res: http.ServerResponse, ctx: AdminCtx): Promise<void> {
-    const { opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, watcherLastSeen } = ctx;
+    const { opts, core, config, log, instanceId, instanceStartedAt, startupConfigEpoch, proxyWatchers, initialWatcherPid, watcherLastSeen } = ctx;
     // SECURITY: the /__bili/ management endpoints (config read/write, reload,
     // session stats) are privileged — a remote caller who can reach them can
     // rewrite upstream routing to exfiltrate API keys (MITM). Restrict them
@@ -259,6 +268,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         res.end(JSON.stringify(getUpstreamHealthReport()));
         return;
     }
+    if (req.method === "GET" && req.url === "/__bili/audit/offline") return sendAuditOffline(res);
     if (req.method === "GET" && (req.url === "/__bili/sessions" || req.url?.startsWith("/__bili/sessions?"))) return sendWebSessions(res, req);
     if (req.method === "GET" && req.url?.startsWith("/__bili/logs")) return sendWebLogs(res, req);
     if (req.method === "GET" && req.url?.startsWith("/__bili/diagnostics")) return await sendDiagnostics(res, req.url);
@@ -313,7 +323,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         // operators can see whether this proxy dies with its sessions (armed)
         // or outlives them all (daemon squatting a stable port).
         const aux = auxProxyShot(opts);
-        res.end(JSON.stringify({ ok: true, upstream: opts.upstream, version: VERSION, commit: BUILD_COMMIT, instanceId, pid: process.pid, startedAt: instanceStartedAt, blindTunnels: getBlindTunnelStats(), auxProxy: aux.proxy, auxProxySource: aux.source, watchdog: { armed: initialWatcherPid !== null, parentPid: initialWatcherPid ?? undefined, watchers: [...proxyWatchers] } }));
+        res.end(JSON.stringify({ ok: true, upstream: opts.upstream, version: VERSION, commit: BUILD_COMMIT, instanceId, pid: process.pid, startedAt: instanceStartedAt, configEpoch: startupConfigEpoch, blindTunnels: getBlindTunnelStats(), auxProxy: aux.proxy, auxProxySource: aux.source, watchdog: { armed: initialWatcherPid !== null, parentPid: initialWatcherPid ?? undefined, watchers: [...proxyWatchers] } }));
         return;
     }
     // Web config UI (served as HTML, separate from the JSON health check above).
@@ -530,7 +540,13 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         // tool descriptions follow the top-level promptPack while per-request system prompts
         // may still honor deeper provider/model levels.
         const packSurface = resolveCompressSurfaceDetailed(opts.compress ?? {});
-        return handlePluginManifest(res, applyCompressSettings(config, opts.modelContextLimit, opts.compress, { ...agentProviderRecipes(), ...opts.namedProviders ?? {} }), packSurface.surface.toolPrompts);
+        // #8156: the manifest is static (served before any request), so it must
+        // advertise an upper bound over EVERY statically-known external-summary
+        // chain — global + every provider/model — not just the global one. The
+        // executor honours the per-request cascade, so a deeper chain with a
+        // longer budget would otherwise leave the caller on the 60s floor.
+        const maxToolDurationMs = externalSummaryMaxToolDurationMsAcross(opts.compress, opts.routes);
+        return handlePluginManifest(res, applyCompressSettings(config, opts.modelContextLimit, opts.compress, { ...agentProviderRecipes(), ...opts.namedProviders ?? {} }), packSurface.surface.toolPrompts, maxToolDurationMs);
     }
     if (req.method === "GET" && req.url?.split("?")[0] === "/__bili/plugin/snapshot") {
         return await handlePluginSnapshot(new URL(req.url, "http://localhost").searchParams.get("conversationId") ?? "", res);
@@ -665,7 +681,9 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
                 return;
             }
             const dst = typeof parsed.dst === "string" && parsed.dst.length > 0 ? parsed.dst : undefined;
-            const result = store.unifiedBackup(dst);
+            // #7561: async — VACUUM INTO runs in a worker thread, so the proxy
+            // (and /__bili/health) keep answering for the whole copy.
+            const result = await store.unifiedBackup(dst);
             log("info", `[admin] POST /__bili/storage/backup — ok=${result.ok} path=${result.path ?? "-"} bytes=${result.bytes ?? 0}`);
             res.writeHead(result.ok ? 200 : 409, { "content-type": "application/json" });
             res.end(JSON.stringify(result));
@@ -1430,6 +1448,9 @@ function sendStats(res: http.ServerResponse): void {
         const js = readProjSwitchStats(s);
         return {
             id: s.id,
+            codexClient:
+                typeof s.metadata.clientHint === "string" &&
+                isCodexClient({ "user-agent": s.metadata.clientHint }),
             protocol: s.meta.protocol,
             upstream: s.meta.upstreamOrigin,
             label: s.meta.label,
@@ -1568,6 +1589,20 @@ function sendResignStatus(res: http.ServerResponse): void {
     }, null, 2));
 }
 
+// #2504 switch A — counts-only readout for the offline audit lane. Inherits
+// every gate above (loopback + trusted origin + tunnel marker); content never
+// leaves the sessions dir — only token/file counts are reported here.
+function sendAuditOffline(res: http.ServerResponse): void {
+    const report = getAuditOfflineReport();
+    if (report === null) {
+        res.writeHead(202, { "content-type": "application/json" });
+        res.end(JSON.stringify({ status: "pending", note: "offline audit scan not completed yet for this process (audit.offline.enabled off, or scan still running)" }, null, 2));
+        return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify(report, null, 2));
+}
+
 async function sendOverview(res: http.ServerResponse, opts: ProxyOptions, laneHost?: string): Promise<void> {
     let diskVersion: string | undefined;
     let stale = false;
@@ -1614,6 +1649,7 @@ async function sendOverview(res: http.ServerResponse, opts: ProxyOptions, laneHo
         storage: storageStatusWire(),
         attribution: attributionStatusWire(),
         unrouted: unroutedStatusWire(),
+        autoReviewBlock: { enabled: dshAutoReviewBlockEnabled(), ...autoReviewBlockStats() },
     }, null, 2));
 }
 

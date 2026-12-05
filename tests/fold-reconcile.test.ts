@@ -18,6 +18,7 @@ import {
     type ReconcileOptions,
     canonicalTextOf,
     wordBagDigest,
+    enforcePairAtomicity,
 } from "../src/fold-reconcile.ts";
 import { simhashHex } from "../src/affinity-simhash.ts";
 import { defaultCountTokens } from "acp-kernel";
@@ -1176,7 +1177,7 @@ describe("reconcileFoldCoverage anchor cap boundary (#2334)", () => {
         const snapshot = JSON.stringify(session.metadata);
         resetNormalizedIdentityWork();
         const second = reconcileFoldCoverage(session, msgs, opts);
-        assert.deepEqual(second, { kind: "resend", missing: 0, claims: 0, byPos: 0, byTool: 0, byTwin: 0, bySim: 0, byOrder: 0, byNorm: 0, byTurn: 0, byImage: 0, byShape: 0, byPrune: 0, reaped: 0, retired: 0, unmatched: 0, expectedRetired: 0 });
+        assert.deepEqual(second, { kind: "resend", missing: 0, claims: 0, byPos: 0, byTool: 0, byHost: 0, byTwin: 0, bySim: 0, byOrder: 0, byNorm: 0, byTurn: 0, byImage: 0, byShape: 0, byPrune: 0, reaped: 0, retired: 0, unmatched: 0, expectedRetired: 0 });
         assert.equal(normalizedIdentityWorkCount(), 0,
             "the overflow tail must not be normalized+hashed and dropped AGAIN every pass (#2334)");
         assert.equal(JSON.stringify(session.metadata), snapshot, "steady-state resend leaves metadata byte-stable");
@@ -1776,5 +1777,109 @@ describe("reconcileFoldCoverage: fold-substrate vacuum report (#2438 F1-a)", () 
         const { lines } = run(session);
         assert.ok(!lines.some((l) => /fold substrate vacuum/.test(l)), `unexpected vacuum line in: ${lines.join(" | ")}`);
         assert.equal((session.metadata as Record<string, unknown>)["foldVacuumNoted"], undefined);
+    });
+});
+
+// #8095: pair atomicity — a block must never hold a tool-result whose
+// matching tool-call is absent from the same block. Per-message reanchoring
+// in planReconciliation/rewriteBlocks can split (tool-call, tool-result)
+// pairs on drifted/churned history; the orphaned assistant.tool_calls then
+// survive into the outbound payload without its role:tool response, causing
+// a permanent 400 on strict OpenAI-compatible upstreams.
+describe("enforcePairAtomicity (#8095)", () => {
+    test("removes orphaned tool-result whose tool-call is absent from the block", () => {
+        const anchors: Record<string, FoldAnchor> = {
+            "tc-1": { n: "norm-tc1", r: "assistant", b: 10, c: "tool-call", t: "call_abc" },
+            "tr-1": { n: "norm-tr1", r: "tool", b: 20, c: "tool-result", t: "call_abc" },
+            "tr-orphan": { n: "norm-tr-orphan", r: "tool", b: 30, c: "tool-result", t: "call_orphan" },
+        };
+        const blocks = [{
+            blockId: "b1",
+            active: true,
+            effectiveMessageIds: ["tc-1", "tr-1", "tr-orphan"],
+        }];
+        const removed = enforcePairAtomicity(blocks, anchors);
+        assert.equal(removed, 1);
+        assert.deepEqual(blocks[0].effectiveMessageIds, ["tc-1", "tr-1"]);
+    });
+
+    test("keeps tool-result when its tool-call is in the same block", () => {
+        const anchors: Record<string, FoldAnchor> = {
+            "tc-1": { n: "norm-tc1", r: "assistant", b: 10, c: "tool-call", t: "call_abc" },
+            "tr-1": { n: "norm-tr1", r: "tool", b: 20, c: "tool-result", t: "call_abc" },
+        };
+        const blocks = [{
+            blockId: "b1",
+            active: true,
+            effectiveMessageIds: ["tc-1", "tr-1"],
+        }];
+        const removed = enforcePairAtomicity(blocks, anchors);
+        assert.equal(removed, 0);
+        assert.deepEqual(blocks[0].effectiveMessageIds, ["tc-1", "tr-1"]);
+    });
+
+    test("removes orphaned tool-result from directMessageIds too", () => {
+        const anchors: Record<string, FoldAnchor> = {
+            "tr-orphan": { n: "norm-tr-orphan", r: "tool", b: 30, c: "tool-result", t: "call_orphan" },
+        };
+        const blocks = [{
+            blockId: "b1",
+            active: true,
+            effectiveMessageIds: [],
+            directMessageIds: ["tr-orphan"],
+        }];
+        const removed = enforcePairAtomicity(blocks, anchors);
+        assert.equal(removed, 1);
+        assert.deepEqual(blocks[0].directMessageIds, []);
+    });
+
+    test("removes tool-result when no tool-calls exist in the block (orphaned)", () => {
+        const anchors: Record<string, FoldAnchor> = {
+            "tr-1": { n: "norm-tr1", r: "tool", b: 20, c: "tool-result", t: "call_abc" },
+            "text-1": { n: "norm-text1", r: "user", b: 5, c: "text" },
+        };
+        const blocks = [{
+            blockId: "b1",
+            active: true,
+            effectiveMessageIds: ["tr-1", "text-1"],
+        }];
+        const removed = enforcePairAtomicity(blocks, anchors);
+        assert.equal(removed, 1);
+        assert.deepEqual(blocks[0].effectiveMessageIds, ["text-1"]);
+    });
+
+    test("does not remove tool-result without a toolCallId", () => {
+        const anchors: Record<string, FoldAnchor> = {
+            "tc-1": { n: "norm-tc1", r: "assistant", b: 10, c: "tool-call", t: "call_abc" },
+            "tr-no-id": { n: "norm-tr-no-id", r: "tool", b: 20, c: "tool-result" },
+        };
+        const blocks = [{
+            blockId: "b1",
+            active: true,
+            effectiveMessageIds: ["tc-1", "tr-no-id"],
+        }];
+        const removed = enforcePairAtomicity(blocks, anchors);
+        assert.equal(removed, 0);
+        assert.deepEqual(blocks[0].effectiveMessageIds, ["tc-1", "tr-no-id"]);
+    });
+
+    test("keeps tool-result whose tool-call is in effectiveMessageIds but not directMessageIds (whole-block pairing)", () => {
+        // A consumed ancestor's tool-call can sit in effectiveMessageIds alone
+        // while the current fold's result is in directMessageIds. The pair is
+        // intact within the block, so the result must NOT be over-removed.
+        const anchors: Record<string, FoldAnchor> = {
+            "tc-1": { n: "norm-tc1", r: "assistant", b: 10, c: "tool-call", t: "call_abc" },
+            "tr-1": { n: "norm-tr1", r: "tool", b: 20, c: "tool-result", t: "call_abc" },
+        };
+        const blocks = [{
+            blockId: "b1",
+            active: true,
+            effectiveMessageIds: ["tc-1", "tr-1"],
+            directMessageIds: ["tr-1"],
+        }];
+        const removed = enforcePairAtomicity(blocks, anchors);
+        assert.equal(removed, 0);
+        assert.deepEqual(blocks[0].effectiveMessageIds, ["tc-1", "tr-1"]);
+        assert.deepEqual(blocks[0].directMessageIds, ["tr-1"]);
     });
 });

@@ -12,7 +12,7 @@ import { ADAPTIVE_WINDOW } from "../nudge-adaptive.js";
 import { storeUnpromptedGate } from "../unprompted-gate.js";
 import { FALLBACK_EFFECTIVE_WINDOW_FLOOR, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveDeclaredProtocol, resolveModelEntry, type ProxyOptions } from "../config.js";
 import { resolveProxyDecision } from "../upstream-proxy.js";
-import { bundledSnapshotOutputLimit, contextFromRegistry, peekRegistryContext, peekRegistryPriceProfile } from "../registry.js";
+import { bundledSnapshotOutputLimit, contextFromRegistry, peekRegistryContext, peekRegistryPriceProfile, peekRegistryPriceSourceRow } from "../registry.js";
 import { stampBillingPrice } from "../billing.js";
 import { recordClientUa } from "../client-ua-registry.js";
 import { codexAlignedWindow, codexWindowNetsOutputHeadroom } from "../codex-models.js";
@@ -59,6 +59,7 @@ import { opencodeForkParent } from "../opencode-fork-lineage.js";
 import { consumePluginRegisterFor, PLUGIN_PURPOSE_CONVERSATION, pluginAgentHeader, pluginCompressionProxyHeader, pluginConversationHeader, pluginHeadersMatchModel, pluginPurposeHeader, pluginReportedContextWindow, pluginReportedMaxOutput, pluginReportedModel, pluginRequestAgentHeader, pluginRuntimeInfoFor, pluginRuntimeInfoForConversation, preparePluginWireMetadata, publicForkInputCheck, recordChainVerdict, recordPluginSession, rememberPluginMessages, resolveConversation, runtimeConversationId, takePendingPluginRegister } from "../plugin.js";
 import { scheduleAffinityPersist } from "../affinity-persist.js";
 import { evaluateChain, extractChainCarriers } from "../chain-checkpoint.js";
+import { consumeHostIdChannel, HOSTID_BODY_FIELD } from "../hostid-channel.js";
 import { BILI_PASSTHROUGH_HEADER, BILI_PLUGIN_BYPASS_HEADER, isLoopbackAddress, normalizeUpstreamOrigin, provenCompletionReserve, reserveOutputHeadroom, resolveOutputHeadroomCap, shouldReserveOutputHeadroom, type WireProtocol } from "../util.js";
 import { checkTunnelDestination, tunnelAllowlistFromEnv } from "../tunnel-guard.js";
 import { resolveCompatDropFields } from "../compat-drop.js";
@@ -66,7 +67,7 @@ import { unwrapCommandcodeBody, type CommandcodeEnvelopeMeta } from "../commandc
 import { ZED_PROVIDER_PROTOCOL, ZED_PROVIDERS, unwrapZedEnvelope, type ZedEnvelopeMeta, type ZedProvider } from "../zed-wire.js";
 import { DecompressedTooLargeError, decodeRequestBody, IngestBodyTooLargeError } from "../content-encoding.js";
 import { matchModelEndpoint } from "../model-endpoints.js";
-import { autoModeForgeEnabled, dshAuthoredCompactionEnabled, egressPlaneGateOn, imageRescaleEnabled, limitsDecodedBytes as knobLimitsDecodedBytes, limitsIngestBytes as knobLimitsIngestBytes, noInjectTool as knobNoInjectTool, pluginBypassOverride, withRouteRenderNone, rawDumpDir as knobRawDumpDir } from "../knobs.js";
+import { autoModeForgeEnabled, dshAuthoredCompactionEnabled, egressPlaneGateOn, imageRescaleEnabled, limitsDecodedBytes as knobLimitsDecodedBytes, limitsIngestBytes as knobLimitsIngestBytes, noInjectTool as knobNoInjectTool, pluginBypassOverride, withRouteRenderNone, rawDumpDir as knobRawDumpDir, dshAutoReviewBlockEnabled } from "../knobs.js";
 import { buildForgeResponse, classifierForgeVariant, estimateCjkTokens, isAutoModeClassifier, requestText, summarizeAction } from "../auto-mode-forge.js";
 import { extractConversationId, isV1BackgroundSideRequest, isV1InternalRequest, unwrapV1Internal } from "../v1internal.js";
 import { anthropicBetaContextWindow, anthropicBetaMessageThreads, BILI_HOP_HEADER, capRegistryWindowByStandard, expandedContextSuffixWindow, launcherContextWindow, launcherMaxOutput, noteUnresolvedModelSession, noteWindowSource, UNRESOLVED_MODEL_SESSION_THRESHOLD } from "./context-window.js";
@@ -74,6 +75,7 @@ import { NO_IDENTITY_MESSAGE, safeSessionId } from "./headers.js";
 import { demoteGate, hasLeakedBiliToolsOnly, hasSingleShotBudget, isAudioOutputCall, isClaudeCodeTitleRequest, isClaudeNotificationRequest, isDshAutoReviewRequest, isDshSingleShotSidecar, isDshTitleRequest, isMcodeOneShotAuxRequest, isMcodeTitleRequest, isOpencodeTitleRequest, isResponsesServerToolSingleShot, isServerToolUtilityCall, isSideRequest, isStructuredOutputCall, resolveSideLane, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools } from "./side-request.js";
 import { DSH_COMPACTION_SHAPE_MSGS, DSH_REFUSAL_STORM_LOG_EVERY, detectPassthroughDshCompactionCall, dshCompactionRefusal, dshPassthroughGuardStats, isDshCompactionCall } from "./dsh-compaction-guard.js";
 import { buildDshCompactionForgeBody, renderDshAuthoredCheckpoint } from "./dsh-authored-compaction.js";
+import { buildAutoReviewEmptyBody, recordAutoReviewBlock } from "./dsh-auto-review-block.js";
 import { artifactSeedHit, detectAcpArtifacts } from "./chain-artifacts.js";
 import { piSubagentChannelFallback } from "./pi-subagent-channel.js";
 import { FORCE_TEXT_PROTOCOL } from "./inject.js";
@@ -100,7 +102,7 @@ import { handlePluginRender, PLUGIN_RENDER_PATH } from "../plugin-render.js";
 import { storeEffectiveImageRescale } from "../store.js";
 import { DEFAULT_DECIDE_MAX_TOKENS } from "../nudge-decide.js";
 import { featureEnabled } from "../rollout.js";
-import { BodyTooLargeError, buildForwardTarget, declPinConflictWarned, forward, forwardUpstreamUrl, googleModelFromPath, googlePathKind, headroomEffectiveLogged, headroomFallbackLogged, headerValue, imageBillingFor, imageReserveFor, imageTokenCapFor, isCountTokensRequest, isPreflightFailFast, NON_CONVERSATION_RELAY_WARN_CAP, nonConversationRelayWarned, prepareCountTokens, preflightCompressIfNeeded, readBody, resolveKnownOutputCeiling, resolveUpstream, resignSettingsFor, selfAddressedLocalPath, scrubAnthropicPck, scrubCompatDrop, scrubMsgIdFields, vertexAnthropicModelFromPath, warnModelNameMissIfNew, warnRouteMissIfNew, type Prepared } from "../server.js";
+import { absoluteProfileFromConfig, BodyTooLargeError, buildForwardTarget, declPinConflictWarned, forward, forwardUpstreamUrl, googleModelFromPath, googlePathKind, headroomEffectiveLogged, headroomFallbackLogged, headerValue, imageBillingFor, imageReserveFor, imageTokenCapFor, isCountTokensRequest, isPreflightFailFast, NON_CONVERSATION_RELAY_WARN_CAP, nonConversationRelayWarned, prepareCountTokens, preflightCompressIfNeeded, readBody, resolveKnownOutputCeiling, resolveUpstream, resignSettingsFor, selfAddressedLocalPath, scrubAnthropicPck, scrubCompatDrop, scrubMsgIdFields, vertexAnthropicModelFromPath, warnModelNameMissIfNew, warnRouteMissIfNew, type Prepared } from "../server.js";
 import { logRequestCost } from "./request-cost.js";
 import { normalizeVertexModelId } from "../vertex.js";
 import { CREDENTIAL_HEADER_NAMES } from "../cache-ledger.js";
@@ -807,7 +809,7 @@ async function handleRequest(
                 ? (synth as { prompt_cache_key: string }).prompt_cache_key
                 : "";
             const identitySafe = (clientConversationHeader(req.headers) ?? "").trim() !== "" || synthPck.trim() !== "";
-            if (synth !== null && identitySafe) { parsed = synth; bodyParseDeferred = true; deferredMsgCount = scanCounts.total; }
+            if (synth !== null && identitySafe && !Object.prototype.hasOwnProperty.call(synth, HOSTID_BODY_FIELD)) { parsed = synth; bodyParseDeferred = true; deferredMsgCount = scanCounts.total; }
         }
         if (!bodyParseDeferred) {
             try {
@@ -837,6 +839,8 @@ async function handleRequest(
         res.end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: `Unexpected value(s) \`${declinedThreadsBeta}\` for the \`anthropic-beta\` header. Please consult our documentation at docs.claude.com or try again without the header.` } }));
         return;
     }
+    const hostIdOuter = parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+        ? parsed as Record<string, unknown> : undefined;
     // #3129: CloudCode/Antigravity v1internal dialect — unwrap the outer envelope
     // so the pipeline sees a standard GoogleRequest, and decide identity. The
     // inner request.sessionId is a constant FNV-1a hash, so identity comes from
@@ -845,8 +849,10 @@ async function handleRequest(
     let v1Meta: Record<string, unknown> | undefined;
     let v1Model: string | undefined;
     let v1ConvId: string | undefined;
+    let v1Outer: Record<string, unknown> | undefined;
     if (protocol === "google" && parsed !== null && isV1InternalRequest(urlPath, parsed)) {
-        const unwrapped = unwrapV1Internal(parsed as Record<string, unknown>);
+        v1Outer = parsed as Record<string, unknown>;
+        const unwrapped = unwrapV1Internal(v1Outer);
         parsed = unwrapped.inner;
         v1Meta = unwrapped.meta;
         v1Model = unwrapped.model ?? undefined;
@@ -908,7 +914,7 @@ async function handleRequest(
                 }
                 log("warn", `[zed] /completions envelope body is not a convertible zed cloud request — relaying verbatim to ${maskUrlsInText(upstreamOrigin)} — ${req.method ?? "?"} ${maskUrlForLog(req.url ?? "")}`);
             }
-            await forward(req, res, opts, bodyBuffer, null, core, config, log, route, instanceId, undefined);
+            await forward(req, res, opts, scrubMsgIdFields(bodyBuffer, log), null, core, config, log, route, instanceId, undefined);
             return;
         }
         parsed = unwrapped.innerBody;
@@ -917,6 +923,36 @@ async function handleRequest(
         // The google arm's inner body carries no model (Gemini's is path-based);
         // the ENVELOPE's `model` is the only source on this wire.
         if (protocol === "google" && googleModel === undefined) googleModel = zedMeta.model;
+    }
+    // #2938 Tier 1: consume the host-stable tool-unit id side channel AFTER the
+    // v1 unwrap (so google validates against the same final view the pipeline
+    // sees) and BEFORE chain-checkpoint eval and every prepare — the field is
+    // bili's own protocol surface and must never ride upstream; on strip the
+    // buffer is re-serialized from the WHOLE body shape (outer envelope when
+    // v1internal) so verbatim-forward paths carry clean bytes too. Rejected ⇒
+    // honest degrade.
+    const hostBody = parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+        ? parsed as Record<string, unknown> : undefined;
+    if (hostBody !== undefined && hostIdOuter !== undefined && hostBody !== hostIdOuter
+            && Object.prototype.hasOwnProperty.call(hostIdOuter, HOSTID_BODY_FIELD)) {
+        if (!Object.prototype.hasOwnProperty.call(hostBody, HOSTID_BODY_FIELD)) hostBody[HOSTID_BODY_FIELD] = hostIdOuter[HOSTID_BODY_FIELD];
+        delete hostIdOuter[HOSTID_BODY_FIELD];
+    }
+    if (v1Meta !== undefined) delete v1Meta[HOSTID_BODY_FIELD];
+    if (ccMeta !== undefined) {
+        delete ccMeta.rest[HOSTID_BODY_FIELD];
+        delete ccMeta.extraParams[HOSTID_BODY_FIELD];
+    }
+    if (zedMeta !== undefined) delete zedMeta.rest[HOSTID_BODY_FIELD];
+    const hostId = protocol && parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+        ? consumeHostIdChannel(parsed as Record<string, unknown>, { pluginMarker: pluginAgentHeader(req.headers) !== undefined, protocol })
+        : { stripped: false };
+    if (hostId.stripped) {
+        bodyBuffer = scrubMsgIdFields(bodyBuffer, log);
+        bodyText = bodyBuffer.toString("utf8");
+        inboundBytes = bodyBuffer.length;
+        if (hostId.rejected) log("warn", `[hostid] ${HOSTID_BODY_FIELD} ${hostId.rejected} — channel ignored for this request (#2938)`);
+        else log("debug", `[hostid] consumed ${hostId.list?.length ?? 0} host tool-unit ids (#2938)`);
     }
     // #2824: one cheap raw-text pass decides whether the incoming-image index
     //  (#1995/#2607) can find anything — a provably image-free body skips BOTH
@@ -2082,6 +2118,9 @@ async function handleRequest(
         // be able to reload from the DB instead of starting a fresh session.
         const session = await getSessionAsync(sessionId, { protocol, upstreamOrigin, label: clientLabel ?? (anonAffinity ? `prefix-affinity ${anonAffinity.tailHash.slice(0, 8)}` : undefined) });
         memProbe(opts.debug, log, sessionId, "inbound-parsed", bodyBuffer.length);
+        // #4661: runtime traffic evidence for stale-binding diagnosis — only
+        // real requests refresh it (tool calls / disk reloads must not).
+        session.lastModelRequestAt = Date.now();
         // #5490: the first-sight warn above needs no session identity; this one
         // does — recurrence across DISTINCT sessions is what turns "a model I
         // haven't declared" into "an alias this host resolves internally that
@@ -2974,6 +3013,26 @@ async function handleRequest(
         const dshReviewSidecar = requestAgent !== "main" && isDshAutoReviewRequest(protocol, parsed)
             && (pluginAgentHeader(req.headers) === "dsh"
                 || (typeof session.metadata.pluginAgent === "string" && session.metadata.pluginAgent === "dsh"));
+        // #4634: owner direction — dsh auto-review traffic is BLOCKED by default:
+        // every review call re-sends a self-contained snapshot of the main
+        // conversation and bills it in full (steady-state O(history) miss; a
+        // model switch re-bills the whole accumulated lane at once — the
+        // incident measured ~728K one-shot). Answer locally with the minimal
+        // legal low-risk verdict instead of forwarding (zero usage; the payload
+        // shape is constrained by dsh's fail-closed reviewer parser — see
+        // src/server/dsh-auto-review-block.ts). Same evidence gate as the #4438
+        // lane above; opt-out: dsh.autoReviewBlock=false / BILI_DSH_AUTOREVIEW_BLOCK=0.
+        if (dshReviewSidecar && protocol !== null && dshAutoReviewBlockEnabled()) {
+            const blocked = buildAutoReviewEmptyBody(protocol, (parsed as { stream?: unknown }).stream === true);
+            if (blocked) {
+                recordAutoReviewBlock(inboundBytes / 4);
+                log("warn", `dsh auto-review BLOCKED locally (#4634 default-on): ~${Math.round(inboundBytes / 4)} tokens NOT forwarded upstream; answered with the minimal low-risk verdict (zero usage). Disable: dsh.autoReviewBlock=false or BILI_DSH_AUTOREVIEW_BLOCK=0; root fix: turn off dsh auto-review.`);
+                res.writeHead(200, { "content-type": blocked.contentType });
+                res.end(blocked.body);
+                logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, bodyBuffer);
+                return;
+            }
+        }
         // #5656/#5584: the generic single-shot sidecar joins the intent set so
         // prompt-enhance-class calls ride the #388 passthrough (kernel
         // no-touch) instead of claiming the raw-key anchor; the sticky-bound leg
@@ -3481,28 +3540,69 @@ async function handleRequest(
                     // model's models.dev price (absolute $/Mtok) so out-of-box
                     // reports read in real money instead of Anthropic-ratio
                     // guesses. Report-only — no trigger impact.
-                    // #4899 follow-up: the two sources carry DIFFERENT UNIT
-                    // SYSTEMS in one field — user-configured values are
-                    // dimensionless RATIOS (input ≡ 1), registry fallbacks are
-                    // absolute $/Mtok. The companion flag records which, so the
-                    // panel's dollar views can anchor ratios against the
-                    // session's stamped billing price (or stay tokens-only)
-                    // while every existing consumer keeps reading the profile
-                    // verbatim. The flag clears with the profile.
+                    // #2478: stamp the profile's SOURCE alongside it — faces must
+                    // tell absolute $/Mtok profiles (models.dev row or user
+                    // costPerMtok config) apart from input-ratio profiles
+                    // (w/r/q config / kernel default), and a ratio profile
+                    // additionally needs the input-price anchor to convert its
+                    // token-equivalent units into dollars. The raw cost row also
+                    // carries the display identity ("provider/model-id").
+                    // #2478 round 2: user-configured absolute $/Mtok unit prices
+                    // (inputPerMtok/outputPerMtok/cacheReadPerMtok/cacheWritePerMtok)
+                    // win over w/r/q when any are set — the profile is derived
+                    // with the same fill-ins as models.dev rows, so reports price
+                    // in real money without needing the model resolvable (relay
+                    // discounts, custom deployments).
                     const priceHost = (() => { try { return new URL(route?.rewrittenUrl ?? upstreamOrigin).host; } catch { return undefined; } })();
+                    const costRow = peekRegistryPriceSourceRow(requestModel, priceHost);
+                    const sourceStamp = costRow !== undefined
+                        ? {
+                            ...(costRow.key ? { modelKey: costRow.key } : {}),
+                            inputPerMtok: costRow.input,
+                            ...(costRow.output !== undefined ? { outputPerMtok: costRow.output } : {}),
+                            ...(costRow.cacheRead !== undefined ? { cacheReadPerMtok: costRow.cacheRead } : {}),
+                            ...(costRow.cacheWrite !== undefined ? { cacheWritePerMtok: costRow.cacheWrite } : {}),
+                        }
+                        : undefined;
                     if (cs.priceProfile !== undefined && Object.keys(cs.priceProfile).length > 0) {
-                        session.metadata.cachePriceProfile = cs.priceProfile;
-                        session.metadata.cachePriceProfileAbs = false;
+                        const cfgAbs = absoluteProfileFromConfig(cs.priceProfile);
+                        if (cfgAbs !== undefined) {
+                            session.metadata.cachePriceProfile = cfgAbs.profile;
+                            session.metadata.cachePriceProfileAbs = true;
+                            session.metadata.cachePriceSource = {
+                                kind: "config" as const,
+                                absolute: true,
+                                inputPerMtok: cfgAbs.input,
+                                ...(cfgAbs.output !== undefined ? { outputPerMtok: cfgAbs.output } : {}),
+                                ...(cfgAbs.cacheRead !== undefined ? { cacheReadPerMtok: cfgAbs.cacheRead } : {}),
+                                ...(cfgAbs.cacheWrite !== undefined ? { cacheWritePerMtok: cfgAbs.cacheWrite } : {}),
+                            };
+                        } else {
+                            // The stamp must mirror the profile actually applied: absolute
+                            // fields are inert here (ratio fallback), so strip them.
+                            session.metadata.cachePriceProfile = Object.fromEntries(
+                                Object.entries(cs.priceProfile).filter(([k]) => !k.endsWith("PerMtok")),
+                            );
+                            session.metadata.cachePriceProfileAbs = false;
+                            session.metadata.cachePriceSource = sourceStamp !== undefined ? { kind: "config" as const, ...sourceStamp } : { kind: "config" as const };
+                        }
                     } else {
                         const registryProfile = peekRegistryPriceProfile(requestModel, priceHost);
-                        if (registryProfile !== undefined) {
+                        if (registryProfile !== undefined && sourceStamp !== undefined) {
                             session.metadata.cachePriceProfile = registryProfile;
                             session.metadata.cachePriceProfileAbs = true;
+                            session.metadata.cachePriceSource = { kind: "registry" as const, ...sourceStamp };
                         } else {
                             delete session.metadata.cachePriceProfile;
                             delete session.metadata.cachePriceProfileAbs;
+                            delete session.metadata.cachePriceSource;
                         }
                     }
+                    // #2938 Tier 1: host-stable tool-unit id list, latest-wins per
+                    // request; absent/rejected ⇒ clear, so a stale list from a
+                    // downgraded/stopped plugin cannot misalign k-th claims later.
+                    if (hostId.list) session.metadata.hostToolCallIds = hostId.list;
+                    else delete session.metadata.hostToolCallIds;
                     // #4899: stamp the billing price for this request's model
                     // (config `billing.prices` > models.dev) so the usage-report
                     // settle path bills USD without re-resolving. Model-less

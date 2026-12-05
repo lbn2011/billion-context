@@ -13,11 +13,12 @@ export type { ProxyOptions } from "./config.js";
 import { loadNamedProviders, loadOptions, loadRoutes } from "./config.js";
 import { resetProxyCache } from "./upstream-proxy.js";
 import { withExitDeadline } from "./exit-deadline.js";
-import { effectivePromptCacheRouting, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveMessageTimestamps, resolveResignSettings } from "./config.js";
+import { configFileEpoch, effectivePromptCacheRouting, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveMessageTimestamps, resolveResignSettings } from "./config.js";
 import { contextFromRegistry, loadRegistry, peekRegistryContext, peekRegistryOutputLimit, peekRegistryPriceProfile } from "./registry.js";
 import { fetchWithTimeout, upstreamTimeoutMs } from "./fetch-util.js";
 import { getUpstreamConnectionStatus, resolveProxy, resolveProxyDecision, proxyDispatcher, type UpstreamProxyDecision } from "./upstream-proxy.js";
 import { buildProxyFailureResponse, isExpectedFailFast, type SkippedProxyInfo } from "./upstream-fail.js";
+import { noteUpstreamThrottle429 } from "./upstream-throttle.js";
 import { hostIdForLog, maskHostPortForLog, setMaskHostsEnabled, maskUrlForDiagnostics, maskUrlForLog, maskUrlsInText } from "./log-mask.js";
 import { subagentPromptTask } from "./session-title.js";
 // Protocol codecs + the historical-image strip primitive live in the kernel now
@@ -54,6 +55,7 @@ import { prepareGoogle, prepareGoogleCountTokens } from "./server/prepare-google
 import { prepareResponses, prepareResponsesCompact } from "./server/prepare-responses.js";
 import { FORCE_TEXT_PROTOCOL } from "./server/inject.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER } from "./msgid-pin.js";
+import { HOSTID_BODY_FIELD } from "./hostid-channel.js";
 export { isChatGptCodexUpstream, isCodexResponsesLite, resolvePromptCacheKey, shouldInjectPromptCacheKey } from "./server/prepare-responses.js";
 import { biliToolsDeclaredOnWire, countBiliToolUses, evaluateSelfHealRound, nudgeSuppressed, pluginLaneDegraded, pluginLaneRestore } from "./session-self-heal.js";
 import { getSession, hasProcessedState, listSessions, peekSession, type PendingRetrieval, type Session, type NudgeStamps, initSessions, markDirty, flushAllSessions, acquireInFlight, releaseInFlight, totalInFlight, snapshotMessages, ensureCanonicalId, storeEffectiveConfig, foldCoverage, postRebuildAnchorTokens, setPostRebuildAnchor, tickPostRebuildAnchor, applyPostRebuildBaselineAnchor, splitSessionWarnings, usageAnchorCycleStale, staleSmallAnchorFallback } from "./session.js";
@@ -92,6 +94,7 @@ import { epochConfirmPending } from "./fold-reconcile.js";
 import { buildDecisionPrompt, buildDirectiveText, consumeFallback, DEFAULT_DECIDE_MAX_TOKENS, DECIDE_TIMEOUT_MS, extractDecisionText, ladderMode, parseDecision, recordDecision, resolveDecisionRange, type DecideConfig, type DecisionOutcome } from "./nudge-decide.js";
 import { gcConfigFromEnv, gcSessionFiles } from "./session-gc.js";
 import { activeDumpDirs, dumpRetentionState, formatUnboundedDumpWarning, measureDumpDir, type DumpDirStat } from "./state-gc.js";
+import { runAuditOfflineScan } from "./audit-offline.js";
 import { countImagesInParsedBody, countImagesInRawBody, imageTokensInRawBody, imageTokensInParsedBody, resolveImageBilling, upstreamHost, type ResolvedImageBilling } from "./image-tokens.js";
 import { APIG_RESIGN_HEADER, APIG_RESIGN_CREDENTIAL_HEADER, APIG_RESIGN_SCHEME, KNOWN_SIGNATURE_SCHEMES, clearSignedRefusal, decodeApigCredential, flushResignPending, inboundSignedScheme, readPendingRefusals, recordSignedRefusal, resignApig, signedRefusal, unresolvedRefusals, type ApigCredential } from "./apig-resign.js";
 import { renderUI, handleConfigGet, handleConfigPut, handleSummaryCredentialPut, buildOverview, buildSessionList, buildSessionPage, buildSessionDetail, hiddenEmptyCount } from "./web/index.js";
@@ -140,6 +143,7 @@ import { handleAdminRoute } from "./server/admin.js";
 import { handle } from "./server/handle.js";
 import { bodyDumpEnabled, getUnrecognizedPathStats, isModelDiscoveryPath, logDumpFailure, logUnrecognizedPath } from "./server/observability.js";
 import {
+    auditOfflineEnabled,
     clientErrorBackstopMs as knobClientErrorBackstopMs,
     countTokensPassthrough as knobCountTokensPassthrough,
     exposureLogIntervalMs as knobExposureLogIntervalMs,
@@ -505,6 +509,11 @@ export interface EngineContext {
     log: (level: string, msg: string) => void;
     instanceId: string;
     instanceStartedAt: number;
+    /** #4705: config-file content epoch captured ONCE AT BOOT (never re-read — a
+     *  live read would always match the current file and make drift undetectable).
+     *  Served on /__bili/health; the launcher diffs it against its own epoch at
+     *  attach to surface stale-config instead of serving it silently. */
+    startupConfigEpoch: string;
     proxyWatchers: Set<number>;
     /** #3544: heartbeat opt-in liveness proof per watched pid (see watcherIsDead). */
     watcherLastSeen: Map<number, number>;
@@ -563,6 +572,8 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
     // (the chain check only compares against the other running instance).
     const instanceId = randomUUID();
     const instanceStartedAt = Date.now();
+    // #4705: boot-time config epoch — see EngineContext.startupConfigEpoch for why it must be captured here, not per call.
+    const startupConfigEpoch = configFileEpoch();
     // #2941: the bind happens BEFORE announceListening writes this instance's
     // identity files (pointer + registry entry), and the health route is
     // stateless — so between bind and registration a probe sees "healthy" for
@@ -651,6 +662,11 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
         }, gcCfg.intervalMs);
         gcTimer.unref?.();
     }
+    // #2504 switch A: metrics-only audit scan over persisted session files —
+    // fire-and-forget (never delays boot), counts-only log line, default OFF.
+    if (auditOfflineEnabled()) {
+        runAuditOfflineScan();
+    }
     // #405 (silent env knobs): the tunnel allowlist is security-relevant —
     // surface it at startup so a remote-client deployment shows WHY private
     // destinations pass or fail.
@@ -670,6 +686,7 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
         log,
         instanceId,
         instanceStartedAt,
+        startupConfigEpoch,
         proxyWatchers,
         initialWatcherPid,
         watcherLastSeen,
@@ -685,6 +702,7 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
         log,
         instanceId,
         instanceStartedAt,
+        startupConfigEpoch,
         proxyWatchers,
         watcherLastSeen,
         initialWatcherPid,
@@ -1316,6 +1334,13 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
     // (hopping strands it serving no client while the old instance keeps the
     // real port: the orphan leak #3044 reports).
     const upgradeReplacement = process.env[UPGRADE_REPLACEMENT_ENV] === "1";
+    if (launcherLane !== undefined && launchToken === undefined) {
+        // #4368: user-declared lane on a manual daemon (bili start --lane or
+        // BILI_LAUNCHER_LANE) — announce it so an operator debugging why no
+        // client attaches can see the declared identity in the boot log.
+        log("info", `[start] declaring client lane "${launcherLane}" — same-lane hooks attach to this manual daemon instead of spawning their own (#4368)`);
+    }
+
     const MAX_LISTEN_ATTEMPTS = 17;
     let listenAttempts = 0;
     let lastTriedPort = opts.port;
@@ -2020,6 +2045,12 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         let idleSince: number | null = null;
         let lastDead: number[] = [];
         let lastStaleHb: number[] = [];
+        // #6257: adoption-after-parent-death tracking for the one-time
+        // detached-proxy warning (the declared spawner is gone but this proxy
+        // keeps serving for a NEW owner that registered during/after the idle
+        // grace).
+        let parentGone = false;
+        let parentGoneAnnounced = false;
         // #3890: consecutive failed kill-0 probes per pid (see WATCHER_DEAD_CONFIRM_TICKS).
         const deadStreak = new Map<number, number>();
         // #5152: the stale-heartbeat reading is taken on THIS event loop, so it
@@ -2064,6 +2095,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                     deadStreak.delete(pid);
                     hbStreaks.delete(pid);
                     dead.push(pid);
+                    if (pid === initialWatcherPid) parentGone = true;
                     if (decision.staleHeartbeat) {
                         staleByHeartbeat.push(pid);
                         // #4994: attribute the killing branch here — the [stale-heartbeat]
@@ -2089,6 +2121,15 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                         hbStreaks.delete(pid);
                         log("info", `[watchdog] pid ${pid} heartbeating again — clearing stale-heartbeat streak (#4994)`);
                     }
+                } else if (decision.heartbeatVeto) {
+                    // #4125: fresh beat vs failed existence probe — announce the
+                    // disagreement once per episode so the field can attribute
+                    // what the probe actually failed with (same errno clue as
+                    // the #3890 line below).
+                    if ((deadStreak.get(pid) ?? 0) === 0) {
+                        log("info", `[watchdog] kill-0 probe failed for pid ${pid} (code=${probe.errCode ?? "?"}) but its heartbeat beat recently — trusting the identity-anchored heartbeat, failure not counted (#4125/#3890)`);
+                    }
+                    deadStreak.delete(pid);
                 } else {
                     if (decision.streak === 1) {
                         // Field instrumentation (#3890): Windows collapses every
@@ -2111,6 +2152,18 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             }
             if (dead.length > 0) lastDead = dead;
             if (staleByHeartbeat.length > 0) lastStaleHb = staleByHeartbeat; else lastStaleHb = [];
+            // #6257: the declared parent is dead but this proxy is still
+            // serving for a NEW owner (registered during the idle grace or
+            // after) — it will outlive its spawner. On macOS a detached proxy
+            // has lost Local Network authorization (every LAN upstream
+            // EHOSTUNREACH, cloud fine) and nothing restores the grant short
+            // of a proxy restart; the log line is the self-heal hint the
+            // attaching host's user can act on. One line per parent-death
+            // episode.
+            if (parentGone && !parentGoneAnnounced && proxyWatchers.size > 0) {
+                parentGoneAnnounced = true;
+                log("warn", `[watchdog] declared parent (pid ${initialWatcherPid}) is gone but this proxy is still serving for ${proxyWatchers.size} adopted watcher(s) — it will outlive its spawner; on macOS a detached proxy has lost Local Network authorization (LAN upstreams EHOSTUNREACH, #6257) — restart the proxy to restore LAN egress`);
+            }
             if (proxyWatchers.size > 0) {
                 idleSince = null;
                 return;
@@ -2456,6 +2509,41 @@ export function resolveKnownOutputCeiling(
     return peekRegistryOutputLimit(model, host);
 }
 
+// #2478 round 2: user-configured ABSOLUTE $/Mtok unit prices → kernel price
+// profile. When any *PerMtok field is valid (>0) absolute mode wins over the
+// w/r/q ratios; missing parts get the SAME fill-ins as models.dev rows
+// (w = cacheWrite ?? input, r = cacheRead ?? 0.1·w, q = output ?? 4·w), so a
+// config row and a registry row for identical prices produce identical stamps.
+// Absolute fields without a positive inputPerMtok cannot anchor the profile —
+// they fall back to ratio mode with a once-per-process warning instead of
+// silently dropping the user's numbers.
+type PriceProfileLike = { w?: number; r?: number; q?: number; inputPerMtok?: number; outputPerMtok?: number; cacheReadPerMtok?: number; cacheWritePerMtok?: number };
+const warnedAbsoluteProfileNoInput = { hit: false };
+export function absoluteProfileFromConfig(pp: PriceProfileLike | undefined): { profile: { w: number; r: number; q: number }; input: number; output?: number; cacheRead?: number; cacheWrite?: number } | undefined {
+    if (pp === undefined) return undefined;
+    const pos = (v: unknown): number | undefined => typeof v === "number" && Number.isFinite(v) && v > 0 ? v : undefined;
+    const input = pos(pp.inputPerMtok);
+    const output = pos(pp.outputPerMtok);
+    const cacheRead = pos(pp.cacheReadPerMtok);
+    const cacheWrite = pos(pp.cacheWritePerMtok);
+    if (input === undefined && (output !== undefined || cacheRead !== undefined || cacheWrite !== undefined)) {
+        if (!warnedAbsoluteProfileNoInput.hit) {
+            warnedAbsoluteProfileNoInput.hit = true;
+            loggerLog("warn", "[acp-price] compress.priceProfile sets absolute $/Mtok fields but no positive inputPerMtok — falling back to ratio mode (w/r/q); add inputPerMtok to price folds in real money");
+        }
+        return undefined;
+    }
+    if (input === undefined) return undefined;
+    const w = cacheWrite ?? input;
+    return {
+        profile: { w, r: cacheRead ?? 0.1 * w, q: output ?? 4 * w },
+        input,
+        ...(output !== undefined ? { output } : {}),
+        ...(cacheRead !== undefined ? { cacheRead } : {}),
+        ...(cacheWrite !== undefined ? { cacheWrite } : {}),
+    };
+}
+
 // #7: how long the shared-proxy watchdog stays up after its LAST watcher
 // died. Long enough for a second session's registration to land when the
 // spawner exits immediately after it starts; short enough that an abandoned
@@ -2549,16 +2637,26 @@ interface WatcherTickDecision {
     streak: number;
     /** Stale-while-alive streak after this tick (0 when the beat is fresh or removed). #4994. */
     hbStreak: number;
+    /** #4125: the probe failed but a FRESH heartbeat vouched for the pid — the failure was neither counted nor removing. */
+    heartbeatVeto?: boolean;
 }
 
-/** #3890/#4994: pure per-pid death-streak step. Each axis confirms
- *  independently over CONSECUTIVE agreeing ticks: a failed kill-0 probe
+/** #3890/#4994/#4125: pure per-pid death-streak step. Two axes confirm
+ *  independently over CONSECUTIVE agreeing ticks (#4994): a failed kill-0 probe
  *  increments its streak and only removes at confirmTicks; a stale-while-alive
  *  reading increments the heartbeat streak and only removes at
  *  heartbeatConfirmTicks. A live probe resets the kill-0 axis, a fresh beat
  *  resets the heartbeat axis, and a tick that disagrees with an axis breaks
  *  THAT axis's run (episodes never accumulate across interruptions). Legacy
- *  pids (no heartbeat record) keep kill-0-only semantics (#3544). */
+ *  pids (no heartbeat record) keep kill-0-only semantics (#3544). On top of
+ *  that, #4125: a FAILED probe on a pid whose last beat is still FRESH is
+ *  vetoed entirely — not counted, not removed — because the beat is
+ *  identity-anchored (only the true owner posts its own pid over loopback)
+ *  while kill-0 is an identity-blind existence check; disagreement resolves in
+ *  favor of the stronger proof. Field case: three consecutive transient
+ *  OpenProcess failures against a LIVE host burned the whole confirm window
+ *  and force-exited a healthy proxy mid-session; the same host pid then
+ *  re-armed fine on the replacement proxy, proving it never died. */
 export function tickWatchedPid(probe: PidProbe, lastSeen: number | undefined, nowMs: number, prevStreak: number | undefined, prevHbStreak: number | undefined, opts: { heartbeatGraceMs: number; confirmTicks: number; heartbeatConfirmTicks: number }): WatcherTickDecision {
     if (probe.alive) {
         const staleHeartbeat = watcherIsDead(true, lastSeen, nowMs, opts.heartbeatGraceMs);
@@ -2567,6 +2665,9 @@ export function tickWatchedPid(probe: PidProbe, lastSeen: number | undefined, no
         return hbStreak >= opts.heartbeatConfirmTicks
             ? { removed: true, staleHeartbeat: true, streak: 0, hbStreak: 0 }
             : { removed: false, staleHeartbeat: true, streak: 0, hbStreak };
+    }
+    if (lastSeen !== undefined && nowMs - lastSeen <= opts.heartbeatGraceMs) {
+        return { removed: false, staleHeartbeat: false, streak: 0, hbStreak: 0, heartbeatVeto: true };
     }
     const streak = (prevStreak ?? 0) + 1;
     return streak >= opts.confirmTicks
@@ -3296,10 +3397,17 @@ export function scrubMsgIdFields(bodyBuffer: Buffer, log: (level: string, msg: s
     const p = parsed as Record<string, unknown>;
     const hasIds = Object.prototype.hasOwnProperty.call(p, MSG_IDS_BODY_FIELD);
     const hasSeqs = Object.prototype.hasOwnProperty.call(p, MSG_SEQS_BODY_FIELD);
-    if (!hasIds && !hasSeqs) return bodyBuffer;
+    const hostBodies: Record<string, unknown>[] = [p];
+    for (const key of ["request", "provider_request", "params"]) {
+        const inner = p[key];
+        if (inner !== null && typeof inner === "object" && !Array.isArray(inner)) hostBodies.push(inner as Record<string, unknown>);
+    }
+    const hasHostIds = hostBodies.some(body => Object.prototype.hasOwnProperty.call(body, HOSTID_BODY_FIELD));
+    if (!hasIds && !hasSeqs && !hasHostIds) return bodyBuffer;
+    if (hasHostIds) for (const body of hostBodies) delete body[HOSTID_BODY_FIELD];
     if (hasIds) delete p[MSG_IDS_BODY_FIELD];
     if (hasSeqs) delete p[MSG_SEQS_BODY_FIELD];
-    log("debug", "stripped biliMsgIds/biliLedgerSeqs from verbatim forward (#6539)");
+    log("debug", "stripped biliMsgIds/biliLedgerSeqs/host tool-unit ids from verbatim forward (#6539/#2938)");
     return Buffer.from(JSON.stringify(p), "utf8");
 }
 
@@ -3353,6 +3461,7 @@ export function prepareCountTokens(
         delete (rebuilt as Record<string, unknown>).prompt_cache_key;
         delete (rebuilt as Record<string, unknown>)[MSG_IDS_BODY_FIELD]; // #6539: egress hygiene
         delete (rebuilt as Record<string, unknown>)[MSG_SEQS_BODY_FIELD];
+        delete (rebuilt as Record<string, unknown>)[HOSTID_BODY_FIELD];
         return {
             body: JSON.stringify(rebuilt),
             session,
@@ -3368,6 +3477,7 @@ export function prepareCountTokens(
         delete (fallback as Record<string, unknown>).prompt_cache_key;
         delete (fallback as Record<string, unknown>)[MSG_IDS_BODY_FIELD]; // #6539: egress hygiene
         delete (fallback as Record<string, unknown>)[MSG_SEQS_BODY_FIELD];
+        delete (fallback as Record<string, unknown>)[HOSTID_BODY_FIELD];
         return {
             body: JSON.stringify(fallback),
             session,
@@ -5339,6 +5449,8 @@ export async function preflightCompressIfNeeded(
         ffDetail += ` ${result.compressedRanges} range(s) folded this turn persist in the session — the next attempt starts from a smaller baseline and continues the fold${shortfall !== undefined ? ` (~${shortfall.toLocaleString("en-US")} tokens short of the target)` : ""}.`;
     }
     const ff = failFast(status, ffDetail, retryable, result.compressedRanges > 0 ? foldedCalibratedSize : undefined, result.rangesRemaining);
+    // #4743 review fix (#4772): the withhold verdict carries the 429 evidence — arm the egress hold HERE, not per-response inside the walk: the fits-case forward runs after preflight and must not be blocked by its own summary probe's 429 (#301). Nothing is forwarded on this request, so the armed hold only answers the NEXT turn's relay forward locally. No retry-after header is available at this layer — base-delay backoff applies.
+    if (f?.kind === "upstream" && f.status === 429) noteUpstreamThrottle429(upstreamUrl, headers, null);
     // (#4079) the #726 dead-end cooldown arming was removed with the whole
     // mechanism — see the block comment where the walk starts. The retry
     // contract lives entirely in this answer's retryable:false/status.

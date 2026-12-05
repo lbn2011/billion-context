@@ -142,6 +142,8 @@
 | `dsh.contextTab` | boolean | true | BILI_DSH_CONTEXT_TAB | DSH トップバーの会話タブ（デフォルト名 "billion-context"）を登録する（#3862/#4237）：`false` にすると、そのタブのみが削除される — コンプレッション、設定セクション、その他のすべてのサーフェスは引き続き動作する。非表示にしてもコンプレッションは無効にならない；台帳は設定セクション（会话 サブページ）、プラグインバンドル設定フェイス、Web UI、および `/acp` コマンド経由で引き続きアクセス可能。次のページ読み込み / dsh リスタート時に有効になる（スロット登録はページ読み込み時に発生）；デフォルト `true` = 現在の動作は変更なし。 |
 | `dsh.contextTabLabel` | string | unset (shows "billion-context") | — | DSH トップバーの会話タブのカスタム表示名（#4237）、例：別のプラグインが名前を占有している場合の "压缩账本"。トリムされた空でない文字列がデフォルト表示名 "billion-context" に優先される；空白または未設定の場合はデフォルト名を表示。ファイル専用ティア（表示設定、#2030 に従い環境変数なし）。 |
 | `dsh.settingsTab` | boolean | true | — | DSH 設定ページの bili セクションを登録する（#6436）：`false` にすると、そのナビゲーションエントリのみが削除される — コンプレッション、Context タブ、プラグインバンドル設定フェイス、Web UI は引き続き動作し、パネルはプラグイン詳細ページと bili Web UI から引き続きアクセス可能。次のページ読み込み / dsh リスタート時に有効になる（スロット登録はページ読み込み時に発生）。ファイル専用ティア（表示設定、#2030 に従い環境変数なし）。デフォルト `true` = 現在の動作は変更なし。 |
+| `dsh.keepCommandCompact` | boolean | false | BILI_DSH_KEEP_COMMAND_COMPACT | #3354 のロード時オーバーレイの下で @deepseek-ai/dsh-command-compact を**有効**のままにします: compaction-basic のみが無効化されるため、明示的な /compact コマンドが生存し、DSH 公式の ctx.commands.find(agent, "compact") 経路でブリッジするサードパーティプラグインが bili が圧縮を所有している間も引き続き動作します (#4872)。/compact によるコンパクション呼び出しは #1729 のワイヤガードを依然通過します — セッションがアクティブなフォールドブロックを持つ場合は bili の authored compaction がローカルで応答し、そうでない場合は拒否 — したがって bili の認識外にチェックポイントが置かれることはありません。デフォルト OFF = 現在の両パッケージ無効ルール; 次の dsh リスタート時に有効化 (bili-native 活性化時に解決)。 |
+| `dsh.autoReviewBlock` | boolean | true (on by default, #4634) | BILI_DSH_AUTOREVIEW_BLOCK | bili は dsh auto-review リクエストを上流に転送する代わりにローカルで回答する（#4634）: 各レビューは主会話の自己完結型スナップショットを再送信し全額課金される — 定常状態では O(履歴) のミス、モデル切り替え時にはレーン全体の再課金 (一発 ~728K を測定)。ローカル回答は dsh のレビュアーパーサーを通過するプロトコル的に正しい最小の低リスク判定 ({"risk":"low","decision":"allow"}, 使用量ゼロ) である (他のすべての形状では fail-closed — 空の応答は Auto プリセット下ですべてのツール呼び出しを拒否してしまう); ツールは変更なく実行され、課金は停止する。オーナーの指示によりデフォルトで ON; `false` (または環境変数 `BILI_DSH_AUTOREVIEW_BLOCK=0`) で転送を復元。リクエストごとに読み取り (ホット); Web 設定ページから設定可能。ペイロードの制約: src/server/dsh-auto-review-block.ts。 |
 | `resign` | scheme → { enabled?, passthrough?, credentialRef? } | {} (armed; built-in scheme sdk-hmac-sha256) | BILI_RESIGN, BILI_RESIGN_PASSTHROUGH, BILI_CODEARTS_REF, BILI_RESIGN_BENEFIT | Authorization スキームでキーイングされた再署名アーム：署名済みモデルリクエストは、すべてのエグレスボディが再署名されてトンネリングされる；署名解除できないリクエストは、パススルーがそのスキームを逐語転送にオプトインしていない限り、ローカルで 403 として拒否される。 |
 | `promptCache.routing` | "auto" \| "enabled" \| "disabled" | disabled | ACP_PROMPT_CACHE_ROUTING | bili 自身の `prompt_cache_key` 出力の姿勢（両方のワイヤ）；クライアントが供給したキーは常に逐語的に転送される。 |
 | `cacheKeepalive.enabled` | boolean | false | BILI_CACHE_KEEPALIVE | Anthropic ワイヤにおけるアイドル時のプロンプトキャッシュキープアライブのマスタースイッチ（#3376）：セッションがアイドルになると、bili は TTL 由来の周期で `max_tokens=1` を伴う最後の転送ボディを再生し、アップストリームのプレフィックスキャッシュをウォームに保つ；ヒットは `usage.cache_read_input_tokens` 経由で検証される；ミス/429/エラー連続/期間上限で停止。プロバイダルートごとおよびモデルごとにも設定可能。 |
@@ -187,7 +189,8 @@
 | `network.streamKeepAliveMs` | number | 15000 (0 disables) | BILI_STREAM_KEEPALIVE_MS | モデルチャンク間の下流ストリームキープアライブピン間隔；0 でピンを無効化。 |
 | `network.preflightHoldMs` | number | 30000 | BILI_PREFLIGHT_HOLD_MS | 失敗したプリフライトが、リクエストが未調整のまま許可されるまで保持される時間。 |
 | `network.emergencyDigest` | boolean | false (env BILI_PREFLIGHT_EMERGENCY_DIGEST=1 overrides) | BILI_PREFLIGHT_EMERGENCY_DIGEST | #2383 の緊急ダイジェスト regime（ペイロードがウィンドウの19.2倍超えで決定的ダイジェスト折畳み）を復帰させる。PR #7549 以降デフォルト OFF：収束しない極端なオーバーフローは、履歴をモデル可視のダイジェストブロックに置き換える代わりにリクエストを失敗させる。true で旧動作を復帰。 |
-| `network.preflightDeadEndCooldownMs` | number | 300000 | BILI_PREFLIGHT_DEAD_END_COOLDOWN_MS | 行き止まりのプリフライト後、同じセッションの調整を再試行するまでのクールダウン。 |
+| `network.firstContentTimeoutMs` | number | 720000 (on by default) | — | モデルコンテンツ期限のフェーズ 1 (#3254)：応答開始から最初のモデルコンテンツが届くまでに上流の各試行が許容される最大ミリ秒数。期限を超えると bili は停滞ストリームを中止し、内部で再取得せず、帯域内エラー 1 件でターンを終了する。720000 ms で既定有効；値を設定すると短縮または上書きでき、0 は組み込み値を明示的に無効化する。providers 内でルート単位/モデル単位にも設定でき、model > route > global の順に解決し、その階層の明示的な 0 が優先される。ルートに健全な試行が 8 回以上蓄積すると、解決値を上限として有効期限を clamp (最近の健全な初回コンテンツ時間の 3 × p95、120 秒、解決済み上限) に調整する。停滞または中止された試行はサンプルに含めない。設計上、設定ファイルのみで指定する。 |
+| `network.contentGapTimeoutMs` | number | inherits firstContentTimeoutMs (720000 default) | — | モデルコンテンツ期限のフェーズ 2 (#3254)：最初のコンテンツ到着後、連続するモデルコンテンツイベント間に許容される最大ミリ秒数。コンテンツイベントごとにタイマーを再設定し、ping/コメントは数えない。未指定なら解決済みの firstContentTimeoutMs を継承し、明示的な 0 はフェーズ 2 のみを無効化する。3 段階の解決、ルート適応上限（フェーズごとにサンプル）、ファイル設定のみという理由は firstContentTimeoutMs と同じ。 |
 | `network.replayRetryMax` | number | 3 (1 disables replays) | BILI_REPLAY_RETRY_MAX | エラーを表面化させる前に、同一リクエストの最大トランスポート失敗リプレイ回数。 |
 | `network.replayRetryBaseMs` | number | 1500 (0 disables the delay) | BILI_REPLAY_RETRY_BASE_MS | リプレイ間のベースバックオフ遅延（指数関数的）。 |
 | `network.throttle429Enabled` | boolean | false | BILI_THROTTLE_429 | エグレス側の 429 ガバナナ（#4204）、#6639/#5853 以降既定でオフ：上流の 429 は変更なしにクライアントへ転送され、bili は 1 件あたり [429-passthrough] warn ログを記録する。true（または BILI_THROTTLE_429=1）にするとエスケープハッチとして再有効化：繰り返される上流 429 が転送されずローカルで応答される。アカウント制限および未認識/不正なレスポンスは origin+credential を保持；KeyRing の正確な keyring_model_temporarily_unavailable コードと一致するリクエストモデルのみが origin+credential+model を保持し、他のモデルを適格とする。モデルの不一致または欠落はアカウント全体に適用される。 |
@@ -233,6 +236,9 @@
 | `sessions.gc.maxAgeDays` | number | 7 | BILI_SESSION_GC_MAX_AGE_DAYS | GC の年齢ゲート（#1082）。セッションファイルは最終アクティビティがこの日数より古い時のみスウィープ対象になります — id は再利用されないため（再開したセッションは m00001 から番号をやり直す）、あらゆる現実的な再開ウィンドウを大きく超える値に保たれます。 |
 | `sessions.gc.maxTokens` | number | 1000000 | BILI_SESSION_GC_MAX_TOKENS | GC のサイズゲート（#1082）。セッションファイルは再送サイズ（rawInputTokens、旧ファイルは contextTokens）がこのトークン数以下の場合のみスウィープ対象になります — フォールドのあるセッションはコンテキスト上は小さく読めても巨大な生履歴を保持し得るため、そうしたファイルは常に保持されます。 |
 | `sessions.gc.intervalMs` | number | 3600000 (1 h) | BILI_SESSION_GC_INTERVAL_MS | GC スウィープの間隔（ミリ秒、#1082）。 |
+| `watchdog` | object | {} (all defaults) | — | ネイティブレーンの proxy 再生 watchdog の間隔（セッションごとの zcode/claude/kimi MCP エントリ、#4006）。 |
+| `watchdog.intervalMs` | number | 30000 (floor 1000) | BILI_WATCHDOG_INTERVAL_MS | レーン watchdog のヘルスプローブ間隔；外部から kill されたレーン proxy の最悪復旧ウィンドウ = interval × failureLimit（デフォルトで約 90 秒——#4006 で実測 64 秒）。1000 未満の値はデフォルトにフォールバック（秒/ミリ秒の誤入力ガード）。 |
+| `watchdog.failureLimit` | number | 3 | BILI_WATCHDOG_FAILURE_LIMIT | レーン watchdog が proxy を再生するまでの連続プローブ失敗回数。 |
 | `storage` | object | {} (all defaults) | — | 統合 SQLite ストレージサイドカーの設定 (#2671)。 |
 | `storage.unified` | legacy\|shadow\|full\|sqlite | unset (sqlite) | BILI_STORAGE_UNIFIED | 階層型ストレージ移行スイッチ (#2671): shadow = ダイジェスト照合付き統合 SQLite ダブルライトのドライラン; full = ドロップイン読み取りパス (オーガニックインポート付きの統合優先読み込み、レガシーフォールバック); sqlite = ピュア SQLite モード - full と同じストレージ機構だが JSON エンベロープ書き込みはデフォルト OFF (SQLite インデックスが唯一の永続コピー; JSON エンベロープは書き込まれない)。デフォルト (どこでも未設定) は現在ピュア SQLite: ダブルライト fleet は #3818 以降ダイジェスト照合が安定して稼働しているため、JSON エンベロープはデフォルトでは書き込まれなくなった - 明示的な full は #3818 由来のダブルライトデフォルトを維持し、legacy は 1 行のエスケープハッチとして残る (将来の表記は同じ形: mysql = ネットワークバックエンド、json = エンベロープのみ)。ファイル階層は厳密に legacy/shadow/full/sqlite; 環境変数階層は 1/true (=shadow) と unified (=full) も受け入れ、ファイルより優先される。レーン起動ごとに 1 回のみ解決される - ホット編集には再起動が必要。暗号化 (BILI_ENCRYPTION_KEY) はサイドカーをハードブロックする。 |
 | `storage.backend` | sqlite\|mysql | unset (sqlite) | BILI_STORAGE_BACKEND | ストレージバックエンドの選択 (#3388 / #3931): 統合ストアは操作レベルの非同期 StorageBackend 契約を消費する。sqlite がデフォルト (Promise ラップされたアダプター背後の既存の UnifiedStore)。mysql は完全に配線済み (ステップ 2+3): openBackend("mysql", dsn) は MySQL 8.0 に対して実際の MysqlBackend を開く - 完全な契約サーフェス (CAS リファレンスカウント付きのインジェスト、読み取り、session_ext、リープジャーナル、アーカイブ/リストア/GC、チェックポイント、会話)、mysql2 は通常の依存関係としてバンドルされ、遅延ロードされる (mysql を選択しない起動では決してロードされない)。プロキシのホットパスは非同期シャドウファサードを通じて配線されている: セーブはシリアルバックエンドキューにエンキューされる (ウォーターマークデルタ、孤立/リープジャーナル、ダイジェストサンプリング - sqlite はゼロ await の同期高速パスを不変のまま維持)、同期読み取りは JSON エンベロープに乗る (サイドカーは ready() 経由で非同期にアタッチされる; viewFor/importRecord の同期ファサードは意図的にミスする)、レプリカ/ext/GC/エクスポート/フォークは非同期ツインを話す (#4911: フォークレーンはそれらを通じて lastLiveSeq + 行クローンに await する; フォールドアンカーバックフィル / スナップショットレンダリングのための同期ウィンドウ読み取りは意図的にエンベロープ提供される)。writerOff は sqlite のみ (エンベロープは mysql の同期読み取りパスである)。不明な名前は通知付きで sqlite にフォールバックする。レーン起動ごとに 1 回のみ解決される。 |
@@ -241,6 +247,7 @@
 | `storage.jsonWriter` | on\|off | unset (off for the pure-sqlite selection — absent/unified=sqlite — and on for explicit full) | BILI_STORAGE_JSON_WRITER | フェーズ 3 エンベロープスイッチ (#2960) — 今回のリリースでデフォルト反転: 未設定 (UNSET) はピュア SQLite 選択 (storage.unified 未設定または "sqlite") ではデフォルト OFF — SQLite インデックスが唯一の永続コピーとなる (読み取りはすでに統合優先; 起動時にインデックスの和集合を列挙するため、インデックスのみのセッションは正常にロードされる)。明示的な full は #3818 由来のダブルライトデフォルトを維持 (このキーが指定しない限りエンベロープは書き込まれ続ける)。有効な full モードではいずれの階層でも明示的な on/off が常に優先: shadow/legacy (または暗号化が有効な場合) で要求された off は、JSON ファイルが唯一の真実のソースであるため 1 回限りの警告付きで無視される。環境変数階層 0/false/off = off、1/true/on = on が厳密なファイル表記 ("off"/"on") より優先される。フェイルセーフ: サイドカーが実行中に自身を無効化した場合、次のセーブでエンベロープ書き込みが再開される。ダブルライトの復元: storage.jsonWriter=on (または BILI_STORAGE_JSON_WRITER=1) — インデックスのみのセッションは起動和集合経由で引き続きロードされ、レプリカ/リストアはポータブルな JSON エンベロープを再物質化する。バイナリのダウングレード (または SQLite エンジンの喪失) は、>=v0.1.197 バイナリが再び実行されるまで、インデックスのみのセッションを v0.1.196 以前のバージョンから不可視にする - データは index.db に無傷のまま残るが、古いコードによって読み取られないだけである。jsonWriter=off レーンは、そのセッションディレクトリの唯一のライターでなければならない: off レーンは統合優先で読み取り、決してファイルにフォールバックしないため、同じディレクトリに対して legacy/shadow で実行されるピアインスタンスは静かに分岐する (その JSON コピーは更新を受け取らなくなり、off レーンはピアの書き込みを決して見ない)。 |
 | `storage.walJournalSizeLimitBytes` | number | 0 | BILI_STORAGE_WAL_JOURNAL_SIZE_LIMIT_BYTES | index.db-wal の WAL 回収上限 (#3250)、バイト単位。0 (デフォルト、#7674) = 無制限 — エンジンはチェックポイント後に WAL ファイルを切り詰めない。ファイルは過去の高水位 (現場: 安定して ~55 MiB) に留まり、フレームは毎回定期/終了時のチェックポイント (PASSIVE — リプレイテールゼロ) で index.db に収斂する。opencode がこの運用 (13 並行ライター、9.55 GB db、破損ゼロ)。#7674 前の 8 MiB デフォルトはすべての完了したチェックポイント後にエンジンが WAL を内部で切り詰める暗黙の床回収を生んでいた — JS 側のガードがどこからもカバーせず、共有セッションディレクトリの生きたピア接続 (#2671: 5 daemon、kill-9 交代) の真下から WAL を引き抜く — #7156 の損傷形。正数 N: 完了したチェックポイントごとに WAL を N に切り詰め。セッションごとのデータクォータではない - データは書き込まれた時点で index.db に着地。環境変数階層 (正の整数) がファイル階層より優先される; ゴミまたは非正の環境変数値はファイル/デフォルト階層にフォールスルーし起動は失敗しない。レーン起動時のストアオープン時点で適用 - ホット編集には再起動が必要。 |
 | `storage.archiveAfterDays` | integer | 365 | BILI_STORAGE_ARCHIVE_AFTER_DAYS | 日単位の GC 年齢スイープウィンドウ (#3463, #3901): これより長くアイドル状態のセッションはアーカイブされる - 単一のアーカイブログ (セッションディレクトリ配下の archive/archive.jsonl — セッションごとのファイルスプレーなし) に 1 行の JSON が追記され、トombストーン行がラベルとアイデンティティを保持し、コンテンツ/メディア参照が解放され、リストアは 1 つの POST のみで可能。0 は年齢スイープを無効にする; POST /__bili/storage/gc は常に実行され、既存の index.db を縮小するには ?vacuum=full を取る (#8215 以降、新規の index.db は auto_vacuum=0 で作成される; --vacuum full は領域を回収し、旧 INCREMENTAL レイアウトのファイルも同じ書き込みで 0 に変換する)。同じ操作に CLI レイヤーがある (#3928): bili storage gc [--days N] [--vacuum full\|incremental] [--dry-run]、および bili sessions ls/rm/archive/restore <id> (README の 'Storage maintenance CLI' セクション)。環境変数がファイル階層より優先される。 |
+| `audit.offline.enabled` | boolean | false | BILI_AUDIT_OFFLINE_ENABLED | 不正利用監査レーン (#2504) のスイッチ A：永続化されたセッションファイルを対象に、件数のみを数えるオフライン再レビューを行う。起動時スキャンとループバックの管理エンドポイントから結果を読み取る。アラートやモデル呼び出しはなく、コンテンツは sessions ディレクトリの外へ出ない。 |
 
 **更新 & アドバイズリー**
 
@@ -324,9 +331,10 @@
 | `compress.preserveRecentTools` | string[] | n/a (subtraction form) | — | 減算形式：最近ゾーンツールからこのリストを引いたものが完全保護される。ここでの空の配列は誤記として拒否される。 |
 | `compress.visibilityMarkers` | boolean | true | — | `compress`/`decompress`/`search_context`/`acp_status` の結果後に可視性マーカーを追加。オフにすると模倣ナレーションが停止する。 |
 | `compress.messageTimestamps` | boolean | true | BILI_MESSAGE_TIMESTAMPS | 圧縮メッセージレコードに不変の壁時計タイムスタンプを付与：ワイヤー上の ACP タグに `time=`、`compress` 受領証に `[start – end]` カバレッジスパン、サマリーに `Occurred` 行。デフォルトで ON：各メッセージに1つの不変な初回表示スタンプが決定論的にレンダリングされるため、再レンダリングされた履歴はバイト安定性を保つ（有効化時の再起動によるプレフィックス書き換えを超えるプロンプトキャッシュコストなし）。`false` に設定すると、#4313 以前のバイトを正確に再現する。 |
-| `compress.rules` | boolean | false | — | 注入された `acp_rule` ツールを通じて配信される永続モデルリマインダー。フォールドからハード保護される。`pi/omp` は `/acp-rule` コマンドを公開する。プロキシモード専用 — プラグインモードでは無効であり、ホストがツールサーフェスを所有する。 |
+| `compress.rules` | boolean | false | — | 注入された `acp_rule` ツールを通じて配信される永続モデルリマインダー。フォールドからハード保護される。`pi/omp/opencode` は `/acp-rule` コマンドを公開する。プロキシモード専用 — プラグインモードでは無効であり、ホストがツールサーフェスを所有する。 |
 | `compress.injectTool` | boolean | true | ACP_COMPRESS_TOOL | クライアント向けに `acp_compress` ツールを登録（グローバルレベルのみ）。 |
 | `compress.injectNudge` | boolean | true | ACP_COMPRESS_NUDGE | ウィンドウが埋まるにつれて成長の通知を送信する（グローバルレベルのみ）。 |
+| `compress.timeoutSeconds` | number \| null | unset (advertised tool budget with a 60 s floor) | — | エージェント側の compress ツール呼び出しのハードタイムアウト（#2524）：正数 = N 秒後に中止；0/null = 上限を無効化；未設定 = プロキシが通知するツール予算（最低 60 秒）を使用。グローバル階層のみ有効。 |
 | `compress.reasoning` | { drop?, threshold?, tail? } | drop true · threshold 2048 · tail false | — | 2048文字を超える完了ラウンドの推論実行を破棄する（デフォルトで drop: true）；厳格な推論を要求するアップストリームでは drop: false が必要。 |
 | `compress.absorb` | object | opt-in (disabled) | — | ツール結果を短い要約に即時蒸留するオプトイン機能；元データはコンテンツストアに保存される。デフォルトでは画像を含む結果のみが対象となる。 |
 | `compress.degenerateRetry` | object | 1 attempt (built-in nudge) | — | クライアントに見える出力がゼロで終わるターンのリトライ予算と nudge 文の設定。継続 nudge はリトライ本文にのみ付加され、永続化も次のリクエストでの再生もされない。 |
@@ -337,7 +345,7 @@
 | `compress.prompts` | Partial<Prompts> | unset (kernel doctrine) | — | カーネル教義テキストを上書きする；品質に重要であるため、acknowledgePromptsRisk によってゲートされている。 |
 | `compress.reasoningGuard` | object | off | — | gpt-5.x/6.x における推論格子の切り詰めに対する自動修復（最大3ラウンドの継続通知）。 |
 | `compress.outputSteering` | object { enabled?, verbosityLevel?, effortRouting? } | enabled false · verbosityLevel 2 | — | システムプロンプトの末尾に簡潔性の指示を追加する；機械的な継続要求をクランプする。 |
-| `compress.priceProfile` | { w?, r?, q? } | unset (registry, kernel fallback {1, 0.1, 4}) | — | w/r/q 比率を入力価格（書き込み/キャッシュ読み取り/出力）に対して正規化する；レポート専用であり、トリガーやワイヤーには影響を与えない。 |
+| `compress.priceProfile` | { w?, r?, q?, inputPerMtok?, outputPerMtok?, cacheReadPerMtok?, cacheWritePerMtok? } | unset (registry, kernel fallback {1, 0.1, 4}) | — | w/r/q 比率を入力価格（書き込み/キャッシュ読み取り/出力）に対して正規化する；レポート専用であり、トリガーやワイヤーには影響を与えない。 |
 | `compress.externalSummary` | object | opt-in (disabled) | — | プロバイダテーブルから参照される個別設定モデルに圧縮サマリーを送信する；3つの圧縮レベルすべてでチェーン全体の置換セマンティクスを持つ。 |
 | `compress.acknowledgePromptsRisk` | boolean | false | — | カスタムプロンプトが有効になる前に true である必要がある。 |
 | `compress.absorb.enabled` | boolean | false | — | 吸収蒸留ブロックを有効にする。 |
@@ -369,6 +377,10 @@
 | `compress.priceProfile.w` | number | unset (registry) | — | 入力価格に対する書き込み価格比。 |
 | `compress.priceProfile.r` | number | unset (registry) | — | 入力価格に対するキャッシュ読み取り価格比。 |
 | `compress.priceProfile.q` | number | unset (registry) | — | 入力価格に対する出力価格比。 |
+| `compress.priceProfile.inputPerMtok` | number | unset (registry) | — | 絶対入力定価（$/Mtok）。指定すると絶対価格モードに切り替わり、w/r/q より優先される。 |
+| `compress.priceProfile.outputPerMtok` | number | unset (registry) | — | 絶対出力定価（$/Mtok、絶対価格モード）。 |
+| `compress.priceProfile.cacheReadPerMtok` | number | unset (registry) | — | 絶対キャッシュ読み取り定価（$/Mtok、絶対価格モード）。 |
+| `compress.priceProfile.cacheWritePerMtok` | number | unset (registry) | — | 絶対キャッシュ書き込み定価（$/Mtok、絶対価格モード）。 |
 | `compress.reasoning.drop` | boolean | true | — | 閾値を超える長さの完了ラウンド推論実行を破棄する。 |
 | `compress.reasoning.threshold` | number | 2048 | — | 完了推論実行を破棄する文字数閾値。 |
 | `compress.reasoning.tail` | boolean | false | — | (#7144 フォローアップ) 保護テール内では compress ラウンド以外に、任意のクローズ済みのラウンド（結果到着後メッセージがあるツール呼び出し、または最後のメッセージでなくなったアシスタントテキスト）の推論実行も破棄する。進行中のラウンドには一切触れない。厳格な推論アップストリームには影響なし：#762/#2169 の空白エコー正規化は破棄後に実行される。 |
@@ -401,6 +413,8 @@
 | `apiKeyEnv` | string (env var name) | unset | — | レーン認証情報オーバーライド (#2336)：このレーンにおいて、クライアントの認証情報をこの環境変数の値に置き換えます。apiKeyEnv/credentialRef のいずれか一方のみ；[Lane credentials](#lane-credentials-apikeyenv--credentialref) を参照。 |
 | `credentialRef` | string (store name) | unset | — | プライベートなサマリー認証情報ストア経由のレーン認証情報オーバーライド（secret:NAME セマンティクス）。 |
 | `calibration` | { disabled?: boolean, max?: number } | unset (learned k̂ applies) | — | ルート単位の k̂ 較正ポリシー (#3211)：使用量レポートが膨張するルートに対するオプトアウトまたはクランプ；[Route-level k̂ calibration policy](#route-level-k-calibration-policy) を参照。 |
+| `firstContentTimeoutMs` | number | unset (→ global, else 720000 builtin) | — | ルート単位のモデルコンテンツ期限、フェーズ 1 (#3254)：応答開始後にモデルコンテンツなしで許容される最大ミリ秒数。期限を超えると停滞した上流を中止し、帯域内エラーでターンを終了する。未設定は global、次に組み込みの 720000 へフォールバックして既定で有効；ここでルート単位に上書きでき、0 はこのルートで無効化する。models[<m>] でモデル単位にも指定でき、model > route > global network.* の順で解決し、その階層の明示的な 0 が優先される。健全な試行が 8 回以上のルートでは、解決値を上限として最近の初回コンテンツ時間の 3 × p95（下限 120 秒）へ調整する。停滞または中止された試行はサンプルに含めない。設定ファイルのみで指定する。 |
+| `contentGapTimeoutMs` | number | unset (inherits firstContentTimeoutMs) | — | ルート単位のモデルコンテンツ期限、フェーズ 2 (#3254)：最初のコンテンツ到着後、連続するモデルコンテンツイベント間に許容される最大ミリ秒数。イベントごとにタイマーを再設定する。未設定は解決済みの firstContentTimeoutMs を継承し、明示的な 0 はフェーズ 2 のみを無効化する。model > route > global のカスケード、ルート適応上限（独自のコンテンツ間隔サンプル）、設定ファイルのみという理由は firstContentTimeoutMs と同じ。 |
 | `compactionOptIn` | boolean | false | BILI_NON_HTTP_PROVIDERS | 名前付きエントリのみ：非 http(s)-baseUrl のプロバイダーを compaction 所有権にオプトイン（pi/omp レーン）；環境変数 BILI_NON_HTTP_PROVIDERS と union します。 |
 
 **環境変数のみ（設定ファイルキーなし）**
@@ -409,6 +423,8 @@
 |-----|------|---------|-----|-------------|
 | `BILI_DSH_AUTHORED_COMPACTION` | boolean | true (on, #3901 flip) | — | bili が dsh のコンパクト化要約呼び出しを拒否する (#3733) 代わりに、折り畳みスナップショットでローカルに ANSWER する: アイデンティティヘッダー + カーネルレンダリングされたブロック要約、ゼロエグレス; リプレイは #2432 リベースによって認識される。 |
 | `BILI_DSH_CONTEXT_TAB` | boolean | true | — | dsh.contextTab (#4237) の環境変数ティア: 0/false で DSH トップバーの会話タブ（デフォルト名 "billion-context"）を削除 (その他はすべて動作維持); その他の値はファイルティアを上書きして強制オン; 未設定 = ファイルティアが適用 (デフォルト true)。次のページ読み込み / dsh 再起動時に有効化。 |
+| `BILI_DSH_KEEP_COMMAND_COMPACT` | boolean | false | — | dsh.keepCommandCompact の環境変数ティア (#4872): 1/true は #3354 のロード時オーバーレイの下で @deepseek-ai/dsh-command-compact を有効のままにします (自動コンパクションの compaction-basic のみ無効化)、ctx.commands.find(agent, "compact") でブリッジするサードパーティプラグイン向けに明示的な /compact コマンドを復元します; 0/false または未設定 = 現在の両パッケージ無効ルール。次の dsh リスタート時に有効化。 |
+| `BILI_DSH_AUTOREVIEW_BLOCK` | boolean | true (on by default, #4634) | — | dsh.autoReviewBlock (#4634) の環境変数ティア: 0/false で dsh auto-review トラフィックの上流転送を復元 (ローカルブロックを解除); その他の値はファイルティアを上書きしてローカルブロックを強制オン; 未設定 = ファイルティアが適用 (デフォルトオン)。リクエストごとに読み取られ、再起動は不要。 |
 | `BILI_DSH_MAX_TESTED_VERSION` | string | 0.2.0-rc.2 (CI e2e anchor) | — | dsh ネイティブレーンのブートノート (#4545) 背後にある最新テスト済み @deepseek-ai/dsh ビルド: 実行中のクライアントビルドは、注入バンドルより上位の最も近い node_modules/@deepseek-ai/dsh/package.json から解決される; この上限より厳密に新しい場合、サポートが実装されるまでロールバックを推奨するブート時のノート (永続ログ記録 + バナー) が 1 回発行される。片方向のみ — 上限以下または等しいビルドは沈黙する (既知の旧ビルド破損モードには独自のオーバーレイラッチ検出器がある)。警告のみ — トラフィックをゲートまたはブロックしない。ビルドが検証されるにつれて上限を引き上げる; 空文字列はこのレーンでのチェックをオフにする。解決不能/解析不能なバージョンは沈黙に向けてオープンに失敗する。 |
 | `BILI_IDENTITY_HARVEST` | string | off | — | 安定したメッセージ ID レーン (#5825) 向けクライアントローカルトランスクリプト/sqlite のロールアウトゲート付きループバックハーベスト。未設定/空 = OFF (完全に不活性)。`all` またはソース ID のカンマ区切りリスト (`claude,codebuddy,mcode`) は、アイデンティティがループバックであるリクエストの一致するソースを有効化する; すべての一致には `pluginLaneServerHistory` ロールアウトが ON であることも必要。判定不能なものは、ターン全体で配線前のパスにデグレード — 部分的なマッピングは決して行われない。設計上の開発/検証スイッチ (レーンはすでにクライアントごとに安全であるため)、調整ノブではない。 |
 | `BILI_STORAGE_BACKEND` | sqlite\|mysql | sqlite | — | storage.backend (#3931) の環境変数ティア: sqlite (デフォルト) または mysql (完全配線済み, #3388 ステップ 2+3 - 非同期シャドウキュー経由でインジェストを保存、同期読み取りは JSON エンベロープに乗る、レプリカ/拡張/GC/フォークは非同期ツイン経由 (#4911); エクスポートも)。ファイルティアに優先する。 |
@@ -445,7 +461,7 @@
 | `BILI_UPGRADE_REPLACEMENT` | boolean-ish | unset | — | 生成チャネル：自己再起動による置換をマークする — 解放されたポートを正確に所有するか、ホッピングせずに終了しなければならない（#3044）。 |
 | `BILI_OPENCODE_ACP_SPEC` | string | unset | — | 生成チャネル：opencodeネイティブレーン用のACP仕様マーカー。 |
 | `BILI_LAUNCHER_MODEL_WINDOWS` | string | unset | — | ランチャーチャネル：生成されたクライアントに渡されるモデルウィンドウのオーバーライド。 |
-| `BILI_LAUNCHER_LANE` | string | unset | — | ランチャーチャネル：生成元のbiliプロセスのレーンID。 |
+| `BILI_LAUNCHER_LANE` | string | unset | — | ランチャーチャネル：生成元のbiliプロセスのレーンID。手動インスタンスは bili start --lane <name> で宣言（フラグ > 環境変数、#4368）。 |
 | `BILI_LAUNCHER_PLUGIN` | string | unset | — | ランチャーチャネル：プラグインモードのハンドオフマーカー。 |
 | `BILI_LAUNCHER_DIRECT` | boolean-ish | off | — | ランチャーチャネル：この起動において注入されたプロキシをバイパスする。 |
 | `BILI_INHERITED_HTTP_PROXY` | string | unset | — | Launcher channel: spawn 境界をまたいで継承された http_proxy の値が保持されます。 |
@@ -468,6 +484,7 @@
 | `BILI_DSH_RETRY_INTERVAL_MS` | number | (built-in) | — | テストフック: dsh レーン操作におけるリトライ間隔。 |
 | `BILI_DSH_RECOVERY_INTERVAL_MS` | number | (built-in) | — | テストフック: dsh レーンのリカバリスウィープ間隔。 |
 | `BILI_TEST_FORCE_FULL_DDL` | boolean-ish | unset (egress-plane creation gate applies) | — | テスト専用エスケープハッチ (KDD #25 / #7735): egressPlane がオンでは、新規データベースは通常コア3点セット (sessions/session_ext/kv_store) + 4 つの egress テーブル (7 テーブル形状) のみを作成し、12 個の legacy テーブルは作成されない。ゲート前の legacy テーブル形状 (l1_world/conversations/messages 行) をアサートするテストスイートは、これを 1 に設定して完全な DDL を強制し、ゲート前の DB をシミュレートする。本番では決して設定しない; 未設定 = egress-plane 作成ゲートが適用される (読み取り点 src/storage/shadow.ts の UnifiedShadow.maybeOpen)。 |
+| `BILI_CODEX_HOOK_ORIGIN` | string | unset (route origin, then lane discovery) | — | テスト用フック：Codex SessionStart ブートストラップフックがプローブおよび報告するプロキシ origin を明示する。未設定の場合は bili が config.toml に書き込んだルート、次に固定レーンポートの検出へフォールバックする。 |
 | `ACP_DUMP_DIR` | string | unset | — | ワイヤダンプ出力のベースディレクトリのオーバーライド（パスの再配置）。 |
 | `BILI_STREAM_STALL_MS` | number | (built-in) | — | コミット済みアップストリームストリームのストール検出タイムアウト（中断前の無バイト沈黙）。 |
 | `BILI_CLIENT_BIN` | string | unset (PATH lookup) | — | 起動するクライアントの明示的なバイナリオーバーライド（PATH で解決）。 |
@@ -476,6 +493,7 @@
 | `BILI_LAUNCH_TOKEN` | string | unset (generated per launch) | — | ランチャーとそのスポンされたプロキシ間のレーン内部エンドポイントを認証するランチャートークン（シークレット）。 |
 | `BILI_MCP_DEFAULT_ORIGIN` | string | http://127.0.0.1:8787 | — | MCP エントリポイント用のフォールバックプロキシオリジン候補。 |
 | `BILI_MCP_NO_ORPHAN_ADOPT` | boolean-ish | off (=1 disables orphan adoption) | — | 複数のホストセッションが 1 つのプロキシを共有する場合、再開セッションの孤児採用を無効にする。 |
+| `BILI_MCP_NO_STALE_ADOPT` | boolean-ish | off (=1 disables stale-binding adoption) | — | #4661 の証拠ベースの stale バインド自動再バインドを無効にする。プロキシがバインドされたセッションに最近モデルトラフィックがないことを証明した場合に限り、MCP シムはプロキシが指定したライブ会話に再バインドする。 |
 | `BILI_MITM_HOSTS` | string[] (csv) | unset | — | ランチャーチャネル: スポンされたプロキシに渡す MITM ホワイトリストホスト（設定ファイルの双子 BILI_MITM_DOMAINS とは別物）。 |
 | `BILI_PLUGIN_AGENT` | boolean-ish | off | — | スポンチャネル: プラグインエージェントプロセスを示す。 |
 | `BILI_IMAGE_RESCALE_MAX_DIM` | integer | 1600 | — | エグレス画像のダウンスケールパスのトリガー閾値（px）（#3400）; 数値でない場合または 128 未満の場合は無視される（デフォルトが適用される）。設計上、環境変数のみ。 |
@@ -1143,6 +1161,13 @@
 - **Default:** `{ retries: 0, bufCapBytes: 16777216 }`
 - **Status:** ACTIVE
 - **Description:** ストリーム途中で中断するホスト向けのフェイクコンプリーションのセーフティネット（#371）— **オプトイン**方式で、`retries: 0`（デフォルト）は #371 以前のパススルー動作。`bufCapBytes` はバッファリングされたレスポンスに対する OOM ガード。`BILI_FAKE_COMPLETION_RETRIES`, `BILI_FAKE_BUF_CAP` と対応。
+
+### `watchdog`
+
+- **Type:** `{ intervalMs?: number; failureLimit?: number }`
+- **Default:** `{ intervalMs: 30000, failureLimit: 3 }`
+- **Status:** ACTIVE (#4006)
+- **Description:** セッションごとのネイティブレーン proxy 再生 watchdog の間隔——tick は各クライアント派生 MCP エントリプロセス内（zcode #1145、claude #1821、kimi #963）で実行され、proxy 本体ではない。各 tick はレーン proxy のローカルヘルスエンドポイントをプローブする（タイムアウト 2 秒）；`failureLimit` 回連続でプローブ失敗すると、エントリはセッション起動時に使用したのと同じ launcher パス経由で proxy を再生する（必要に応じて再ルーティング/再ピン留め）。したがって、外部から kill されたレーン proxy の最悪復旧ウィンドウ = interval × failureLimit（デフォルトで約 90 秒——#4006 で実測 64 秒）。両キーは env > ファイル > デフォルトで解決される；`intervalMs` は watchdog がアームされる際に一度だけ読み込まれる（次のセッションのエントリで有効）、`failureLimit` は各 tick で読み込まれる（設定ファイルの編集は実行中のエントリでも 1 tick 以内で有効）。`intervalMs` が 1000 未満の場合はデフォルトにフォールバック——秒/ミリ秒の誤入力でプローブがホットループに退行してはならない。対応変数 `BILI_WATCHDOG_INTERVAL_MS`、`BILI_WATCHDOG_FAILURE_LIMIT`。
 
 ### `codexCompact` / `decompressTmpCap`
 
@@ -1973,6 +1998,7 @@ ACP ネイティブエージェント（現在は `pi` 拡張機能）は、プ�
 | `BILI_ALLOW_DSH_COMPACTION` | `dsh` | {} |
 | `BILI_ALLOW_PRIVATE_HTTP_PROVIDERS` | `network.allowPrivateHttpProviders` | false |
 | `BILI_ANNOUNCEMENTS_URL` | `remoteAnnouncementsUrl` | unset (official feed: GitHub master announcements/remote.json) |
+| `BILI_AUDIT_OFFLINE_ENABLED` | `audit.offline.enabled` | false |
 | `BILI_AUTO_MODE_FORGE` | `autoModeForge.enabled` | true |
 | `BILI_CACHE_KEEPALIVE` | `cacheKeepalive.enabled` | false |
 | `BILI_CACHE_KEEPALIVE_ARM_WITHOUT_BREAKPOINTS` | `cacheKeepalive.armWithoutBreakpoints` | false |
@@ -1994,7 +2020,9 @@ ACP ネイティブエージェント（現在は `pi` 拡張機能）は、プ�
 | `BILI_DEGENERATE_RETRY` | `degenerateRetry` | false |
 | `BILI_DEGENERATE_TURN` | `compat.degenerateTurn` | error |
 | `BILI_DSH_AUTHORED_COMPACTION` | `dsh.authoredCompaction` | true (on, #3901 flip) |
+| `BILI_DSH_AUTOREVIEW_BLOCK` | `dsh.autoReviewBlock` | true (on by default, #4634) |
 | `BILI_DSH_CONTEXT_TAB` | `dsh.contextTab` | true |
+| `BILI_DSH_KEEP_COMMAND_COMPACT` | `dsh.keepCommandCompact` | false |
 | `BILI_DUMP_4XX` | `diagnostics.dump4xx` | false |
 | `BILI_DUMP_4XX_MAX_BYTES` | `diagnostics.dump4xxMaxBytes` | 2097152 (floor 1024) |
 | `BILI_DUMP_MAX_AGE_DAYS` | `diagnostics.maxAgeDays` | 3 |
@@ -2044,7 +2072,6 @@ ACP ネイティブエージェント（現在は `pi` 拡張機能）は、プ�
 | `BILI_PERSONA_SPLIT` | `personaSplit` | true |
 | `BILI_PI_INLINE` | `pi.inline` | true (unset env+file runs inline) |
 | `BILI_POST_RESPONSE_LINGER_MS` | `network.postResponseLingerMs` | 5000 |
-| `BILI_PREFLIGHT_DEAD_END_COOLDOWN_MS` | `network.preflightDeadEndCooldownMs` | 300000 |
 | `BILI_PREFLIGHT_EMERGENCY_DIGEST` | `network.emergencyDigest` | false (env BILI_PREFLIGHT_EMERGENCY_DIGEST=1 overrides) |
 | `BILI_PREFLIGHT_HOLD_MS` | `network.preflightHoldMs` | 30000 |
 | `BILI_PROXY_KEEPALIVE_MAX_MS` | `network.proxyKeepAliveMaxMs` | 55000 (0 = one-shot connections) |
@@ -2105,6 +2132,8 @@ ACP ネイティブエージェント（現在は `pi` 拡張機能）は、プ�
 | `BILI_UPSTREAM_PROXY_MODE` | `upstreamProxyMode` | auto (unset behaves as direct) |
 | `BILI_UPSTREAM_TIMEOUT_MS` | `network.upstreamTimeoutMs` | 720000 |
 | `BILI_WS_IDLE_TIMEOUT_MS` | `network.wsIdleTimeoutMs` | 600000 |
+| `BILI_WATCHDOG_FAILURE_LIMIT` | `watchdog.failureLimit` | 3 |
+| `BILI_WATCHDOG_INTERVAL_MS` | `watchdog.intervalMs` | 30000 (floor 1000) |
 | `PI_ACP_DELEGATE_ASYNC_TIMEOUT_MINUTES` | `pi.subagents` | {} (acp_delegate enabled with package defaults) |
 | `PI_ACP_DELEGATE_FORCE_ENABLE` | `pi.subagents` | {} (acp_delegate enabled with package defaults) |
 | `PI_ACP_DELEGATE_IDLE_TIMEOUT_MINUTES` | `pi.subagents` | {} (acp_delegate enabled with package defaults) |
@@ -2231,10 +2260,10 @@ ACP ネイティブエージェント（現在は `pi` 拡張機能）は、プ�
 | `PI_PROXY_ANTHROPIC` | `bili omp` ランチャーによってエクスポートされます (ユーザーの環境から `PI_PROXY` も `PI_PROXY_ANTHROPIC` も来ない場合のみ): OMP の Cowork anthropic トランスポートをプロキシに向かせ、それらのリクエストが node:https 直接ではなく圧縮可能レーンに乗るようにします (#2583/#3556)。ユーザー設定の値は常に優先されます。 |
 | `BILLION_CONTEXT_PLUGIN` | `0` に設定すると、プラグインモードを完全に無効にします (ワイヤレベルのツール注入が再開)。 |
 | `BILI_LAUNCHER_MODEL_WINDOWS` | 内部: ランチャーはクライアント自身のモデルごとのコンテキストウィンドウ (pi `models.json`、omp `models.yml`、opencode `models.<id>.limit`、codex `model_context_window`) を JSON として起動されたプロキシに渡し、セルフホストモデルに対してナッジの分母が実際のウィンドウと一致するようにします。ランチャーのみが設定します — ユーザー設定はありません。 |
-| `BILI_LAUNCHER_LANE` | 内部: ランチャーはクライアントのレーン名 (pi / codex / claude / …) を起動されたプロキシに渡し、インスタンスファイルに記録します (#1225)。再利用はアイデンティティベースです: *異なる宣言された* レーンを持つ 2 つのインスタンスは決して互いにアタッチしません; 宣言されたレーンを持たないインスタンスは手動で開始されたユーザーゾーンデーモンです — デフォルトでアタッチ可能 (#1660)。ランチャーのみが設定します — ユーザー設定はありません。 |
+| `BILI_LAUNCHER_LANE` | ランチャーはクライアントのレーン名 (pi / codex / claude / …) を起動されたプロキシに渡し、インスタンスファイルに記録します (#1225)。再利用はアイデンティティベースです: *異なる宣言された* レーンを持つ 2 つのインスタンスは決して互いにアタッチしません; 宣言されたレーンを持たないインスタンスは手動で開始されたユーザーゾーンデーモンです (#1660)。手動インスタンスは **`bili start --lane <name>`** で自身のレーンを宣言できます (#4368): フラグはサーバープロセスのためにこの変数を設定します (フラグ > 環境変数)、かつ起動トークンを持たない手動デーモン — 宣言されたレーンの有無に関わらず — はユーザーゾーンのライフサイクルゲート免除を保持するため、同レーンのフックは重複を起動する代わりにそれにアタッチします。既知の名前: すべての `bili <client>` 名と `zcode` (未知の名前は起動時に拒否されます)。環境変数を直接設定することは、フラグを渡せないスクリプトのエスケープハッチとして引き続き利用可能です。 |
 | `BILI_LAUNCHER_PLUGIN` | `0` に設定すると、claude/codex に対するランチャーの bili MCP サーバー注入を無効にします (純粋なワイヤモード); `1` でプラグインモードを強制します。デフォルト: 注入 — ただしローカル/プライベートアップストリーム (sglang/vllm/ollama は codex の名前空間ツールタイプを解析できないため、bili はそこで自動的にワイヤツールにフォールバック) を持つ codex を除く。[Launcher Reference](#launcher-reference) を参照。 |
 | `BILI_LAUNCHER_DIRECT` | `1` に設定すると、ランチャーでの直接 URL ルーティング (MITM/CA 信頼をドロップ) を行います。[Launcher Reference](#launcher-reference) を参照。 |
-| `BILI_NATIVE_ATTACH_EXTERNAL` | アタッチゲートエスケープハッチ (#1335)。レーン付きネイティブフックは、アームされたセッションライフサイクルウォッチドッグ (`/__bili/health` で `watchdog.armed == true`) を報告する実行中プロキシにのみアタッチします — アームされていない*レーン付き*プロキシ (クラッシュしたセッションの孤立、またはライフサイクル状態を検証できないインスタンス) は、サイレントに乗る代わりに明確に拒否されます。#1660: **手動で開始された `bili start` デーモン** (レーンなし、起動トークンなし) は定義上ユーザーゾーンです — **アームされた**ユーザーゾーンデーモン (管理された共有プロキシ、#1225) はそれでも互換性のあるクライアントレーンによって乗られますが、**アームされていない**手動デーモンは、デフォルト (`attachPolicy: "own-lane"`, #2877) では、LANEd フックによって乗られず、代わりに自身のものを起動します; #2877 以前のネイティブフックが手動デーモンにデフォルトでアタッチする動作を復元するには `attachPolicy: "global-fallback"` を設定してください。`1`/`true` に設定すると、ウォッチドッグ状態に関係なく、*レーン付き*アームされていないリスナーにもアタッチします (コード/レーン互換のリスナーはすべてアタッチ可能になります。`watchdog` フィールドをまったく報告しない #1330 以前のビルドを含む)。設定ファイルの `"native": { "attachExternal": true }` は同じことをします; 環境変数はファイル値より優先されます。注: `attachExternal` は**レーン付き**デーモンの*ライフサイクルゲート*のみを管理します — ユーザーゾーン (手動) デーモンへのアタッチを開いたり閉じたりしません; その軸は `attachPolicy` / `attachUrl` です。デフォルトは閉じています (レーン付きインスタンスのために)。**アタッチ専用（#8002）:** アタッチ可能なインスタンスがない場合は直接通信にフォールバックしてリトライを続け、決して自分自身のデーモンを生成しない（spawn は実在の子プロセスのないホストをクラッシュさせる可能性がある）。完全なメカニズム (再利用ルール、リスナートーブル、エスケープハッチ): [technical-notes.md](technical-notes.md#proxy-reuse-and-the-attach-gate-1225-1335-1232-1660)。 |
+| `BILI_NATIVE_ATTACH_EXTERNAL` | アタッチゲートエスケープハッチ (#1335)。レーン付きネイティブフックは、アームされたセッションライフサイクルウォッチドッグ (`/__bili/health` で `watchdog.armed == true`) を報告する実行中プロキシにのみアタッチします — アームされていない*レーン付き*プロキシ (クラッシュしたセッションの孤立、またはライフサイクル状態を検証できないインスタンス) は、サイレントに乗る代わりに明確に拒否されます。#1660/#4368: **手動で開始された `bili start` デーモン** (起動トークンなし) は定義上ユーザーゾーンです — **アームされた**ユーザーゾーンデーモン (管理された共有プロキシ、#1225) はそれでも互換性のあるクライアントレーンによって乗られます; フック自身のレーンを宣言した**アームされていない**デーモンは、そのレーンによって乗られます (指定ターゲット、#4368); レーンが一致しない**アームされていない**デーモンは、デフォルト (`attachPolicy: "own-lane"`, #2877) では、LANEd フックによって乗られず、代わりに自身のものを起動します; #2877 以前のネイティブフックが手動デーモンにデフォルトでアタッチする動作を復元するには `attachPolicy: "global-fallback"` を設定してください。`1`/`true` に設定すると、ウォッチドッグ状態に関係なく、*レーン付き*アームされていないリスナーにもアタッチします (コード/レーン互換のリスナーはすべてアタッチ可能になります。`watchdog` フィールドをまったく報告しない #1330 以前のビルドを含む)。設定ファイルの `"native": { "attachExternal": true }` は同じことをします; 環境変数はファイル値より優先されます。注: `attachExternal` は**レーン付き**デーモンの*ライフサイクルゲート*のみを管理します — ユーザーゾーン (手動) デーモンへのアタッチを開いたり閉じたりしません; その軸は `attachPolicy` / `attachUrl` です。デフォルトは閉じています (レーン付きインスタンスのために)。**アタッチ専用（#8002）:** アタッチ可能なインスタンスがない場合は直接通信にフォールバックしてリトライを続け、決して自分自身のデーモンを生成しない（spawn は実在の子プロセスのないホストをクラッシュさせる可能性がある）。完全なメカニズム (再利用ルール、リスナートーブル、エスケープハッチ): [technical-notes.md](technical-notes.md#proxy-reuse-and-the-attach-gate-1225-1335-1232-1660)。 |
 | `BILI_ZCODE_ROUTE` | zcode ネイティブプラグインルーティングスコープ (#1622): `all` (デフォルト — 使用可能な http(s) baseURL を持つすべてのプロバイダーエントリが圧縮に乗る、pi/dsh パリティ)、`plans` (#1622 以前の bigmodel コーディングプランホワイトリスト)、`none` (オプトアウト; ブートストラップはストアを直接のままにします)。互換性エスケープハッチ — ファイル同等物は**ありません**; ルーティングはデフォルトでオンです。 |
 | `BILI_ZONE_PORT` | 自己管理ポートゾーンのベース (#1660、デフォルト `18787`): すべての*レーン起動*プロキシ (claude/zcode ネイティブフック、ポート 0 を乗るランチャーレーン) はまずレーンのスティッキーレコードを試み、それがない場合はこのベースを試みます; ポート競合は子の +1 階段によって解決されます — ただし保持者が異なるビルドを実行している同じレーンの先行者 (アップグレード再起動オーバーラップ) の場合を除き、子はそれを待機 (最大 5 秒) し、ドリフトする代わりに同じポートを再バインドします (#1723) — そして決定されたポートは `<state>/port-zone.json` 下にスティッキーとして記録され、後の起動が自動的にドリフトに従います。手動 `bili start` は独自のデフォルト (`8787`) を保持します — ユーザーゾーンはレーンによって決して触れられません。 |
 | `BILI_ZCODE_PORT` | zcode ネイティブレーンのプロキシのために**正確な**ポートをピン留めします (#1660): 起動は厳密ポートになります — スクワッターはホッピングする代わりに明確に拒否されます — そして共有ストアに書き込まれたラッパーはハンドオフなしでもセッション再起動を生き残ります。それがない場合、レーンは自己管理ゾーン (`BILI_ZONE_PORT` ベース + スティッキードリフトフォロー) を乗ります。 |

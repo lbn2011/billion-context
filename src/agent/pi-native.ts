@@ -260,17 +260,20 @@ export function armNativePi(p: typeof plan): void {
         warnLegacyBcpCoResident();
         logHostEvent("info", "[native-client]", "bili-native(pi): inline mode — compression runs in-process, no proxy server will be started");
         const start = singleFlight(async () => {
-            await getInlineEngine();
+            const engine = await getInlineEngine();
+            // #4526: publish the dialable WS-bridge origin (undefined when the
+            // bind failed — the Codex WS channel then degrades direct).
+            state.wsOrigin = engine.wsOrigin;
             return INLINE_ORIGIN;
         });
         state.respawn = start;
-        // Codex Responses WS lane (#3278 follow-up): the pseudo-origin is
-        // never dialable, so the WS wrapper rewrites to the engine's loopback
-        // bridge instead. Assigned SYNCHRONOUSLY as a promise — any WS
-        // constructed before the bridge listens defers (bounded), and a failed
-        // bridge settles undefined → the wrapper degrades that lane DIRECT
-        // (warned) while HTTP compression keeps running in-process.
-        state.wsOrigin = (async () => (await getInlineEngine()).wsOrigin)().catch(() => undefined);
+        // Lazy on purpose: awaiting it triggers the memoized engine start, so a
+        // test-context arm stays inert until something actually resolves it.
+        // A bootstrap rejection propagates to the wrapper's catch → degrade.
+        state.resolveInlineWs = async () => {
+            await start();
+            return state.wsOrigin;
+        };
         setNativeOriginWaiter({ wait: () => readyOrigin(state) });
         state.onGiveUp = () => {
             delete process.env.BILLION_CONTEXT_PROXY;
@@ -316,9 +319,12 @@ if (process.env.NODE_TEST_CONTEXT === undefined && plan.mode !== "off") {
     // #2111: the Codex Responses WS leg shares the fetch intercept's enable
     // conditions and lifecycle — off mode patches nothing, repeated loads are
     // no-ops, and the wrapper installs before any model connection exists.
-    // Inline mode rewrites WS traffic to the engine's loopback bridge
-    // (state.wsOrigin) — the lane was previously left unpatched there, which
-    // let codex WS traffic bypass compression entirely.
+    // #4526: inline mode gets it TOO — pi rides the codex provider over the
+    // Responses WebSocket lane, and its dialable endpoint is the engine's
+    // loopback WS bridge (state.resolveInlineWs/wsOrigin). The old note that
+    // "the pi lane does not use codex WS" was wrong (#2073/#2111 evidence),
+    // which left codex WS traffic bypassing compression entirely in inline
+    // mode; a bridge-bind failure degrades only that channel direct.
     installNativeWebSocketIntercept(state);
 }
 
@@ -332,6 +338,13 @@ export function _declaredWindowHookForTest(): (() => number | undefined) | undef
     return state.declaredWindowForDirect;
 }
 
+/** Test hook (#4526): the module-level intercept state, so suites can drive
+ *  installNativeWebSocketIntercept against exactly what armNativePi armed
+ *  (the install block itself is skipped under NODE_TEST_CONTEXT). */
+export function _nativeStateForTest(): NativeInterceptState {
+    return state;
+}
+
 /** Test hook (#1365): record routed-channel evidence without the fetch patch. */
 export function _noteRoutedForTest(url: string): void {
     noteRoutedOrigin(state, url);
@@ -342,6 +355,8 @@ export function _noteRoutedForTest(url: string): void {
 export function _resetNativeStateForTest(): void {
     state.attach = undefined;
     state.origin = undefined;
+    state.wsOrigin = undefined;
+    state.resolveInlineWs = undefined;
     state.routedOrigin = undefined;
     state.onRoutedOriginObserved = undefined;
     state.respawn = undefined;

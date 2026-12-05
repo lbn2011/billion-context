@@ -11,8 +11,8 @@ entries:
     desc_en: "Transport timeouts, watchdogs and replay policy for upstream calls."
     desc_zh: "上游调用的传输超时、看门狗与重放策略。"
     desc_ja: "上流呼び出しのタイムアウト、ウォッチドッグ、リプレイポリシー。"
-    site_en: "<code>network</code> — transport timeouts, replays &amp; the 429 egress governor: <span class='mech'>upstreamTimeoutMs 720000 · upstreamFirstByteMs 720000 · requestWatchdogMs 2× · wsIdleTimeoutMs 600000 · replayRetryMax 3 · replayRetryBaseMs 1500 · keepAliveTimeoutMs 5000 · clientErrorBackstopMs 30000 · exposureLogIntervalMs 3600000 · streamKeepAliveMs 15000 · preflightHoldMs 30000 · preflightDeadEndCooldownMs 300000 · proxyKeepAliveMaxMs 55000 · throttle429Enabled false · throttle429MaxConsecutive 5 · throttle429BaseDelayMs 2000 · throttle429MaxDelayMs 30000 · throttle429Scope credential</span>."
-    site_zh: "<code>network</code> —— 传输超时、重放与 429 出站治理：<span class='mech'>upstreamTimeoutMs 720000 · upstreamFirstByteMs 720000 · requestWatchdogMs 2× · wsIdleTimeoutMs 600000 · replayRetryMax 3 · replayRetryBaseMs 1500 · keepAliveTimeoutMs 5000 · clientErrorBackstopMs 30000 · exposureLogIntervalMs 3600000 · streamKeepAliveMs 15000 · preflightHoldMs 30000 · preflightDeadEndCooldownMs 300000 · proxyKeepAliveMaxMs 55000 · throttle429Enabled false · throttle429MaxConsecutive 5 · throttle429BaseDelayMs 2000 · throttle429MaxDelayMs 30000 · throttle429Scope credential</span>。"
+    site_en: "<code>network</code> — transport timeouts, replays &amp; the 429 egress governor: <span class='mech'>upstreamTimeoutMs 720000 · upstreamFirstByteMs 720000 · requestWatchdogMs 2× · wsIdleTimeoutMs 600000 · replayRetryMax 3 · replayRetryBaseMs 1500 · keepAliveTimeoutMs 5000 · clientErrorBackstopMs 30000 · exposureLogIntervalMs 3600000 · streamKeepAliveMs 15000 · preflightHoldMs 30000 · preflightDeadEndCooldownMs 300000 · proxyKeepAliveMaxMs 55000 · throttle429Enabled false · throttle429MaxConsecutive 5 · throttle429BaseDelayMs 2000 · throttle429MaxDelayMs 30000 · throttle429Scope credential · firstContentTimeoutMs 720000 on-by-default (#3254, file-only) · contentGapTimeoutMs inherits/720000 (#3254, file-only)</span>."
+    site_zh: "<code>network</code> —— 传输超时、重放与 429 出站治理：<span class='mech'>upstreamTimeoutMs 720000 · upstreamFirstByteMs 720000 · requestWatchdogMs 2× · wsIdleTimeoutMs 600000 · replayRetryMax 3 · replayRetryBaseMs 1500 · keepAliveTimeoutMs 5000 · clientErrorBackstopMs 30000 · exposureLogIntervalMs 3600000 · streamKeepAliveMs 15000 · preflightHoldMs 30000 · preflightDeadEndCooldownMs 300000 · proxyKeepAliveMaxMs 55000 · throttle429Enabled false · throttle429MaxConsecutive 5 · throttle429BaseDelayMs 2000 · throttle429MaxDelayMs 30000 · throttle429Scope credential · firstContentTimeoutMs 720000 默认开启（#3254，仅文件）· contentGapTimeoutMs 继承/默认 720000（#3254，仅文件）</span>。"
   - key: network.upstreamTimeoutMs
     type: number
     default: "720000"
@@ -93,14 +93,20 @@ entries:
     desc_en: "Restores the #2383 emergency digest regime (deterministic digest folds when the payload is >19.2x the window). Default OFF since PR #7549: an unconvergent extreme overflow now fails the request instead of replacing the history with model-visible digest blocks. Set true to bring the old behavior back."
     desc_zh: "恢复 #2383 紧急摘要 regime（超窗 19.2× 以上时用确定性摘要块折叠）。自 PR #7549 起默认关闭：无法收敛的极端超窗现在会拒绝请求，而不是用模型可见的摘要块替换历史。设为 true 恢复旧行为。"
     desc_ja: "#2383 の緊急ダイジェスト regime（ペイロードがウィンドウの19.2倍超えで決定的ダイジェスト折畳み）を復帰させる。PR #7549 以降デフォルト OFF：収束しない極端なオーバーフローは、履歴をモデル可視のダイジェストブロックに置き換える代わりにリクエストを失敗させる。true で旧動作を復帰。"
-  - key: network.preflightDeadEndCooldownMs
+  - key: network.firstContentTimeoutMs
     type: number
-    default: "300000"
-    env: BILI_PREFLIGHT_DEAD_END_COOLDOWN_MS
+    default: "720000 (on by default)"
     group: process
-    desc_en: "Cooldown after a dead-end preflight before retrying reconciliation for the same session."
-    desc_zh: "死胡同 preflight 后，对同一会话重试校准的冷却时长。"
-    desc_ja: "行き止まりのプリフライト後、同じセッションの調整を再試行するまでのクールダウン。"
+    desc_en: "Model-content deadline, phase 1 (#3254): max ms an upstream attempt may go with zero model content from response start before bili aborts the stalled stream and ends the turn with one clean in-band error (no internal refetch — the turn fails cleanly; clients with a retry ladder back off and retry, clients without one simply stop). On by default at 720000ms so every deployment is bounded out of the box; set a value to tighten/override, or 0 to disable (opt-out override of the built-in). Also settable per route / per model under providers; cascade model > route > global, explicit 0 wins at its level. Once a route has ≥8 healthy attempts the resolved value becomes a ceiling and the effective deadline tightens to clamp(3 × p95 of the route's recent healthy first-content durations, 120s, that resolved ceiling); stalled/killed attempts are never sampled. File-only by design."
+    desc_zh: "模型内容期限，阶段一（#3254）：上游一次尝试从响应开始到首个模型内容之间的最长毫秒数；超时则 bili 中止卡死流并以一条干净的带内错误结束回合（不做内部盲重取——回合干净失败：有重试梯的客户端退避后重试，没有的则直接停止）。默认以 720000ms 开启，让每个部署开箱即用即有界；设值可收紧/覆盖，或设 0 关闭（对内置值的显式豁免）。providers 内也可按线路/按模型设置；级联 model > route > global，显式 0 在所在层生效。线路积累 ≥8 次健康尝试后，解析值转为上限，有效期限收紧为 clamp(该线路近期健康首内容耗时的 3 × p95, 120s, 该解析上限)；卡死或被中止的尝试从不采样。按设计仅配置文件可设。"
+    desc_ja: "モデルコンテンツ期限のフェーズ 1 (#3254)：応答開始から最初のモデルコンテンツが届くまでに上流の各試行が許容される最大ミリ秒数。期限を超えると bili は停滞ストリームを中止し、内部で再取得せず、帯域内エラー 1 件でターンを終了する。720000 ms で既定有効；値を設定すると短縮または上書きでき、0 は組み込み値を明示的に無効化する。providers 内でルート単位/モデル単位にも設定でき、model > route > global の順に解決し、その階層の明示的な 0 が優先される。ルートに健全な試行が 8 回以上蓄積すると、解決値を上限として有効期限を clamp (最近の健全な初回コンテンツ時間の 3 × p95、120 秒、解決済み上限) に調整する。停滞または中止された試行はサンプルに含めない。設計上、設定ファイルのみで指定する。"
+  - key: network.contentGapTimeoutMs
+    type: number
+    default: "inherits firstContentTimeoutMs (720000 default)"
+    group: process
+    desc_en: "Model-content deadline, phase 2 (#3254): max ms between consecutive model-content events after the first arrived; re-armed on every content event (pings/comments never count). Absent inherits the resolved firstContentTimeoutMs; explicit 0 disables the gap phase only. Same three-level cascade, same route-adaptive ceiling (per-phase samples) and file-only rationale as firstContentTimeoutMs."
+    desc_zh: "模型内容期限，阶段二（#3254）：首个内容到达之后，相邻两个模型内容事件之间的最长毫秒数；每个内容事件重新计时（ping/注释不算内容）。缺省继承解析后的 firstContentTimeoutMs；显式 0 仅禁用阶段二。三级级联、线路自适应上限（按阶段各自采样）与仅文件可设的理由同 firstContentTimeoutMs。"
+    desc_ja: "モデルコンテンツ期限のフェーズ 2 (#3254)：最初のコンテンツ到着後、連続するモデルコンテンツイベント間に許容される最大ミリ秒数。コンテンツイベントごとにタイマーを再設定し、ping/コメントは数えない。未指定なら解決済みの firstContentTimeoutMs を継承し、明示的な 0 はフェーズ 2 のみを無効化する。3 段階の解決、ルート適応上限（フェーズごとにサンプル）、ファイル設定のみという理由は firstContentTimeoutMs と同じ。"
   - key: network.replayRetryMax
     type: number
     default: "3 (1 disables replays)"
@@ -471,6 +477,33 @@ entries:
     desc_en: "GC sweep interval in milliseconds (#1082)."
     desc_zh: "GC 清扫间隔（毫秒，#1082）。"
     desc_ja: "GC スウィープの間隔（ミリ秒、#1082）。"
+  - key: watchdog
+    type: object
+    default: "{} (all defaults)"
+    group: process
+    id: tt.watchdog
+    site_group: proc
+    desc_en: "Native-lane proxy respawn watchdog cadence (per-session zcode/claude/kimi MCP entries, #4006)."
+    desc_zh: "原生车道 proxy 重生看门狗节拍（每会话的 zcode/claude/kimi MCP entry，#4006）。"
+    desc_ja: "ネイティブレーンの proxy 再生 watchdog の間隔（セッションごとの zcode/claude/kimi MCP エントリ、#4006）。"
+    site_en: "<code>watchdog</code> — native-lane proxy respawn watchdog cadence: <span class='mech'>intervalMs 30000 (floor 1000) · failureLimit 3</span>."
+    site_zh: "<code>watchdog</code> —— 原生车道 proxy 重生看门狗节拍：<span class='mech'>intervalMs 30000（下限 1000）· failureLimit 3</span>。"
+  - key: watchdog.intervalMs
+    type: number
+    default: "30000 (floor 1000)"
+    env: BILI_WATCHDOG_INTERVAL_MS
+    group: process
+    desc_en: "Health-probe tick of the lane watchdogs; worst-case recovery window after an externally killed lane proxy = interval x failureLimit (~90 s at defaults - the 64 s measured in #4006). Values below 1000 fall back to the default (seconds-vs-ms typo guard)."
+    desc_zh: "车道看门狗的健康探针节拍；车道 proxy 被外部杀死后的最坏恢复窗口 = interval × failureLimit（默认约 90 秒——#4006 实测 64 秒）。低于 1000 的值回退默认值（秒/毫秒笔误防护）。"
+    desc_ja: "レーン watchdog のヘルスプローブ間隔；外部から kill されたレーン proxy の最悪復旧ウィンドウ = interval × failureLimit（デフォルトで約 90 秒——#4006 で実測 64 秒）。1000 未満の値はデフォルトにフォールバック（秒/ミリ秒の誤入力ガード）。"
+  - key: watchdog.failureLimit
+    type: number
+    default: "3"
+    env: BILI_WATCHDOG_FAILURE_LIMIT
+    group: process
+    desc_en: "Consecutive failed probes before the lane watchdog respawns the proxy."
+    desc_zh: "车道看门狗重生 proxy 前允许的连续失败探针次数。"
+    desc_ja: "レーン watchdog が proxy を再生するまでの連続プローブ失敗回数。"
   - key: storage
     type: object
     default: "{} (all defaults)"
@@ -538,3 +571,11 @@ entries:
     desc_en: "GC age sweep window in days (#3463, #3901): sessions idle longer than this are archived - one JSON line appended to a single archive log (archive/archive.jsonl under the sessions directory — no per-session file spray), a tombstone row keeps the label and identity, content/media refs are released, and restore is one POST away. 0 disables the age sweep; POST /__bili/storage/gc always runs and takes ?vacuum=full to shrink an existing index.db (since #8215 new index.db files are created with auto_vacuum=0; --vacuum full reclaims space and converts legacy INCREMENTAL-layout files to 0 in the same rewrite). The same operations have a CLI layer (#3928): bili storage gc [--days N] [--vacuum full|incremental] [--dry-run], plus bili sessions ls/rm/archive/restore <id> (README 'Storage maintenance CLI' section); `bili storage migrate [--dry-run]` (#5599: one-shot bulk import of legacy JSON sessions into the unified index with per-session digest reconciliation — read-only over the JSON files). Env wins over the file tier."
     desc_zh: "GC 年龄清扫窗口（天，#3463/#3901）：闲置超过该时长的会话被归档 —— 以单行 JSON 追加到单一归档日志（会话目录下的 archive/archive.jsonl——不撒每会话小文件），墓碑行保留标签与身份，释放内容/媒体引用，一条 POST 即可恢复。0 关闭年龄清扫；POST /__bili/storage/gc 始终可用并支持 ?vacuum=full 收缩存量 index.db（#8215 起新建 index.db 默认 auto_vacuum=0；--vacuum full 收缩空间并在同一次重写里把旧 INCREMENTAL 布局文件转成 0）。同一套操作另有 CLI 层（#3928）：bili storage gc [--days N] [--vacuum full|incremental] [--dry-run]，以及 bili sessions ls/rm/archive/restore <id>（README「存储维护 CLI」一节）；还有 `bili storage migrate [--dry-run]`（#5599：一次性把 legacy JSON 会话批量导入统一索引并逐会话摘要对账——对 JSON 文件只读）。环境变量优先于配置文件层。"
     desc_ja: "日単位の GC 年齢スイープウィンドウ (#3463, #3901): これより長くアイドル状態のセッションはアーカイブされる - 単一のアーカイブログ (セッションディレクトリ配下の archive/archive.jsonl — セッションごとのファイルスプレーなし) に 1 行の JSON が追記され、トombストーン行がラベルとアイデンティティを保持し、コンテンツ/メディア参照が解放され、リストアは 1 つの POST のみで可能。0 は年齢スイープを無効にする; POST /__bili/storage/gc は常に実行され、既存の index.db を縮小するには ?vacuum=full を取る (#8215 以降、新規の index.db は auto_vacuum=0 で作成される; --vacuum full は領域を回収し、旧 INCREMENTAL レイアウトのファイルも同じ書き込みで 0 に変換する)。同じ操作に CLI レイヤーがある (#3928): bili storage gc [--days N] [--vacuum full|incremental] [--dry-run]、および bili sessions ls/rm/archive/restore <id> (README の 'Storage maintenance CLI' セクション); `bili storage migrate [--dry-run]` (#5599: legacy JSON セッションを unified index に一括インポートし、セッション単位で digest を照合 — JSON ファイルは読み取り専用)。環境変数がファイル階層より優先される。"
+  - key: audit.offline.enabled
+    type: boolean
+    default: "false"
+    env: BILI_AUDIT_OFFLINE_ENABLED
+    group: process
+    desc_en: "Switch A of the abuse-audit lane (#2504): metrics-only offline re-review of persisted session files. Boot scan plus loopback admin readout; counts only - no alerts, no model calls, no content leaves the sessions dir."
+    desc_zh: "滥用审计通道（#2504）开关 A：对已持久化会话文件做仅计数的离线复查。启动时扫描加 loopback 管理端点读取；只报计数——无告警、无模型调用、内容不离开 sessions 目录。"
+    desc_ja: "不正利用監査レーン (#2504) のスイッチ A：永続化されたセッションファイルを対象に、件数のみを数えるオフライン再レビューを行う。起動時スキャンとループバックの管理エンドポイントから結果を読み取る。アラートやモデル呼び出しはなく、コンテンツは sessions ディレクトリの外へ出ない。"

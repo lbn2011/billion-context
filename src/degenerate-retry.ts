@@ -46,6 +46,25 @@ function releaseThrottleErrorReader(reader: ReadableStreamDefaultReader<Uint8Arr
 // notification) must be allowed to remain silent rather than fabricate work.
 export const DEGENERATE_RETRY_NUDGE =
     "[billion-context] Your previous response produced no visible output. If you intended to call a tool or give an answer, do so now; if no response is needed, output nothing.";
+// #7440: the tag-echo shape of the degenerate turn — the model emitted ONLY
+// internal render tags (conditioned on the tagged history) and the tag-echo
+// filter discarded them, so the turn reached the host empty. The generic nudge
+// above never mentions the tags, so the model has no signal to stop echoing
+// them and the retry reproduces the same tag-only output → the #870 fatal
+// error → the host re-requests the same prompt into a loop. This variant names
+// the discarded tags and forbids them, which is the one signal the model needs
+// to break the echo. Angles are hex-escaped per KDD #2.
+export const DEGENERATE_RETRY_NUDGE_TAG_ECHO =
+    "[billion-context] Your previous response contained only internal \x3cacp\x3e metadata tags and was discarded. Do not output \x3cacp\x3e metadata tags. Continue now: take your next concrete action — issue the tool call you were about to make, or state your final answer explicitly in plain text.";
+
+/** The pipe's one-shot degenerate retry can tell the refetch WHY the turn was
+ *  empty; the refetch picks the matching nudge (the tag-echo shape needs the
+ *  tag-forbidding variant, everything else the generic continuation push). */
+export interface ContinuationRetryHint {
+    /** The attempt's only output was a render tag the filter stripped. */
+    sawStrippedEcho?: boolean;
+    nudgeText?: string;
+}
 
 /** #7666: built-in nudge rotation when the user configured no `nudges` list.
  *  Attempt i sends the i-th sentence (cycling), so repeated attempts do not
@@ -57,6 +76,21 @@ export const DEFAULT_DEGENERATE_RETRY_NUDGES: readonly string[] = [
     "Please continue with the unfinished task.",
     "You stopped before acting. Finish now: issue the pending tool call, or state your final answer in one line.",
 ];
+
+// #4764: for the draft-tail shape the generic nudge above steered wrong — on a
+// compression turn the model read "take your next concrete action" as
+// permission to do anything else (observed: Edit/Bash/TaskOutput instead of
+// the compress call; the draft sat in history as an ordinary assistant message
+// and the compression never happened). These variants name the pending action;
+// they are picked by draftTailKind (a complete draft already holds the finished
+// summary written in the wrong channel, a truncated one stopped before the
+// summary block). Like every injected nudge, neither may contain literal
+// <analysis>/<summary> tags — these texts ride later request views, where the
+// tag shape is the #2612 suppression signal.
+export const DRAFT_TAIL_RETRY_NUDGE_COMPLETE =
+    "[billion-context] Your previous response ended without a tool call. You already wrote the full compression summary as prose — do not extend or repeat it. Submit it now by calling the `compress` tool, with that summary as its `content` argument.";
+export const DRAFT_TAIL_RETRY_NUDGE_TRUNCATED =
+    "[billion-context] Your previous response ended without a tool call: the analysis part of the compression draft finished, but the summary was never written. Stop writing prose now — issue the `compress` tool call immediately, with the summary as its `content` argument.";
 
 /** The retry body: the forwarded body with the continuation nudge appended as a
  *  trailing user turn. Null when the body cannot carry one. */
@@ -101,7 +135,7 @@ interface ContinuationRetryOpts {
  *  closure (not inside the refetch body) so the zero-byte-cut and
  *  reasoning-only-cut retries that share the refetch keep working unchanged. */
 export interface ContinuationRefetch {
-    (): Promise<ReadableStream<Uint8Array> | null>;
+    (hint?: ContinuationRetryHint): Promise<ReadableStream<Uint8Array> | null>;
     /** True when the forwarded request's last user message is a pure
      *  background event — the empty turn is the correct answer and must not be
      *  nudged (#7235). Optional so test mocks that only supply the callable
@@ -156,7 +190,7 @@ export function makeContinuationRefetch(opts: ContinuationRetryOpts): Continuati
     // what the user allowed; the modulo keeps a short list cycling instead of
     // stalling on a missing sentence.
     let attempt = 0;
-    const refetch = async (): Promise<ReadableStream<Uint8Array> | null> => {
+    const refetch = async (hint?: ContinuationRetryHint): Promise<ReadableStream<Uint8Array> | null> => {
         if (opts.signal.aborted) return null;
         // A body whose final input item is a compaction trigger must never be
         // re-issued: appending the nudge after it breaks the wire shape (#283:
@@ -174,7 +208,11 @@ export function makeContinuationRefetch(opts: ContinuationRetryOpts): Continuati
                 /* unparseable body: injectContinuationNudge below reports and skips */
             }
         }
-        const attemptNudge = nudges[attempt % nudges.length];
+        // #7440: the tag-echo shape gets the tag-forbidding nudge; every other
+        // degenerate shape rotates the configured/generic continuation nudges (#7666).
+        const attemptNudge = hint?.sawStrippedEcho
+            ? DEGENERATE_RETRY_NUDGE_TAG_ECHO
+            : hint?.nudgeText ?? nudges[attempt % nudges.length];
         attempt += 1;
         const retryBody = injectContinuationNudge(opts.protocol, opts.body, opts.model, attemptNudge);
         if (retryBody === null) {

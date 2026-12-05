@@ -14,7 +14,7 @@
 |----------|-----------|
 | Language | TypeScript (strict, ESM) |
 | Build | tsup (bundling; inlines the in-repo kernel `kernel/`) |
-| Test | Node.js built-in: `node --import tsx --test tests/*.test.ts` |
+| Test | Node.js built-in: `node --import ./tests/preload-storage-baseline.mjs --import tsx --test tests/*.test.ts` (preload = storage baseline + XDG sandbox, #5116) |
 | Runtime Dep | the in-repo compression kernel (`kernel/`, npm name `acp-kernel`, bundled inline at build time) + a small set of lazy external deps: `zod` (exact `4.6.7`, only `dist/agent/opencode-native.js` V1 tools), `mysql2` (opt-in network storage backend, `await import` at backend open), `jimp` (image processing, #3516) — the main entry `dist/index.js` stays dependency-free |
 
 ### Repository Info
@@ -169,7 +169,7 @@ The pi sub-agent surface (`acp_delegate` tools) lives IN THIS REPO under `pi-sub
 ```bash
 npm run build          # builds kernel/ + pi-subagents/ first, then tsup bundle (both inlined)
 npm run typecheck      # tsc --noEmit --project tsconfig.json (src + tests; pre-hooks build kernel/ + pi-subagents/)
-npm test               # node --import tsx --test tests/*.test.ts (bili suite; kernel suite: npm --prefix kernel test; pi-subagents suite: npm --prefix pi-subagents test) — LOCAL runs are for TARGETED files only; the FULL-suite verdict is the remote CI `test` lanes on the pushed head (§7.2)
+npm test               # suite lock + preload chain over tests/*.test.ts; targeted single file: `node --import ./tests/preload-storage-baseline.mjs --import tsx --test tests/<file>.test.ts` — the preload is MANDATORY for bare runs (#5116: it pins the storage baseline AND sandboxes the XDG dirs, so no test writes your real $HOME); kernel suite: npm --prefix kernel test; pi-subagents suite: npm --prefix pi-subagents test — LOCAL runs are for TARGETED files only; the FULL-suite verdict is the remote CI `test` lanes on the pushed head (§7.2)
 ```
 
 ### Local Testing & Install
@@ -319,7 +319,7 @@ Commit convention: `feat:` / `fix:` / `refactor:` / `test:` / `docs:` / `release
 ### 7.2 Review Discipline
 
 - **Rebase to CURRENT master before claiming mergeable.** Verify against live master, not the PR's original base; after rebase run typecheck + build locally — the FULL-suite verdict comes from remote CI on the pushed head (next bullet). Stale base is the #1 cause of second-round rework (#425 Aug-31 base, #467 43 commits behind, #517).
-- **Full regression = remote GitHub CI, not a local full-suite run.** The authoritative green/red is the GitHub Actions `test` lane on the pushed head (`scripts/run-ci-tests.mjs`: hermetic runner, pinned concurrency, ubuntu/windows × node 22/24 × shards). Workflow: TARGETED suites locally for the area touched → push → read the check runs. A local full-suite run is environment noise, not evidence (firewalled networks, port collisions with a running bili, cross-file interference) — never cite it as the merge verdict, and never chase a local failure before confirming it reproduces on CI or in that file run standalone.
+- **Full regression = remote GitHub CI, not a local full-suite run.** The authoritative green/red is the GitHub Actions `test` lane on the pushed head (`scripts/run-ci-tests.mjs`: hermetic runner, pinned concurrency, ubuntu/windows × node 22/24 × shards). Workflow: TARGETED suites locally with the preload chain (`node --import ./tests/preload-storage-baseline.mjs --import tsx --test tests/<area>.test.ts`) → push → read the check runs. A local full-suite run is environment noise, not evidence (firewalled networks, port collisions with a running bili, cross-file interference) — never cite it as the merge verdict, and never chase a local failure before confirming it reproduces on CI or in that file run standalone.
 - **Watch hot-file contention.** `src/server.ts`, the preflight paths, `src/persist.ts`, and the `src/agent/*` extension types are rewritten by many concurrent PRs — expect semantic (not textual) conflicts; coordinate/sequence, resolve by union of intent, then prove by running tests (#517↔#587, #571↔#558).
 - **One linear commit, clean diff.** No diff-exploding rebases, no incidental whitespace re-alignment; every line relates to the PR's purpose (#571, #467).
 - **Minor flaws found during review get fixed, not filed** (小问题直接修, §4): a small non-semantic flaw (typo, misaligned indent, log wording) becomes a one-line fix pushed to the PR branch immediately — on ANY PR branch, external contributors included.

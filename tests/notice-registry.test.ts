@@ -32,13 +32,14 @@ for (const k of [
 }
 
 const { NOTICES, visibleNotices, SQLITE_DEFAULT_NOTICE_ID } = await import("../src/notices.ts");
-const { IOT_INCOMPAT_NOTICE_ID, PCK_NOTICE_ID, WM_FASTPATH_INTRO_ID, dismissUpgradeNotice } = await import("../src/pck-notice.ts");
+const { AUTO_REVIEW_NOTICE_ID, BLIND_TUNNEL_NOTICE_ID, IOT_INCOMPAT_NOTICE_ID, PCK_NOTICE_ID, WM_FASTPATH_INTRO_ID, dismissUpgradeNotice } = await import("../src/pck-notice.ts");
+const { recordBlindTunnel, _resetBlindTunnelStatsForTest } = await import("../src/mitm.ts");
 const { MESSAGES, LOCALES } = await import("../src/web/i18n.ts");
 
 test("registry: unique ids, valid tones, every key resolves in both locales", () => {
     const ids = NOTICES.map((n) => n.id);
     assert.equal(new Set(ids).size, ids.length, "ids must be unique");
-    assert.deepEqual([...ids].sort(), [IOT_INCOMPAT_NOTICE_ID, PCK_NOTICE_ID, SQLITE_DEFAULT_NOTICE_ID, WM_FASTPATH_INTRO_ID].sort());
+    assert.deepEqual([...ids].sort(), [AUTO_REVIEW_NOTICE_ID, BLIND_TUNNEL_NOTICE_ID, PCK_NOTICE_ID, SQLITE_DEFAULT_NOTICE_ID, WM_FASTPATH_INTRO_ID].sort());
     for (const n of NOTICES) {
         assert.ok(n.tone === "ok" || n.tone === "warn", `${n.id} tone`);
         for (const locale of LOCALES) {
@@ -66,8 +67,54 @@ test("iot notice id is a dismissible builtin (no 400 on close)", () => {
     assert.equal(dismissUpgradeNotice(IOT_INCOMPAT_NOTICE_ID, process.env), true);
 });
 
+test("iot notice id is a dismissible builtin (no 400 on close)", () => {
+    assert.equal(dismissUpgradeNotice(IOT_INCOMPAT_NOTICE_ID, process.env), true);
+});
+
 test("visibleNotices: dismissing one hides only that one", () => {
     assert.equal(dismissUpgradeNotice(WM_FASTPATH_INTRO_ID, process.env), true);
     const v = visibleNotices();
     assert.deepEqual(v.map((n) => n.id), [PCK_NOTICE_ID, SQLITE_DEFAULT_NOTICE_ID]);
+});
+
+// #8270: the blind-tunnel banner is the web-panel surface for the #897 stats —
+// hidden while no tunnel was recorded, shown from the first one on, one banner
+// no matter how many hosts tunnel, and dismissible like every builtin.
+test("blind-tunnel notice: hidden until first tunnel, one banner per install, dismissible", () => {
+    try {
+        assert.ok(!visibleNotices().some((n) => n.id === BLIND_TUNNEL_NOTICE_ID), "no tunnels yet ⇒ hidden");
+        recordBlindTunnel("api.first-model.example");
+        const first = visibleNotices().find((n) => n.id === BLIND_TUNNEL_NOTICE_ID);
+        assert.ok(first, "first blind tunnel ⇒ visible");
+        assert.equal(first.tone, "warn");
+        recordBlindTunnel("api.second-model.example");
+        assert.equal(visibleNotices().filter((n) => n.id === BLIND_TUNNEL_NOTICE_ID).length, 1, "second host does not duplicate the banner");
+        assert.equal(dismissUpgradeNotice(BLIND_TUNNEL_NOTICE_ID, process.env), true);
+        assert.ok(!visibleNotices().some((n) => n.id === BLIND_TUNNEL_NOTICE_ID), "dismissed ⇒ hidden while counters stay > 0");
+    } finally {
+        _resetBlindTunnelStatsForTest();
+        fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+});
+
+
+test("auto-review notice: observed blocks only, opt-out and dismissal hide it", async () => {
+    const { recordAutoReviewBlock, _resetAutoReviewBlockStatsForTest } = await import("../src/server/dsh-auto-review-block.ts");
+    const prior = process.env.BILI_DSH_AUTOREVIEW_BLOCK;
+    try {
+        delete process.env.BILI_DSH_AUTOREVIEW_BLOCK;
+        assert.ok(!visibleNotices().some(n => n.id === AUTO_REVIEW_NOTICE_ID));
+        recordAutoReviewBlock(100);
+        assert.equal(visibleNotices().filter(n => n.id === AUTO_REVIEW_NOTICE_ID).length, 1);
+        process.env.BILI_DSH_AUTOREVIEW_BLOCK = "0";
+        assert.ok(!visibleNotices().some(n => n.id === AUTO_REVIEW_NOTICE_ID));
+        delete process.env.BILI_DSH_AUTOREVIEW_BLOCK;
+        assert.equal(dismissUpgradeNotice(AUTO_REVIEW_NOTICE_ID, process.env), true);
+        assert.ok(!visibleNotices().some(n => n.id === AUTO_REVIEW_NOTICE_ID));
+    } finally {
+        _resetAutoReviewBlockStatsForTest();
+        if (prior === undefined) delete process.env.BILI_DSH_AUTOREVIEW_BLOCK;
+        else process.env.BILI_DSH_AUTOREVIEW_BLOCK = prior;
+        fs.rmSync(stateDir, { recursive: true, force: true });
+    }
 });

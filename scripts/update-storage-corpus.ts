@@ -29,7 +29,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { createCore, createInitialState, defaultConfig, assignRefs, type CompressionState, type CoreMessage } from "acp-kernel";
 import { flatFileNameFor } from "acp-kernel/persist";
-import { SessionStore, relPathFor, type Session } from "../src/persist.ts";
+import { SessionStore, relPathFor } from "../src/persist.ts";
+import type { Session } from "../src/session.ts";
 import { canonicalize, sha256 } from "../tests/golden-canonical.ts";
 
 const CORPUS_ROOT = path.resolve(import.meta.dirname, "../tests/golden/storage-corpus");
@@ -98,10 +99,12 @@ type SessionLike = Omit<Session,
     inFlight: number;
 };
 
-function baseSession(id: string, protocol: Session["meta"]["protocol"], e: Engine, patch: Partial<SessionLike> = {}): Session {
+function baseSession(id: string, protocol: string, e: Engine, patch: Partial<SessionLike> = {}): Session {
     const s: SessionLike = {
         id,
-        meta: { protocol, upstreamOrigin: "http://127.0.0.1:8199", label: `corpus-${id}`, title: `Corpus ${id}`, activePack: undefined, hostTitle: undefined },
+        // The corpus deliberately stores non-WireProtocol labels ("chat" in
+        // the tier2/fork-* cases — see the committed fixtures).
+        meta: { protocol, upstreamOrigin: "http://127.0.0.1:8199", label: `corpus-${id}`, title: `Corpus ${id}`, activePack: undefined, hostTitle: undefined } as Session["meta"],
         stats: {
             requests: 7, tokensSaved: 12345, inputTokens: 234567, cachedTokens: 123456, outputTokens: 3456,
             cacheSamples: 7, lastInputTokens: 45678, contextTokens: 45678, contextTokensSource: "usage",

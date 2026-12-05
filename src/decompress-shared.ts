@@ -453,6 +453,10 @@ function coveredMessages(byRaw: Record<string, string>, block: CompressionBlock)
     }
     if (raws.length === 0) return null;
     raws.sort((a, z) => a.num - z.num);
+    return { raws, text: formatCoveredRefs(raws) };
+}
+
+function formatCoveredRefs(raws: CoveredRefs["raws"]): string {
     const runs: Array<[number, number]> = [];
     for (const { num } of raws) {
         const last = runs[runs.length - 1];
@@ -463,7 +467,7 @@ function coveredMessages(byRaw: Record<string, string>, block: CompressionBlock)
     const head = runs.slice(0, 5);
     const shownCount = head.reduce((n, [a, z]) => n + (z - a + 1), 0);
     const rest = raws.length - shownCount;
-    return { raws, text: head.map(fmtRun).join(", ") + (rest > 0 ? ` …+${rest} more` : "") };
+    return head.map(fmtRun).join(", ") + (rest > 0 ? ` …+${rest} more` : "");
 }
 
 /** #1179: the message refs a block covers, as compact span text

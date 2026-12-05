@@ -21,6 +21,7 @@ import { IMAGE_PLACEHOLDER, imagePlaceholdersForSummary } from "./image-note.js"
  import { applyAbsorbView } from "./absorb.js";
  import { applyRanges, normalizeRangeOrder, type RewriteCtx } from "./stream.js";
 import { fetchWithTimeout, isTransientUpstreamError, replayMaxAttempts, replayBackoffMs, sleep, UpstreamHttpError } from "./fetch-util.js";
+import { noteUpstreamThrottleResolved } from "./upstream-throttle.js";
 import { dumpSummaryRejection } from "./error-dump.js";
 import { proxyDispatcher } from "./upstream-proxy.js";
 import { isTlsTrustCode, tlsTrustRemediation, TLS_TRUST_CODES, UPSTREAM_FIRST_BYTE_TIMEOUT_CODE } from "./upstream-fail.js";
@@ -578,23 +579,6 @@ function formatBodySize(bytes: number): string {
     if (bytes >= 1024) return `${Math.round(bytes / 1024)}KB`;
     return `${bytes}B`;
 }
-
-// #6828: a dual-shape body carries the conversation under TWO top-level keys —
-// the lane's native field (messages[] on openai/anthropic, input[] on
-// responses, contents[] on google) plus another protocol's field (a
-// Responses-native host such as dsh sends `input` alongside `messages`). The
-// upstream bills only the native field, so counting the foreign copy double-
-// counts the conversation and the egress fuse false-trips on the phantom total
-// (1,815,699 measured vs ~380K billed, 4.77x). Skip the foreign conversation
-// fields for the lane's protocol, TOP LEVEL ONLY — a nested key with the same
-// name (a message's own `input` content) is real content and stays counted.
-// Without a protocol the meter keeps its fail-closed count-everything behavior.
-const FOREIGN_CONVERSATION_FIELDS: Record<WireProtocol, ReadonlySet<string>> = {
-    responses: new Set(["messages", "system"]),
-    openai: new Set(["input", "instructions"]),
-    anthropic: new Set(["input", "instructions"]),
-    google: new Set(["input", "instructions", "messages", "system"]),
-};
 
 // #6844: DSH attaches model-hidden provider metadata as top-level body fields
 // (`dsh_session_log` diagnostics, `dsh_plugin_packages` inventory) — documented
@@ -1896,6 +1880,8 @@ async function requestSummaryBody(deps: PreflightDeps, body: string, stream: boo
             deps.log("info", `[preflight] summary attempt ${attempt} headers received (${result.response.status}) after ${Date.now() - sentAt}ms`);
             const text = await result.response.text();
             deps.signal?.throwIfAborted();
+            // #4743 review fix (#4772): a settled non-429 summary response proves the endpoint processed again — clear any hold. A 429 must NOT arm here: this request's own forward runs AFTER preflight and passes the relay gate, so arming now would block our own forward of a fitting payload (#301 contract: fits + preflight 429 → still forward). The arm lives at the caller's withhold verdict (server.ts) instead.
+            if (result.response.status !== 429) noteUpstreamThrottleResolved(deps.url, outHeaders, result.response.status);
             if (!result.response.ok) throw new UpstreamHttpError(result.response.status, text, attempt);
             return text;
         } catch (err) {

@@ -393,11 +393,11 @@ entries:
     group: compress
     id: ct.rules
     render: compress-row
-    desc_en: "Persistent model reminders delivered through an injected acp_rule tool, hard-protected from folds; pi/omp expose an /acp-rule command. Proxy-mode only — inert in plugin mode, where the host owns the tool surface."
-    desc_zh: "通过注入的 acp_rule 工具提供持久模型提醒——对折叠硬保护；pi/omp 提供 /acp-rule 命令。仅代理模式生效——插件模式下宿主自管工具面，此项无效。"
-    desc_ja: "注入された `acp_rule` ツールを通じて配信される永続モデルリマインダー。フォールドからハード保護される。`pi/omp` は `/acp-rule` コマンドを公開する。プロキシモード専用 — プラグインモードでは無効であり、ホストがツールサーフェスを所有する。"
-    site_en: "Off by default: persistent model reminders delivered through an injected acp_rule tool, hard-protected from folds. pi/omp expose an /acp-rule command. Proxy-mode only — inert in plugin mode."
-    site_zh: "默认关：通过注入的 acp_rule 工具提供持久模型提醒——对折叠硬保护。pi/omp 提供 /acp-rule 命令。仅代理模式生效——插件模式下无效。"
+    desc_en: "Persistent model reminders delivered through an injected acp_rule tool, hard-protected from folds; pi/omp/opencode expose an /acp-rule command. Proxy-mode only — inert in plugin mode, where the host owns the tool surface."
+    desc_zh: "通过注入的 acp_rule 工具提供持久模型提醒——对折叠硬保护；pi/omp/opencode 提供 /acp-rule 命令。仅代理模式生效——插件模式下宿主自管工具面，此项无效。"
+    desc_ja: "注入された `acp_rule` ツールを通じて配信される永続モデルリマインダー。フォールドからハード保護される。`pi/omp/opencode` は `/acp-rule` コマンドを公開する。プロキシモード専用 — プラグインモードでは無効であり、ホストがツールサーフェスを所有する。"
+    site_en: "Off by default: persistent model reminders delivered through an injected acp_rule tool, hard-protected from folds. pi/omp/opencode expose an /acp-rule command. Proxy-mode only — inert in plugin mode."
+    site_zh: "默认关：通过注入的 acp_rule 工具提供持久模型提醒——对折叠硬保护。pi/omp/opencode 提供 /acp-rule 命令。仅代理模式生效——插件模式下无效。"
   - key: compress.injectTool
     type: boolean
     default: "true"
@@ -422,6 +422,17 @@ entries:
     desc_ja: "ウィンドウが埋まるにつれて成長の通知を送信する（グローバルレベルのみ）。"
     site_en: "Send growth nudges as the window fills (on by default; global level only)."
     site_zh: "窗口填满过程中发送增长提醒（默认开；仅全局层级生效）。"
+  - key: compress.timeoutSeconds
+    type: "number | null"
+    default: "unset (advertised tool budget with a 60 s floor)"
+    group: compress
+    id: ct.cs
+    render: compress-row
+    desc_en: "Hard timeout for the agent-side compress tool call (#2524): positive = abort after N seconds; 0/null = disable the cap; unset = advertised tool budget with a 60 s floor (global level only)."
+    desc_zh: "compress 工具调用的客户端侧硬超时（#2524）：正数 = N 秒后中止；0/null = 关闭上限；未设置 = 沿用代理公布的工具预算（至少 60 秒）（仅全局层级生效）。"
+    desc_ja: "エージェント側の compress ツール呼び出しのハードタイムアウト（#2524）：正数 = N 秒後に中止；0/null = 上限を無効化；未設定 = プロキシが通知するツール予算（最低 60 秒）を使用。グローバル階層のみ有効。"
+    site_en: "Hard timeout for the agent-side compress tool call: positive = abort after N seconds; 0/null = disable the cap; unset = advertised tool budget with a 60 s floor. Global level only."
+    site_zh: "compress 工具调用的客户端侧硬超时：正数 = N 秒后中止；0/null = 关闭上限；未设置 = 沿用代理公布的工具预算（至少 60 秒）。仅全局层级生效。"
   - key: compress.reasoning
     type: "{ drop?, threshold?, tail? }"
     default: "drop true · threshold 2048 · tail false"
@@ -533,16 +544,16 @@ entries:
     site_en: "<code>outputSteering</code> — <span class='mech'>{ enabled? false, verbosityLevel? 2 (0–4), effortRouting? }</span>: appends a conciseness directive to the system-prompt tail; clamps mechanical continuation requests."
     site_zh: "<code>outputSteering</code> —— <span class='mech'>{ enabled? false, verbosityLevel? 2 (0–4), effortRouting? }</span>：向系统提示词尾部附加简洁度指令；只收紧机械延续请求。"
   - key: compress.priceProfile
-    type: "{ w?, r?, q? }"
+    type: "{ w?, r?, q?, inputPerMtok?, outputPerMtok?, cacheReadPerMtok?, cacheWritePerMtok? }"
     default: "unset (registry, kernel fallback {1, 0.1, 4})"
     group: compress
     id: co.pp
     render: obj-item
-    desc_en: "w/r/q ratios normalized to the input price (write/cache-read/output); report-only — never affects triggers or the wire."
-    desc_zh: "w/r/q 相对输入价的比率（写入/缓存读/输出）；仅供报告，不影响触发条件或线上行为。"
+    desc_en: "w/r/q ratios normalized to the input price (write/cache-read/output), or absolute $/Mtok unit prices (any *PerMtok present wins wholesale); report-only — never affects triggers or the wire."
+    desc_zh: "w/r/q 相对输入价的比率（写入/缓存读/输出），或绝对 $/Mtok 单价（任一 *PerMtok 存在即整体胜出）；仅供报告，不影响触发条件或线上行为。"
     desc_ja: "w/r/q 比率を入力価格（書き込み/キャッシュ読み取り/出力）に対して正規化する；レポート専用であり、トリガーやワイヤーには影響を与えない。"
-    site_en: "<code>priceProfile</code> — <span class='mech'>w / r / q</span> ratios normalized to the input price (write / cache-read / output); unset ⇒ models.dev $/Mtok registry rows, kernel fallback {1, 0.1, 4}. Report-only — never affects triggers or the wire."
-    site_zh: "<code>priceProfile</code> —— <span class='mech'>w / r / q</span> 相对输入价的比率（写入/缓存读/输出）；未设置 ⇒ 取 models.dev $/Mtok 注册表行，内核兜底 {1, 0.1, 4}。仅供报告，不影响触发条件或线上行为。"
+    site_en: "<code>priceProfile</code> — <span class='mech'>w / r / q</span> ratios normalized to the input price (write / cache-read / output), or absolute <span class='mech'>$ / Mtok</span> unit prices (any <span class='mech'>*PerMtok</span> field present wins wholesale); unset ⇒ models.dev $/Mtok registry rows, kernel fallback {1, 0.1, 4}. Report-only — never affects triggers or the wire."
+    site_zh: "<code>priceProfile</code> —— <span class='mech'>w / r / q</span> 相对输入价的比率（写入/缓存读/输出），或绝对 <span class='mech'>$ / Mtok</span> 单价（任一 <span class='mech'>*PerMtok</span> 字段存在即整体胜出）；未设置 ⇒ 取 models.dev $/Mtok 注册表行，内核兜底 {1, 0.1, 4}。仅供报告，不影响触发条件或线上行为。"
   - key: compress.externalSummary
     type: object
     default: "opt-in (disabled)"
@@ -768,6 +779,34 @@ entries:
     desc_en: "Output price ratio relative to the input price."
     desc_zh: "输出价相对输入价的比率。"
     desc_ja: "入力価格に対する出力価格比。"
+  - key: compress.priceProfile.inputPerMtok
+    type: number
+    default: "unset (registry)"
+    group: compress
+    desc_en: "Absolute input list price in $/Mtok; presence switches the profile to absolute mode (wins over w/r/q)."
+    desc_zh: "绝对输入列表价（$/Mtok）；存在即切换到绝对价模式（整体胜出 w/r/q）。"
+    desc_ja: "絶対入力定価（$/Mtok）。指定すると絶対価格モードに切り替わり、w/r/q より優先される。"
+  - key: compress.priceProfile.outputPerMtok
+    type: number
+    default: "unset (registry)"
+    group: compress
+    desc_en: "Absolute output list price in $/Mtok (absolute mode)."
+    desc_zh: "绝对输出列表价（$/Mtok，绝对价模式）。"
+    desc_ja: "絶対出力定価（$/Mtok、絶対価格モード）。"
+  - key: compress.priceProfile.cacheReadPerMtok
+    type: number
+    default: "unset (registry)"
+    group: compress
+    desc_en: "Absolute cache-read list price in $/Mtok (absolute mode)."
+    desc_zh: "绝对缓存读列表价（$/Mtok，绝对价模式）。"
+    desc_ja: "絶対キャッシュ読み取り定価（$/Mtok、絶対価格モード）。"
+  - key: compress.priceProfile.cacheWritePerMtok
+    type: number
+    default: "unset (registry)"
+    group: compress
+    desc_en: "Absolute cache-write list price in $/Mtok (absolute mode)."
+    desc_zh: "绝对缓存写列表价（$/Mtok，绝对价模式）。"
+    desc_ja: "絶対キャッシュ書き込み定価（$/Mtok、絶対価格モード）。"
   - key: compress.reasoning.drop
     type: boolean
     default: "true"

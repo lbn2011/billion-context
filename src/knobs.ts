@@ -448,6 +448,31 @@ export function guardrailTextRunThreshold(): number {
     return n > 0 ? Math.floor(n) : 0; // 0 or negative = lane off
 }
 
+// --- native-lane proxy respawn watchdog (#4006) — read in the per-session MCP
+// entry processes (zcode/claude/kimi), which are bili processes spawned by the
+// client host; both tiers resolve exactly as they do inside the proxy. ---
+
+const LANE_WATCHDOG_INTERVAL_DEFAULT_MS = 30_000;
+const LANE_WATCHDOG_INTERVAL_FLOOR_MS = 1_000;
+const LANE_WATCHDOG_FAILURE_LIMIT_DEFAULT = 3;
+
+/** BILI_WATCHDOG_INTERVAL_MS > watchdog.intervalMs > 30000. Health-probe tick of the
+ *  per-session lane watchdogs (#1821/#963); worst-case recovery window after an
+ *  externally killed lane proxy is interval × failureLimit (~90 s at defaults, #4006).
+ *  Floor 1000 ms guards against a seconds-vs-ms typo degenerating the probe into a hot
+ *  loop; below-floor values fall back to the default. */
+export function laneWatchdogIntervalMs(): number {
+    const v = tInt("BILI_WATCHDOG_INTERVAL_MS", loadConfigFile().watchdog?.intervalMs);
+    return Number.isFinite(v) && v >= LANE_WATCHDOG_INTERVAL_FLOOR_MS ? Math.floor(v) : LANE_WATCHDOG_INTERVAL_DEFAULT_MS;
+}
+
+/** BILI_WATCHDOG_FAILURE_LIMIT > watchdog.failureLimit > 3. Consecutive failed probes
+ *  before the lane watchdog respawns the proxy (#4006). */
+export function laneWatchdogFailureLimit(): number {
+    const v = tInt("BILI_WATCHDOG_FAILURE_LIMIT", loadConfigFile().watchdog?.failureLimit);
+    return Number.isFinite(v) && v >= 1 ? Math.floor(v) : LANE_WATCHDOG_FAILURE_LIMIT_DEFAULT;
+}
+
 /** BILI_PERSIST_ZSTD > persist.zstd > false (#1080 owner decision: plain JSON default). */
 export function persistZstdEnabled(): boolean {
     const envRaw = process.env.BILI_PERSIST_ZSTD;
@@ -567,6 +592,17 @@ export function gcSettings(): GcSettings {
     };
 }
 
+// --- abuse audit lane (#2504; both switches default OFF) ---
+
+/** BILI_AUDIT_OFFLINE_ENABLED > audit.offline.enabled > false. Switch A of
+ *  the #2504 audit lane: metrics-only offline re-review of persisted session
+ *  files (boot scan + loopback admin readout). No alerts, no model calls. */
+export function auditOfflineEnabled(): boolean {
+    const envRaw = process.env.BILI_AUDIT_OFFLINE_ENABLED;
+    if (envRaw !== undefined) return envRaw === "1" || envRaw === "true";
+    return loadConfigFile().audit?.offline?.enabled === true;
+}
+
 // --- updater (was BILI_UPDATE_REGISTRY / BILI_UPDATE_CHECK_INTERVAL_MS env-only) ---
 
 /** BILI_UPDATE_REGISTRY > update.registry > undefined (caller applies normalizeRegistryBase). */
@@ -677,6 +713,19 @@ export function dshContextTabEnabled(): boolean {
     return loadConfigFile().dsh?.contextTab !== false;
 }
 
+/** BILI_DSH_AUTOREVIEW_BLOCK > dsh.autoReviewBlock > true (#4634). Whether dsh
+ *  auto-review traffic is answered LOCALLY with an empty completion instead of
+ *  forwarded upstream (cost rationale in src/server/dsh-auto-review-block.ts:
+ *  every review re-sends a growing self-contained snapshot billed in full —
+ *  O(history) steady-state, whole-lane re-bill on a model switch). Default ON
+ *  per owner direction; "0"/"false" (env) or false (file, settable from the Web
+ *  config page) restores forwarding. Read per-request so a running proxy flips
+ *  without a restart. */
+export function dshAutoReviewBlockEnabled(): boolean {
+    const envRaw = process.env.BILI_DSH_AUTOREVIEW_BLOCK;
+    if (envRaw !== undefined) return !(envRaw.trim() === "0" || envRaw.trim().toLowerCase() === "false");
+    return loadConfigFile().dsh?.autoReviewBlock !== false;
+}
 /** dsh.contextTabLabel (#4237): custom label for that Context tab. File-only
  *  on purpose (#2030 env-var discipline: a display preference, not a secret /
  *  spawn channel / host posture) and settable from the Web config page. A
@@ -698,6 +747,24 @@ export function dshContextTabLabel(): string | undefined {
  *  /bili/origin route. */
 export function dshSettingsTabEnabled(): boolean {
     return loadConfigFile().dsh?.settingsTab !== false;
+}
+
+/** BILI_DSH_KEEP_COMMAND_COMPACT > dsh.keepCommandCompact > false (#4872).
+ *  When ON, the #3354 load-time overlay disables ONLY
+ *  @deepseek-ai/dsh-compaction-basic and leaves
+ *  @deepseek-ai/dsh-command-compact armed: the explicit /compact command
+ *  survives, so third-party plugins bridging through the DSH-official
+ *  ctx.commands.find(agent, "compact") path keep working while bili owns
+ *  compression. A /compact-triggered compaction call still passes the #1729
+ *  wire guard — answered locally by #3733 authored compaction when the
+ *  session holds active blocks, refused otherwise — so no checkpoint lands
+ *  outside bili's knowledge. Default OFF = today's both-packages rule.
+ *  Resolved once at bili-native activation; changing it takes effect on the
+ *  next host restart (plugin-mode convention). */
+export function dshKeepCommandCompactEnabled(): boolean {
+    const envRaw = process.env.BILI_DSH_KEEP_COMMAND_COMPACT;
+    if (envRaw !== undefined) return !(envRaw.trim() === "0" || envRaw.trim().toLowerCase() === "false");
+    return loadConfigFile().dsh?.keepCommandCompact === true;
 }
 
 type PluginBypassOverride = "auto" | "on" | "off";

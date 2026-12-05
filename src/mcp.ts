@@ -30,6 +30,14 @@
 // binding: the proxy witnessed that exact tool_use in exactly one session's
 // stream and routes the call there (id ring, host-stamped authority); an id
 // the proxy never saw falls back to the existing ladder unchanged.
+// #4661: hosts that pin a STATIC id (ZCode's BILI_CONVERSATION_ID config pin)
+// go stale the moment the host starts a new session or restarts — every tool
+// then answers from the frozen old session. The proxy detects the shape with
+// runtime traffic evidence (bound session quiet >15 min while another session
+// receives model requests), says so in the tool result, and names the live
+// candidate in an additive `staleBinding` body field; this shim adopts that
+// candidate for subsequent calls (and retries once when the answered call ran
+// against the old session). Opt out with BILI_MCP_NO_STALE_ADOPT=1.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -37,6 +45,7 @@ import { fileURLToPath } from "node:url";
 import { isPidAlive, isProxyInstanceFile, readProxyInstanceFile } from "./instance.js";
 import { parseBlocksCreated, parseToolOutcome, partialOutcomeNote } from "./proxy-tool-result.js";
 import type { ToolOutcomeKind } from "./proxy-tool-result.js";
+import { stripSessPrefix } from "./session-id.js";
 
 const VERSION = (() => {
     // #8131 / KDD #26: chunk-safe — from dist/chunks/*.js the package root
@@ -93,7 +102,11 @@ const TOOL_TIMEOUT_MS = 60_000;
 // compress-call HTTP wait — covers the non-budgeted work around the batch outside the
 // totalTimeoutMs clock (same rationale as src/agent/shared.ts).
 const TOOL_TIMEOUT_OVERHEAD_MARGIN_MS = 30_000;
-const CONVERSATION_FROM_ENV = process.env.CLAUDE_CODE_SESSION_ID?.trim() || process.env.BILI_CONVERSATION_ID?.trim() || undefined;
+// #6433: zcode's bootstrap-hook injects CLAUDE_CODE_SESSION_ID with a `sess_`
+// prefix (sess_<uuid>), but the proxy's plugin routing keys sessions by the
+// bare uuid (the model request header carries the bare form). Strip the prefix
+// so the shim's default binding matches the session the proxy created.
+const CONVERSATION_FROM_ENV = stripSessPrefix(process.env.CLAUDE_CODE_SESSION_ID) || stripSessPrefix(process.env.BILI_CONVERSATION_ID) || undefined;
 const IDENTITY_BINDING = Boolean(process.env.CLAUDE_CODE_SESSION_ID?.trim());
 // #656: hosts that resume a session (claude --resume forks a NEW session id)
 // do so after MCP children were spawned — the env-captured id goes stale and
@@ -103,6 +116,13 @@ const IDENTITY_BINDING = Boolean(process.env.CLAUDE_CODE_SESSION_ID?.trim());
 // BILI_MCP_NO_ORPHAN_ADOPT=1 when several host sessions share one proxy and
 // the resumed one must not adopt a sibling's conversation.
 const ORPHAN_ADOPT = IDENTITY_BINDING && process.env.BILI_MCP_NO_ORPHAN_ADOPT !== "1";
+// #4661: adopt the proxy-named live conversation when it proves our binding
+// is stale (evidence-based, unlike ORPHAN_ADOPT's recency guess) — armed for
+// every global binding kind; opt out with BILI_MCP_NO_STALE_ADOPT=1.
+const STALE_ADOPT = process.env.BILI_MCP_NO_STALE_ADOPT !== "1";
+// #4661: a static config pin (ZCode's BILI_CONVERSATION_ID) is the one binding
+// kind ORPHAN_ADOPT never arms for — extend #4168's 409 self-rebind to it.
+const STATIC_PIN = !IDENTITY_BINDING && Boolean(process.env.BILI_CONVERSATION_ID?.trim());
 let manifestTools: McpToolDef[] = [];
 let manifestMaxToolDurationMs: number | undefined;
 let conversationId = CONVERSATION_FROM_ENV;
@@ -124,20 +144,54 @@ function sendError(id: JsonRpcId, code: number, message: string): void {
     send({ jsonrpc: "2.0", id, error: { code, message } });
 }
 
+// #5001: a cold-starting proxy (the SessionStart hook spawns it in a SEPARATE
+// child) often is not listening yet when this shim's first tools/list fires.
+// Claude Code retries its MCP handshake only ~250/500/1000ms then gives up for
+// the whole process, so failing fast on the first refused connection loses the
+// bili tools permanently ("No such tool available: mcp__bili__compress"). Poll
+// until the proxy answers instead — bounded, so a genuinely dead proxy still
+// surfaces an error rather than hanging the handshake forever.
+const DEFAULT_MANIFEST_WAIT_MAX_MS = 15_000;
+const DEFAULT_MANIFEST_RETRY_INTERVAL_MS = 250;
+const MANIFEST_FETCH_TIMEOUT_MS = 3_000;
+let manifestWaitMaxMs = DEFAULT_MANIFEST_WAIT_MAX_MS;
+let manifestRetryIntervalMs = DEFAULT_MANIFEST_RETRY_INTERVAL_MS;
+
+function sleepMs(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 async function fetchManifest(): Promise<void> {
-    const res = await fetch(`${resolveProxyOrigin()}/__bili/plugin/manifest`, { signal: AbortSignal.timeout(5000) });
-    if (!res.ok) throw new Error(`manifest fetch failed: ${res.status}`);
-    const data = (await res.json()) as {
-        tools?: Record<string, { name: string; description?: string; input_schema?: unknown }[]>;
-        capabilities?: { externalSummary?: { maxToolDurationMs?: unknown } };
-    };
-    // #2652: learn the summary budget ceiling so compress calls wait for it.
-    const advertised = data.capabilities?.externalSummary?.maxToolDurationMs;
-    if (typeof advertised === "number" && Number.isFinite(advertised) && advertised > 0) manifestMaxToolDurationMs = advertised;
-    // Anthropic wire shape is the canonical MCP-compatible schema source.
-    const anthropic = data.tools?.anthropic ?? [];
-    manifestTools = anthropic.map((t) => ({ name: t.name, description: t.description, inputSchema: t.input_schema }));
-    if (manifestTools.length === 0) throw new Error("manifest served no anthropic tools");
+    const deadline = Date.now() + manifestWaitMaxMs;
+    let lastErr: unknown;
+    let announcedWait = false;
+    for (;;) {
+        try {
+            const res = await fetch(`${resolveProxyOrigin()}/__bili/plugin/manifest`, { signal: AbortSignal.timeout(MANIFEST_FETCH_TIMEOUT_MS) });
+            if (!res.ok) throw new Error(`manifest fetch failed: ${res.status}`);
+            const data = (await res.json()) as {
+                tools?: Record<string, { name: string; description?: string; input_schema?: unknown }[]>;
+                capabilities?: { externalSummary?: { maxToolDurationMs?: unknown } };
+            };
+            // #2652: learn the summary budget ceiling so compress calls wait for it.
+            const advertised = data.capabilities?.externalSummary?.maxToolDurationMs;
+            if (typeof advertised === "number" && Number.isFinite(advertised) && advertised > 0) manifestMaxToolDurationMs = advertised;
+            // Anthropic wire shape is the canonical MCP-compatible schema source.
+            const anthropic = data.tools?.anthropic ?? [];
+            manifestTools = anthropic.map((t) => ({ name: t.name, description: t.description, inputSchema: t.input_schema }));
+            if (manifestTools.length === 0) throw new Error("manifest served no anthropic tools");
+            return;
+        } catch (err) {
+            lastErr = err;
+            if (!announcedWait) {
+                announcedWait = true;
+                process.stderr.write(`[bili-mcp] bili proxy not ready at ${resolveProxyOrigin()} (${err instanceof Error ? err.message : String(err)}) — waiting up to ${Math.round(manifestWaitMaxMs / 1000)}s for a cold start (#5001)\n`);
+            }
+            if (Date.now() >= deadline) break;
+            await sleepMs(manifestRetryIntervalMs);
+        }
+    }
+    throw lastErr;
 }
 
 /** #2652: only compress invokes the external summary executor (bounded by
@@ -150,12 +204,22 @@ function effectiveToolTimeoutMs(tool: string): number {
 }
 
 let manifestPromise: Promise<void> | null = null;
-function ensureManifest(): Promise<void> {
+export function ensureManifest(): Promise<void> {
     manifestPromise ??= fetchManifest().catch((err) => {
         manifestPromise = null;
         throw err;
     });
     return manifestPromise;
+}
+
+// #5001 test seam: drop the cached promise/tools and (optionally) shrink the
+// cold-start wait budget so the bounded-timeout path runs in milliseconds.
+export function _resetMcpManifestForTest(overrides?: { waitMaxMs?: number; retryIntervalMs?: number }): void {
+    manifestPromise = null;
+    manifestTools = [];
+    manifestMaxToolDurationMs = undefined;
+    manifestWaitMaxMs = overrides?.waitMaxMs ?? DEFAULT_MANIFEST_WAIT_MAX_MS;
+    manifestRetryIntervalMs = overrides?.retryIntervalMs ?? DEFAULT_MANIFEST_RETRY_INTERVAL_MS;
 }
 
 // #2752: same contract as agent/shared.ts's ForwardedToolResult — the endpoint's
@@ -166,7 +230,7 @@ export type McpForwardedToolResult = { text: string; failed: boolean; outcome?: 
 
 export async function forwardTool(tool: string, args: unknown, timeoutMs: number = TOOL_TIMEOUT_MS, conversationIdOverride: string | undefined = undefined, nativeCaller: boolean = false, toolCallId: string | undefined = undefined): Promise<McpForwardedToolResult> {
     for (let attempt = 0; ; attempt++) {
-        // Recomputed per attempt: an in-loop adoption (#656/#4168) rewrites the
+        // Recomputed per attempt: an in-loop adoption (#656/#4168/#4661) rewrites the
         // global binding, and the retry must carry the NEW id — capturing it
         // once above the loop would silently re-POST the stale one.
         const effectiveConversationId = conversationIdOverride ?? conversationId;
@@ -194,11 +258,25 @@ export async function forwardTool(tool: string, args: unknown, timeoutMs: number
             if (err instanceof Error && err.name === "TimeoutError") throw new Error(`tool forward timed out after ${timeoutMs}ms: ${tool}`);
             throw err;
         }
-        const data = (await res.json()) as { ok?: boolean; result?: string; error?: string; outcome?: unknown; blocksCreated?: unknown; code?: unknown; witnessSessions?: unknown; namedSessionLastSeen?: unknown; witnessLastSeen?: unknown };
+        const data = (await res.json()) as { ok?: boolean; result?: string; error?: string; outcome?: unknown; blocksCreated?: unknown; code?: unknown; witnessSessions?: unknown; namedSessionLastSeen?: unknown; witnessLastSeen?: unknown; staleBinding?: { boundConversationId?: string; candidateSessionId?: string; candidateConversationId?: string; quietMs?: number } };
         // #1875: ok:true means the tool RAN; the business effect rides outcome.
         // failure/refusal receipts become MCP isError so hosts surface them to
         // the model — partial still counts as success.
         if (res.ok && data.ok) {
+            // #4661: the proxy proved our binding is stale with runtime traffic
+            // evidence and named the live candidate (additive body field). The
+            // answered call ran against the OLD session, so adopt the candidate
+            // for subsequent calls AND retry once to hand the caller the live
+            // session's answer instead of the frozen ledger's zeros. Per-call
+            // (#760/#2024) routes never write back to the global binding.
+            const sb = data.staleBinding;
+            const candidate = (typeof sb?.candidateConversationId === "string" && sb.candidateConversationId.length > 0 ? sb.candidateConversationId : undefined)
+                ?? (typeof sb?.candidateSessionId === "string" && sb.candidateSessionId.length > 0 ? sb.candidateSessionId : undefined);
+            if (candidate && candidate !== effectiveConversationId && STALE_ADOPT && conversationIdOverride === undefined && !nativeCaller) {
+                conversationId = candidate;
+                process.stderr.write(`[bili-mcp] proxy reported stale binding "${sb?.boundConversationId ?? effectiveConversationId}" (no model traffic ${typeof sb?.quietMs === "number" ? Math.round(sb.quietMs / 60000) + " min" : "?"}); adopting live conversation ${candidate} (#4661)\n`);
+                if (attempt === 0) continue;
+            }
             const outcome = parseToolOutcome(data.outcome);
             const blocksCreated = parseBlocksCreated(data.blocksCreated);
             let text = data.result ?? "";
@@ -232,8 +310,10 @@ export async function forwardTool(tool: string, args: unknown, timeoutMs: number
         // traffic moved there AFTER the bound session's last activity.
         // Multiple witnesses, missing facts (older proxy), or a still-fresh
         // binding all stay on the loud 409 — fail closed, never guess.
+        // #4661: armed for static config pins too — ZCode's BILI_CONVERSATION_ID
+        // pin hits exactly this shape with ORPHAN_ADOPT off (no identity env).
         if (
-            res.status === 409 && attempt === 0 && ORPHAN_ADOPT && conversationIdOverride === undefined && conversationId &&
+            res.status === 409 && attempt === 0 && (ORPHAN_ADOPT || (STATIC_PIN && STALE_ADOPT)) && conversationIdOverride === undefined && conversationId &&
             data.code === "TOOL_CONVERSATION_CONFLICT"
         ) {
             const witnesses = Array.isArray(data.witnessSessions)
@@ -354,7 +434,7 @@ async function handleMessage(msg: {
     id?: JsonRpcId;
     method?: string;
     params?: {
-        _meta?: { ui?: { sessionId?: string }; threadId?: unknown; "claudecode/toolUseId"?: unknown };
+        _meta?: { ui?: { sessionId?: unknown }; threadId?: unknown; "claudecode/toolUseId"?: unknown };
         [k: string]: unknown;
     };
 }): Promise<void> {
@@ -369,7 +449,8 @@ async function handleMessage(msg: {
             // same time — registering here is still the earliest we can be.
             // Identity-mode registrations bind on any later request, so the
             // race only matters for headless mode.
-            const fromMeta = params._meta?.ui?.sessionId?.trim();
+            const metaSessionId = params._meta?.ui?.sessionId;
+            const fromMeta = typeof metaSessionId === "string" ? metaSessionId.trim() : undefined;
             if (fromMeta) conversationId ??= fromMeta;
             initialized = true;
             if (conversationId && !registeredConversations.has(conversationId)) {
@@ -416,7 +497,7 @@ async function handleMessage(msg: {
                 await ensureManifest();
                 sendResult(id, { tools: manifestTools });
             } catch (err) {
-                sendError(id, -32003, `bili proxy unreachable at ${resolveProxyOrigin()} (${err instanceof Error ? err.message : String(err)}) — start bili or set BILI_MCP_PROXY`);
+                sendError(id, -32003, `bili proxy unreachable at ${resolveProxyOrigin()} even after waiting for a cold start (${err instanceof Error ? err.message : String(err)}) — start bili or set BILI_MCP_PROXY`);
             }
             return;
         }
@@ -519,6 +600,13 @@ async function handleMessage(msg: {
     }
 }
 async function mcpMain(): Promise<void> {
+    // #4661: a static pin (BILI_CONVERSATION_ID, no CLAUDE_CODE_SESSION_ID)
+    // goes stale on every new host session / host restart — say so at startup
+    // instead of letting every tool silently answer from the frozen old
+    // ledger until someone notices.
+    if (!IDENTITY_BINDING && conversationId && process.env.BILI_CONVERSATION_ID?.trim()) {
+        process.stderr.write(`[bili-mcp] warning: session binding "${conversationId}" is STATIC (BILI_CONVERSATION_ID) — it goes stale when the host starts a new session or restarts (the id changes). Until rebinded, tools may answer from the frozen old session; the proxy flags suspected stale bindings in tool results and this shim rebinds automatically once it has evidence (#4661). Manual rebind: point BILI_CONVERSATION_ID at the live session id and restart the host.\n`);
+    }
     let buf = "";
     process.stdin.setEncoding("utf8");
     process.stdin.on("data", (chunk: string) => {
