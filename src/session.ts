@@ -1916,11 +1916,11 @@ export function cacheBlockContent(session: Session, blockId: string, content: Bl
 //   PRESERVED          deliberately left untouched (identity / persistence /
 //                      cumulative billing / recovery markers)
 //
-// Known boundary NOT covered here (documented, not fixed — see #6181 item 1 /
-// discussion #5874 proposal 6): `session.metadata` is a free-form
-// Record<string, unknown>, so keys written under ad-hoc names (e.g.
-// COMPRESS_LOOP_KEY = "compressFailStreak" at src/stream.ts:231) live outside
-// the typed surface and cannot be enumerated. Proposal 6's identity+snapshot
+// Known boundary NOT statically covered here (see #6181 item 1 / discussion
+// #5874 proposal 6): `session.metadata` is a free-form Record<string, unknown>.
+// Reset explicitly clears the canonical compress-failure keys defined below
+// (#5984/#7267), but newly introduced ad-hoc keys still live outside the typed
+// surface and cannot be enumerated. Proposal 6's identity+snapshot
 // reconciliation is the structural replacement for this whole mechanism.
 // ---------------------------------------------------------------------------
 
@@ -1994,6 +1994,19 @@ type UncoveredSessionFields = Exclude<keyof Session, ResetSurfaceField>;
 type _RequireCompleteResetCoverage<T extends never> = T;
 type _resetCoverageGate = _RequireCompleteResetCoverage<UncoveredSessionFields>;
 
+// #5984: canonical names of the two compress-failure accounting keys that
+// stream.ts writes — the #2146 consecutive-failure breaker (COMPRESS_LOOP_KEY)
+// and the #847 exact-spec repeat guard (FAIL_STREAK_KEY). Both live on metadata
+// and are cleared on a successful compress (the #2146 breaker only on a
+// SUBSTANTIAL one — #7300); a native-compaction rebase must clear them too,
+// because the ref space they describe is gone (refs restart at m00001). Defined
+// here — not in stream.ts — because resetSessionCompression
+// is the single choke point every rebase funnels through, and session.ts cannot
+// import stream.ts (stream already imports session: a cycle). Exported so both
+// modules share one source of truth for the key names.
+export const COMPRESS_LOOP_KEY = "compressFailStreak";
+export const FAIL_STREAK_KEY = "compressFailKeys";
+
 export function resetSessionCompression(session: Session): void {
     session.state = createInitialState();
     session.blockContents.clear();
@@ -2058,6 +2071,14 @@ export function resetSessionCompression(session: Session): void {
     delete session.metadata.postRebuildAnchor;
     session.stats.contextTokens = 0;
     delete session.stats.contextTokensSource;
+    // #5984: the rebase restarts the ref space, so the compress-failure
+    // accounting written against the pre-rebase generation is void — drop both
+    // keys here (they were the two failure-accounting fields this reset
+    // historically missed; only a successful compress cleared them, letting a
+    // pre-rebase streak carry across the boundary and arm mid-loop on the new
+    // refs). Covered by the trailing markDirty below.
+    delete session.metadata[COMPRESS_LOOP_KEY];
+    delete session.metadata[FAIL_STREAK_KEY];
     session.metadata.nativeCompactionAt = Date.now();
     markDirty(session);
 }
