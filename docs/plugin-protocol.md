@@ -51,7 +51,7 @@ Fetch once at plugin startup.
   "toolEndpoint": "/__bili/plugin/tool",
   "statusEndpoint": "/__bili/plugin/status",
   "capabilities": {
-    "fork": { "protocolVersion": 2, "acceptsProtocolVersions": [1, 2], "endpoint": "/__bili/plugin/fork", "snapshotEndpoint": "/__bili/plugin/snapshot" }
+    "fork": { "protocolVersion": 2, "acceptsProtocolVersions": [1, 2], "durableFork": true, "endpoint": "/__bili/plugin/fork", "snapshotEndpoint": "/__bili/plugin/snapshot" }
   }
 }
 ```
@@ -173,7 +173,7 @@ Discover `capabilities.fork` from the manifest; do not infer support from the pa
 
 ```json
 {
-  "ok": true, "protocolVersion": 2, "status": "exact",
+  "ok": true, "protocolVersion": 2, "status": "exact", "durableFork": true,
   "conversationId": "parent", "sessionId": "parent",
   "parentRevision": "<opaque SHA-256 revision>",
   "orderHash": "<SHA-256 of the full orderedMessages JSON>",
@@ -183,6 +183,8 @@ Discover `capabilities.fork` from the manifest; do not infer support from the pa
 ```
 
 `messages` is in exactly the same order as `orderedMessages`, describes the raw `pluginSnapshot` rather than a folded view, and includes optional `text`, `toolName`, and `toolCallId`. Compare original text and role to establish the longest matching prefix; tool identities/content type must match too. Copy the corresponding ordered identities verbatim; `identityHash` and revisions are opaque and clients do not need a content-hash algorithm. A message the kernel hard-excludes from compression (`compress.protectedTools`) carries `"ref": null` in both arrays — it participates in ordering and identity but has no addressable ref; copy it verbatim like any other prefix entry. Only `mNNNNN` strings or `null` are legal ref values. Multimodal/opaque content that cannot be verified by this text projection returns `409`, `status: unavailable`, `code: SNAPSHOT_UNAVAILABLE`, not a guessed text match. Missing raw snapshots or inconsistent raw/ref/CCR mappings likewise fail closed. Raw snapshot retention is capped (`BILI_PUBLIC_SNAPSHOT_CAP_BYTES`, default 16 MiB, `0` disables): a session whose serialized raw snapshot grows past the cap stops being forkable — snapshot/fork answer `409 SNAPSHOT_UNAVAILABLE` — instead of retaining an unbounded raw copy forever.
+
+**DSH seeded adoption:** ordinary forks, sidechats and context-inheriting subagents share the same host gate: `isSeeded` and a validated source parent (`forkSource`, or the legacy `parentSession`). A fresh subagent does not qualify merely because it has a parent. Verified seeded children may retry that specific `SNAPSHOT_UNAVAILABLE` response with `GET /__bili/plugin/snapshot?conversationId=<stable-parent-id>&mode=raw`. The response carries `"comparison": "raw"`; the client matches the inherited prefix by stable `rawId` rather than text, then submits protocol 2 with `"comparison": "raw"` and the matched `orderedMessages`. Raw mode retains revision, ordered-prefix, raw/ref/CCR and block-integrity checks; it does not make opaque content text-comparable. Callers without this host permission retain the text-comparison path.
 
 `POST /__bili/plugin/fork` body:
 
@@ -205,6 +207,20 @@ Discover `capabilities.fork` from the manifest; do not infer support from the pa
 
 The branch is an ordered prefix, including an empty prefix. Compute its existing order hash as lowercase SHA-256 of UTF-8 `JSON.stringify(orderedMessages)` with each identity object's keys in order `rawId`, `ref`, `identityHash`; for a full prefix reuse snapshot `orderHash`. Do not hash descriptors or folded text. Extra child messages, including a final model reply that has not left the proxy yet, may be appended on the child's first model request after copying the matched prefix.
 
+**Optional durable evidence:** the manifest flag describes protocol support; the snapshot flag reports whether the unified ledger is currently available. Legacy storage or an unavailable sidecar yields `durableFork: false` in the snapshot, so clients keep the existing ordered-prefix protocol. Send this extension only when the snapshot explicitly advertises `durableFork: true`, and only with protocol 2:
+
+```json
+"durableFork": {
+  "messages": [{ "rawId": "h_example", "identityHash": "<durable semantic SHA-256 identity>" }]
+}
+```
+
+These are the child's actual ordered cores, not the snapshot's legacy `identityHash` values. The DSH adapter builds them with `forkDurableIdentitiesOf`; the server mirror is `forkDurableMessageIdentities`. The digest includes opaque payloads, signatures and tool error state. Tool identities additionally bind both endpoints to the peer's stable raw id and payload after proving a complete call/result pairing; a consistent wire-id rename is allowed, swapped ownership is not. Unprovable tool edges are omitted from the evidence. Identifiers must be unique and digests must be lowercase SHA-256.
+
+The server verifies evidence against archived parent cores, stable bidirectional refs and the parent's snapshot order. It copies only complete verified block closures and their originals. A block needs a retained non-reasoning witness; only explicitly classified, unambiguous assistant reasoning covered within the verified boundary may be absent. Missing or changed text, tools or media exclude the affected blocks. Child-only inserted messages remain in the actual request. The legacy ordered-prefix fields still pass their original checks, but a zero-length prefix is allowed when durable evidence proves inherited content. DSH event seq, first-ingestion storage seq and logical snapshot order are distinct coordinates; the server derives its storage cutoff from verified rows rather than copying the parent's latest state. An unavailable ledger or unsafe selection returns `409 DURABLE_FORK_UNAVAILABLE`.
+
+The durable receipt is revalidated against every actual model request, including after cold restore. Content, tool ownership, signature, ref or order drift removes affected inherited blocks and their consuming ancestors, clears stale per-ref render/content state, and persists the actual raw view before rendering. A later model switch may omit previously verified reasoning; changed or repeated reasoning under the same raw id invalidates its blocks. Issued refs remain reserved and are never reused. Older proxies and callers without the extension retain the existing provider-prefix protocol.
+
 New success is `201`; exact payload replay is `200` with `replayed: true`, even after restart or later parent changes. Both return `status`, `parentRevision`, `childRevision`, `sessionId`, `branchPoint`, `inheritedBlocks`, and `expandedBlocks` (plus `driftFrom` when the msgid track accepted a drift, above). Reusing the child id with another parent, key or payload returns `409 CHILD_CONFLICT`. Invalid shapes/version/identifiers return `400 INVALID_REQUEST`; absent parent returns `404 PARENT_NOT_FOUND`; stale parent returns `409 PARENT_REVISION_CONFLICT`; altered order/raw/ref/identity returns `409 BRANCH_POINT_CONFLICT`. Missing nested originals return `409 PARENT_STATE_INCOMPLETE` with `status: unavailable`. Publication/persistence failure returns `503 FORK_FAILED` with `status: unavailable` and exposes no child; the same request may be retried.
 
 Boundary handling is `exact` when complete blocks fit inside the prefix, `expanded` when a block crosses it (crossing summaries are omitted, affected nested descendants are expanded, matched originals are retained), and `unavailable` when safe reconstruction is impossible. Blocks, nested caches, raw messages, issued ref namespace, token snapshots, rules and prefix CCR payloads are independent copies. Note that the child inherits the parent's ENTIRE issued-ref namespace (dead refs included): refs are never reused, so forks keep allocating fresh refs without colliding with ids a sibling may still hold. The child never reads its parent's later state as a fallback. Registration and first-request resume heuristics do not replace its copied state. With existing persistence enabled, raw snapshots, receipts, nested originals and the child's CCR payloads survive restart; with persistence disabled, durability is not promised. Atomic child publication/idempotency covers concurrent requests to one proxy process; concurrent writers sharing one state directory across processes are not supported by this protocol.
@@ -226,6 +242,8 @@ Residency semantics (why an idle POST returns 404): the endpoint resolves `conve
 Direct-write caveat (for operators scripting around the gap): writing `sessions.host_title` directly in the unified store takes effect immediately for a COOLED session (the panel reads the store), but is clobbered by the resident process's end-of-request writeback while the session is active — the in-memory meta (empty `hostTitle`) overwrites the value you wrote. Direct-write only cooled sessions; never an active one.
 
 中文要点（#5702）：宿主可用 `POST /__bili/plugin/session-name`（body `{conversationId, name}`）给会话命名，面板优先显示它；最新值生效，空 name 清除并回退到首条消息派生标题，name 归一化空白并截断到 200 字。目前只有 pi 与 dsh-native 上报（各自从 in-loop 接缝读宿主标题），omp/opencode 不上报；zcode 车道只有 SessionStart hook + MCP，都不在模型请求路径上，且 ZCode 把会话标题存在 Electron 层、插件读不到——在 ZCode 提供标题出口之前，zcode 会话只能回退到派生首条消息标题。该端点只对 RESIDENT（常驻内存）会话解析：会话对象住在有界 LRU 常驻池（会话数+字节预算双上限）中，活跃会话在请求间隙保持常驻，空闲会话被池压力逐出后 POST 才返回 404；错误文案区分「id 已注册但会话不在内存」与「从未收到该 id 的模型请求」；实操上请在模型请求窗口内上报。绕过缺口时直写统一存储的 `sessions.host_title`：对已冷却会话立即生效，但对活跃会话会被常驻进程请求结束时的回写（内存里空的 hostTitle）冲掉——只直写冷却会话，切勿直写活跃会话。
+
+DSH 的普通 fork、侧聊与继承上下文子代理共用 `isSeeded` 和有效继承来源校验；全新子代理不继承。只有 snapshot 明确宣告 `durableFork: true` 时，才附加子会话实际有序消息的 durable 身份证明（包括不透明载荷、签名、工具错误与完整配对关系），可处理侧聊插入导致的零长度前缀。服务端按父原文、双向 ref 与父快照逻辑顺序选择完整块闭包，只特许省略边界内已证实的 assistant 思考消息；缺正文、工具、媒体或配对改变仍排除相关块。每轮及冷恢复核验实际请求，漂移时先移除受影响块和消费者再渲染，不复用已发出的 ref。统一账本不可用时，snapshot 返回 `durableFork: false`，客户端与旧代理一样继续原前缀协议。
 
 ### Incremental cache-mark updates
 
