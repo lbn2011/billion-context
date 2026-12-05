@@ -320,12 +320,19 @@ function asPart(v: unknown): Part | undefined {
  *  this tool output match. The receipt line may ride any text part of the same
  *  output — typed on the Anthropic/Responses wires ({type:"text"} /
  *  {type:"input_text"}), untyped on the Google wire ({text}) — so the scan is
- *  shape-agnostic over string .text fields. Parse lazily once per output;
- *  never reuse the matcher across outputs or passes. */
-function originalImageReceiptMatcher(parts: unknown[]): (b64: string) => boolean {
+ *  shape-agnostic over string .text fields. Never search other messages or
+ *  cache an exemption.
+ *
+ *  #7783: build the matcher ONCE per output. Every image of a tool output used
+ *  to re-split and re-scan the same (potentially 400 KB, 20k-line) text part —
+ *  O(images × text) per pass. The scan is lazy (text-only outputs never touch
+ *  it) and its result lives only as long as this output's pass: no persistent
+ *  cache, no cross-output exemption. */
+function receiptMatcher(parts: unknown[]): (b64: string) => boolean {
     let hashes: Set<string> | undefined;
-    return (b64) => {
+    return (b64: string): boolean => {
         if (hashes === undefined) {
+            receiptScanCount += 1;
             hashes = new Set<string>();
             for (const part of parts) {
                 const p = asPart(part);
@@ -336,20 +343,18 @@ function originalImageReceiptMatcher(parts: unknown[]): (b64: string) => boolean
                 }
             }
         }
-        return hashes.size > 0 && hashes.has(createHash("sha256").update(Buffer.from(b64, "base64")).digest("hex"));
+        if (hashes.size === 0) return false;
+        return hashes.has(createHash("sha256").update(Buffer.from(b64, "base64")).digest("hex"));
     };
 }
 
-function googleFunctionResponseTextParts(response: unknown): { text: string }[] {
-    const parts: { text: string }[] = [];
-    const pending = [response];
-    while (pending.length > 0) {
-        const value = pending.pop();
-        if (typeof value === "string") parts.push({ text: value });
-        else if (Array.isArray(value)) for (const item of value) pending.push(item);
-        else if (asPart(value)) for (const item of Object.values(value as Record<string, unknown>)) pending.push(item);
-    }
-    return parts;
+let receiptScanCount = 0;
+/** #7783 regression hook: number of output texts parsed for receipts. */
+export function _receiptScanCountForTest(): number {
+    return receiptScanCount;
+}
+export function _resetReceiptScanCountForTest(): void {
+    receiptScanCount = 0;
 }
 
 async function rescaleAnthropic(m: BiliMessage, ctx: RescaleCtx): Promise<BiliMessage[] | undefined> {
@@ -375,11 +380,12 @@ async function rescaleAnthropic(m: BiliMessage, ctx: RescaleCtx): Promise<BiliMe
         const changed: unknown[] = [];
         let any = false;
         const ref = refFor(ctx.session, m.id);
+        const receiptOf = receiptMatcher(content);
         for (const part of content) {
             const p = asPart(part);
             if (p?.type === "image") {
                 const src = asPart(p.source);
-                if (src?.type === "base64" && typeof src.data === "string" && !matchesReceipt(src.data)) {
+                if (src?.type === "base64" && typeof src.data === "string" && !receiptOf(src.data)) {
                     const r = await rescaleImage(typeof src.media_type === "string" ? src.media_type : "image/png", src.data, ctx.maxDim);
                     if (r) {
                         any = true;
@@ -464,6 +470,7 @@ async function rescaleGoogle(m: BiliMessage, ctx: RescaleCtx): Promise<BiliMessa
     let nestedChanged = false;
     const notes: string[] = [];
     const ref = refFor(ctx.session, m.id);
+    const receiptOf = receiptMatcher(parts);
     for (const part of parts) {
         const p = asPart(part);
         const response = asPart(p?.functionResponse);
@@ -497,7 +504,7 @@ async function rescaleGoogle(m: BiliMessage, ctx: RescaleCtx): Promise<BiliMessa
             }
         }
         const inline = p ? asPart(p.inlineData) : undefined;
-        if (inline && typeof inline.data === "string" && !matchesReceipt(inline.data)) {
+        if (inline && typeof inline.data === "string" && !receiptOf(inline.data)) {
             const r = await rescaleImage(typeof inline.mimeType === "string" ? inline.mimeType : "image/png", inline.data, ctx.maxDim);
             if (r) {
                 any = true;
@@ -537,11 +544,12 @@ async function rescaleResponsesItem(m: BiliMessage, ctx: RescaleCtx): Promise<Bi
     const changed: unknown[] = [];
     let first: RescaledImage | undefined;
     const ref = refFor(ctx.session, m.id);
+    const receiptOf = receiptMatcher(content);
     for (const part of content) {
         const p = asPart(part);
         if (p?.type === "input_image" && typeof p.image_url === "string" && p.image_url.startsWith("data:")) {
             const d = parseDataUrl(p.image_url);
-            if (d && !(toolOutput && matchesReceipt(d.base64))) {
+            if (d && !(toolOutput && receiptOf(d.base64))) {
                 const r = await rescaleImage(d.mediaType, d.base64, ctx.maxDim);
                 if (r) {
                     if (!first) first = r;
@@ -678,11 +686,12 @@ export async function applyImageRescaleItems(items: unknown[], ctx: RescaleCtx):
             const matchesReceipt = originalImageReceiptMatcher(parts);
             const changed: unknown[] = [];
             let any = false;
+            const receiptOf = receiptMatcher(parts);
             for (const part of parts) {
                 const p = asPart(part);
                 if (p?.type === "input_image" && typeof p.image_url === "string" && p.image_url.startsWith("data:")) {
                     const d = parseDataUrl(p.image_url);
-                    if (d && !(partsKey === "output" && matchesReceipt(d.base64))) {
+                    if (d && !(partsKey === "output" && receiptOf(d.base64))) {
                         const r = await rescaleImage(d.mediaType, d.base64, ctx.maxDim);
                         if (r) {
                             any = true;
