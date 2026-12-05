@@ -609,7 +609,7 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // same first-seen arm).
         const nudgeEmergency = turn.nudge === undefined || turn.nudge.shouldInject
             ? false
-            : emergencyNudgeArmed(session, turn.nudge, loopConfig.compress.minCompressRange, tokenCount, loopConfig.nudge.growthFloor, loopConfig.nudge.maxContextLimitPct);
+            : emergencyNudgeArmed(session, turn.nudge, loopConfig.compress.minCompressRange, tokenCount, loopConfig.nudge.growthFloor, loopConfig);
         // #8205: hoist so the rescue grant and the modelWantsIt conjunct share
         // the SAME value — the grant must cover kernel-driven decisions
         // (shouldInject), not only the host emergency arm (see
