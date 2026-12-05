@@ -834,6 +834,18 @@ jobs:
           node-version: 22
       - run: node scripts/lifecycle-ledger-guard.mjs
 
+  # PR-time payload guard: the same contract and error messages used by the publisher.
+  release-notes-guard:
+    if: ${{ !contains(github.event.head_commit.message, '[ework:ci-held]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node scripts/release-notes-guard.mjs
+
   # #2170 lane guard: the side-lane decision (#388 passthrough — src/server/
   # side-request.ts + the lane region of src/server/handle.ts, extracted from
   # src/server.ts by #1440) is regression-critical
