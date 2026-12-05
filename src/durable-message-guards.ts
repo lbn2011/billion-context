@@ -78,7 +78,6 @@
 import { SUMMARY_HEADER, hasUnrecoverableMediaPayload } from "acp-kernel";
 import type { Config, CoreMessage } from "acp-kernel";
 import { elementOfCore } from "./msgid-pin.js";
-import { dshMnemonMemoryPath } from "./durable-message-guards.js";
 
 /** Host-declared message provenance (`x-bili-msg-provenance`): host message id
  *  → its raw source.kind. Null is the explicit no-source declaration. */

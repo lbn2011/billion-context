@@ -37,8 +37,6 @@ import { READ_ORIGINAL_IMAGE_TOOL_NAME } from "./compress-tool.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
 import type { Session } from "./session.js";
 import { log, type Logger } from "./logger.js";
-import { originalImageReceiptMatcher } from "./image-rescale.js";
-import { googleFunctionResponseTextParts } from "./image-rescale.js";
 
 /** Trigger gate: longest edge above maxDim OR decoded bytes above this. */
 const RESCALE_TRIGGER_BYTES = 100 * 1024;
@@ -770,7 +768,7 @@ export async function executeReadOriginalImage(
 
 
 // integration/final: restored from the merged branch that owned it.
-export function originalImageReceiptMatcher(parts: unknown[]): (b64: string) => boolean {
+function originalImageReceiptMatcher(parts: unknown[]): (b64: string) => boolean {
     let hashes: Set<string> | undefined;
     return (b64) => {
         if (hashes === undefined) {
@@ -790,7 +788,7 @@ export function originalImageReceiptMatcher(parts: unknown[]): (b64: string) => 
 
 
 // integration/final: restored from the merged branch that owned it.
-export function googleFunctionResponseTextParts(response: unknown): { text: string }[] {
+function googleFunctionResponseTextParts(response: unknown): { text: string }[] {
     const parts: { text: string }[] = [];
     const pending = [response];
     while (pending.length > 0) {

@@ -14,8 +14,6 @@ import type { InboundSlot, SeamSlot } from "./cache-ledger.js";
 import { isResponsesTurnSeparatorId } from "./turn-separator.js";
 import type { FoldReconcileResult } from "./fold-reconcile.js";
 import type { UnpromptedGateState } from "./unprompted-gate.js";
-import { BlockCitation } from "./session.js";
-import { snapshotCitations } from "./session.js";
 
 export type BlockView = { text: string; count: number };
 
@@ -2454,9 +2452,9 @@ export function isCompressionDisabled(session: Session): boolean {
     return session.metadata.compressionDisabled === true;
 }
 // integration/final: restored from the merged branch that owned it.
-export type BlockCitation = { start: number; at: number; end: number; raw: string; ref: string };
+type BlockCitation = { start: number; at: number; end: number; raw: string; ref: string };
 // integration/final: restored from the merged branch that owned it.
-export function snapshotCitations(session: Session, block: CompressionBlock, view: BlockView, full: boolean, store?: SessionStore): BlockCitation[] | null {
+function snapshotCitations(session: Session, block: CompressionBlock, view: BlockView, full: boolean, store?: SessionStore): BlockCitation[] | null {
     if (!blockHasRef.test(view.text)) return [];
     const captureOrder = (full ? view : session.blockContents.get(block.blockId)?.full)?.citationOrder;
     const ids = new Set(block.effectiveMessageIds ?? []);

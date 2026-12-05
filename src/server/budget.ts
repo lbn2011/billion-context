@@ -4,7 +4,6 @@ import { estimateCoreMessages } from "../preflight.js";
 import { SELF_HEAL_SUPPRESS_CAP_MS, reductionKeyOf } from "../session-self-heal.js";
 import type { Session } from "../session.js";
 import { applyEstimateCalibration, currentCalibrationFactor } from "../util.js";
-import { responsesOverheadSystemText } from "./budget.js";
 
 // #6752: the output-budget field plumbing moved here from side-request.ts —
 // it is generic wire plumbing (used by the clamp, the restore path, and the
@@ -714,7 +713,7 @@ export function clampOutgoingOutput(
 
 
 // integration/final: restored from the merged branch that owned it.
-export function responsesOverheadSystemText(parsed: Record<string, unknown>): string {
+function responsesOverheadSystemText(parsed: Record<string, unknown>): string {
     try {
         return responsesToCore(parsed as ResponsesRequestBody).systemParts.join("\n");
     } catch {

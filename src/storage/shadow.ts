@@ -47,7 +47,6 @@ import { recordSidecarInstance, recordSidecarOpenFailure } from "./runtime-statu
 import type { SqliteEngineName, SqliteEngineSource } from "./driver.ts";
 import type { MessageRow, BlockRow, SessionRow, RefRow, MessageRefContentRow, MessageIdContentRow } from "./store.js";
 import type { CoreMessage, MessageContentStore } from "acp-kernel";
-import { tailGapSink } from "./shadow.js";
 
 // True once quick_check proved this process's index corrupt. such a boot is
 // alarm-only by design (files stay put; the operator repairs/moves them by
@@ -1952,8 +1951,9 @@ export class UnifiedShadow {
  *  silently dropped — the view shrank with no trace (legacy tail 缺行静默
  *  缩水). Make it loud: every load path reports the gap count. */
 function warnTailGaps(id: string, view: { tailGaps?: number }): void {
-    if ((view.tailGaps ?? 0) > 0) {
-        loggerLog("warn", `[storage] ${view.tailGaps} tail pointer(s) for ${id} reference missing rows — view is shorter than the recorded tail (#4390)`);
+    const gaps = view.tailGaps ?? 0;
+    if (gaps > 0) {
+        tailGapSink(id, gaps);
     }
 }
 
@@ -2288,7 +2288,13 @@ export async function withTailGapSummary<T>(fn: () => T | Promise<T>): Promise<T
 
 
 // integration/final: restored from the merged branch that owned it.
-export let tailGapSink: TailGapSink = LOG_TAIL_GAP;
+type TailGapSink = (id: string, gaps: number) => void;
+
+const LOG_TAIL_GAP: TailGapSink = (id, gaps) => {
+    loggerLog("warn", `[storage] ${gaps} tail pointer(s) for ${id} reference missing rows — view is shorter than the recorded tail (#4390)`);
+};
+
+let tailGapSink: TailGapSink = LOG_TAIL_GAP;
 
 
 // integration/final: restored from the merged branch that owned it.

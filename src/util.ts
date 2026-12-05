@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
 import type { AnthropicRequestBody } from "acp-kernel/wire";
-import { calibrationModelCompatible } from "./util.js";
 
 // #920: stamped per request by the opencode thin plugin for LEGACY
 // opencode-acp sessions (acp state on disk). The proxy (server.ts) forwards
@@ -964,7 +963,7 @@ export function effectiveCalibration(
 
 
 // integration/final: restored from the merged branch that owned it.
-export function calibrationModelCompatible(recorded: string | undefined, lastModel?: unknown): boolean {
+function calibrationModelCompatible(recorded: string | undefined, lastModel?: unknown): boolean {
     if (recorded === undefined) return true;
     if (typeof lastModel === "string" && lastModel !== "" && recorded !== lastModel) return false;
     return true;

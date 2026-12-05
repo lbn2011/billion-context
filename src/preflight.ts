@@ -45,7 +45,6 @@ import { WireProtocol } from "./util.js";
 import { formatBytes } from "./log-retention-coverage.js";
 import { ccrLoopConfig } from "./store.js";
 import { contentStoreOf } from "./store.js";
-import { ADAPTIVE_EMERGENCY_SLACK } from "./preflight.js";
 // #3635: the failure description moved to the leaf module next to its data
 // type; re-exported here for importers that historically reached it via preflight.
 export { describeExternalSummaryFailure };
