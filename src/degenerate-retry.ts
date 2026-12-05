@@ -60,6 +60,7 @@ export const DEGENERATE_RETRY_NUDGE_TAG_ECHO =
 export interface ContinuationRetryHint {
     /** The attempt's only output was a render tag the filter stripped. */
     sawStrippedEcho?: boolean;
+    nudgeText?: string;
 }
 
 /** #7666: built-in nudge rotation when the user configured no `nudges` list.
@@ -72,6 +73,21 @@ export const DEFAULT_DEGENERATE_RETRY_NUDGES: readonly string[] = [
     "Please continue with the unfinished task.",
     "You stopped before acting. Finish now: issue the pending tool call, or state your final answer in one line.",
 ];
+
+// #4764: for the draft-tail shape the generic nudge above steered wrong — on a
+// compression turn the model read "take your next concrete action" as
+// permission to do anything else (observed: Edit/Bash/TaskOutput instead of
+// the compress call; the draft sat in history as an ordinary assistant message
+// and the compression never happened). These variants name the pending action;
+// they are picked by draftTailKind (a complete draft already holds the finished
+// summary written in the wrong channel, a truncated one stopped before the
+// summary block). Like every injected nudge, neither may contain literal
+// <analysis>/<summary> tags — these texts ride later request views, where the
+// tag shape is the #2612 suppression signal.
+export const DRAFT_TAIL_RETRY_NUDGE_COMPLETE =
+    "[billion-context] Your previous response ended without a tool call. You already wrote the full compression summary as prose — do not extend or repeat it. Submit it now by calling the `compress` tool, with that summary as its `content` argument.";
+export const DRAFT_TAIL_RETRY_NUDGE_TRUNCATED =
+    "[billion-context] Your previous response ended without a tool call: the analysis part of the compression draft finished, but the summary was never written. Stop writing prose now — issue the `compress` tool call immediately, with the summary as its `content` argument.";
 
 /** The retry body: the forwarded body with the continuation nudge appended as a
  *  trailing user turn. Null when the body cannot carry one. */
@@ -173,7 +189,7 @@ export function makeContinuationRefetch(opts: ContinuationRetryOpts): (hint?: Co
         // degenerate shape rotates the configured/generic continuation nudges (#7666).
         const attemptNudge = hint?.sawStrippedEcho
             ? DEGENERATE_RETRY_NUDGE_TAG_ECHO
-            : nudges[attempt % nudges.length];
+            : hint?.nudgeText ?? nudges[attempt % nudges.length];
         attempt += 1;
         const retryBody = injectContinuationNudge(opts.protocol, opts.body, opts.model, attemptNudge);
         if (retryBody === null) {

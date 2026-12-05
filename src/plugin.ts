@@ -66,8 +66,8 @@ function tailLooksTerminal(tail: string, protocol: WireProtocol | "responses"): 
     return /event: response\.(?:completed|failed|incomplete)/.test(tail.slice(0, 64)) ||
         /"type"\s*:\s*"response\.(?:completed|failed|incomplete)"/.test(tail);
 }
-import { degenerateTurnWarning, endsWithAnnouncement, endsWithDraftClose, requestExpectsProseSummary } from "./degenerate-turn.js";
-import type { ContinuationRetryHint } from "./degenerate-retry.js";
+import { degenerateTurnWarning, draftTailKind, endsWithAnnouncement, endsWithDraftClose, requestExpectsProseSummary } from "./degenerate-turn.js";
+import { DRAFT_TAIL_RETRY_NUDGE_COMPLETE, DRAFT_TAIL_RETRY_NUDGE_TRUNCATED, type ContinuationRetryHint } from "./degenerate-retry.js";
 import { getChangelog, latestChangelog, warmChangelogOnce } from "./web/changelog.js";
 import { warmBlogRefreshOnce } from "./web/blog-refresh.js";
 import { PANEL_BOX_FOOTER } from "./acp-panel.js";
@@ -3326,7 +3326,15 @@ export async function pipePluginChatWithStrip(
         // #2612: the request's OWN instruction can make this shape the correct
         // answer — a client compaction asking for a plain-text <summary> block
         // must not be retried (its compliant reply IS a draft tail).
+        // #4764: lexical escape hatch only here (NOT the shape twin) — this
+        // requestText is the WHOLE shipped body, which carries previously
+        // injected nudges verbatim; see requestExpectsProseSummaryShape.
         const draftTail = visibleTextChars > 0 && !sawToolUse && endsWithDraftClose(proseAcc) && !requestExpectsProseSummary(requestText);
+        // #4764: steer the retry at the pending compress call instead of the
+        // generic "take your next concrete action" (which on OpenAI-lane
+        // compression turns read as permission to do anything else).
+        const draftTailShape = draftTail ? draftTailKind(proseAcc) ?? "complete" : undefined;
+        const draftNudge = draftTailShape === "truncated" ? DRAFT_TAIL_RETRY_NUDGE_TRUNCATED : draftTailShape === "complete" ? DRAFT_TAIL_RETRY_NUDGE_COMPLETE : undefined;
         // #3905: the same non-convergence without a draft tag — the whole visible
         // output is a one-line promise of the next action ("Running verify after
         // formatting:"). Without this branch the answerChars gate below would read
@@ -3418,7 +3426,7 @@ export async function pipePluginChatWithStrip(
         // mentions the tags, so the model repeats the echo and the retry dies
         // too (the #870 loop). A stalled-tail turn delivered visible prose, so
         // it keeps the generic push.
-        const hint: ContinuationRetryHint | undefined = !stalledTail && sawStrippedEcho ? { sawStrippedEcho: true } : undefined;
+        const hint: ContinuationRetryHint | undefined = !stalledTail && sawStrippedEcho ? { sawStrippedEcho: true } : draftNudge ? { nudgeText: draftNudge } : undefined;
         let next: ReadableStream<Uint8Array> | null = null;
         try {
             next = await refetch(hint);
@@ -5149,7 +5157,12 @@ export async function pipePluginResponsesWithStrip(
         // compression-draft closing tag with no function call is non-converged.
         // #2612: except when the request itself demands that shape (client
         // compaction summary instruction) — see the chat-pipe twin.
+        // #4764: lexical escape hatch only here (NOT the shape twin) — see the
+        // chat-pipe twin above.
         const draftTail = (visibleTextChars > 0 || heldVisibleChars > 0) && !sawFunctionCall && endsWithDraftClose(proseAcc) && !requestExpectsProseSummary(requestText);
+        // #4764: same steer as the chat-pipe twin.
+        const draftTailShape = draftTail ? draftTailKind(proseAcc) ?? "complete" : undefined;
+        const draftNudge = draftTailShape === "truncated" ? DRAFT_TAIL_RETRY_NUDGE_TRUNCATED : draftTailShape === "complete" ? DRAFT_TAIL_RETRY_NUDGE_COMPLETE : undefined;
         // #3905: bare-announcement twin — see the chat-pipe twin above
         // (including why the detector reads answerProse, not proseAcc).
         const announceTail = !draftTail && (visibleTextChars > 0 || heldVisibleChars > 0) && !sawFunctionCall && endsWithAnnouncement(answerProse) && !requestExpectsProseSummary(requestText);
@@ -5186,7 +5199,7 @@ export async function pipePluginResponsesWithStrip(
         // #7440: same as the chat-pipe twin — an empty turn whose only output
         // was a stripped render-tag echo gets the tag-forbidding nudge; a
         // stalled-tail turn delivered visible prose and keeps the generic push.
-        const hint: ContinuationRetryHint | undefined = !stalledTail && sawStrippedEcho ? { sawStrippedEcho: true } : undefined;
+        const hint: ContinuationRetryHint | undefined = !stalledTail && sawStrippedEcho ? { sawStrippedEcho: true } : draftNudge ? { nudgeText: draftNudge } : undefined;
         let next: ReadableStream<Uint8Array> | null = null;
         try {
             next = await refetch(hint);
