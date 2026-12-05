@@ -39,7 +39,7 @@ import type { Pool, PoolConnection, PoolOptions } from "mysql2/promise";
 import { mkdirSync, appendFileSync, readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { log as loggerLog } from "../logger.js";
-import { sha256Hex, rewriteArchiveLog, validateExtKey, serializeExtValue, assertKvValueSize, normalizeMessageRole } from "./store.js";
+import { sha256Hex, rewriteArchiveLog, validateExtKey, serializeExtValue, assertKvValueSize, normalizeMessageRole, EXT_VALUE_MAX_BYTES } from "./store.js";
 import { StorageSchemaFloorError } from "./schema.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { identityOfStoredContent } from "./identity.js";

@@ -10,7 +10,7 @@ import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed
 import { dropCompressReasoningIds, type CompressReasoningConfig } from "./reasoning-drop.js";
 import type { ProxyOptions, ResignSettings } from "./config.js";
 export type { ProxyOptions } from "./config.js";
-import { isMcpBiliCompress, loadNamedProviders, loadOptions, loadRoutes } from "./config.js";
+import { configFileEpoch, isMcpBiliCompress, loadNamedProviders, loadOptions, loadRoutes } from "./config.js";
 import { resetProxyCache } from "./upstream-proxy.js";
 import { withExitDeadline } from "./exit-deadline.js";
 import { effectivePromptCacheRouting, findRoute, findRouteKey, lookupContextLimit, pendingCompressValidationError, resolveConfiguredContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveMessageTimestamps, resolveResignSettings } from "./config.js";
