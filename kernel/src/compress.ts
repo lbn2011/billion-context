@@ -1317,7 +1317,10 @@ const assignRefsNode: PipelineNode = {
     const hasStaticProtection =
       ctx.config.protectedTools.length > 0 ||
       !!ctx.config.isToolProtected ||
-      !!ctx.config.isMessageProtected;
+      !!ctx.config.isMessageProtected ||
+      // #4593: hard user-message protection must also run blockedFn. Latest
+      // carriers remain numbered at birth and are protected at projection time.
+      ctx.config.protectUserMessages === true;
     // Refs keep the exact pre-#1947 layout for name-only patterns (a
     // protected call's unnamed result keeps a foldable ref; actual folding
     // paths pair via filterProtectedToolMessages). #1947 path patterns
