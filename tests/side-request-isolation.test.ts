@@ -468,7 +468,7 @@ test("restoreOutputBudget: dsh-lane mid-band collapse is rescued when a ceiling 
         assert.equal(s.metadata.outputBudgetHighWater, CEIL, "a collapsed value must NOT re-seed the high-water");
     }
     assert.ok(lines.some((l) => l.includes("output budget restored 2260 -> 393216")), "the restore is logged");
-    assert.ok(lines.some((l) => l.includes("#3438/#6955: mid-band collapse")), "the mid-band origin names itself in the log");
+    assert.ok(lines.some((l) => l.includes("#3438/#6955: plugin-lane mid-band collapse")), "the mid-band origin names itself in the log");
     // A mid-band value far above the starve gate is the same signature.
     const deep = { max_output_tokens: 25_484, tools, model: M };
     restoreOutputBudget(deep, s, log, CEIL, true);
@@ -588,7 +588,7 @@ test("restoreOutputBudget: the <=200 starve log keeps its original wording, the 
     assert.ok(lines.some((l) => l.includes("#546: client shrank it from its raw-history estimate")), "the starve wording is byte-identical to before");
     const mid = { max_tokens: 872, tools, model: "m/x" };
     restoreOutputBudget(mid, s, log, 32_768, true);
-    assert.ok(lines.some((l) => l.includes("#3438/#6955: mid-band collapse")), "the mid-band restore names itself");
+    assert.ok(lines.some((l) => l.includes("#3438/#6955: plugin-lane mid-band collapse")), "the mid-band restore names itself");
 });
 
 test("restoreOutputBudget: a KNOWN ceiling with value >= ceiling is healthy — no spurious 'NO known output ceiling' warn (#4501)", () => {
@@ -959,7 +959,7 @@ interface Rig {
 // sonnet-4-5 → 200k) unless the operator explicitly tunes
 // compress.modelContextLimit, which outranks everything (#344). The rig exposes
 // both so tests can pin the exact window the guard sees.
-async function startRig(opts?: { modelContextLimit?: number; compressModelContextLimit?: number; outputHeadroomMaxPct?: number; store?: SessionStore; routeModels?: Record<string, { context?: number; output?: number }> }): Promise<Rig> {
+async function startRig(opts?: { modelContextLimit?: number; compressModelContextLimit?: number; store?: SessionStore; routeModels?: Record<string, { context?: number; output?: number }>; mainScript?: string }): Promise<Rig> {
     const modelContextLimit = opts?.modelContextLimit ?? 200_000;
     const rig: Rig = { proxyPort: 0, upstreamPort: 0, proxy: null as unknown as http.Server, upstream: null as unknown as http.Server, sideScript: null, lastBody: null, upstreamHits: 0, sideErrorStatus: null, sideErrorBody: null };
     const upstream = http.createServer((req, res) => {
@@ -981,7 +981,7 @@ async function startRig(opts?: { modelContextLimit?: number; compressModelContex
                 return;
             }
             res.writeHead(200, { "content-type": "text/event-stream" });
-            res.end(isSide && rig.sideScript ? rig.sideScript : okSse(isSide ? SIDE_INPUT_TOKENS : MAIN_INPUT_TOKENS));
+            res.end(isSide ? (rig.sideScript || okSse(SIDE_INPUT_TOKENS)) : (opts?.mainScript ?? okSse(MAIN_INPUT_TOKENS)));
         });
     });
     upstream.listen(0, "127.0.0.1");
@@ -1368,6 +1368,80 @@ test("e2e: dsh-lane mid-band budget is restored to the declared output ceiling o
         assert.equal(rPlain.status, 200);
         await rPlain.text();
         assert.equal(rig.lastBody && rig.lastBody.max_tokens, 2260, "non-dsh lane: below-ceiling trusted verbatim (#3438 scope guard)");
+    } finally {
+        await closeRig(rig);
+    }
+});
+
+test("e2e: Pi main budgets 441/435/271 are restored without widening other lanes (#6955)", async () => {
+    const CEIL = 128_000;
+    const rig = await startRig({ modelContextLimit: 1_000_000, compressModelContextLimit: 1_000_000, routeModels: { [MODEL]: { output: CEIL } } });
+    try {
+        const url = `http://127.0.0.1:${rig.proxyPort}/bili/http://127.0.0.1:${rig.upstreamPort}/v1/messages`;
+        const headers = {
+            "content-type": "application/json", "x-acp-session": SESSION,
+            "x-bili-plugin": "pi", "x-bili-plugin-conversation": SESSION,
+            "x-bili-plugin-purpose": "conversation",
+        };
+        const tools = [{ name: "bash", description: "run a command", input_schema: { type: "object", properties: {} } }];
+        for (const value of [CEIL, 441, 435, 271]) {
+            const response = await fetch(url, { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_tokens: value, stream: true, tools, messages: mainConversation(8) }) });
+            assert.equal(response.status, 200);
+            assert.match(await response.text(), /"text":"ok"/);
+            assert.equal(rig.lastBody?.max_tokens, CEIL, `${value} leaves the real Pi lane at the known ceiling`);
+            assert.equal(getSession(SESSION).metadata.outputBudgetHighWater, CEIL, "collapse never re-seeds the healthy high-water");
+        }
+        const auxiliary = await fetch(url, { method: "POST", headers: { ...headers, "x-bili-plugin-purpose": "title-gen" }, body: JSON.stringify({ model: MODEL, max_tokens: 441, stream: true, tools, messages: mainConversation(8) }) });
+        assert.equal(auxiliary.status, 200);
+        await auxiliary.text();
+        assert.equal(rig.lastBody?.max_tokens, 441, "explicit Pi auxiliary intent outranks tool shape and rescue");
+        assert.equal(getSession(SESSION).metadata.outputBudgetHighWater, CEIL, "auxiliary cannot poison the main high-water");
+
+        const plain = await fetch(url, { method: "POST", headers: { "content-type": "application/json", "x-acp-session": SESSION + "-plain" }, body: JSON.stringify({ model: MODEL, max_tokens: 441, stream: true, tools, messages: mainConversation(8) }) });
+        assert.equal(plain.status, 200);
+        await plain.text();
+        assert.equal(rig.lastBody?.max_tokens, 441, "plain client small-budget intent is preserved on the same declared route");
+
+        const unknown = await fetch(url, { method: "POST", headers: { ...headers, "x-acp-session": SESSION + "-unknown", "x-bili-plugin-conversation": SESSION + "-unknown" }, body: JSON.stringify({ model: "bili-unknown-6955", max_tokens: 441, stream: true, tools, messages: mainConversation(8) }) });
+        assert.equal(unknown.status, 200);
+        await unknown.text();
+        assert.equal(rig.lastBody?.max_tokens, 441, "Pi without a known output ceiling cannot infer collapse");
+    } finally {
+        await closeRig(rig);
+    }
+});
+
+test("e2e: Pi OpenAI collapse is rescued then clamped to real window headroom (#6955)", async () => {
+    const WINDOW = 131_072;
+    const model = "qwen3.8-flash-next-iq3_s";
+    const mainScript =
+        `data: ${JSON.stringify({ id: "chatcmpl-6955", object: "chat.completion.chunk", model, choices: [{ index: 0, delta: { role: "assistant", content: "6955 visible answer" }, finish_reason: null }] })}\n\n` +
+        `data: ${JSON.stringify({ id: "chatcmpl-6955", object: "chat.completion.chunk", model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 64_779, completion_tokens: 3, total_tokens: 64_782 } })}\n\n` +
+        "data: [DONE]\n\n";
+    const rig = await startRig({ modelContextLimit: WINDOW, compressModelContextLimit: WINDOW, routeModels: { [model]: { context: WINDOW, output: WINDOW } }, mainScript });
+    try {
+        const url = `http://127.0.0.1:${rig.proxyPort}/bili/http://127.0.0.1:${rig.upstreamPort}/v1/chat/completions`;
+        const headers = {
+            "content-type": "application/json", "x-acp-session": SESSION,
+            "x-bili-plugin": "pi", "x-bili-plugin-conversation": SESSION,
+            "x-bili-plugin-purpose": "conversation", "x-bili-plugin-model": model,
+            "x-bili-plugin-context": String(WINDOW), "x-bili-plugin-max-output": String(WINDOW),
+        };
+        const tools = [{ type: "function", function: { name: "bash", description: "run a command", parameters: { type: "object", properties: {} } } }];
+        const messages = mainConversation(8).map((message) => ({ ...message, content: message.content + "界".repeat(8000) }));
+        for (const field of ["max_tokens", "max_completion_tokens"] as const) {
+            for (const value of [386, 376]) {
+                const response = await fetch(url, { method: "POST", headers, body: JSON.stringify({ model, [field]: value, stream: true, tools, messages }) });
+                assert.equal(response.status, 200);
+                assert.match(await response.text(), /6955 visible answer/, "a visible OpenAI reply survives the real pipeline");
+                const outbound = rig.lastBody;
+                assert.ok(outbound);
+                const budget = outbound[field];
+                assert.ok(typeof budget === "number" && budget >= 1024, `${field}=${value} is no longer a thinking-only-sized budget`);
+                assert.ok(budget < WINDOW, "the full-window declared ceiling is still clamped downstream");
+                assert.ok(estimateRawBodyTokens(outbound) + budget <= WINDOW, "outbound estimated input plus output fits the declared window");
+            }
+        }
     } finally {
         await closeRig(rig);
     }
