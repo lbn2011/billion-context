@@ -46,8 +46,9 @@ function longInput() {
         // after the preflight fold — repeat(250) was knife-edge against the
         // injected system-prompt size and flipped the #330 soft-zone relaxation.
         // The when-not-to-compress gate section (~+450 est-tokens on every
-        // prompt) ate most of that margin, so repeat(215) re-establishes it.
-        input.push({ type: "message", role: i % 2 === 0 ? "user" : "assistant", content: `Message ${i} of the long conversation. ` + `MARKER_${i}_content_`.repeat(215) });
+        // prompt) ate most of that margin; repeat(208) also reserves space
+        // for the #3726 visual-summary rules.
+        input.push({ type: "message", role: i % 2 === 0 ? "user" : "assistant", content: `Message ${i} of the long conversation. ` + `MARKER_${i}_content_`.repeat(208) });
     }
     return input;
 }

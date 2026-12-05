@@ -525,11 +525,11 @@ function longAnthropicMessages() {
     // relaxation, leaving a single anchor message in the forward that this mock
     // misclassifies as a summary call. repeat(235) restored ~700 est-tokens of
     // margin; the when-not-to-compress gate section (~+450 est-tokens on every
-    // prompt) ate most of it, so repeat(215) keeps the margin real again so the
-    // guard pins behavior, not a knife-edge.
+    // prompt) ate most of it; repeat(208) also reserves space for #3726 visual
+    // rules so the guard pins behavior, not a knife-edge.
     for (let i = 0; i < 12; i++) {
         const role = i % 2 === 0 ? "user" : "assistant";
-        msgs.push({ role, content: `Message ${i} of the long conversation. ` + `MARKER_${i}_content_`.repeat(215) });
+        msgs.push({ role, content: `Message ${i} of the long conversation. ` + `MARKER_${i}_content_`.repeat(208) });
     }
     return msgs;
 }

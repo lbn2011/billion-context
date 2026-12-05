@@ -65,11 +65,11 @@ function bigConversation(tag = ""): Array<{ role: string; content: string }> {
     // prompt (e.g. the project-attribution line) flipped the #330 soft-zone
     // relaxation gate and ate the protected tail. repeat(235) restored ~700
     // tokens of margin; the when-not-to-compress gate section (~+450 est-tokens
-    // on every prompt) ate most of it again, so repeat(215) re-establishes
-    // ~900 tokens of margin so the guard pins behavior, not a knife-edge.
+    // on every prompt) ate most of it again; repeat(208) also reserves space
+    // for #3726 visual-summary rules so the guard pins behavior, not a knife-edge.
     for (let i = 0; i < 12; i++) {
         const role = i % 2 === 0 ? "user" : "assistant";
-        const filler = `MARKER_${i}_content_`.repeat(215);
+        const filler = `MARKER_${i}_content_`.repeat(208);
         msgs.push({ role, content: (i === 0 ? `${tag} ` : "") + `Message ${i} of the long conversation. ${filler}` });
     }
     return msgs;
