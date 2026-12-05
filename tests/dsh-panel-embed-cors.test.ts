@@ -133,6 +133,17 @@ test("embed face echoes access-control-allow-origin for cross-origin pane probes
         // scheme stays rejected.
         const fileLike = await request(actualPort, { host: trusted, origin: "file://" });
         assert.equal(fileLike.status, 403, "other non-http schemes stay rejected");
+
+        // #5201: DSH Desktop 0.13.0 runs its renderer under the dsh-desktop
+        // scheme (--standard-schemes=dsh-desktop …), so the settings pane
+        // probe arrives as Origin: dsh-desktop://app and used to 403. It is
+        // admitted exactly like dsh-app://app; the same hostname pinning and
+        // foreign-scheme rejection still apply.
+        const desktopNext = await request(actualPort, { host: trusted, origin: "dsh-desktop://app" });
+        assert.equal(desktopNext.status, 200, "dsh-desktop://app pane probe must be admitted");
+        assert.equal(desktopNext.acao, "dsh-desktop://app", "dsh-desktop scheme origin must be echoed verbatim");
+        const desktopNextEvil = await request(actualPort, { host: trusted, origin: "dsh-desktop://evil" });
+        assert.equal(desktopNextEvil.status, 403, "dsh-desktop with a foreign hostname must be rejected");
     } finally {
         process.env.BILI_CONFIG_FILE = prevConfig;
         proxy.closeAllConnections?.();
