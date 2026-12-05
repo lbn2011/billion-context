@@ -12,7 +12,8 @@
     "./package.json": "./package.json",
     "./dsh/package.json": "./package.json",
     "./envelope-client": "./dist/agent/envelope-client.js",
-    "./client": "./dist/agent/dsh-native-client.js"
+    "./client": "./dist/agent/dsh-native-client.js",
+    "./salvage": "./dist/salvage.js"
   },
   "bin": {
     "bili": "./dist/index.js",
