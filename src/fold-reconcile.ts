@@ -2876,7 +2876,7 @@ export function noteSystemPromptFingerprint(session: Session, system: unknown, o
             : createHash("sha256").update(text).digest("hex").slice(0, 16));
     if (prev !== undefined && prev.fp !== fp) {
         if (opts.log !== undefined) {
-            opts.log("info", `${opts.sessionId === undefined ? "" : `[${opts.sessionId}] `}[fold-reconcile] system prompt changed (${prev.size} → ${text.length} chars); fold state unaffected (#1921)`);
+            opts.log("info", `${opts.sessionId === undefined ? "" : `[${opts.sessionId}] `}[fold-reconcile] system prompt changed (${prev.size} → ${text.length} chars of the INBOUND client system/developer bundle, pre-injection — not the wire system); fold state unaffected (#1921)`);
         }
     }
     session.metadata[METADATA_SYSTEM_FP] = { fp, size: text.length, head: text.slice(0, 256) };
