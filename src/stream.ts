@@ -2280,3 +2280,38 @@ function* rewriteJsonSteps(body: unknown, ctx: RewriteCtx): Generator<JsonToolCa
 }
 
 export type { CompressionState };
+
+
+export async function executeAnthropicProxyToolAsync(name: string, args: Record<string, unknown>, ctx: RewriteCtx, id?: string, signal?: AbortSignal): Promise<ProxyToolResult> {
+    if (name === READ_ORIGINAL_IMAGE_TOOL_NAME) signal?.throwIfAborted();
+    if (name === COMPRESS_TOOL_NAME || name === READ_ORIGINAL_IMAGE_TOOL_NAME) {
+        return executeProxyToolAsync(name, args, ctx, id, undefined, signal);
+    }
+    // Anthropic embeds retrieved text in the calling tool's receipt (#1097).
+    return executeAnthropicProxyTool(name, args, ctx);
+}
+
+
+export function refLedgerConflictRefusal(ctx: RewriteCtx): ProxyToolResult | undefined {
+    const refLedgerConflict = ctx.session.refLedgerConflict ?? [];
+    if (hasRefLedgerConflict(ctx.session)) {
+        const refs = Array.from(new Set(refLedgerConflict.map((c) => c.ref)));
+        const listed = refs.length > 0 ? ` for ref(s) ${refs.slice(0, 5).join(", ")}` : " inherited from an ambiguous ref ledger";
+        const more = refs.length > 5 ? ` (+${refs.length - 5} more)` : "";
+        ctx.log(
+            `[acp-proxy: compress REFUSED for ${ctx.session.id} — known retained or inherited ref-history ambiguity; raw messages, blocks, and the ref ledger preserved]`,
+        );
+        return compressResult(
+            `[Compression REFUSED: this session's retained ref history is ambiguous${listed}${more}. Retained or inherited references have conflicting raw-message owners. Compressing could fold the wrong messages, so nothing was changed. Raw messages, blocks, and the ref ledger are preserved. Read-only status, decompress, and export still work; no refs were translated, renumbered, or deleted automatically. Re-read acp_status, or export and continue in a new session if the labels remain inconsistent.]`,
+            "refused",
+            0,
+            "ref-ledger-conflict",
+        );
+    }
+    return undefined;
+}
+
+
+export function isFailedProxyToolResult(result: ProxyToolResult): boolean {
+    return result.outcome === "refused" || result.outcome === "failure";
+}

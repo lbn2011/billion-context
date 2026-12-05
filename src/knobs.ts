@@ -1394,3 +1394,9 @@ export function resolveStorageWalJournalSizeLimit(env: NodeJS.ProcessEnv = proce
     return WAL_JOURNAL_SIZE_LIMIT;
 }
 
+
+
+export function contentStorePinned(env: NodeJS.ProcessEnv = process.env): boolean {
+    const raw = env.BILI_SESSION_CONTENT_STORE_PIN?.trim().toLowerCase();
+    return raw === "1" || raw === "true";
+}

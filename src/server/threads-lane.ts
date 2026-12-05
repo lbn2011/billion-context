@@ -558,7 +558,6 @@ function buildSummaryRequestBody(shape: ThreadsMirrorShape | undefined, model: s
         };
     }
     const system: unknown[] = billingBlock !== undefined ? [billingBlock, { type: "text", text: SUMMARIZER_SYSTEM }] : [{ type: "text", text: SUMMARIZER_SYSTEM }];
-    const transcript = renderTranscript(entries.slice(Math.min(meta.foldedBefore, cut), cut));
     // A reforge replaces the entire old thread. The next summary must carry
     // forward the previously folded prefix as well as the newly folded slice.
     const content = meta.foldedSummary

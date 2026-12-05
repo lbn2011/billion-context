@@ -641,12 +641,6 @@ export function _noteRoutedForTest(url: string): void {
     noteRoutedOrigin(state, url);
 }
 
-/** Test hook (#5931): hand out the module-level state object so suites can
- *  bind the shared fetch intercept to it and observe chainEgressSeen. */
-export function _nativeStateForTest(): NativeInterceptState {
-    return state;
-}
-
 /** Test hook: reset the module-level state in place (closures capture the
  *  object reference) so suites can drive armNativeOpencode repeatedly. */
 export function _resetNativeStateForTest(): void {

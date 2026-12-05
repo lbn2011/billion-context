@@ -90,13 +90,49 @@ export function compactionDisablePatchRows(): string {
 // refusal guard (#1729) as backstop.
 const DSH_COMPACTION_VERDICT_KEY = "__BILI_DSH_COMPACTION_VERDICT__";
 
+const DSH_COMPACTION_DECLARED_CALLBACKS_KEY = "__BILI_DSH_COMPACTION_DECLARED_CALLBACKS__";
+
+type DeclaredCallback = () => void;
+
+function declaredCallbacks(): Set<DeclaredCallback> {
+    const store = globalThis as Record<string, unknown>;
+    let callbacks = store[DSH_COMPACTION_DECLARED_CALLBACKS_KEY] as Set<DeclaredCallback> | undefined;
+    if (callbacks === undefined) {
+        callbacks = new Set();
+        store[DSH_COMPACTION_DECLARED_CALLBACKS_KEY] = callbacks;
+    }
+    return callbacks;
+}
+
 /** bili-native calls this from apply() when its plan keeps the lane owned. */
 export function declareDshCompactionActive(): void {
     (globalThis as Record<string, unknown>)[DSH_COMPACTION_VERDICT_KEY] = "active";
+    for (const callback of [...declaredCallbacks()]) {
+        try {
+            callback();
+        } catch {
+            // A failing consumer must never break the declaration.
+        }
+    }
 }
 
 export function isDshCompactionActive(): boolean {
     return (globalThis as Record<string, unknown>)[DSH_COMPACTION_VERDICT_KEY] === "active";
+}
+
+/** #7117: register a callback that runs the moment the verdict lands — or
+ *  immediately, if the declaration already happened (the host's entry order is
+ *  not guaranteed). An absent declaration never fires it: stock stays stock. */
+export function onDshCompactionDeclared(callback: DeclaredCallback): void {
+    const callbacks = declaredCallbacks();
+    callbacks.add(callback);
+    if (!isDshCompactionActive()) return;
+    callbacks.delete(callback);
+    try {
+        callback();
+    } catch {
+        // A failing consumer must never break the registration.
+    }
 }
 
 /** Test hook: forget any declaration (back to "bili-native never ran"). */
@@ -267,6 +303,32 @@ function presetRegistryOf(ctx: CompactionDisableHost): PresetRegistry | undefine
  * registry's own validation and mount see exactly what they would without the
  * wrap.
  */
+/** #7111: re-submit the already-mounted presets once the verdict lands. Only
+ *  entries whose config carries at least one compaction row are touched; hosts
+ *  whose entries expose no `update` are left alone. Returns how many entries
+ *  were re-submitted (0 = nothing to do). */
+export function reconcileLoadedPresets(entries: Iterable<unknown>): number {
+    if (!isDshCompactionActive()) return 0;
+    let touched = 0;
+    for (const raw of entries) {
+        if (raw === null || typeof raw !== "object") continue;
+        const entry = raw as { options?: { config?: unknown }; update?: (arg: { config: Record<string, unknown> }) => void };
+        const config = entry.options?.config;
+        if (config === null || typeof config !== "object" || Array.isArray(config)) continue;
+        const plugins = (config as { plugins?: unknown }).plugins;
+        if (!Array.isArray(plugins) || countCompactionRows(plugins) === 0) continue;
+        if (typeof entry.update !== "function") continue;
+        const next = { ...(config as Record<string, unknown>), plugins: disableBasicCompaction(plugins) };
+        try {
+            entry.update({ config: next });
+            touched += 1;
+        } catch {
+            // A failing reconcile must never take the gate entry down with it.
+        }
+    }
+    return touched;
+}
+
 export function disableRuntimePresetCompaction(definition: unknown): unknown {
     if (definition === null || typeof definition !== "object") return definition;
     const def = definition as { id?: unknown; plugins?: unknown };

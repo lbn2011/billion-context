@@ -887,3 +887,76 @@ function blockText(v: unknown): string | undefined {
     }
     return undefined;
 }
+
+/** #6832: a terminal content rejection surfaced by the provider (400 with a
+ *  content-blocked code) — preserved verbatim so the client sees the reason
+ *  and the request id instead of a generic overflow retry. */
+export interface ContentRejection {
+    code?: string;
+    type?: string;
+    message: string;
+}
+
+export function parseContentRejection(status: number, bodyText: string, requestId?: string): ContentRejection | null {
+    if (status !== 400) return null;
+    try {
+        const body: unknown = JSON.parse(bodyText);
+        if (typeof body !== "object" || body === null || !("error" in body)) return null;
+        const error = body.error;
+        if (typeof error !== "object" || error === null) return null;
+        const code = "code" in error && typeof error.code === "string" ? error.code : undefined;
+        const type = "type" in error && typeof error.type === "string" ? error.type : undefined;
+        if (code !== "content-blocked" && type !== "agent_router_content_blocked") return null;
+        let message = "message" in error && typeof error.message === "string" ? error.message : bodyText;
+        const requestIds = [requestId];
+        for (const envelope of [body, error]) {
+            if ("request_id" in envelope && typeof envelope.request_id === "string") requestIds.push(envelope.request_id);
+        }
+        for (const id of requestIds) {
+            if (id && !message.includes(id)) message += `\nRequest ID: ${id}`;
+        }
+        return { code, type, message };
+    } catch {
+        return null;
+    }
+}
+
+
+export const CALIBRATION_CLAMP_MAX = 4;
+
+
+export const CALIBRATION_CLAMP_MIN = 0.25;
+
+
+export function calibrationOriginApplies(kOrigin: string | undefined, origin: string | undefined): boolean {
+    const a = normalizeUpstreamOrigin(origin);
+    const b = normalizeUpstreamOrigin(kOrigin);
+    return a !== undefined && b !== undefined && a === b;
+}
+
+
+export function effectiveCalibration(
+    stats: {
+        calibratedEstimate?: number;
+        calibratedEstimateOrigin?: string;
+        calibratedEstimateModel?: string;
+        overflowBias?: { ratio: number; origin: string; model?: string; mismatched?: boolean };
+    },
+    lastModel?: unknown,
+    origin?: string,
+): { k: number | undefined; origin: string | undefined } {
+    const ringK = currentCalibrationFactor(stats, lastModel);
+    if (ringK !== undefined && calibrationOriginApplies(stats.calibratedEstimateOrigin, origin)) {
+        return { k: ringK, origin: stats.calibratedEstimateOrigin };
+    }
+    const bias = stats.overflowBias;
+    // A band-clamped ratio means the stated count described ≥4× / ≤¼ of bili's
+    // own view of the payload — content bili does not hold (#3450's declared-
+    // 1M/stated-904k shape): steering folds off it would skip the burn-and-net
+    // that at least nets local savings out of the arm, so treat it as absent.
+    if (bias && bias.mismatched !== true && typeof bias.ratio === "number" && Number.isFinite(bias.ratio) && bias.ratio > 0
+        && calibrationOriginApplies(bias.origin, origin) && calibrationModelCompatible(bias.model, lastModel)) {
+        return { k: Math.min(CALIBRATION_CLAMP_MAX, Math.max(CALIBRATION_CLAMP_MIN, bias.ratio)), origin: bias.origin };
+    }
+    return { k: undefined, origin: undefined };
+}

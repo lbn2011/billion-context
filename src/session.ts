@@ -2340,3 +2340,76 @@ export function _resetSessionsForTest(max?: number, maxBytes?: number): void {
 export function _sessionsSizeForTest(): number {
     return sessions.size;
 }
+
+// #4920: last observed fold-coverage drift, surfaced by acp_status — the
+// [acp-drift] warn lands in logs users never open; the panel is the surface
+// agents actually look at (same reasoning as the #1206 conflict section).
+const METADATA_LAST_FOLD_DRIFT = "lastFoldDrift";
+
+export function noteFoldDrift(session: Pick<Session, "metadata">, gap: { expected: number; matched: number }): void {
+    if (!(gap.expected > gap.matched)) return;
+    // Epoch ms like savedAt/lastSeen — canonicalize masks wall-clock numbers
+    // (__TS__) so storage digests stay stable across saves (#2671).
+    session.metadata[METADATA_LAST_FOLD_DRIFT] = { matched: gap.matched, expected: gap.expected, at: Date.now() };
+}
+
+export function foldDriftOf(session: Pick<Session, "metadata">): { matched: number; expected: number; at: string } | undefined {
+    const v = session.metadata?.[METADATA_LAST_FOLD_DRIFT];
+    if (!v || typeof v !== "object") return undefined;
+    const d = v as Record<string, unknown>;
+    if (typeof d.matched !== "number" || typeof d.expected !== "number" || typeof d.at !== "number") return undefined;
+    if (!(d.expected > d.matched)) return undefined;
+    return { matched: d.matched, expected: d.expected, at: new Date(d.at).toISOString() };
+}
+
+export function clearFoldDrift(session: Pick<Session, "metadata">): void {
+    delete session.metadata[METADATA_LAST_FOLD_DRIFT];
+}
+
+
+export function hasRefLedgerConflict(session: Session): boolean {
+    return session.metadata.refLedgerConflict === true || (session.refLedgerConflict?.length ?? 0) > 0;
+}
+
+
+export function currentBlockView(session: Session, block: CompressionBlock, view: BlockView, full: boolean): BlockView {
+    const citations = historicalBlockCitations(session, block, view, full);
+    if (!citations) return { count: view.count, text: "[Historical transcript: its message numbers could not be verified. Use the text here instead of copying its numbers for range restore.]\n" + view.text };
+    const { byRaw, byRef } = session.state.messageRefs;
+    const chunks: string[] = [];
+    let from = 0;
+    let example: string | undefined;
+    for (const { start, at, end, raw, ref } of citations) {
+        const live = byRaw[raw];
+        if (live === ref && byRef[live] === raw) continue;
+        if (!live || !/^m\d+$/.test(live) || byRef[live] !== raw) {
+            chunks.push(view.text.slice(from, start));
+            from = end;
+            continue;
+        }
+        example ??= live;
+        chunks.push(view.text.slice(from, at), live);
+        from = at + ref.length;
+    }
+    if (!chunks.length) return view;
+    const note = example ? "[Historical message numbers changed. In the owning session, prefix the displayed number with current: for retrieval (for example current:" + example + "). For a range, prefix both endpoints.]\n" : "";
+    return { text: note + chunks.join("") + view.text.slice(from), count: view.count };
+}
+
+
+export function historicalBlockCitations(session: Session, block: CompressionBlock, view: BlockView, full: boolean): BlockCitation[] | null {
+    return mayHaveHistoricalCitations(session) ? snapshotCitations(session, block, view, full) : [];
+}
+
+
+export function mayHaveHistoricalCitations(session: Session): boolean {
+    return session.state.refLedgerAligned === true && session.metadata.foldedCitationsPreserved !== true;
+}
+
+
+export interface RefHistoryCollision {
+    ref: string;
+    refNum: number;
+    oldRawId: string;
+    currentRawId: string;
+}

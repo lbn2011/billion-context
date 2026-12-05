@@ -1717,7 +1717,7 @@ function effectivePlugins(
     if (ov?.enabled === false) return false;
     if (
       toolName &&
-      ov?.excludeTools?.some((pat) => matchToolPattern(toolName, pat))
+      ov?.excludeTools?.some((pat: string) => matchToolPattern(toolName, pat))
     )
       return false;
     return true;

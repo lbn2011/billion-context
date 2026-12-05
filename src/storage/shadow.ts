@@ -2262,3 +2262,25 @@ export function formatDriftDiagnostics(d: DriftDiagnostics): string {
     }
     return " [" + parts.join("; ") + "]";
 }
+
+
+export async function withTailGapSummary<T>(fn: () => T | Promise<T>): Promise<T> {
+    const collected = new Map<string, number>();
+    const prev = tailGapSink;
+    tailGapSink = (id, gaps) => {
+        collected.set(id, (collected.get(id) ?? 0) + gaps);
+    };
+    try {
+        return await fn();
+    } finally {
+        tailGapSink = prev;
+        if (collected.size > 0) {
+            const total = [...collected.values()].reduce((a, b) => a + b, 0);
+            loggerLog("warn", `[storage] ${collected.size} session(s) with ${total} tail pointer(s) referencing missing rows — view is shorter than the recorded tail (#4390)`);
+        }
+    }
+}
+
+/** Test seam: route one tail-gap observation through the active sink (the
+ *  exact path every load/verify call site uses) so the collect-vs-log switch
+ *  is testable without standing up a full store. */

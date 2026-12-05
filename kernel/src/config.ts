@@ -57,13 +57,6 @@ export function defaultConfig(
       excludeTools: [],
       maxHeadChars: 96,
     },
-    ccr: {
-      enabled: false,
-      toolName: "acp_retrieve",
-      minToolTokens: 4000,
-      excludeTools: [],
-      maxHeadChars: 96,
-    },
   };
   return {
     ...base,

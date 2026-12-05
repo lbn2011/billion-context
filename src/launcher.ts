@@ -8022,3 +8022,6 @@ export async function runTestPi(params: RunTestPiParams, deps: LauncherDeps = {}
     }
     process.exit(code ?? 0);
 }
+
+
+export const KNOWN_LANES = [...LAUNCH_CLIENTS, "zcode"] as const;

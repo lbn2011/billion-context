@@ -337,3 +337,6 @@ export function extractDecisionText(
     }
     return parts.join("");
 }
+
+
+export const DECIDE_TIMEOUT_MS = 15_000;
