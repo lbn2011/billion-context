@@ -1285,6 +1285,8 @@ export type ProxyOptions = {
  *  so they don't trip the unknown-key warning, and each is ignored with a
  *  once-per-process deprecation note (warnRemovedDshAllowKey). */
 interface DshFileSettings {
+    /** Explicit native-compaction models; optional trailing * matches a model family. */
+    nativeCompactionModels?: Array<{ provider?: string; model: string }>;
     /** #3723/#3901: bili-authored compaction answers (ON by default since
      *  the 0.1.203 dogfood window; `false` or env `BILI_DSH_AUTHORED_COMPACTION=0`
      *  restores the #1729 refusal path). */
@@ -2916,9 +2918,10 @@ function warnRemovedDshAllowKey(obj: Record<string, unknown>): void {
     const d = obj.dsh;
     if (d !== null && typeof d === "object" && !Array.isArray(d)) {
         // authoredCompaction (#3723/#3901), contextTab + contextTabLabel
-        // (#4237), settingsTab (#6436) are the LIVE keys in the section —
-        // everything else found here is removed/unknown and gets named.
-        const live = new Set(["authoredCompaction", "contextTab", "contextTabLabel", "settingsTab"]);
+        // (#4237), settingsTab (#6436) and nativeCompactionModels (#6121) are
+        // the LIVE keys in the section — everything else found here is
+        // removed/unknown and gets named.
+        const live = new Set(["authoredCompaction", "contextTab", "contextTabLabel", "settingsTab", "nativeCompactionModels"]);
         for (const key of Object.keys(d as Record<string, unknown>)) if (!live.has(key)) hits.push(`dsh.${key}`);
     }
     hits.sort();
