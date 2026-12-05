@@ -647,6 +647,27 @@ export type Session = {
           *  Persisted so a restart keeps the gate warm; reset at the same
           *  native-compaction boundary as the ring. */
          calibrationPeakEstimate?: number;
+         /** #5370: provisional estimator scale from a SINGLE overflow 400's
+          *  stated counts — ratio = upstream-stated message count ÷ the same
+          *  payload's local estimate at arm time, clamped like k̂. The ring
+          *  above publishes only from ≥2 agreeing samples and is a single slot
+          *  that any other-origin/model settle clobbers; on a fresh
+          *  overflow-only session (resume-miss sub-session, no usage history)
+          *  publication can therefore never happen while every forward keeps
+          *  overflowing — a permanent 400 loop (#5370). This field makes the
+          *  first overflow steer local judgments immediately (effectiveCalib-
+          *  ration falls back to it when the ring has nothing applicable to
+          *  the decision route); a ring-published k̂ supersedes it. Update
+          *  rule: keep the MAX ratio seen for this origin+model (conservative
+          *  direction — over-folding costs summary tokens, never wire
+          *  integrity). Persisted like the ring; reset at compaction
+          *  boundaries with it. */
+          /** #5370: the stated count was ≥4× / ≤¼ of bili's own view of the
+           *  same payload — it describes content bili does not hold (host-side
+           *  invisible mass, foreign payload state), so the factor must NOT
+           *  steer local judgments (effectiveCalibration skips it); kept for
+           *  observability and so a later sane measurement can supersede it. */
+          overflowBias?: { ratio: number; origin: string; model?: string; measured: number; estimate: number; mismatched?: boolean };
          /** #1933 F1: pending pairing input — local estimate of the LAST
          *  prepared outbound in BILLED caliber (estimateCoreMessages +
          *  system/tools overhead + image reserve, defaultCountTokens rate;
@@ -1916,6 +1937,9 @@ export function resetSessionCompression(session: Session): void {
     // conversation is a new size regime, and a stale peak would keep gating
     // out the rebuilt session's own (honest) samples.
     delete session.stats.calibrationPeakEstimate;
+    // #5370: same boundary — the bias described the pre-compaction payload's
+    // billing scale; the rebuilt conversation re-measures from zero.
+    delete session.stats.overflowBias;
     delete session.stats.lastLocalTextEstimate;
     delete session.stats.lastLocalTextEstimateOrigin;
     delete session.stats.lastCalibrationPolicy;
