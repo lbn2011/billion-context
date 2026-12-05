@@ -13,6 +13,12 @@ import { fetchWithTimeout, _liveUpstreamTimersForTest } from "../src/fetch-util.
 process.env.BILI_RECEIVE_BODY_BYTES = "104857600";
 process.env.BILI_DECODED_BODY_BYTES = "209715200";
 process.env.BILI_OUTBOUND_BODY_BYTES = "104857600";
+// The #7277 slot count now defaults to 64 (owner ruling 2026-11-24: effectively-off);
+// these legacy-shape pins exercise the two-slot behavior explicitly.
+process.env.BILI_MAX_LARGE_DECODED_REQUESTS = "2";
+// The #7277 cost band now defaults to 1 GiB; these pins exercise the #5794
+// 32 MiB cost-band shape explicitly.
+process.env.BILI_LARGE_DECODED_ADMISSION_BYTES = "33554432";
 
 test("large decoded admission: normal requests free, two large slots, third busy — at both the receive cap and the #5794 32MiB cost band", () => {
     // The slot counter is module-global, so the whole budget's behavior is
@@ -20,8 +26,8 @@ test("large decoded admission: normal requests free, two large slots, third busy
     // concurrently; two tests each grabbing two slots would starve each
     // other regardless of release hygiene).
     //
-    // Phase 1 — legacy receive-cap shape (pinned 100MiB above). Under the
-    // #5794 cost band the 100MiB-class body is itself LARGE (the band is
+    // Phase 1 — legacy receive-cap shape (pinned 100MiB above). Under the pinned
+    // 32MiB #5794 cost band the 100MiB-class body is itself LARGE (the band is
     // below it), so "normal requests stay free" is pinned at a genuinely
     // normal size and the two-slot/behind-it semantics keep their shape.
     const a = new DecodedRequestAdmission(), b = new DecodedRequestAdmission(), c = new DecodedRequestAdmission();
@@ -49,9 +55,10 @@ test("large decoded admission: normal requests free, two large slots, third busy
     // Phase 2 — #5794 cost band: the 51.2 MiB incident body (29,619 messages,
     // ~6s of event loop per round, 747s FATAL → self-restart → every session's
     // cache cold) sits BELOW the 100MiB receive cap pinned above — the old
-    // threshold let it through the slot budget entirely. The cost band closes
-    // that gap without touching the operator's receive limit:
-    // min(receive cap, 32MiB) is monotonic, so a smaller operator cap still
+    // threshold let it through the slot budget entirely. The pinned 32MiB cost
+    // band (the shipped default is now 1 GiB per the 2026-11-24 owner ruling)
+    // closes that gap without touching the operator's receive limit:
+    // min(receive cap, band) is monotonic, so a smaller operator cap still
     // binds (the same expression the legacy phase already exercises at
     // 100MiB > 32MiB — here the band itself is the binding side).
     const band = limitsLargeDecodedAdmissionBytes();

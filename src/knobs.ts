@@ -292,6 +292,12 @@ export function mitmHandshakeTimeoutMs(): number {
 
 const DEFAULT_LIMITS_RECEIVE_BYTES = 5 * 1024 * 1024 * 1024;
 const DEFAULT_LIMITS_DECODED_BYTES = 10 * 1024 * 1024 * 1024;
+// #7277: shipped defaults, kept as named exports (tests pin against them).
+// Owner ruling 2026-11-24: raise the defaults to effectively-off — only bodies
+// above 1 GiB occupy a slot, and up to 64 of them at once (real DSH workloads
+// never reach the band; the knobs below still tighten it per deployment).
+export const DEFAULT_MAX_LARGE_DECODED_REQUESTS = 64;
+export const DEFAULT_LARGE_DECODED_ADMISSION_BYTES = 1024 * 1024 * 1024;
 const DEFAULT_LIMITS_OUTBOUND_BYTES = 5 * 1024 * 1024 * 1024;
 // #5794 → #7426: disabled by default (0 = no ingest cap, all lanes). The original
 // 32 MiB cost band was a proxy for "beyond every model window", but on the re-send
@@ -315,6 +321,26 @@ const DEFAULT_INGEST_BODY_BYTES = 0;
 export function limitsReceiveBytes(): number {
     const v = tInt("BILI_RECEIVE_BODY_BYTES", loadConfigFile().network?.receiveBodyBytes);
     return Number.isFinite(v) && v > 0 ? Math.floor(v) : DEFAULT_LIMITS_RECEIVE_BYTES;
+}
+
+/** #7277: how many OVER-BAND decoded requests may be admitted at once (the 503
+ *  request_body_busy budget). BILI_MAX_LARGE_DECODED_REQUESTS >
+ *  network.maxLargeDecodedRequests > 64 (owner ruling 2026-11-24, effectively-off). 0 = refuse every over-band body (the
+ *  budget was hardcoded 2, so an operator facing a long in-flight upstream
+ *  stream had no way to widen it without a patch). */
+export function maxLargeDecodedRequests(): number {
+    const v = tInt("BILI_MAX_LARGE_DECODED_REQUESTS", loadConfigFile().network?.maxLargeDecodedRequests);
+    return Number.isFinite(v) && v >= 0 ? Math.floor(v) : DEFAULT_MAX_LARGE_DECODED_REQUESTS;
+}
+
+/** #7277: decoded bytes above which a request consumes one admission slot.
+ *  BILI_LARGE_DECODED_ADMISSION_BYTES > network.largeDecodedAdmissionBytes >
+ *  1 GiB (owner ruling 2026-11-24: only bodies above 1 GiB count as "large").
+ *  observe() still takes Math.min with limitsReceiveBytes(), so a
+ *  smaller operator receive cap stays binding. */
+export function largeDecodedAdmissionBytes(): number {
+    const v = tInt("BILI_LARGE_DECODED_ADMISSION_BYTES", loadConfigFile().network?.largeDecodedAdmissionBytes);
+    return Number.isFinite(v) && v > 0 ? Math.floor(v) : DEFAULT_LARGE_DECODED_ADMISSION_BYTES;
 }
 
 /** BILI_DECODED_BODY_BYTES > network.decodedBodyBytes > 10 GiB. Max DECODED bytes after
@@ -348,25 +374,14 @@ export function limitsIngestBytes(): number {
 // rest of the #3128 family (env > file > default) so an operator of a long
 // single-user gateway can raise the concurrency or the band without a code
 // change, and the 503 refusal reports the live values.
-const DEFAULT_MAX_LARGE_DECODED_REQUESTS = 2;
-const DEFAULT_LARGE_DECODED_ADMISSION_BYTES = 32 * 1024 * 1024;
-
-/** BILI_MAX_LARGE_DECODED_REQUESTS > network.maxLargeDecodedRequests > 2. How many
- *  decoded bodies over the admission band may be admitted at once; the next one
- *  gets a retryable 503 (stage decode). #7277: was a hardcoded module const. */
+/** Compatibility name from #7283; shares #7518's defaults and explicit-zero semantics. */
 export function limitsMaxLargeDecodedRequests(): number {
-    const v = tInt("BILI_MAX_LARGE_DECODED_REQUESTS", loadConfigFile().network?.maxLargeDecodedRequests);
-    return Number.isFinite(v) && v >= 1 ? Math.floor(v) : DEFAULT_MAX_LARGE_DECODED_REQUESTS;
+    return maxLargeDecodedRequests();
 }
 
-/** BILI_LARGE_DECODED_ADMISSION_BYTES > network.largeDecodedAdmissionBytes > 32 MiB.
- *  The decoded-byte band above which a request consumes one of the admission
- *  slots; keyed min() with limitsReceiveBytes() at the call site so a smaller
- *  operator receive cap stays binding (strictly stricter, never looser).
- *  #7277: was a hardcoded module const. */
+/** Compatibility name from #7283; shares #7518's live admission-band getter. */
 export function limitsLargeDecodedAdmissionBytes(): number {
-    const v = tInt("BILI_LARGE_DECODED_ADMISSION_BYTES", loadConfigFile().network?.largeDecodedAdmissionBytes);
-    return Number.isFinite(v) && v > 0 ? Math.floor(v) : DEFAULT_LARGE_DECODED_ADMISSION_BYTES;
+    return largeDecodedAdmissionBytes();
 }
 
 // #5000 item 2: per-upstream hard cap on the messages[] array length — a wire
