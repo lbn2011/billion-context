@@ -190,6 +190,13 @@ export interface SessionRow {
      *  the entry, blockContents keeps the text). Served via loadLegacyView
      *  merge into blockContents; never resurrects state.blocks. */
     orphansJson?: string | null;
+    /** #5589-C × #6785: explicit authoritative-clear marker. planIngest sets
+     *  this when the session carries NO state.blocks at all — the live view is
+     *  then complete authority over the journal, so entries absent from
+     *  orphansJson are ghosts and are DELETED instead of merged. Absent/false
+     *  keeps #6785's merge/survive semantics (a live session's map may be
+     *  trimmed by LazyBlockContents, so absence is not evidence of death). */
+    orphansAuthoritative?: boolean;
 }
 
 export interface MessageRow {
@@ -446,13 +453,6 @@ export interface IngestSessionInput {
      *  journal entries survive, because LazyBlockContents means a live
      *  session's in-memory map may not carry entries trimmed earlier. */
     orphansJson?: string | null;
-    /** #5589-C × #6785: explicit authoritative-clear marker. planIngest sets
-     *  this when the session carries NO state.blocks at all — the live view is
-     *  then complete authority over the journal, so entries absent from
-     *  orphansJson are ghosts and are DELETED instead of merged. Absent/false
-     *  keeps #6785's merge/survive semantics (a live session's map may be
-     *  trimmed by LazyBlockContents, so absence is not evidence of death). */
-    orphansAuthoritative?: boolean;
     /** #6785 step 8: the unbounded CompressionState fields as one row each
      *  (field → JSON value) — the kstate slim split. The kstateJson column
      *  keeps only the bounded fields; rows are upserted on change and a row
