@@ -2288,11 +2288,6 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
                 const liveWindow = ctx.model?.contextWindow;
                 piDeclaredWindow = typeof liveWindow === "number" && Number.isFinite(liveWindow) && liveWindow > 0 ? Math.floor(liveWindow) : undefined;
             }
-            // Capture the host session while this provider event owns it. A
-            // session switch during the asynchronous registration must not
-            // move this already-assembled request to the next session.
-            const requestSid = sessionIdOf(ctx);
-            const requestModel = ctx.model;
             // #5403/#5418 unified watermark channel: capture THIS request's
             // host msgids per family for the ONE chokepoint emitter. Runs on
             // EVERY model request — including the OpenAI-family turns the

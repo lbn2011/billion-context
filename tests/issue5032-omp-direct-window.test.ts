@@ -18,18 +18,19 @@ import os from "node:os";
 import path from "node:path";
 import { after, beforeEach, test } from "node:test";
 import { createBiliPlugin, piDeclaredWindowForDirect, _resetPiDeclaredWindowForTest } from "../src/agent/pi.ts";
-import { _declaredWindowHookForTest } from "../src/agent/omp-native.ts";
 
 const STATE_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "bili-5032-omp-state-"));
 const PREV_ENV: Record<string, string | undefined> = {};
 for (const key of ["XDG_STATE_HOME", "BILLION_CONTEXT_PROXY", "BILLION_CONTEXT_ATTACH", "BILLION_CONTEXT_PLUGIN", "BILI_NATIVE_OMP"]) {
     PREV_ENV[key] = process.env[key];
 }
-// The native entry arms at import time; a dev shell's live proxy must not be
-// probed from inside this suite (same guard as omp-native-identity.test.ts).
+// Clear attach targets and disable bootstrap BEFORE importing the native entry:
+// attach mode can probe even under NODE_TEST_CONTEXT.
 delete process.env.BILLION_CONTEXT_PROXY;
 delete process.env.BILLION_CONTEXT_ATTACH;
+process.env.BILI_NATIVE_OMP = "0";
 process.env.XDG_STATE_HOME = STATE_ROOT;
+const { _declaredWindowHookForTest } = await import("../src/agent/omp-native.ts");
 after(() => {
     for (const [key, value] of Object.entries(PREV_ENV)) {
         if (value === undefined) delete process.env[key];
