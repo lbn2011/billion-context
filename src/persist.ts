@@ -34,7 +34,7 @@ import { VERSION } from "./version.js";
 import { createStorageCodec, parseEncryptionKey } from "./encrypt.js";
 import { PersistEpermAlert } from "./persist-eperm.js";
 import { createInitialState, defaultCountTokens, prune, type CompressionState, type CoreMessage, type MessageContentStore } from "acp-kernel";
-import { markDirty } from "./session.js";
+import { hasRefLedgerConflict, markDirty } from "./session.js";
 import { validCostUsd } from "./billing.js";
 import { mergeState } from "./state-hydration.js";
 import { restampRefsToLedger, restampContentStore } from "acp-kernel";
@@ -1509,13 +1509,21 @@ export class SessionStore {
                 // instead of a rollback through viewFor.
                 if (!importedNewer && dbAt !== null && payload.savedAt > dbAt) {
                     this.log("warn", `[persist] newer envelope for ${id} (savedAt ${payload.savedAt}) could not be imported — serving the envelope view, unified row kept at ${dbAt}`);
-                    return this.withEgressUsageReplay(buildSession(payload));
+                    const session = buildSession(payload);
+                    this.markRefLedgerConflicts(session);
+                    return this.withEgressUsageReplay(session);
                 }
-                return this.withEgressUsageReplay(buildSession(viewToRecord(view)));
+                const session = buildSession(viewToRecord(view));
+                this.markRefLedgerConflicts(session);
+                return this.withEgressUsageReplay(session);
             }
-            return this.withEgressUsageReplay(buildSession(payload));
+            const session = buildSession(payload);
+            this.markRefLedgerConflicts(session);
+            return this.withEgressUsageReplay(session);
         }
-        return buildSession(payload);
+        const session = buildSession(payload);
+        this.markRefLedgerConflicts(session);
+        return session;
     }
 
     /** #708/#1080 review: boot NEVER rewrites session file CONTENT. The first
@@ -1957,6 +1965,7 @@ export class SessionStore {
                         }
                     }
                     const drifted = buildSession(driftedEnvelope.payload);
+                    this.markRefLedgerConflicts(drifted);
                     // #4323: "drifted" only proves the two copies DIVERGED —
                     // not which side is ahead. With multiple writers sharing a
                     // sessions directory (the 2026-10-22 incident) the INDEX
@@ -2036,6 +2045,7 @@ export class SessionStore {
             // Legacy fallback — same single-build semantics as plain legacy
             // mode (see the note below on why no adapter round-trip here).
             const session = buildSession(envelope.payload);
+            this.markRefLedgerConflicts(session);
             if (hasNegativePersistedTokens(envelope.payload)) {
                 this.scheduleSave(session);
                 this.log("info", `[persist] clamped negative token stats on reload for ${id} (#408)`);
@@ -2053,6 +2063,7 @@ export class SessionStore {
         // normalization round-trip and reshape persisted-state bytes (the
         // storage-render goldens catch exactly that).
         const session = buildSession(envelope.payload);
+        this.markRefLedgerConflicts(session);
         if (hasNegativePersistedTokens(envelope.payload)) {
             // #408: sync context — debounce the stale-file rewrite
             // (buildSession already clamped the in-memory value).
@@ -2094,6 +2105,7 @@ export class SessionStore {
     private afterLoad(id: string, view: LegacySessionLike): Session {
         const record = viewToRecord(view);
         const session = buildSession(record);
+        this.markRefLedgerConflicts(session);
         // #4788 D2: a cold load IS a disk proof of this live revision.
         this.noteDurable(id, session.revisionEpoch);
         if (hasNegativePersistedTokens(record)) {
@@ -2165,6 +2177,7 @@ export class SessionStore {
      *  rows for this session → no-op. Multi-generation ids (edits) are
      *  excluded by seqByRaw itself — their legacy refs stay put. */
     private maybeRestampToLedger(session: Session): void {
+        if (hasRefLedgerConflict(session)) return;
         const state = session.state as (CompressionState & { refLedgerAligned?: boolean });
         if (state.refLedgerAligned === true) return;
         if (!state.messageRefs || Object.keys(state.messageRefs.byRaw).length === 0) return;
@@ -2228,6 +2241,22 @@ export class SessionStore {
             // load blocker — a failed stamp leaves the legacy refs intact.
             this.log("warn", `[persist] ref/ledger alignment skipped for ${session.id}: ${err instanceof Error ? err.message : String(err)}`);
         }
+    }
+
+    /** Detects retained old-vs-current ref collisions before this process can
+     *  resolve a ref into a mutation. Read-only: it neither renumbers nor
+     *  deletes anything. An unavailable query cannot clear an earlier
+     *  conflict; missing historical rows cannot establish past uniqueness. */
+    private markRefLedgerConflicts(session: Session): void {
+        const collisions = this.shadow?.refHistoryCollisions(session.id) ?? null;
+        if (collisions === null || collisions.length === 0) return;
+        session.refLedgerConflict = collisions;
+        session.metadata.refLedgerConflict = true;
+        const sample = collisions.slice(0, 5).map((c) => c.ref).join(", ");
+        this.log(
+            "warn",
+            `[persist] ${session.id}: ${collisions.length} retained message ref(s) collide with the current refs ledger (${sample}); ref-resolving mutations are blocked for this session`,
+        );
     }
 
     /** #5608-D: consume the deferred #4316 alignment exactly once at the
@@ -3219,6 +3248,10 @@ export class SessionStore {
         const envelope = this.loadEnvelope(incoming.id, incoming.meta);
         if (!envelope) return null;
         const disk = envelope.payload;
+        // Quarantine is monotonic even when the incoming state wins arbitration.
+        if (disk.metadata?.refLedgerConflict === true) {
+            (incoming.metadata ??= {}).refLedgerConflict = true;
+        }
         const diskRequests = disk.stats?.requests ?? disk.requests ?? 0;
         const incRequests = incoming.stats?.requests ?? incoming.requests ?? 0;
         if (incRequests < diskRequests) return disk;
@@ -3358,8 +3391,18 @@ export class SessionStore {
         // the JSON envelope, and the stamp must say legacy for that copy.
         const stamp = this.liveStorageStamp;
         return () => {
+            // The unified record can be newer than its envelope, including
+            // index-only writes. Counter arbitration cannot clear this fact.
+            if (hasRefLedgerConflict(session) || this.shadow?.getSessionMetadata(session.id)?.refLedgerConflict === true) {
+                session.metadata.refLedgerConflict = true;
+            }
             const record = this.buildRecordForSave(session, stamp);
             const disk = this.staleDiskPayload(record);
+            if (record.metadata?.refLedgerConflict === true || disk?.metadata?.refLedgerConflict === true) {
+                session.metadata.refLedgerConflict = true;
+                (record.metadata ??= {}).refLedgerConflict = true;
+                if (disk) (disk.metadata ??= {}).refLedgerConflict = true;
+            }
             if (disk === null) {
                 // #3301: external-converter import payload rides exactly ONE
                 // save into the unified index (first-open imports take the
@@ -3408,6 +3451,7 @@ export class SessionStore {
             // arbitration the write side just used.
             this.convergeToDisk(session, disk);
             if (!this.egressProjectionFrozen(session)) this.shadow?.record(disk);
+            this.markRefLedgerConflicts(session);
             // Rewrite the disk's own payload: content-identical no-op that
             // preserves the newer state while satisfying the write chain.
             this.noteOwnCommit(session.id, disk);
@@ -4324,8 +4368,10 @@ export class SessionStore {
         const cloned = await this.shadow?.createForkAsync(parentId, toLegacyLike(session)) ?? false;
         if (!cloned) {
             if (!this.flushSync(session)) throw new Error("fork persistence failed");
+            this.markRefLedgerConflicts(session);
             return;
         }
+        this.markRefLedgerConflicts(session);
         await this.maybeCutForkBaseAsync(session);
         // A failure here leaves a COMPLETE durable fork receipt in the DB.
         // The exact retry repairs its envelope; never delete an uncertain commit.

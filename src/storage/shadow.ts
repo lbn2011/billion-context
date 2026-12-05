@@ -35,7 +35,7 @@ import { planIngest, planIngestDelta, planIngestReanchor, loadLegacyView, Legacy
 import type { CcrLedgerRow } from "./slim.ts";
 import { splitMediaContent } from "./identity.js";
 import { rebuildEgressKstateOverlay, type EgressBlockSnapshot } from "./egress-block.ts";
-import type { BlockView } from "../session.js";
+import type { BlockView, RefHistoryCollision } from "../session.js";
 import { effectiveJsonWriterOff, egressPlaneGateOn, resolveStorageMode, resolveStorageWalJournalSizeLimit, unifiedSelectionIsSqlite, type StorageMode } from "../knobs.js";
 import { dataDirName } from "../paths.js";
 import { UnifiedStore, StorageIntegrityError, type CheckpointRow, type SessionSummaryRow, type WebSummaryRow } from "./store.ts";
@@ -1443,6 +1443,20 @@ export class UnifiedShadow {
     seqByRaw(sessionId: string): Map<string, number> | null {
         if (this.sync === null) return null;
         return this.sync.seqByRaw(sessionId);
+    }
+
+    /** Retained ref-history collisions (see UnifiedStore.findRefHistoryCollisions).
+     *  Full-trust only: a stale index could invent or miss a conflict, so a
+     *  degraded/shadow read returns null and the caller must not treat that as
+     *  a clean bill of health. */
+    refHistoryCollisions(sessionId: string): RefHistoryCollision[] | null {
+        if (this.sync === null) return null;
+        if (this.stats.disabled) return null;
+        try {
+            return this.sync.findRefHistoryCollisions(sessionId);
+        } catch {
+            return null;
+        }
     }
 
     /** #4316 PR3/3: live (non-retired) message row count. */
