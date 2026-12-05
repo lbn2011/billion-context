@@ -147,6 +147,10 @@ permanent fix; avoid `sudo`.
 Prefer containers? A `Dockerfile` ships at the repository root — see
 [Running in Docker](#running-in-docker) below.
 
+## Desktop tray (BiliTray)
+
+Prefer always-on desktop stats over a browser tab? **BiliTray** is a standalone system-tray indicator (macOS / Windows / Linux) that polls the loopback admin API and shows live sessions, context pressure and cache hit rate in your tray tooltip and menu. It ships via GitHub Releases only — not part of the npm package or any plugin lane, so installs stay unchanged. Docs: [tray/README.md](tray/README.md).
+
 ## Quickstart
 
 Three ways to use it — pick one:
