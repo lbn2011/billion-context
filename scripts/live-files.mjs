@@ -192,6 +192,11 @@ export const LIVE_FILES = [
     // spawn tripwire alone, like #3890's
     "tests/contract-v2-stake-latches.test.ts",
     "tests/contract-v2-stake-verify-attach.test.ts",
+    // #8126: the runtime row spawnSyncs ONE one-shot node child running the
+    // generated shim against a fake ESM entry in its own mkdtemp dir; no
+    // ports, no network, no servers, so the zone band is irrelevant — the
+    // entry is for the tripwire alone, like #3890/#5114
+    "tests/kimi-plugin-manifest.test.ts",
 ];
 
 /** Band width per live file: the zone ladder drifts +1 per EADDRINUSE retry;
