@@ -1304,11 +1304,12 @@ function changelogCatOf(rawLine) {
             $("st-gross-sub").textContent = t("ov.gross_note") + ((o.savedEstimated || 0) > 0 ? " · " + t("ov.saved_from_legacy", { n: fmtW(o.savedEstimated) }) : "")
                 + (o.savedUsdGrossTotal
                     ? " · " + (mra ? t("ov.gross_formula", { f: o.foldsTotal, g: fmtW(o.grossSavedTotal), r: mra.r, n: fmtUsd(o.savedUsdGrossTotal) }) : t("ov.money_eq", { n: fmtUsd(o.savedUsdGrossTotal) }))
-                    : "");
+                    : "")
+                + (o.savingsEstimated ? " · " + t("ov.est_mark") : "");
             const netEl = $("st-netsaved");
             netEl.textContent = o.hasFoldData ? ((o.netSavedTotal || 0) < 0 ? "-" : "") + fmtW(Math.abs(o.netSavedTotal || 0)) : t("common.none");
             netEl.title = o.hasFoldData && o.netSavedTotal ? String(Math.round(Number(o.netSavedTotal))) : "";
-            $("st-net-sub").textContent = o.hasFoldData ? t("ov.sub_repay", { r: fmtW(o.repayTotal || 0), s: fmtW(o.summaryCostTotal || 0) }) + ((o.savedEstimated || 0) > 0 ? " · " + t("ov.net_excl") : "") + ((o.coverageLostFrozenTotal || 0) > 0 ? " · " + t("ov.covlost_note", { n: o.coverageLostFoldTotal || 0, x: fmtW(o.coverageLostFrozenTotal) }) : "") : "";
+            $("st-net-sub").textContent = o.hasFoldData ? t("ov.sub_repay", { r: fmtW(o.repayTotal || 0), s: fmtW(o.summaryCostTotal || 0) }) + ((o.savedEstimated || 0) > 0 ? " · " + t("ov.net_excl") : "") + ((o.coverageLostFrozenTotal || 0) > 0 ? " · " + t("ov.covlost_note", { n: o.coverageLostFoldTotal || 0, x: fmtW(o.coverageLostFrozenTotal) }) : "") + ((o.blockDeadFrozenTotal || 0) > 0 ? " · " + t("ov.blockdead_note", { n: o.blockDeadFoldTotal || 0, x: fmtW(o.blockDeadFrozenTotal) }) : "") : "";
             if (o.hasFoldData && o.savedUsdTotal) $("st-net-sub").textContent += " · " + t("ov.money_eq", { n: fmtUsd(o.savedUsdTotal) }) + (mra ? " " + t("ov.net_rates", mra) : "");
             $("st-hitpct").textContent = o.hitPct == null ? t("common.none") : o.hitPct.toFixed(1) + "%";
             // #4899: fleet money totals — only priced sessions contribute; no
@@ -1688,9 +1689,9 @@ function changelogCatOf(rawLine) {
                 ab.hidden = false;
                 ab.classList.add("show");
                 if (a.pendingRestart) {
-                    ab.innerHTML = '<strong>' + t("advisory.on") + '</strong> <span class="mono">[' + a.id + "]</span> " + t("advisory.restartDesc") + "<span>" + (a.reason || "") + "</span>" + t("advisory.restartHint");
+                    ab.innerHTML = '<strong>' + t("advisory.on") + '</strong> <span class="mono">[' + escapeHtml(a.id) + "]</span> " + t("advisory.restartDesc") + "<span>" + escapeHtml(a.reason || "") + "</span>" + t("advisory.restartHint");
                 } else {
-                    ab.innerHTML = '<strong>' + t("advisory.on") + '</strong> <span class="mono">[' + a.id + "]</span> " + t("advisory.desc") + "<span>" + (a.reason || "") + "</span>" + t("advisory.hint") + '<span class="mono">npm install -g billion-context@' + (a.targetFailed ? "latest" : a.target || "latest") + "</span>";
+                    ab.innerHTML = '<strong>' + t("advisory.on") + '</strong> <span class="mono">[' + escapeHtml(a.id) + "]</span> " + t("advisory.desc") + "<span>" + escapeHtml(a.reason || "") + "</span>" + t("advisory.hint") + '<span class="mono">npm install -g billion-context@' + escapeHtml(a.targetFailed ? "latest" : a.target || "latest") + "</span>";
                 }
             } else {
                 ab.hidden = true;
@@ -1706,7 +1707,8 @@ function changelogCatOf(rawLine) {
             if (w && w.tripped) {
                 wb.hidden = false;
                 wb.classList.add("show");
-                wb.innerHTML = '<strong>' + t("wedge.on") + '</strong> <span class="mono">' + w.hosts.join(", ") + '</span>' + t("wedge.desc") + t("wedge.hint");
+                const hint = (w.coldStartHosts && w.coldStartHosts.length > 0) ? t("wedge.hintColdStart") : t("wedge.hint");
+                wb.innerHTML = '<strong>' + t("wedge.on") + '</strong> <span class="mono">' + w.hosts.join(", ") + '</span>' + t("wedge.desc") + hint;
             } else {
                 wb.hidden = true;
                 wb.classList.remove("show");
@@ -3960,12 +3962,63 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         d.blockDetails.forEach((b) => { L.push(""); L.push(buildBlockMd(b)); });
         return L.join("\\n");
     }
-    // #3057 report export: MD/SVG render server-side (/__bili/session-report); the browser downloads MD and rasterizes the closed-vector SVG to PNG.
-    function downloadUrl(url, name) {
-        var a = document.createElement("a");
-        a.href = url; a.download = name;
-        document.body.appendChild(a); a.click(); a.remove();
-        setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
+    // #7233: every web-panel export goes through this one saver. It prefers the
+    // File System Access API (Chromium on loopback is a secure context, so
+    // showSaveFilePicker is available) so the file lands where the user picks
+    // it; when the API is absent (Firefox/Safari, or a remote panel that is not
+    // a secure context) or the user closes the picker, it falls back to the
+    // plain blob download — byte-identical to the previous behavior.
+    async function saveBlob(blob, name) {
+        if (typeof window.showSaveFilePicker === "function") {
+            const opts = { suggestedName: name };
+            const dot = name.lastIndexOf(".");
+            if (dot > 0) {
+                const ext = "." + name.slice(dot + 1);
+                opts.types = [{ description: "File", accept: { [blob.type || "application/octet-stream"]: [ext] } }];
+            }
+            try {
+                const handle = await window.showSaveFilePicker(opts);
+                const writable = await handle.createWritable();
+                await writable.write(blob);
+                await writable.close();
+                return;
+            } catch (e) {
+                if (e && e.name === "AbortError") return; // user closed the picker - no download
+                // any other error (e.g. NotAllowedError after a fetch consumed the
+                // click's transient activation) falls through to the plain download
+            }
+        }
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = name;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 4000);
+    }
+    // #7233: session-scoped exports are named by title (what users search by) +
+    // an id prefix, not the bare UUID. The full id is dropped because the title
+    // + 8-hex prefix is what a human greps for; the picker treats it as a
+    // suggestion and the browser de-duplicates collisions on the fallback path.
+    // The slug is sanitized char-by-char (backslash-free) so it survives the
+    // WEB_CLIENT template-literal escaping: filesystem-unsafe and control chars
+    // become spaces, everything else (incl. non-ASCII titles) is kept.
+    function exportName(prefix, d) {
+        const id8 = String(d.id).slice(0, 8);
+        let slug = "";
+        if (d.title) {
+            for (const ch of String(d.title)) {
+                const code = ch.codePointAt(0);
+                const unsafe = (code === 92 || code === 47 || code === 58 || code === 42
+                    || code === 63 || code === 34 || code === 60 || code === 62 || code === 124
+                    || code < 32 || code === 127);
+                slug += unsafe ? " " : ch;
+            }
+            slug = slug.replace(/ +/g, " ").trim();
+            if (slug.length > 40) slug = slug.slice(0, 39).trimEnd() + "…";
+        }
+        return "billion-context-" + prefix + (slug ? "-" + slug : "") + "-" + id8 + ".md";
     }
     function svgToPngBlob(svgStr, w, h) {
         return new Promise(function (resolve, reject) {
@@ -4000,7 +4053,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             try {
                 var r = await json(API_ROOT + "/session-report?format=md&" + q);
                 if (!r || typeof r.md !== "string") throw new Error("no report");
-                downloadUrl(URL.createObjectURL(new Blob([r.md], { type: "text/markdown;charset=utf-8" })), base + ".md");
+                await saveBlob(new Blob([r.md], { type: "text/markdown;charset=utf-8" }), base + ".md");
             } catch (e) { toast(t("toast.failed", { msg: e.message }), "err"); } finally { busy(mdBtn, false); }
         });
         if (pngBtn) pngBtn.addEventListener("click", async function () {
@@ -4009,7 +4062,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
                 var r = await json(API_ROOT + "/session-report?format=svg&" + q);
                 if (!r || !r.svg) throw new Error("no report");
                 var blob = await svgToPngBlob(r.svg, r.w || 920, r.h || 800);
-                downloadUrl(URL.createObjectURL(blob), base + ".png");
+                await saveBlob(blob, base + ".png");
             } catch (e) { toast(t("toast.failed", { msg: e.message }), "err"); } finally { busy(pngBtn, false); }
         });
     }
@@ -4019,14 +4072,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         if (cp) cp.addEventListener("click", () => copyText(buildBlocksMd(d), cp));
         const dl = $("blocks-dl");
         if (dl) dl.addEventListener("click", () => {
-            const url = URL.createObjectURL(new Blob([buildBlocksMd(d)], { type: "text/markdown;charset=utf-8" }));
-            const a = document.createElement("a");
-            a.href = url;
-            a.download = "billion-context-blocks-" + String(d.id).replace(/[^A-Za-z0-9._-]/g, "_") + ".md";
-            document.body.appendChild(a);
-            a.click();
-            a.remove();
-            setTimeout(() => URL.revokeObjectURL(url), 4000);
+            saveBlob(new Blob([buildBlocksMd(d)], { type: "text/markdown;charset=utf-8" }), exportName("blocks", d));
         });
         // Per-block copy buttons live inside <summary>, so stop propagation/toggle.
         document.querySelectorAll(".blk-copy").forEach((btn) => {
@@ -4377,12 +4423,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             busy(dlB, true);
             try {
                 const md = await grab();
-                const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
-                const a = document.createElement("a");
-                a.href = URL.createObjectURL(blob);
-                a.download = "billion-context-cacherpt-" + String(d.id).replace(/[^A-Za-z0-9._-]/g, "_") + ".md";
-                document.body.appendChild(a); a.click(); a.remove();
-                setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+                await saveBlob(new Blob([md], { type: "text/markdown;charset=utf-8" }), exportName("cacherpt", d));
             } catch (e) { toast(t("toast.failed", { msg: e.message }), "err"); } finally { busy(dlB, false); }
         });
     }
@@ -4461,14 +4502,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") hideQTip(); });
         window.addEventListener("hashchange", hideQTip);
         if (dlBtn) dlBtn.addEventListener("click", () => {
-            const url = URL.createObjectURL(new Blob([md], { type: "text/markdown;charset=utf-8" }));
-            const a = document.createElement("a");
-            a.href = url;
-            a.download = "billion-context-handoff-" + String(d.id).replace(/[^A-Za-z0-9._-]/g, "_") + ".md";
-            document.body.appendChild(a);
-            a.click();
-            a.remove();
-            setTimeout(() => URL.revokeObjectURL(url), 4000);
+            saveBlob(new Blob([md], { type: "text/markdown;charset=utf-8" }), exportName("handoff", d));
         });
     }
 
@@ -5946,13 +5980,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
                     const unreadable = response.headers.get("x-bili-log-incomplete");
                     if (unreadable) toast(t("logs.incomplete", { n: unreadable }), "err");
                     const blob = await response.blob();
-                    const a = document.createElement("a");
-                    a.href = URL.createObjectURL(blob);
-                    a.download = all ? "billion-context-full-log.txt" : "billion-context-log.txt";
-                    document.body.appendChild(a);
-                    a.click();
-                    a.remove();
-                    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+                    await saveBlob(blob, all ? "billion-context-full-log.txt" : "billion-context-log.txt");
                 } catch (e) {
                     toast(t("toast.failed", { msg: e.message }), "err");
                 } finally {

@@ -3,6 +3,7 @@ import {
     countMessageTokens,
     defaultCountTokens,
     formatRanges,
+    hasUnrecoverableMediaPayload,
     viableRanges,
     type CompressionCore,
     type Config,
@@ -15,11 +16,13 @@ import { conflictClientOf, conflictEventsOf, formatConflictSection } from "./con
 import { getOpenUpstreamCircuits } from "./upstream-alerts.js";
 import { activeThrottleHolds } from "./upstream-throttle.js";
 import { dshLedgerFloorTokens } from "./server/budget.js";
+import { REMOTE_IMAGE_TOKENS } from "./image-tokens.js";
 import { getBlindTunnelStats } from "./mitm.js";
 import { pckAblations } from "./pck-probe.js";
 import { getUnrecognizedPathStats } from "./server/observability.js";
 import { ccrEnabled, ccrLoopConfig, contentStoreOf } from "./store.js";
 import { coveredRefSpan } from "./decompress-shared.js";
+import { readGenerationBoundary } from "./generation-boundary.js";
 import { describeUncoveredRuns, formatProtectedMass, shortTokenCount, uncoveredAudit } from "./uncovered.js";
 import { withoutTurnSeparators } from "./turn-separator.js";
 import { forkAdoptionSkippedOf } from "./fork-adoption.js";
@@ -112,6 +115,88 @@ function fmtBytes(n: number): string {
 // #2366: usage fraction at which the PRESSURE NOTE becomes worth showing —
 // below it the window still has headroom and "stop folding" is noise.
 const PRESSURE_NOTE_USAGE_FRACTION = 0.6;
+// #5620: unrecoverable-media floor — live messages carrying remote-URL / file-ref
+// media can never fold (#1188/#2609) and turn integrity pins the turns around
+// them (#684); when that mass is a meaningful share of the window, name it so a
+// high-usage low-compressible session explains its own floor instead of reading
+// as a broken compressor.
+const MEDIA_FLOOR_REPORT_FRACTION = 0.05;
+// #5620 review fix: the local text meter only sees the "[image]" placeholder
+// for openai-wire image parts (kernel/src/wire/openai.ts) — ~2 tok per remote
+// image against its billed cost, so estimate-only mass never crosses the gate
+// in exactly the sessions this line exists for. Add the billed-grade prior the
+// billing lane already uses for images whose bytes bili never sees
+// (REMOTE_IMAGE_TOKENS, src/image-tokens.ts) per remote-URL image payload.
+// Mirrors the media branches of hasUnrecoverableMediaPayload over the shapes
+// reachable in ctx.messages. Mid-conversation system messages keep their
+// rawAnthropicMessage sidecar in the core array (kernel/src/wire/anthropic.ts),
+// so the predicate's system sidecar branches CAN fire — like any payload with
+// no remote-image branch here (file refs, Google fileData/videoMetadata) they
+// count toward `count` without an image prior.
+interface MediaSidecarView {
+    rawOpenaiContent?: unknown;
+    rawOpenaiContentParts?: unknown;
+    rawAnthropicBlock?: unknown;
+    rawResponsesItem?: unknown;
+}
+const asSidecarObj = (v: unknown): Record<string, unknown> | undefined =>
+    typeof v === "object" && v !== null ? (v as Record<string, unknown>) : undefined;
+// Same inline test as the kernel predicate (isInlineDataUrl): data: URLs carry
+// their bytes and stay archivable (#2607); everything else is remote.
+const isRemoteImageUrl = (u: unknown): boolean =>
+    typeof u === "string" && !/^data:[^;,]+(?:;base64)?,.+$/i.test(u);
+function remoteImagePayloadCount(m: CoreMessage & MediaSidecarView): number {
+    let n = 0;
+    const part = asSidecarObj(m.rawOpenaiContent);
+    if (part?.type === "image_url") {
+        if (isRemoteImageUrl(asSidecarObj(part.image_url)?.url)) n += 1;
+    } else if (Array.isArray(m.rawOpenaiContentParts)) {
+        for (const p of m.rawOpenaiContentParts) {
+            const po = asSidecarObj(p);
+            if (po?.type === "image_url" && isRemoteImageUrl(asSidecarObj(po.image_url)?.url)) n += 1;
+        }
+    }
+    // anthropic wire: url-source images, block-level or inside tool_result.
+    const imgSourceRemote = (source: unknown): boolean => {
+        const s = asSidecarObj(source);
+        return s?.type === "url" ? isRemoteImageUrl(s.url) : false;
+    };
+    const ab = asSidecarObj(m.rawAnthropicBlock);
+    if (ab) {
+        if (ab.type === "image") {
+            if (imgSourceRemote(ab.source)) n += 1;
+        } else if (ab.type === "tool_result" && Array.isArray(ab.content)) {
+            for (const b of ab.content) {
+                const bo = asSidecarObj(b);
+                if (bo?.type === "image" && imgSourceRemote(bo.source)) n += 1;
+            }
+        }
+    }
+    // responses wire: input_image items carry image_url as a bare string.
+    const item = asSidecarObj(m.rawResponsesItem);
+    if (item) {
+        const imgs: unknown[] = [];
+        if (item.type === "input_image") imgs.push(item);
+        for (const key of ["content", "output"] as const) {
+            const arr = item[key];
+            if (Array.isArray(arr))
+                for (const p of arr) if (asSidecarObj(p)?.type === "input_image") imgs.push(p);
+        }
+        for (const p of imgs) if (isRemoteImageUrl(asSidecarObj(p)?.image_url)) n += 1;
+    }
+    return n;
+}
+function mediaFloorMass(messages: readonly CoreMessage[]): { count: number; tokens: number } {
+    let count = 0;
+    let tokens = 0;
+    for (const m of messages) {
+        if (!hasUnrecoverableMediaPayload(m)) continue;
+        count += 1;
+        tokens += countMessageTokens(m, defaultCountTokens);
+        tokens += remoteImagePayloadCount(m as CoreMessage & MediaSidecarView) * REMOTE_IMAGE_TOKENS;
+    }
+    return { count, tokens };
+}
 // #2362: render dead refs as compact ref spans ("m09539, m09543–m09558").
 function formatDeadRefSpans(refs: string[]): string {
     const nums = refs
@@ -257,6 +342,22 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
         if (estTotal > 0) billedLine += ` · est-view total ${estTotal} tok · ratio ${(billed / estTotal).toFixed(1)}×`;
         extra.push("");
         extra.push(billedLine);
+        // #5021: occupancy anchor. BILLED INPUT is an absolute count with no
+        // denominator, and the kernel's COMPRESSED BLOCKS header prints a
+        // LIFETIME "original" total right above it — an agent that does not
+        // know the route's window reads both as current occupancy and
+        // concludes the context is nearly full (measured incident: a session
+        // at 116,902 of a 1,000,000-token window reported "context exhausted"
+        // to its user and stopped working at 11.7%). One line answers "how
+        // much is left" without the agent having to guess a domain it cannot
+        // see: the window only lives in this process's config.
+        const occupancyLimit = ctx.config.modelContextLimit;
+        if (occupancyLimit > 0) {
+            const used = Math.max(0, billed);
+            const occupancyPct = (used / occupancyLimit) * 100;
+            const remaining = Math.max(0, occupancyLimit - used);
+            extra.push(`CONTEXT: ${used} / ${occupancyLimit} tok used (${occupancyPct.toFixed(1)}%) · ${remaining} tok remaining of the input budget`);
+        }
         if (estTotal > 0 && billed / estTotal >= 1.5) {
             extra.push("NOTE: the token figures in the report above are local estimates and run well below what upstream actually bills (tokenizer-dependent; CJK-heavy content is the usual cause). Judge context pressure from BILLED INPUT; use the breakdown only to locate what to compress.");
         }
@@ -317,6 +418,15 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
                 const usageBase = ctx.config.bandBaseLimit ?? ctx.config.modelContextLimit;
                 extra.push(`PRESSURE NOTE: billed input sits at ${Math.round(nudge.contextUsage * 100)}% of the ${usageBase}-token window while max compressible mass is only ~${nudge.breakdown.maxPending} tokens — little left to fold. Repeated small folds rewrite the prefix (forfeiting cache hits) while reclaiming almost nothing; continue the task instead of folding again unless pressure climbs further.`);
             }
+            // #5620: the note above misses the media-wall case — its gate needs
+            // maxPending < growth step, but pinned turns keep a range advertised
+            // forever, so report the never-foldable mass itself whenever it is a
+            // meaningful share of the window.
+            const limit = ctx.config.modelContextLimit;
+            const mediaFloor = mediaFloorMass(ctx.messages);
+            if (mediaFloor.count > 0 && limit > 0 && mediaFloor.tokens >= MEDIA_FLOOR_REPORT_FRACTION * limit) {
+                extra.push(`MEDIA FLOOR: ${mediaFloor.count} live message(s) carry unrecoverable media (remote URL / file references with no stored bytes) ≈ ${mediaFloor.tokens} tok (text estimate + ${REMOTE_IMAGE_TOKENS} tok per remote image; ~${Math.round((100 * mediaFloor.tokens) / limit)}% of the ${limit}-token limit) — these can never fold (#1188/#2609) and turn integrity pins the turns around them (#684); the context floor includes this mass plus system/tools/block anchors. Only fewer such images (or a fresh session) lowers the floor.`);
+            }
             // #847: only advertise ranges the submit gate accepts — the gate
             // counts raw chars (minCompressRange), not tokens, so a range can
             // be "viable" yet deterministically uncompressible.
@@ -346,7 +456,8 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
         // Base-only report; never fall back to a stale snapshot.
     }
     // #4331: uncovered history — contiguous runs outside every active block AND
-    // outside the live offer above (older than the protected recent window).
+    // outside the live offer above (older than the protected window, or inside
+    // one of its components).
     // They keep going upstream raw while no surface names them; additive
     // section, rendered only when non-trivial. Advisory: any failure skips it.
     try {
@@ -366,7 +477,7 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
             const totalMsgs = runs.reduce((s, r) => s + r.count, 0);
             const totalTok = runs.reduce((s, r) => s + r.tokens, 0);
             extra.push("");
-            extra.push(`UNCOVERED HISTORY — ${totalMsgs} msg(s) across ${runs.length} run(s), ${shortTokenCount(totalTok)} tok, sit outside every active block and are absent from the Compressible-ranges list above (older than the protected recent window): ${describeUncoveredRuns(runs)}. They keep going upstream raw (runs may sit below the fold-size gate — named for visibility, not as fold suggestions); inspect their rows with scope:"uncompressed".`);
+            extra.push(`UNCOVERED HISTORY — ${totalMsgs} msg(s) across ${runs.length} run(s), ${shortTokenCount(totalTok)} tok, sit outside every active block and are absent from the Compressible-ranges list above (outside the offered ranges — either older than the protected window, or inside one of its components): ${describeUncoveredRuns(runs)}. They keep going upstream raw (runs may sit below the fold-size gate — named for visibility, not as fold suggestions); inspect their rows with scope:"uncompressed".`);
         }
     } catch {
         // Advisory section; never break the status report.
@@ -400,6 +511,24 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
                 extra.push(`HOST-NATIVE COMPACTION — the client (${lane ?? "unknown lane"}) compacted this conversation natively at ${atIso} and bili rebased onto it at ${rebasedIso}. Refs minted before that boundary no longer resolve — compress only the live refs listed above (DEAD REFS names which ones died).`);
             }
         }
+    }
+    // #5542: witnessed/detected generation boundary — the ref ledger restarted
+    // mid-conversation (persona fork or native-compaction rebase) or previous-
+    // generation residue was detected. Display-only, user-visible in tool
+    // output: the canonical surface saying "your old refs are dead and here is
+    // why", so the model stops retrying them and verifies execution tails.
+    try {
+        const genBnd = readGenerationBoundary(ctx.session);
+        if (genBnd) {
+            const genIso = new Date(genBnd.at).toISOString();
+            const why = genBnd.reason ?? "previous-generation ref residue detected in visible history";
+            const detailTxt = genBnd.detail ? ` ${genBnd.detail}.` : "";
+            const frontierTxt = genBnd.frontier ? ` Previous-generation frontier: ${genBnd.frontier}.` : "";
+            extra.push("");
+            extra.push(`GENERATION BOUNDARY — this session's ref ledger was reset mid-conversation (${why}, ${genIso}).${detailTxt}${frontierTxt} Refs above that frontier belong to the previous generation and are PERMANENTLY INERT here: compress/decompress targeting them always fails by design — do not retry variations. Any number at or below the frontier that exists in this report may point at a DIFFERENT message than before the boundary. If your last pre-boundary instruction involved executing steps (writes, commands, pushes, syncs, deploys), verify disk/git state before reporting completion.`);
+        }
+    } catch {
+        // Display-only; never break the status report.
     }
     if (breaker) {
         extra.push("");
@@ -543,8 +672,12 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
     // wedge — detection-only alarm surface, same lane as the advisory above.
     const rw = getResolverWedgeState();
     if (rw) {
+        const cold = rw.coldStartHosts.length;
+        const remedy = cold > 0
+            ? `egress routes through an upstream proxy (-F/--forward-proxy) — ${cold} of these were never resolved by this process, so restarting the proxy is unlikely to help (a fresh process would hit the same resolver)`
+            : `the proxy process restarts or egress routes through an upstream proxy (-F/--forward-proxy) — this process resolved these hosts before the wedge`;
         extra.push("");
-        extra.push(`RESOLVER WEDGE SUSPECTED (instance-level): this process's OS name resolution keeps failing for ${rw.hosts.length} host(s) that resolved fine before (${rw.hosts.slice(0, 5).join(", ")}${rw.hosts.length > 5 ? ", …" : ""}) — model requests 502 until the proxy process restarts or egress routes through an upstream proxy (-F/--forward-proxy). Live state: the resolverWedge field of GET /__bili/status.`);
+        extra.push(`RESOLVER WEDGE SUSPECTED (instance-level): this process's OS name resolution keeps failing for ${rw.hosts.length} host(s) (${rw.hosts.slice(0, 5).join(", ")}${rw.hosts.length > 5 ? ", …" : ""}) — model requests 502 until ${remedy}. Live state: the resolverWedge field of GET /__bili/status.`);
     }
     const upd = getUpdateVisibility(VERSION);
     const updateAction = updateBannerPayload(upd);
