@@ -3224,7 +3224,7 @@ export async function pipePluginChatWithStrip(
     // full argument JSON (observe-only; bytes are still forwarded verbatim per
     // #1039) so settleWitnesses can ring-record each complete tool call for
     // id-less MCP routing.
-    const seenToolCalls = new Map<string, { label: string; id: string; name: string; argsLen: number; frags: number; args: string }>();
+    const seenToolCalls = new Map<string, { label: string; id: string; name: string; argsLen: number; frags: number; args: string; witnessed?: boolean }>();
     // #2580 (#1518 stage 2): compress argument fragments are held until
     // content_block_stop so invalid JSON can be salvaged BEFORE the host's
     // strict JSON.parse aborts the turn; valid bytes are released untouched.
@@ -3235,7 +3235,10 @@ export async function pipePluginChatWithStrip(
         if (!session) return;
         for (const tc of seenToolCalls.values()) {
             if (tc.name.length === 0) continue;
-            recordToolWitness(session.id, tc.name, tc.args, tc.id);
+            if (!tc.witnessed) {
+                recordToolWitness(session.id, tc.name, tc.args, tc.id);
+                tc.witnessed = true;
+            }
             // #4580: the same observation carries the host's tool_use id —
             // ring it so a later tools/call stamped with that id routes to
             // THIS lane even when the shared MCP shim is bound elsewhere.
@@ -3789,7 +3792,10 @@ export async function pipePluginChatWithStrip(
                         const firstToolFragment = !seenToolCalls.has(key);
                         const accTc = seenToolCalls.get(key) ?? { label: `idx=${tIdx}`, id: "", name: "", argsLen: 0, frags: 0, args: "" };
                         if (ci === 0 && firstToolFragment) setReplyTool(key, "", "", "", true);
-                        if (typeof t["id"] === "string" && t["id"]) accTc.id = t["id"];
+                        if (typeof t["id"] === "string" && t["id"]) {
+                            accTc.id = t["id"];
+                            if (session) recordToolUseId(accTc.id, session.id);
+                        }
                         const fn = t["function"];
                         if (fn && typeof fn === "object") {
                             const f = fn as Record<string, unknown>;
@@ -3931,6 +3937,10 @@ export async function pipePluginChatWithStrip(
                     frags: 1,
                     args: "",
                 });
+                // Ring tool_use id eagerly before forwarding start/stop frames: hosts
+                // dispatch each tool call upon content_block_stop while later blocks
+                // in the same turn are still streaming.
+                if (session && tcId.length > 0) recordToolUseId(tcId, session.id);
                 setReplyTool(`block:${blockIndex}`, tcName, tcId, JSON.stringify(cb?.["input"] ?? {}), true);
                 if (tcName === COMPRESS_TOOL_NAME) heldCompressBlocks.set(blockIndex, { id: tcId, frags: 0, json: "" });
             } else if (bt === "thinking" || bt === "redacted_thinking") sawThinking = true;
@@ -3947,8 +3957,21 @@ export async function pipePluginChatWithStrip(
                 heldCompressBlocks.delete(stopIndex);
                 const salvage = salvageCompressArgs(held.json, held.id || `block=${stopIndex}`);
                 loggerLog(salvage.action === "verbatim" ? "debug" : "warn", `[plugin] compress tool args ${salvage.action}: ${held.json.length} char(s), ${held.frags} fragment(s), ${salvage.ranges} range(s)${salvage.kind ? `, kind=${salvage.kind}` : ""} (#2580)`);
+                const accTc = seenToolCalls.get(`block:${stopIndex}`);
+                if (accTc) accTc.args = salvage.out;
+                if (session) {
+                    recordToolWitness(session.id, COMPRESS_TOOL_NAME, salvage.out, held.id);
+                    if (accTc) accTc.witnessed = true;
+                    if (held.id.length > 0) recordToolUseId(held.id, session.id);
+                }
                 setReplyTool(`block:${stopIndex}`, COMPRESS_TOOL_NAME, held.id, salvage.out);
                 return compressDeltaFrame(stopIndex, salvage.out) + rawEvent + "\n\n";
+            }
+            const stoppedTc = seenToolCalls.get(`block:${stopIndex}`);
+            if (session && stoppedTc && stoppedTc.name.length > 0) {
+                recordToolWitness(session.id, stoppedTc.name, stoppedTc.args, stoppedTc.id);
+                stoppedTc.witnessed = true;
+                if (stoppedTc.id.length > 0) recordToolUseId(stoppedTc.id, session.id);
             }
         }
         if (ev["type"] !== "content_block_delta") {
@@ -3959,6 +3982,13 @@ export async function pipePluginChatWithStrip(
                     heldCompressBlocks.delete(idx);
                     const salvage = salvageCompressArgs(held.json, held.id || `block=${idx}`);
                     loggerLog("warn", `[plugin] compress tool args flushed at terminal without content_block_stop (${salvage.action}, ${held.json.length} char(s)) (#2580)`);
+                    const accTc = seenToolCalls.get(`block:${idx}`);
+                    if (accTc) accTc.args = salvage.out;
+                    if (session) {
+                        recordToolWitness(session.id, COMPRESS_TOOL_NAME, salvage.out, held.id);
+                        if (accTc) accTc.witnessed = true;
+                        if (held.id.length > 0) recordToolUseId(held.id, session.id);
+                    }
                     setReplyTool(`block:${idx}`, COMPRESS_TOOL_NAME, held.id, salvage.out);
                     pre += compressDeltaFrame(idx, salvage.out);
                 }
@@ -4089,16 +4119,25 @@ export async function pipePluginChatWithStrip(
                     // name is final here (#1501). Observe-only — bytes untouched.
                     const fcObj = p["functionCall"] && typeof p["functionCall"] === "object" ? p["functionCall"] as Record<string, unknown> : undefined;
                     const fcArgs = fcObj && fcObj["args"] !== null && typeof fcObj["args"] === "object" ? JSON.stringify(fcObj["args"]) : "";
+                    const fcName = fcObj && typeof fcObj["name"] === "string" ? fcObj["name"] : "";
+                    const fcId = typeof fcObj?.["id"] === "string" ? fcObj["id"] : "";
+                    let fcWitnessed = false;
+                    if (session && fcName.length > 0) {
+                        recordToolWitness(session.id, fcName, fcArgs, fcId);
+                        fcWitnessed = true;
+                        if (fcId.length > 0) recordToolUseId(fcId, session.id);
+                    }
                     seenToolCalls.set(`cand:${ci}/part:${pi}`, {
                         label: `candidate=${ci}/part=${pi}`,
-                        id: "",
-                        name: fcObj && typeof fcObj["name"] === "string" ? fcObj["name"] : "",
+                        id: fcId,
+                        name: fcName,
                         argsLen: fcArgs.length,
                         frags: 1,
                         args: fcArgs,
+                        witnessed: fcWitnessed,
                     });
                     if (protocol !== "google" || ci === 0) {
-                        setReplyTool(`google_${++replyTool}`, fcObj && typeof fcObj["name"] === "string" ? fcObj["name"] : "", typeof fcObj?.["id"] === "string" ? fcObj["id"] : "", fcArgs, true);
+                        setReplyTool(`google_${++replyTool}`, fcName, fcId, fcArgs, true);
                     }
                 }
                 if (p["thought"] === true) sawThinking = true;
@@ -4827,12 +4866,15 @@ export async function pipePluginResponsesWithStrip(
     // #1685 witness feed: function_call items carry their name at
     // output_item.added and their FULL argument string at
     // function_call_arguments.done; both are accumulate-then-record at settle.
-    const witnessedCalls = new Map<string, { name: string; args: string; named: boolean; callId: string }>();
+    const witnessedCalls = new Map<string, { name: string; args: string; named: boolean; callId: string; witnessed?: boolean }>();
     const settleWitnesses = () => {
         if (!session) return;
         for (const [itemId, wc] of witnessedCalls) {
             if (!wc.named || wc.name.length === 0) continue;
-            recordToolWitness(session.id, wc.name, wc.args, wc.callId);
+            if (!wc.witnessed) {
+                recordToolWitness(session.id, wc.name, wc.args, wc.callId);
+                wc.witnessed = true;
+            }
             // #4580: the map key is the output item's id (fc_…), i.e. the
             // host's per-call id — ring it for id-stamped tools/call routing.
             // Synthetic fallback keys ("oi:<index>") are never host-stamped;
@@ -5326,6 +5368,14 @@ export async function pipePluginResponsesWithStrip(
                                 if (typeof item?.["call_id"] === "string" && item["call_id"].length > 0) wc.callId = item["call_id"];
                                 if (typeof item?.["arguments"] === "string" && item["arguments"].length > 0) wc.args = item["arguments"];
                                 witnessedCalls.set(key, wc);
+                                if (session) {
+                                    if (typeof item?.["id"] === "string" && item["id"].length > 0) recordToolUseId(item["id"], session.id);
+                                    if (typeof item?.["call_id"] === "string" && item["call_id"].length > 0) recordToolUseId(item["call_id"], session.id);
+                                    if (type === "response.output_item.done" && !wc.witnessed && wc.named && wc.name.length > 0) {
+                                        recordToolWitness(session.id, wc.name, wc.args, wc.callId);
+                                        wc.witnessed = true;
+                                    }
+                                }
                             }
                         }
                         const resp = ev["response"] as Record<string, unknown> | undefined;
@@ -5349,6 +5399,13 @@ export async function pipePluginResponsesWithStrip(
                         const wc = witnessedCalls.get(itemId) ?? { name: "", args: "", named: false, callId: "" };
                         if (typeof ev["arguments"] === "string") wc.args = ev["arguments"];
                         witnessedCalls.set(itemId, wc);
+                        if (session) {
+                            if (wc.named && wc.name.length > 0) {
+                                recordToolWitness(session.id, wc.name, wc.args, wc.callId);
+                                wc.witnessed = true;
+                            }
+                            if (itemId.length > 0 && !itemId.startsWith("oi:")) recordToolUseId(itemId, session.id);
+                        }
                         await write(flushArgTails() + rawEvent + "\n\n");
                         continue;
                     }
