@@ -21,7 +21,7 @@ import { storeUnpromptedGate } from "../src/unprompted-gate.ts";
 
 const RANGES_HEADER = "Current compressible ranges (use these refs exactly as listed):";
 const UNCOVERED_HEADER = "Uncovered history remains";
-const NO_RANGES_REMAIN_TEXT = "No compressible ranges remain — the context is already at its minimum; continue the task without compressing.";
+const NO_RANGES_REMAIN_TEXT = "All compressible ranges offered this turn are folded — continue the task and do not re-issue compress(). This covers only the ranges you were offered, not a verdict that the session is at its minimum: the proxy's preflight pass keeps auto-compressing any residual overflow.";
 const SUMMARY = "SUMMARY-PAYLOAD-LONG-ENOUGH-FOR-THE-KERNEL-SUMMARY-MINIMUM-LENGTH-CHECK-OK";
 const MSGS_PER_TURN = 9;
 

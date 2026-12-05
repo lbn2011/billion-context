@@ -14,7 +14,7 @@ import { describeUncoveredRuns, shortTokenCount, uncoveredHistoryRuns } from "..
 // must name them. Negative gates: genuinely-drained sessions keep the verbatim
 // #1387 contract string byte-stable, sub-floor residue stays silent, and tier
 // distillation precedence is untouched.
-const NO_RANGES_REMAIN_TEXT = "No compressible ranges remain — the context is already at its minimum; continue the task without compressing.";
+const NO_RANGES_REMAIN_TEXT = "All compressible ranges offered this turn are folded — continue the task and do not re-issue compress(). This covers only the ranges you were offered, not a verdict that the session is at its minimum: the proxy's preflight pass keeps auto-compressing any residual overflow.";
 const UNCOVERED_HEADER = "Uncovered history remains";
 const STATUS_SECTION = "UNCOVERED HISTORY";
 const SUMMARY = "SUMMARY-PAYLOAD-LONG-ENOUGH-FOR-THE-KERNEL-SUMMARY-MINIMUM-LENGTH-CHECK-OK";
