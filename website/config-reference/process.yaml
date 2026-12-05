@@ -420,9 +420,9 @@ entries:
     default: "4294967296 (4 GiB)"
     env: BILI_SESSION_RESIDENT_MAX_BYTES
     group: process
-    desc_en: "Soft target for estimated resident session bytes (#2803); active/in-flight state stays pinned. Default raised from 512 MiB in #5779."
-    desc_zh: "常驻会话字节的软目标（#2803）；活动/在途状态保持钉住。默认值在 #5779 中从 512 MiB 上调。"
-    desc_ja: "推定レジデントセッションバイト数のソフト目標（#2803）。アクティブ/実行中の状態はピン留めされます。デフォルトは #5779 で 512 MiB から引き上げられました。"
+    desc_en: "Soft target for estimated resident session bytes (#2803); active/in-flight state stays pinned. Default raised from 512 MiB in #5779. If several large sessions stay open at once, size it above their combined weight (e.g. seven ~136 MiB sessions want ≥1 GiB): a saturated pool evicts idle sessions and every touch of one pays a synchronous cold load that can block the event loop for seconds (#4893); the permanent compress-refusal log names the value to raise it above."
+    desc_zh: "常驻会话字节的软目标（#2803）；活动/在途状态保持钉住。默认值在 #5779 中从 512 MiB 上调。若同时保持多个大会话打开，请按它们的合计权重上调（例如七个 ~136 MiB 会话需要 ≥1 GiB）：池子饱和时空闲会话被逐出，每次触碰都要付一次同步冷加载，可阻塞事件循环数秒（#4893）；压缩永久拒绝的日志会给出应上调到的具体值。"
+    desc_ja: "推定レジデントセッションバイト数のソフト目標（#2803）。アクティブ/実行中の状態はピン留めされます。デフォルトは #5779 で 512 MiB から引き上げられました。複数の大容量セッションを同時に開いたままにする場合は、それらの合計重さより大きく設定してください (例: 約 136 MiB のセッション 7 件なら 1 GiB 以上が必要)。プールが飽和するとアイドルセッションが退避され、そのどれかに触れるたびに数秒間イベントループをブロックしうる同期コールドロードが発生します (#4893)。コンプレッションの恒久拒否ログには、超えて設定すべき値が記載されます。"
   - key: sessions.hardMaxBytes
     type: number
     default: "= sessions.residentMaxBytes (0 disables)"

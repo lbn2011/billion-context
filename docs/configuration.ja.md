@@ -219,7 +219,7 @@
 | `sessions.max` | number | 256 | BILI_MAX_SESSIONS | セッションプールの上限：メモリに保持するセッション数の最大値。超過すると最も冷たいセッションが LRU で退避されます（ファイルはディスクに残ります）。 |
 | `sessions.warmMax` | number | 0 (warms none) | BILI_SESSION_WARM_MAX | 有界起動（#2803/#3050）：リッスン前に最近保存されたセッションのうち何個をウォームするか。0 = ウォームしない（未ウォームのセッションは初回アクセス時にオンデマンドで 1 回読み込み）。8 にすると #2803 のイージートウォームセットが復元されます。 |
 | `sessions.warmMaxBytes` | number | 67108864 (64 MiB) | BILI_SESSION_WARM_MAX_BYTES | 起動ウォームセットのデコードバイト予算（#2803）。予算を超える単一ファイルはウォームされません。 |
-| `sessions.residentMaxBytes` | number | 4294967296 (4 GiB) | BILI_SESSION_RESIDENT_MAX_BYTES | 推定レジデントセッションバイト数のソフト目標（#2803）。アクティブ/実行中の状態はピン留めされます。デフォルトは #5779 で 512 MiB から引き上げられました。 |
+| `sessions.residentMaxBytes` | number | 4294967296 (4 GiB) | BILI_SESSION_RESIDENT_MAX_BYTES | 推定レジデントセッションバイト数のソフト目標（#2803）。アクティブ/実行中の状態はピン留めされます。デフォルトは #5779 で 512 MiB から引き上げられました。複数の大容量セッションを同時に開いたままにする場合は、それらの合計重さより大きく設定してください (例: 約 136 MiB のセッション 7 件なら 1 GiB 以上が必要)。プールが飽和するとアイドルセッションが退避され、そのどれかに触れるたびに数秒間イベントループをブロックしうる同期コールドロードが発生します (#4893)。コンプレッションの恒久拒否ログには、超えて設定すべき値が記載されます。 |
 | `sessions.hardMaxBytes` | number | = sessions.residentMaxBytes (0 disables) | BILI_SESSION_RESIDENT_HARD_MAX_BYTES | セッション単位のレジデント重みのハードバイト上限（#4788 D1-A）。1 つのセッションを拘束し、免除/唯一アクティブのセッションでもターン間のフィールド破棄をトリガーします。0 で上限チェックを完全に無効化します。 |
 | `sessions.gc.enabled` | boolean | false (off) | BILI_SESSION_GC | セッションファイルのガベージコレクション（#1082、オプトイン）。定期的なディスクスウィープは 2 つのゲートが両方成立する時のみセッションファイルを削除します — 最終アクティビティが gc.maxAgeDays より古く、かつセッションが未圧縮で再送サイズが gc.maxTokens 以下。すべての削除は監査ログに記録されます。 |
 | `sessions.gc.maxAgeDays` | number | 7 | BILI_SESSION_GC_MAX_AGE_DAYS | GC の年齢ゲート（#1082）。セッションファイルは最終アクティビティがこの日数より古い時のみスウィープ対象になります — id は再利用されないため（再開したセッションは m00001 から番号をやり直す）、あらゆる現実的な再開ウィンドウを大きく超える値に保たれます。 |
@@ -1073,7 +1073,7 @@
 - **Type:** `{ max?: number; gc?: { enabled?: boolean; maxAgeDays?: number; maxTokens?: number; intervalMs?: number } }`
 - **Default:** `{ max: 256, gc: { enabled: false, maxAgeDays: 7, maxTokens: 1000000, intervalMs: 3600000 } }`
 - **Status:** ACTIVE
-- **Description:** `max` は LRU エビクションによりメモリ内のセッション数を制限する（対応する環境変数 `BILI_MAX_SESSIONS`；ディスクは依然として真実のソースである）。`warmMax`/`warmMaxBytes` は起動時のウォームキャッシュを、`residentMaxBytes` はアイドル時の常駐目標を制限する（#2803 有界な起動: 起動時に最も最近のウォームセットのみがハイドレーションされ、それ以外はオンデマンドで再読み込みされる；アクティブ/進行中の状態は決してエビクションされない）。`gc` は古いセッションファイルのクリーンアップを制御する（対応する環境変数 `BILI_SESSION_GC*`） — **オプトイン**であり、セッションファイルはユーザーデータであるため：圧縮されたセッションは決して削除されず、削除は監査ログに記録され、経過日数およびロスレスサイズのゲートが適用される。詳細は [env table](#config-file-keys-for-environment-knobs-2030) を参照。
+- **Description:** `max` は LRU エビクションによりメモリ内のセッション数を制限する（対応する環境変数 `BILI_MAX_SESSIONS`；ディスクは依然として真実のソースである）。`warmMax`/`warmMaxBytes` は起動時のウォームキャッシュを、`residentMaxBytes` はアイドル時の常駐目標を制限する（#2803 有界な起動: 起動時に最も最近のウォームセットのみがハイドレーションされ、それ以外はオンデマンドで再読み込みされる；アクティブ/進行中の状態は決してエビクションされない）。同時に開いている複数の大容量セッションの合計重さより `residentMaxBytes` を大きく設定してください (#4893) — プールが飽和しているとき、退避されたセッションに触れるたびに数秒級の同期コールドロードが発生します。`gc` は古いセッションファイルのクリーンアップを制御する（対応する環境変数 `BILI_SESSION_GC*`） — **オプトイン**であり、セッションファイルはユーザーデータであるため：圧縮されたセッションは決して削除されず、削除は監査ログに記録され、経過日数およびロスレスサイズのゲートが適用される。詳細は [env table](#config-file-keys-for-environment-knobs-2030) を参照。
 
 ### `plugin`
 
