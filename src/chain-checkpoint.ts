@@ -442,16 +442,59 @@ function jcsKeyCompare(a: string, b: string): number {
 }
 
 export function jcsStringify(value: unknown): string {
-    if (value === null || typeof value === "boolean") return JSON.stringify(value);
-    if (typeof value === "number") return Object.is(value, -0) ? "-0" : JSON.stringify(value);
-    if (typeof value === "string") return JSON.stringify(value);
-    if (Array.isArray(value)) return "[" + value.map(jcsStringify).join(",") + "]";
-    if (typeof value === "object") {
-        const obj = value as Record<string, unknown>;
-        const keys = Object.keys(obj).sort(jcsKeyCompare);
-        return "{" + keys.map((k) => JSON.stringify(k) + ":" + jcsStringify(obj[k])).join(",") + "}";
+    // #6250: iterative post-order walk. A client body is attacker-controlled
+    // JSON; a recursive serializer dies with RangeError ("Maximum call stack
+    // size exceeded") on a ~3000-deep array/object, which took the whole
+    // request down (JSON.stringify itself is iterative and succeeds). The
+    // output is byte-identical to the previous recursive form.
+    const out: string[] = [];
+    type Frame = { raw: string } | { node: unknown };
+    const stack: Frame[] = [{ node: value }];
+    while (stack.length > 0) {
+        const frame = stack.pop()!;
+        if ("raw" in frame) {
+            out.push(frame.raw);
+            continue;
+        }
+        const v = frame.node;
+        if (v === null || typeof v === "boolean") {
+            out.push(JSON.stringify(v));
+        } else if (typeof v === "number") {
+            out.push(Object.is(v, -0) ? "-0" : JSON.stringify(v));
+        } else if (typeof v === "string") {
+            out.push(JSON.stringify(v));
+        } else if (Array.isArray(v)) {
+            if (v.length === 0) {
+                out.push("[]");
+                continue;
+            }
+            stack.push({ raw: "]" });
+            for (let i = v.length - 1; i >= 0; i--) {
+                stack.push({ node: v[i] });
+                if (i > 0) stack.push({ raw: "," });
+            }
+            out.push("[");
+        } else if (typeof v === "object") {
+            const obj = v as Record<string, unknown>;
+            const keys = Object.keys(obj).sort(jcsKeyCompare);
+            if (keys.length === 0) {
+                out.push("{}");
+                continue;
+            }
+            stack.push({ raw: "}" });
+            for (let i = keys.length - 1; i >= 0; i--) {
+                const k = keys[i]!;
+                stack.push({ node: obj[k] });
+                stack.push({ raw: ":" });
+                stack.push({ raw: JSON.stringify(k) });
+                if (i > 0) stack.push({ raw: "," });
+            }
+            out.push("{");
+        } else {
+            out.push("null");
+        }
     }
-    return "null";
+    return out.join("");
 }
 
 export function computeRequestDigest(parsed: unknown, wire: WireProtocol): string {
