@@ -535,6 +535,7 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
             const ins: InsertOp = { type: "I", rid: insRid, msgid: r.msgid, after: last, tokens: r.tokens, typeTag: r.type, bytes: r.bytes };
             if (r.role !== undefined) ins.role = r.role;
             if (r.partNum !== undefined) ins.partNum = r.partNum;
+            if (r.ts !== undefined) ins.ts = r.ts;
             ops.push(ins);
             last = insRid;
         }
