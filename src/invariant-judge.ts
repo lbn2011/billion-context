@@ -964,6 +964,21 @@ function armed(): boolean {
   return invariantJudgeEnabled();
 }
 
+/** Bodies outside this size range are skipped by the judge — a full
+ * advisory-side JSON.parse of a #3128-scale multi-GiB body is an OOM/event-loop
+ * stall vector, and the judge's own precedent (SEAM_BODY_CAP, 512 KiB) already
+ * treats oversized bodies as "partial forensics: silently skip". Skips log
+ * at debug (visible when converging a bug), never warn: a skipped diagnostic
+ * is not a defect. Const by design — no knob until an operator asks (#4003). */
+const JUDGE_BODY_CAP = 4 * 1024 * 1024;
+
+/** Byte length of a judge input body — 0 when absent; strings measured as
+ * UTF-8 bytes so strings and Buffers compare like-for-like against the cap. */
+function judgeBodyLen(body: string | Buffer | undefined): number {
+  if (!body) return 0;
+  return typeof body === "string" ? Buffer.byteLength(body) : body.length;
+}
+
 /** Returns the exit-core indexes the producer proved it owns in `input.body`
  *  (undefined when none were proven or the judge is disarmed) — the caller
  *  keeps them with the sent body so the next loop round's continuity verdict
@@ -971,6 +986,11 @@ function armed(): boolean {
 export function maybeRunInvariantJudge(input: InvariantJudgeInput): ReadonlySet<number> | undefined {
   if (!armed()) return undefined;
   try {
+    const bodyLen = judgeBodyLen(input.body);
+    if (bodyLen === 0 || bodyLen > JUDGE_BODY_CAP) {
+      loggerLog("debug", `[invariant-judge] body ${bodyLen}B outside judge range (≤${JUDGE_BODY_CAP}B) — skipping (advisory layer, #4003 cap)`);
+      return;
+    }
     const entry = input.originalMessages ?? [];
     let parsed = input.parsed;
     if (parsed === undefined && input.separatorManifest !== undefined && input.protocol === "responses" && typeof input.body === "string") {
@@ -1031,6 +1051,13 @@ export function maybeJudgeContinuity(
   const hasSlots = Array.isArray(slots) && slots.length > 0 && Array.isArray(bodyArr);
   if (!armed() || (!prev && !hasSlots)) return undefined;
   try {
+    const prevLen = prev ? judgeBodyLen(prev) : 0;
+    const bodyLen = judgeBodyLen(body);
+    // A missing previous body still permits the newer provenance-only pass.
+    if ((prev && (prevLen === 0 || prevLen > JUDGE_BODY_CAP)) || bodyLen === 0 || bodyLen > JUDGE_BODY_CAP) {
+      loggerLog("debug", `[invariant-judge] continuity bodies ${prevLen}/${bodyLen}B outside judge range (≤${JUDGE_BODY_CAP}B) — skipping (advisory layer, #4003 cap)`);
+      return undefined;
+    }
     const exitCores0 = parseExitCores(body, protocol);
     if (!exitCores0) return undefined;
     const exitCores = fault ? fault([...exitCores0]) : exitCores0;
