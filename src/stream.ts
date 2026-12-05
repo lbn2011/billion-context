@@ -638,6 +638,17 @@ const UNKNOWN_ENDPOINT_DIAGNOSTIC = /(?:at least one endpoint|every ref) is unkn
  *  Derived from the kernel's gate-message variants (kernel/src/compress.ts);
  *  the escalated fold-drift flag (#2193) sharpens the unanchored case into
  *  the substrate verdict. */
+/** #7762: a summary-length validation failure is the ONE class the caller
+ *  repairs with a parameter (`summaryMaxChars`) or by splitting the range —
+ *  the receipt says so itself. Counting it toward the 3-strike session
+ *  breaker produced two contradictory instructions in one receipt: "pass
+ *  summaryMaxChars" and "STOP calling compress now". Such a round still
+ *  feeds the spec-level repeat guard (so an identical re-issue is caught)
+ *  but never arms or advances the session breaker. */
+function isSummaryLengthFailure(errs: string): boolean {
+    return /summary-length validation|Summary too long/i.test(errs);
+}
+
 function compressFailureCause(errs: string, session: Session): string {
     if (errs.includes("cannot be anchored")) {
         return session.metadata[METADATA_DRIFT_ESCALATED] === true
@@ -2109,21 +2120,8 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             const dropped = droppedEntriesNote(diagnostics);
             const specKey = normalizedSpecKey(ranges);
             const repeatGuard = recordCompressFailure(ctx.session, specKey);
-            // #7821: if the breaker is already armed, this is a refusal, not a
-            // new failure — don't count it toward the streak (it would re-arm the
-            // decay timer). Return the full receipt with the pause paragraph
-            // (same as before) but don't increment n or refresh lastAt, so the
-            // decay can actually elapse.
-            let loopGuard: string;
-            if (trackLoop && compressBreakerArmed(ctx.session)) {
-                const armedDetail = compressBreakerDetail(ctx.session)!;
-                const cause = compressFailureCause(errs, ctx.session);
-                loopGuard = cause.startsWith("substrate-destruction")
-                    ? substrateDestructionPauseParagraph(armedDetail.n)
-                    : loopNoisePauseParagraph(armedDetail.n);
-            } else {
-                loopGuard = trackLoop ? noteCompressLoopFailure(ctx, specKey, errs) : "";
-            }
+            const lengthFailure = isSummaryLengthFailure(errs);
+            const loopGuard = trackLoop && !lengthFailure ? noteCompressLoopFailure(ctx, specKey, errs) : "";
             const beyond = beyondFrontierNote(ctx.session.state, ranges);
             const clamp = frontierClampNote(ctx.session.state, ranges, beyond);
             // #2146: once the breaker arms, the diagnostic hint cluster it used
@@ -2152,7 +2150,10 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             // failure under a substrate-destroyed streak must still hand the
             // model its recovery step (#2432), even when THIS round's kernel
             // error names no cause.
-            const armedDetail = trackLoop ? compressBreakerDetail(ctx.session) : undefined;
+            // #7762: a length failure keeps its own fix path even when the
+            // breaker is armed from a DIFFERENT cause — collapsing it to the
+            // short "stop" refusal would hide the only actionable advice.
+            const armedDetail = trackLoop && !lengthFailure ? compressBreakerDetail(ctx.session) : undefined;
             if (armedDetail !== undefined && armedDetail.n > COMPRESS_LOOP_THRESHOLD && !armedDetail.cause?.startsWith("substrate-destruction")) {
                 ctx.log(`[acp-proxy: gate-rejected receipt collapsed to short refusal (breaker armed, n=${armedDetail.n}, ${gateReason})`);
                 return compressResult(armedGateRefusalReceipt(armedDetail.n, armedDetail.decayMinutes), "refused", 0, gateReason);
