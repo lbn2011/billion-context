@@ -68,6 +68,28 @@ function transient(error: unknown): boolean {
     return false;
 }
 
+// Some transports do not reject promptly after abort. Bound our own wait and
+// dispose responses that arrive after the catalog request has already ended.
+function awaitCatalogAbort<T>(pending: Promise<T>, signal: AbortSignal, onLate?: (value: T) => void): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+        let aborted = false;
+        const abort = () => {
+            aborted = true;
+            reject(signal.reason);
+        };
+        if (signal.aborted) abort();
+        else signal.addEventListener("abort", abort, { once: true });
+        void pending.then((value) => {
+            signal.removeEventListener("abort", abort);
+            if (aborted) onLate?.(value);
+            else resolve(value);
+        }, (error) => {
+            signal.removeEventListener("abort", abort);
+            reject(error);
+        });
+    });
+}
+
 function sameEntityTag(left: string, right: unknown): boolean {
     if (typeof right !== "string") return false;
     const tag = /^(?:W\/)?("[^"]*")$/;
@@ -286,8 +308,8 @@ export function createCodexCatalogFetch(
         };
         const deadline = new AbortController();
         const timeout = setTimeout(
-            () => deadline.abort(Object.assign(new Error("model catalog deadline exceeded"), { name: "TimeoutError", code: "ETIMEDOUT" })),
-            options.deadlineMs ?? (entry ? WARM_DEADLINE_MS : COLD_DEADLINE_MS),
+            () => deadline.abort(new DOMException("Codex catalog deadline exceeded", "TimeoutError")),
+            options.deadlineMs ?? (entry ? 4000 : 10000),
         );
         const linked = AbortSignal.any([...(signal ? [signal] : []), deadline.signal]);
         let result: FetchResult | undefined;
