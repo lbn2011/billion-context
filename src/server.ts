@@ -54,6 +54,7 @@ import { prepareGoogle, prepareGoogleCountTokens } from "./server/prepare-google
 import { prepareResponses, prepareResponsesCompact } from "./server/prepare-responses.js";
 import { FORCE_TEXT_PROTOCOL } from "./server/inject.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER } from "./msgid-pin.js";
+import { HOSTID_BODY_FIELD } from "./hostid-channel.js";
 export { isChatGptCodexUpstream, isCodexResponsesLite, resolvePromptCacheKey, shouldInjectPromptCacheKey } from "./server/prepare-responses.js";
 import { biliToolsDeclaredOnWire, countBiliToolUses, evaluateSelfHealRound, nudgeSuppressed, pluginLaneDegraded, pluginLaneRestore } from "./session-self-heal.js";
 import { getSession, hasProcessedState, listSessions, peekSession, type PendingRetrieval, type Session, type NudgeStamps, initSessions, markDirty, flushAllSessions, acquireInFlight, releaseInFlight, totalInFlight, snapshotMessages, ensureCanonicalId, storeEffectiveConfig, foldCoverage, postRebuildAnchorTokens, setPostRebuildAnchor, tickPostRebuildAnchor, splitSessionWarnings, usageAnchorCycleStale, staleSmallAnchorFallback } from "./session.js";
@@ -3330,10 +3331,17 @@ export function scrubMsgIdFields(bodyBuffer: Buffer, log: (level: string, msg: s
     const p = parsed as Record<string, unknown>;
     const hasIds = Object.prototype.hasOwnProperty.call(p, MSG_IDS_BODY_FIELD);
     const hasSeqs = Object.prototype.hasOwnProperty.call(p, MSG_SEQS_BODY_FIELD);
-    if (!hasIds && !hasSeqs) return bodyBuffer;
+    const hostBodies: Record<string, unknown>[] = [p];
+    for (const key of ["request", "provider_request", "params"]) {
+        const inner = p[key];
+        if (inner !== null && typeof inner === "object" && !Array.isArray(inner)) hostBodies.push(inner as Record<string, unknown>);
+    }
+    const hasHostIds = hostBodies.some(body => Object.prototype.hasOwnProperty.call(body, HOSTID_BODY_FIELD));
+    if (!hasIds && !hasSeqs && !hasHostIds) return bodyBuffer;
+    if (hasHostIds) for (const body of hostBodies) delete body[HOSTID_BODY_FIELD];
     if (hasIds) delete p[MSG_IDS_BODY_FIELD];
     if (hasSeqs) delete p[MSG_SEQS_BODY_FIELD];
-    log("debug", "stripped biliMsgIds/biliLedgerSeqs from verbatim forward (#6539)");
+    log("debug", "stripped biliMsgIds/biliLedgerSeqs/host tool-unit ids from verbatim forward (#6539/#2938)");
     return Buffer.from(JSON.stringify(p), "utf8");
 }
 
@@ -3387,6 +3395,7 @@ export function prepareCountTokens(
         delete (rebuilt as Record<string, unknown>).prompt_cache_key;
         delete (rebuilt as Record<string, unknown>)[MSG_IDS_BODY_FIELD]; // #6539: egress hygiene
         delete (rebuilt as Record<string, unknown>)[MSG_SEQS_BODY_FIELD];
+        delete (rebuilt as Record<string, unknown>)[HOSTID_BODY_FIELD];
         return {
             body: JSON.stringify(rebuilt),
             session,
@@ -3402,6 +3411,7 @@ export function prepareCountTokens(
         delete (fallback as Record<string, unknown>).prompt_cache_key;
         delete (fallback as Record<string, unknown>)[MSG_IDS_BODY_FIELD]; // #6539: egress hygiene
         delete (fallback as Record<string, unknown>)[MSG_SEQS_BODY_FIELD];
+        delete (fallback as Record<string, unknown>)[HOSTID_BODY_FIELD];
         return {
             body: JSON.stringify(fallback),
             session,

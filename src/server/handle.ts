@@ -56,6 +56,7 @@ import { opencodeForkParent } from "../opencode-fork-lineage.js";
 import { consumePluginRegisterFor, PLUGIN_PURPOSE_CONVERSATION, pluginAgentHeader, pluginCompressionProxyHeader, pluginConversationHeader, pluginHeadersMatchModel, pluginPurposeHeader, pluginReportedContextWindow, pluginReportedMaxOutput, pluginReportedModel, pluginRequestAgentHeader, pluginRuntimeInfoFor, pluginRuntimeInfoForConversation, preparePluginWireMetadata, publicForkInputCheck, recordChainVerdict, recordPluginSession, rememberPluginMessages, resolveConversation, runtimeConversationId, takePendingPluginRegister } from "../plugin.js";
 import { scheduleAffinityPersist } from "../affinity-persist.js";
 import { evaluateChain, extractChainCarriers } from "../chain-checkpoint.js";
+import { consumeHostIdChannel, HOSTID_BODY_FIELD } from "../hostid-channel.js";
 import { BILI_PASSTHROUGH_HEADER, BILI_PLUGIN_BYPASS_HEADER, isLoopbackAddress, normalizeUpstreamOrigin, provenCompletionReserve, reserveOutputHeadroom, resolveOutputHeadroomCap, shouldReserveOutputHeadroom, type WireProtocol } from "../util.js";
 import { checkTunnelDestination, tunnelAllowlistFromEnv } from "../tunnel-guard.js";
 import { resolveCompatDropFields } from "../compat-drop.js";
@@ -798,7 +799,7 @@ async function handleRequest(
                 ? (synth as { prompt_cache_key: string }).prompt_cache_key
                 : "";
             const identitySafe = (clientConversationHeader(req.headers) ?? "").trim() !== "" || synthPck.trim() !== "";
-            if (synth !== null && identitySafe) { parsed = synth; bodyParseDeferred = true; deferredMsgCount = scanCounts.total; }
+            if (synth !== null && identitySafe && !Object.prototype.hasOwnProperty.call(synth, HOSTID_BODY_FIELD)) { parsed = synth; bodyParseDeferred = true; deferredMsgCount = scanCounts.total; }
         }
         if (!bodyParseDeferred) {
             try {
@@ -828,6 +829,8 @@ async function handleRequest(
         res.end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: `Unexpected value(s) \`${declinedThreadsBeta}\` for the \`anthropic-beta\` header. Please consult our documentation at docs.claude.com or try again without the header.` } }));
         return;
     }
+    const hostIdOuter = parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+        ? parsed as Record<string, unknown> : undefined;
     // #3129: CloudCode/Antigravity v1internal dialect — unwrap the outer envelope
     // so the pipeline sees a standard GoogleRequest, and decide identity. The
     // inner request.sessionId is a constant FNV-1a hash, so identity comes from
@@ -836,8 +839,10 @@ async function handleRequest(
     let v1Meta: Record<string, unknown> | undefined;
     let v1Model: string | undefined;
     let v1ConvId: string | undefined;
+    let v1Outer: Record<string, unknown> | undefined;
     if (protocol === "google" && parsed !== null && isV1InternalRequest(urlPath, parsed)) {
-        const unwrapped = unwrapV1Internal(parsed as Record<string, unknown>);
+        v1Outer = parsed as Record<string, unknown>;
+        const unwrapped = unwrapV1Internal(v1Outer);
         parsed = unwrapped.inner;
         v1Meta = unwrapped.meta;
         v1Model = unwrapped.model ?? undefined;
@@ -899,7 +904,7 @@ async function handleRequest(
                 }
                 log("warn", `[zed] /completions envelope body is not a convertible zed cloud request — relaying verbatim to ${maskUrlsInText(upstreamOrigin)} — ${req.method ?? "?"} ${maskUrlForLog(req.url ?? "")}`);
             }
-            await forward(req, res, opts, bodyBuffer, null, core, config, log, route, instanceId, undefined);
+            await forward(req, res, opts, scrubMsgIdFields(bodyBuffer, log), null, core, config, log, route, instanceId, undefined);
             return;
         }
         parsed = unwrapped.innerBody;
@@ -908,6 +913,36 @@ async function handleRequest(
         // The google arm's inner body carries no model (Gemini's is path-based);
         // the ENVELOPE's `model` is the only source on this wire.
         if (protocol === "google" && googleModel === undefined) googleModel = zedMeta.model;
+    }
+    // #2938 Tier 1: consume the host-stable tool-unit id side channel AFTER the
+    // v1 unwrap (so google validates against the same final view the pipeline
+    // sees) and BEFORE chain-checkpoint eval and every prepare — the field is
+    // bili's own protocol surface and must never ride upstream; on strip the
+    // buffer is re-serialized from the WHOLE body shape (outer envelope when
+    // v1internal) so verbatim-forward paths carry clean bytes too. Rejected ⇒
+    // honest degrade.
+    const hostBody = parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+        ? parsed as Record<string, unknown> : undefined;
+    if (hostBody !== undefined && hostIdOuter !== undefined && hostBody !== hostIdOuter
+            && Object.prototype.hasOwnProperty.call(hostIdOuter, HOSTID_BODY_FIELD)) {
+        if (!Object.prototype.hasOwnProperty.call(hostBody, HOSTID_BODY_FIELD)) hostBody[HOSTID_BODY_FIELD] = hostIdOuter[HOSTID_BODY_FIELD];
+        delete hostIdOuter[HOSTID_BODY_FIELD];
+    }
+    if (v1Meta !== undefined) delete v1Meta[HOSTID_BODY_FIELD];
+    if (ccMeta !== undefined) {
+        delete ccMeta.rest[HOSTID_BODY_FIELD];
+        delete ccMeta.extraParams[HOSTID_BODY_FIELD];
+    }
+    if (zedMeta !== undefined) delete zedMeta.rest[HOSTID_BODY_FIELD];
+    const hostId = protocol && parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+        ? consumeHostIdChannel(parsed as Record<string, unknown>, { pluginMarker: pluginAgentHeader(req.headers) !== undefined, protocol })
+        : { stripped: false };
+    if (hostId.stripped) {
+        bodyBuffer = scrubMsgIdFields(bodyBuffer, log);
+        bodyText = bodyBuffer.toString("utf8");
+        inboundBytes = bodyBuffer.length;
+        if (hostId.rejected) log("warn", `[hostid] ${HOSTID_BODY_FIELD} ${hostId.rejected} — channel ignored for this request (#2938)`);
+        else log("debug", `[hostid] consumed ${hostId.list?.length ?? 0} host tool-unit ids (#2938)`);
     }
     // #2824: one cheap raw-text pass decides whether the incoming-image index
     //  (#1995/#2607) can find anything — a provably image-free body skips BOTH
@@ -3484,6 +3519,11 @@ async function handleRequest(
                             delete session.metadata.cachePriceSource;
                         }
                     }
+                    // #2938 Tier 1: host-stable tool-unit id list, latest-wins per
+                    // request; absent/rejected ⇒ clear, so a stale list from a
+                    // downgraded/stopped plugin cannot misalign k-th claims later.
+                    if (hostId.list) session.metadata.hostToolCallIds = hostId.list;
+                    else delete session.metadata.hostToolCallIds;
                     // #4899: stamp the billing price for this request's model
                     // (config `billing.prices` > models.dev) so the usage-report
                     // settle path bills USD without re-resolving. Model-less
