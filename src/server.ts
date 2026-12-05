@@ -4284,7 +4284,16 @@ export async function preflightCompressIfNeeded(
     // every overflow 400 stamps overflowArmTokens (relay.ts window branch or
     // the unparseable-window fallback), which demotes the next request back
     // to the evidence-judged chain (#4185 test 4 pins this bounded form).
-    const trustedForward = !anonymous && hasUpstreamReality && evidenceOriginMatch && evidenceModelMatch && statedWall <= 0;
+    // m10 integration ruling (#5501-C2 × #7537): the identity fast path exists
+    // to convert ESTIMATE-based doom — a conversation whose local size estimate
+    // may be inflated (the #7537 incident: 948K estimated vs 229K billed). A
+    // LONE open turn carries no history to mis-estimate: the payload is the
+    // current request itself, and a provider-MEASURED baseline already over
+    // this wall proves it cannot fit. That is a real wall: the fast path must
+    // not convert it (#5500 control: "C2 did not soften real walls").
+    const loneOpenTurn = prepared.originalMessages.length <= 1;
+    const measuredRealWall = !anonymous && hasUpstreamReality && evidenceSource === "usage" && loneOpenTurn;
+    const trustedForward = !anonymous && hasUpstreamReality && evidenceOriginMatch && evidenceModelMatch && statedWall <= 0 && !measuredRealWall;
     if (hasUpstreamReality && !anonymous && !trustedForward) {
         log("info", `[${session.id}] identity fast path demoted: upstream reality ~${session.stats.lastInputTokens} tok (${evidenceSource}) exists on ${maskUrlForLog(baselineOrigin ?? "unprovenanced")} (model ${evidenceModel ?? "unknown"}) but this request routes to ${maskUrlForLog(currentOrigin ?? "unknown")} (model ${typeof model === "string" && model !== "" ? model : "unknown"})${statedWall > 0 ? " and the overflow wall is already stated" : ""} — the protection chain judges this payload`);
     }
@@ -5161,7 +5170,8 @@ export async function preflightCompressIfNeeded(
     // a local refusal: the summary relay itself is down (non-deterministic
     // exhaustion → 502) or the relay hit an upstream 429 (→ 503).
     if (f?.kind === "exhausted" && f.deterministic && !payloadFitsWindow) {
-        if (statedWall > 0) {
+        if (statedWall > 0 || measuredRealWall) {
+            const provenWall = statedWall > 0 ? statedWall : session.stats.lastInputTokens;
             // Evidence-based refusal — the one local 413 that survives the
             // #7537 estimate-refusal ruling: the UPSTREAM itself proved this
             // wall (a stated overflow number, or its own 400/413 arming at
@@ -5171,7 +5181,7 @@ export async function preflightCompressIfNeeded(
             // local estimate (#3461/#496/#767/#857) — re-forwarding unchanged
             // bytes would only re-burn the wire and re-teach the same wall.
             noteLocalRefusal(session, currentOrigin, model, limit);
-            log("warn", `[${session.id}] preflight fail-fast 413 (retryable=false): deterministic size exhaustion against a PROVEN window (~${statedWall.toLocaleString("en-US")} tok upstream evidence; local estimate ~${Math.round(result.payloadEstimate)} tok after ${result.compressedRanges} fold(s), window ${limit}) — refusing locally; estimate-based refusals are gone (#7537) but this one is upstream evidence (#3461/#496)`);
+            log("warn", `[${session.id}] preflight fail-fast 413 (retryable=false): deterministic size exhaustion against a PROVEN window (~${provenWall.toLocaleString("en-US")} tok ${statedWall > 0 ? "upstream-stated" : "provider-measured baseline"} evidence; local estimate ~${Math.round(result.payloadEstimate)} tok after ${result.compressedRanges} fold(s), window ${limit}) — refusing locally; estimate-based refusals are gone (#7537) but this one is upstream evidence (#3461/#496)`);
             return failFast(413, f?.detail ?? "the payload still exceeds the window after preflight compression — the upstream has already proved this wall and nothing more can fold", false, result.compressedRanges > 0 ? foldedCalibratedSize : undefined, result.rangesRemaining);
         }
         const fwdMsgs = outbound.processedMessages.length > 0 ? outbound.processedMessages : outbound.originalMessages;
