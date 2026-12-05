@@ -841,11 +841,9 @@ function mergeSubMinimumFragments(
         }
         // Known corner (round-2 review F3, master parity): a sub-min fragment
         // blocked by coverage with nothing ahead and nothing behind to absorb
-        // it is still emitted — the kernel's apply gate rejects it at the cheap
-        // preview (no LLM call), the walk skips the span and retries next
-        // round; bounded churn, never poison beyond this span. Merging across
-        // the covered boundary would fold covered content into a new range —
-        // worse than the churn.
+        // it is still emitted — the caller's raw-char guard skips it before
+        // preview, without poisoning the rest of the range. Merging across
+        // the covered boundary would fold covered content into a new range.
         // A trailing fragment (nothing ahead to swallow it) folds backward.
         if (chars(run) < minChars && out.length > 0) out[out.length - 1]![1] = run[1];
         else out.push(run);
@@ -882,6 +880,22 @@ function splitChunks(
         cur = last + 1;
     }
     return chunks;
+}
+
+// #4740: the kernel's minCompressRange gate counts raw msg.text.length over
+// the submitted bounds BEFORE tool-pair widening runs (the gate sits in
+// applyCompression's pre-check; adjustBoundariesForToolPairs only runs inside
+// applySingleRange). A span whose own text mass is under the gate is
+// atomically rejected no matter what the widened fold would cover — e.g. a
+// tool-result over the chunk budget splits its small call fragment off into
+// its own span, and that span's preview always dies "too small". Summing the
+// same field host-side lets walk/batch discard such spans CPU-only (no
+// preview burn, no misleading warn), honoring the kernel invariant that
+// preflight never submits a range it cannot apply.
+function spanRawChars(messages: CoreMessage[], start: number, end: number): number {
+    let total = 0;
+    for (let i = start; i <= end; i++) total += messages[i]?.text?.length ?? 0;
+    return total;
 }
 
 // #853: the summary max_tokens for a model — the 32k default, clamped down to
@@ -2853,16 +2867,24 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                         triedKeys.add(skipKey);
                         rangesTried += 1;
                     }
-                    // #4740: the min-chars floor applies in BOTH regimes. With
-                    // minUnits = 0 a pair range whose tool-result alone exceeds the
-                    // budget split into [call-only fragment][oversized result], and
-                    // the fragment's preview is atomically rejected by the kernel's
-                    // minCompressRange gate (a 64-char call vs min 5000) — in this
-                    // batch lane the range then never folds at all (one span per
-                    // range), and in the walk it burns a preview per round.
+                    // #4740: preserve coverage-aware fragment merging, then skip
+                    // any residual sub-minimum spans CPU-only (no preview burn or
+                    // skipSet poisoning) and nominate the first viable span.
                     const spans = mergeSubMinimumFragments(messages, splitChunks(messages, startIdx, endIdx, budget, baselineKnown ? 0 : minChars, countText), minChars, coveredIdx).slice().reverse();
-                    const span = spans.pop();
-                    if (!span) continue;
+                    let span: [number, number] | undefined;
+                    let skippedFragments = 0;
+                    while ((span = spans.pop()) !== undefined) {
+                        const fragmentChars = spanRawChars(messages, span[0], span[1]);
+                        if (activeConfig.compress.minCompressRange <= 0 || fragmentChars >= activeConfig.compress.minCompressRange) break;
+                        skippedFragments += 1;
+                    }
+                    if (!span) {
+                        if (skippedFragments > 0) {
+                            deps.log("debug", `[preflight] range ${skipKey}: all ${skippedFragments} span(s) below minCompressRange (${activeConfig.compress.minCompressRange} chars) — not nominated this round (#4740)`);
+                            noteSkip(`${skipKey}: all ${skippedFragments} span(s) below minCompressRange (#4740)`);
+                        }
+                        continue;
+                    }
                     const [cs, ce] = span;
                     const maps = refMaps(messages, deps.session.state);
                     let startRef = maps.idxToRef.get(cs);
@@ -3478,6 +3500,18 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                 if (refNum(startRef) > refNum(endRef)) {
                     deps.log("warn", `[preflight] normalized reversed range ${startRef}–${endRef} → ${endRef}–${startRef} (non-monotonic refs after client history rewrite, #1001)`);
                     [startRef, endRef] = [endRef, startRef];
+                }
+                // #4740: a span whose own raw char mass is below the kernel's
+                // minCompressRange gate is atomically rejected before pair-
+                // widening runs — skip it CPU-only instead of burning a preview
+                // and logging a misleading "too small" warn every round. The
+                // next span still carries the mass (and pair-widening pulls any
+                // orphaned fragment back in when it folds).
+                const spanChars = spanRawChars(messages, cs, ce);
+                if (activeConfig.compress.minCompressRange > 0 && spanChars < activeConfig.compress.minCompressRange) {
+                    deps.log("debug", `[preflight] skipping sub-minimum span ${startRef}:${endRef} (${spanChars} chars < min ${activeConfig.compress.minCompressRange}) of range ${skipKey} without preview (#4740)`);
+                    noteSkip(`${skipKey}: span ${startRef}:${endRef} below minCompressRange — skipped without preview (#4740)`);
+                    continue;
                 }
                 const preview = deps.core.applyCompression({
                     messages,
