@@ -580,12 +580,15 @@ function modelInfoRetryCooldownMs(): number {
     const parsed = raw === undefined ? Number.NaN : Number(raw);
     return Number.isFinite(parsed) && parsed >= 0 ? parsed : MODEL_INFO_RETRY_COOLDOWN_MS;
 }
+// How long after a resolve starts a dispatch may wait on it before its first
+// fetch; a slow or hung resolver must never stall the stream beyond this.
+const MODEL_INFO_DISPATCH_WAIT_MS = 2_000;
 const modelInfo: {
     byKey: Map<string, ModelInfoEntry>;
-    pending: Map<string, Promise<void>>;
+    refreshingKeys: Map<string, Promise<void>>;
     retryAtByKey: Map<string, number>;
     services?: { llm?: PluginContext["llm"]; agentDefaultModel?: PluginContext["agentDefaultModel"] };
-} = { byKey: new Map(), pending: new Map(), retryAtByKey: new Map() };
+} = { byKey: new Map(), refreshingKeys: new Map(), retryAtByKey: new Map() };
 
 function modelInfoKey(provider: string, model: string): string {
     return `${provider}\u0000${model}`;
@@ -700,15 +703,9 @@ export function bodyOverWindowDetail(
     return sharedBodyOverWindowDetail(body?.bytes, rawBodyStringOf(init), declaredWindow);
 }
 
-// Adapter updates carry no provider id. Replace the pending map as well as
-// clearing cached limits: a lookup started on a retired adapter must not
-// publish metadata or remove the new adapter's in-flight lookup.
-function invalidateModelInfo(): void {
-    modelInfo.byKey.clear();
-    modelInfo.retryAtByKey.clear();
-    modelInfo.pending = new Map();
-}
-
+// Returns a wait handle for the target's in-flight resolve (settles when it
+// lands, or MODEL_INFO_DISPATCH_WAIT_MS after it started), undefined when
+// there is nothing to wait for.
 function refreshModelInfo(origin: string | undefined, target?: { provider: string; model: string }): Promise<void> | undefined {
     const svc = modelInfo.services;
     if (svc === undefined) return;
@@ -724,8 +721,7 @@ function refreshModelInfo(origin: string | undefined, target?: { provider: strin
     if (cached !== undefined && cached.contextWindow !== undefined) return;
     const retryAt = modelInfo.retryAtByKey.get(key);
     if (cached !== undefined && retryAt !== undefined && Date.now() < retryAt) return;
-    const pending = modelInfo.pending;
-    if (pending.has(key)) return pending.get(key);
+    if (modelInfo.refreshingKeys.has(key)) return modelInfo.refreshingKeys.get(key);
     // The host registers llm as a service object, so resolveModelInfo needs its
     // receiver; called detached below, this threw
     // "Cannot read properties of undefined (reading 'resolveModelInfoFor')"
@@ -738,7 +734,7 @@ function refreshModelInfo(origin: string | undefined, target?: { provider: strin
         return;
     }
     modelInfo.retryAtByKey.set(key, Date.now() + modelInfoRetryCooldownMs());
-    const lookup = Promise.resolve()
+    const flight = Promise.resolve()
         .then(() => resolve(provider, model))
         .then((info) => {
             if (modelInfo.pending !== pending) return;
@@ -781,27 +777,9 @@ function refreshModelInfo(origin: string | undefined, target?: { provider: strin
                 }).catch(() => {});
             }
         });
-    // Bound the first send even if the host resolver stalls. Late results
-    // still warm the cache, but only for the current adapter generation.
-    const ready = new Promise<void>(done => {
-        const timer = setTimeout(done, MODEL_INFO_RESOLVE_BUDGET_MS);
-        void lookup.then(() => {
-            clearTimeout(timer);
-            done();
-        });
-    });
-    pending.set(key, ready);
-    return ready;
-}
-
-async function awaitModelInfo(ctx: PluginContext): Promise<void> {
-    let generation;
-    do {
-        generation = modelInfo.pending;
-        const ready = refreshModelInfo(register.base, sessionModelTargetOf(ctx));
-        if (ready === undefined) return;
-        await ready;
-    } while (generation !== modelInfo.pending);
+    const waitable = Promise.race([flight, new Promise<void>((done) => { setTimeout(done, MODEL_INFO_DISPATCH_WAIT_MS).unref?.(); })]);
+    modelInfo.refreshingKeys.set(key, waitable);
+    return waitable;
 }
 
 function errMessage(err: unknown): string {
@@ -1509,7 +1487,7 @@ interface LlmDispatchScope {
     // #6880: the dispatch's declared purpose (dsh auxiliary calls; absent
     // for conversation turns).
     purpose?: string;
-    compactionOrigin?: DshCompactionOrigin;
+    modelTarget?: { provider: string; model: string };
 }
 const dispatchScope = new AsyncLocalStorage<LlmDispatchScope>();
 
@@ -2701,8 +2679,12 @@ export async function apply(ctx: PluginContext): Promise<void> {
                 // (dsh sets it on every auxiliary call; conversation leaves it
                 // unset). Absent/odd values simply stay off the turn.
                 const purpose = typeof options?.purpose === "string" && options.purpose.length > 0 && options.purpose.length <= 64 && /^[\x21-\x7e]+$/.test(options.purpose) ? options.purpose : undefined;
-                const scope: LlmDispatchScope = { sid, msgIds: hostMsgIdsOf(options?.messages), nativeCompaction: native, conversationId, auxiliary, messages: options?.messages, provenance: msgProvenanceHeaderOf(options?.messages), purpose };
-                if (purpose === "compaction") scope.compactionOrigin = currentCompactionOrigin(compactionSessions, sid);
+                // Size the dispatch against the model IT streams to (auxiliary
+                // calls may use another model than the session header names).
+                // GenerateOptions declares provider + model at the top level.
+                const modelTarget = normalizeModelTarget(options?.provider, options?.model)
+                    ?? sessionModelTargetOf(ctx) ?? globalModelTarget(modelInfo.services);
+                const scope: LlmDispatchScope = { sid, msgIds: hostMsgIdsOf(options?.messages), messages: options?.messages, purpose, modelTarget };
                 // #5403/#5418 v3: feed the per-slot id sequence into the
                 // watermark channel (the fetch chokepoint emits count +
                 // tail-ids; core = pf-channel.ts) — F2 ruling: ONE id-less
@@ -2716,7 +2698,14 @@ export async function apply(ctx: PluginContext): Promise<void> {
                 // runLlmDispatch covers both and clears inherited fetch-chain re-entry
                 // state so a new operation never looks like mid-descent
                 // re-entry (#5614).
-                return scopedStream(next, op => runLlmDispatch(scope, op));
+                // A model's first dispatch would otherwise fetch before its
+                // window resolved and go out without it; wait (bounded) first.
+                const pending = refreshModelInfo(register.base ?? state.origin, modelTarget);
+                const stream: () => AsyncIterable<unknown> = pending === undefined ? next : async function* () {
+                    await pending;
+                    yield* next();
+                };
+                return runLlmDispatch(scope, () => wrapScopedIterable(stream(), scope));
             });
         });
     }
