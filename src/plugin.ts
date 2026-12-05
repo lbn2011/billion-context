@@ -2117,6 +2117,205 @@ function forkChildHeldBySameParent(child: string, parent: string): boolean {
     return registeredIds.get(child)?.parentConversationId === parent;
 }
 
+/** #3025: materialize fork inheritance onto `child` — shared by the fresh-fork
+ *  path (`late=false`, target just minted) and the late-completion path
+ *  (`late=true`, an existing UNFORKED child whose stamped request landed
+ *  before adoption and latched it behind CHILD_CONFLICT). A late child already
+ *  ran a real request: its own rules/nudge/stats/metadata/transient
+ *  bookkeeping stay untouched (overwriting would regress measured values) —
+ *  what it receives is exactly the inheritance: blocks, refs, counters, raw
+ *  baseline, content store, receipt. Replies 409 when the parent state cannot
+ *  support the inheritance; replies 201 on success. */
+async function completeForkTarget(res: ServerResponse, child: Session, parent: Session, snapshot: ReturnType<typeof forkSnapshot>, request: ForkRequest, requestHash: string, source: NonNullable<ReturnType<typeof forkSourceOf>>, late: boolean): Promise<void> {
+    const prefix = snapshot.orderedMessages.slice(0, request.branchPoint.messageCount);
+    // #6262 principle 1 (msgid identity track): the byte check above is
+    // final for the prefix AS CLAIMED (the client copies the parent's
+    // identities verbatim, including the drift region). When the client
+    // additionally claims host-stable ids for the prefix and every one
+    // equals the parent's rawId at its slot (host-pinned parents: the
+    // rawId IS the host id), the region [driftFrom, messageCount) is
+    // identity-stable byte drift — the host re-rendered those messages
+    // after the parent saw them but kept their ids. Blocks and refs are
+    // keyed by rawId, and the child's pinned ids match the parent's, so
+    // everything copied below stays valid in the child: accept and mark
+    // the receipt. Gate failure (parent not host-pinned — its rawIds are
+    // content digests, never host ids — or any id/length mismatch) → the
+    // byte-verified fork proceeds EXACTLY as before: strict, no 409.
+    let forkDriftFrom: number | undefined;
+    if (request.prefixMsgIds !== undefined && request.prefixMsgIds.length === prefix.length && request.prefixMsgIds.every((id, k) => id === prefix[k]!.rawId)) {
+        forkDriftFrom = request.driftFrom;
+    }
+    const rawIds = new Set(prefix.map((m) => m.rawId));
+    const crossing = parent.state.blocks.filter((b) => b.effectiveMessageIds.some((id) => rawIds.has(id)) && !b.effectiveMessageIds.every((id) => rawIds.has(id)));
+    const blocks = parent.state.blocks.filter((b) => b.effectiveMessageIds.length > 0 && b.effectiveMessageIds.every((id) => rawIds.has(id)));
+    const blockIds = new Set(blocks.map((b) => b.blockId));
+    const expandedChildren = new Set(crossing.flatMap((b) => b.directBlockIds));
+    for (const b of [...blocks, ...crossing]) {
+        const content = parent.blockContents.get(b.blockId);
+        if (!content || !content.full || typeof content.full.text !== "string" || !content.full.text || b.directBlockIds.some((id) => !parent.state.blocks.some((childBlock) => childBlock.blockId === id))) return forkReply(res, 409, { ok: false, status: "unavailable", code: "PARENT_STATE_INCOMPLETE", error: "nested block/original content unavailable" });
+    }
+    for (const b of blocks) {
+        if (b.directBlockIds.some((id) => !blockIds.has(id))) return forkReply(res, 409, { ok: false, status: "unavailable", code: "PARENT_STATE_INCOMPLETE", error: "nested block outside matched prefix" });
+        child.state.blocks.push({ ...structuredClone(b), ...(expandedChildren.has(b.blockId) ? { active: false, expanded: true } : {}) });
+        child.blockContents.set(b.blockId, structuredClone(parent.blockContents.get(b.blockId)!));
+    }
+    // Keep the issued ref namespace reserved, including dead refs, to prevent reuse.
+    child.state.messageRefs = structuredClone(parent.state.messageRefs);
+    for (const { rawId, ref } of prefix) {
+        // #2620: ref null = intentionally unaddressable; keep the raw id reserved under
+        // the kernel sentinel exactly as the parent holds it. byRef/tokenSnapshot are
+        // numeric-ref spaces and never see the sentinel.
+        child.state.messageRefs.byRaw[rawId] = ref ?? BLOCKED_REF;
+        if (ref !== null) {
+            child.state.messageRefs.byRef[ref] = rawId;
+            if (parent.state.tokenSnapshot[ref] !== undefined) child.state.tokenSnapshot[ref] = parent.state.tokenSnapshot[ref];
+        }
+    }
+    child.state.nextBlockId = parent.state.nextBlockId;
+    child.state.nextRunId = parent.state.nextRunId;
+    child.state.lastPassIds = prefix.map((m) => m.rawId);
+    if (!late) child.state.rules = structuredClone(parent.state.rules);
+    if (!late) child.state.nextRuleId = parent.state.nextRuleId;
+    const forkRefs = new Set(prefix.map((m) => m.ref));
+    child.state.hiddenOrphanRefs = parent.state.hiddenOrphanRefs?.filter((ref) => forkRefs.has(ref));
+    // #3939 ③: only latch entries whose messages rode the forked
+    // prefix — the child never sees the others, so their entries
+    // would be dead weight (and retire on the next latch pass anyway).
+    child.state.emergencyTruncateLatch = parent.state.emergencyTruncateLatch?.filter((e) => forkRefs.has(e.ref));
+    // #3939 ②: deferred refs are content-keyed (byRaw ids) — keep only
+    // the ones whose carrier rode the forked prefix.
+    child.state.renderDeferredRefs = parent.state.renderDeferredRefs?.filter((r) => forkRefs.has(r));
+    // #3939 ⑤: view-latch entries are ref-keyed — keep only the
+    // carriers that rode the forked prefix.
+    if (parent.state.viewLatches) {
+        child.state.viewLatches = Object.fromEntries(
+            Object.entries(parent.state.viewLatches).filter(([r]) => forkRefs.has(r)),
+        );
+    }
+    if (parent.state.viewLatchConfigDigest) {
+        child.state.viewLatchConfigDigest = parent.state.viewLatchConfigDigest;
+    }
+    if (!late) {
+        // #5608/#5609: carry the timestamp ledger (raw-id-keyed cache bytes,
+        // same content-addressed discipline as the ref seeding above) so the
+        // child's first replay re-renders the provider-cached time= attrs
+        // instead of minting "now" for inherited history.
+        seedTimestampsFromParent(child, parent);
+        // #5608-B: uniform arm on recognized continuations — carried
+        // parent stamps win over mints; bounds boundary-turn fresh ids.
+        child.state.suppressMintingOnce = true;
+        // #5608-C: inherit the parent's visibility mark with its number
+        // space (see fork-adoption.ts for the byte-parity rationale).
+        // Guarded: a markless parent must not materialize the key on the child.
+        if (parent.state.timestampsHighWaterRefSeq !== undefined)
+            child.state.timestampsHighWaterRefSeq = parent.state.timestampsHighWaterRefSeq;
+    }
+    // #2362: inverse of the orphan filter — a dead ref whose message IS
+    // in the forked prefix is visible again in the child; refs outside
+    // it stay dead (their messages are absent from the child too).
+    child.state.deadRefs = parent.state.deadRefs?.filter((ref) => !forkRefs.has(ref));
+    child.state.stats.tokensCompressed = child.state.blocks.filter((b) => b.active).reduce((sum, b) => sum + b.compressedTokens, 0);
+    child.state.stats.compressionCount = blocks.length;
+    if (!late && prefix.length === snapshot.orderedMessages.length) child.state.nudge = structuredClone(parent.state.nudge);
+    child.pluginSnapshot = structuredClone(source.messages.slice(0, request.branchPoint.messageCount));
+    const forkView = prune(child.pluginSnapshot, child.state);
+    // Hiding the original pair is safe only if its summary survives the fork.
+    child.state.absorbed = structuredClone(parent.state.absorbed?.filter((a) =>
+        rawIds.has(a.callMessageId) && rawIds.has(a.resultMessageId) && (
+            (a.absorbCallId !== undefined && forkView.some((m) => m.contentType === "tool-call" && m.toolCallId === a.absorbCallId)) ||
+            child.state.blocks.some((b) => b.active && !b.expanded && a.summary.length > 0 && b.summary.includes(a.summary))
+        )) ?? []);
+    child.lastMessages = structuredClone(child.pluginSnapshot);
+    child.lastMessagesFolded = false;
+    const parentStore = contentStoreOf(parent);
+    for (const { ref, rawId } of prefix) {
+        if (ref === null) continue;
+        const entry = parentStore.byRef[ref];
+        if (entry && (entry.rawId !== rawId || typeof parentStore.byHash[entry.hash] !== "string")) return forkReply(res, 409, { ok: false, status: "unavailable", code: "PARENT_STATE_INCOMPLETE", error: "CCR original unavailable or alias inconsistent" });
+    }
+    child.contentStore = cloneStoreForRefs(parentStore, new Set(prefix.filter((m) => m.ref !== null).map((m) => m.ref!))) ?? undefined;
+    child.metadata.publicSnapshotTextComparable = true;
+    child.metadata.publicSnapshotStoredRefs = Object.keys(child.contentStore?.byRef ?? {});
+    if (!late) for (const key of ["pluginAgent", "lastModel", "effectiveConfig", "effectiveConfigEpoch", "effectiveCcr", "effectiveContextLimit", "reservedContextLimit", "lastWindowSource", "systemPromptTokens", "egressAuthority"]) if (parent.metadata[key] !== undefined) child.metadata[key] = structuredClone(parent.metadata[key]);
+    child.metadata.parentConversationId = request.parentConversationId;
+    child.metadata.parentRevision = request.parentRevision;
+    if (!late) {
+        child.stats.contextTokens = prune(child.pluginSnapshot, child.state).reduce((sum, m) => sum + countMessageTokens(m), 0) + (typeof child.metadata.systemPromptTokens === "number" ? child.metadata.systemPromptTokens : 0);
+        child.stats.contextTokensSource = "estimate";
+        recordContextObservation(child, child.stats.contextTokens, "estimate");
+        // Seed the nudge sizing fallback (#728 lane). The receipt starts
+        // the child on a FRESH stats block: no usage-grade baseline (billing
+        // isolation is deliberate) and no per-turn localInputEstimate yet,
+        // so effectiveTokenCount feeds the kernel tokenCount 0 and every
+        // nudge trigger goes dark on the child's first turn — exactly when
+        // the inherited context is at its fullest. A mid-history model
+        // switch onto a smaller window then falls straight into the
+        // preflight summarization marathon on every request (field repro:
+        // dsh fork at branch point 93, 671 msgs, "nudge idle: usage=0%
+        // (0/936000)" with 929710 pending, 19-round preflight per request).
+        // The receipt's own estimate describes the child's exact next
+        // outbound view: seeding it keeps the nudge live from turn 1. It
+        // errs EARLY only (char-count upper bound), a real usage report
+        // takes precedence immediately (#728 invariant), and every prepare*
+        // overwrites it with the measured outbound each turn.
+        child.stats.localInputEstimate = child.stats.contextTokens;
+    }
+    // #4805: the child inherits the parent's membership needle — its
+    // resent history IS the parent's, so the probe must not
+    // cold-start (an auxiliary persona striking the fork child first
+    // would sail through an unplanted needle and pollute the fresh
+    // anchor before any guard has evidence).
+    if (!late && parent.transient?.latestKnownMsgId) {
+        (child.transient ??= {}).latestKnownMsgId = parent.transient.latestKnownMsgId;
+        child.transient.needlePayloadUpper = parent.transient.needlePayloadUpper;
+    }
+    // #5123: inheriting zero fold state while the parent held blocks means the
+    // branch point collapsed below every block — the child will replay raw on
+    // its next turn. Flag it `degraded` in the response (server-authoritative,
+    // computed from the server's own ledger — the client need not re-derive it
+    // from a count it may not have) so the client degrades instead of claiming
+    // "adopted" (which sets publicForkReceipt and skips the #1486
+    // resume-inheritance recovery path). Old clients ignore the additive flag.
+    const forkDegraded = blocks.length === 0 && parent.state.blocks.length > 0;
+    // #5123: block-inheritance status independent of prefix-match status — an
+    // "exact" prefix can still inherit zero folds, which misleads receipt readers.
+    const blockStatus = blocks.length > 0 ? "inherited" : forkDegraded ? "none-inherited" : "nothing-to-inherit";
+    if (forkDegraded) {
+        loggerLog("warn", `fork ${request.childConversationId} from ${parent.id}: inherited 0 of ${parent.state.blocks.length} parent blocks (branch point ${request.branchPoint.messageCount}/${snapshot.orderedMessages.length}); child replays raw until resume-inheritance recovers (#5123)`);
+    }
+    const response = { ok: true, status: forkDriftFrom !== undefined ? (crossing.length > 0 ? "expanded+drifted" : "drifted") : crossing.length > 0 ? "expanded" : "exact", protocolVersion: 2, parentConversationId: request.parentConversationId, childConversationId: request.childConversationId, sessionId: child.id, parentRevision: request.parentRevision, childRevision: forkSnapshot(child).parentRevision, branchPoint: request.branchPoint, blockStatus, degraded: forkDegraded, parentBlocks: parent.state.blocks.length, ...(forkDriftFrom !== undefined ? { driftFrom: forkDriftFrom } : {}), expandedBlocks: crossing.map((b) => b.blockId), inheritedBlocks: child.state.blocks.map((b) => ({ id: b.blockId, tier: b.tier, active: b.active, expanded: b.expanded === true })), replayed: false, ...(late ? { lateAdopted: true } : {}) };
+    child.metadata.publicForkReceipt = { requestHash, response };
+    if (late) {
+        // The existing child already carried traffic. Persist its receipt and
+        // inherited state together without re-publishing a fresh session.
+        if (!getStore().flushSync(child)) loggerLog("warn", `fork ${request.childConversationId}: late-adopted child flush failed (${child.id}); the debounced save will retry`);
+    } else {
+        await publishForkSession(child, parent.id);
+    }
+    recordPluginSession(request.childConversationId, child.id);
+    // [#2399 stage 2] the host's session_start identity register claimed
+    // this id with the same parent (see forkChildHeldBySameParent) — the
+    // fork-created conversation supersedes it; a lingering entry would
+    // re-bind plugin mode on the child's next request, which the map
+    // binding already does without dragging the derived-parent path in.
+    registeredIds.delete(request.childConversationId);
+    if (!late) (child.transient ??= {}).pluginMessages = { processed: structuredClone(child.pluginSnapshot), original: structuredClone(child.pluginSnapshot) };
+    // #2077: the parent snapshot is now an external contract — this child
+    // was cut from it, and later forks/replays depend on its continuity.
+    // The receipt lives on the CHILD only, so without this sticky flag a
+    // lazily-persisted parent would drop its snapshot on disk and the next
+    // restart would 409. Flush eagerly (publishForkSession precedent) so
+    // the flag and the snapshot land in one write.
+    // #5140 item 4 / #3011: only a SUCCESSFUL fork retains the served source —
+    // when it came from a non-resident view (recent raw tail or verified
+    // storage reconstruction), materialize it on the parent so the flushSync
+    // below persists the real raw copy for continuity (GET never does).
+    if (source.fromTail) parent.pluginSnapshot = structuredClone(source.messages);
+    parent.metadata.publicSnapshotRetained = true;
+    if (!getStore().flushSync(parent)) loggerLog("warn", `fork ${request.childConversationId}: parent snapshot flush failed (${parent.id}); the debounced save will retry`);
+    forkReply(res, 201, response);
+}
+
 export async function handlePluginFork(payload: string, res: ServerResponse): Promise<void> {
     let request: ForkRequest;
     try { request = parseForkRequest(payload); }
@@ -2127,13 +2326,24 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
         const existing = await resolveForkConversation(request.childConversationId);
         if (!existing) return false;
         const receipt = existing.metadata.publicForkReceipt as { requestHash?: unknown; response?: unknown } | undefined;
-        if (receipt?.requestHash === requestHash) forkReply(res, 200, { ...(receipt.response as Record<string, unknown>), replayed: true });
-        else forkReply(res, 409, { ok: false, code: "CHILD_CONFLICT", error: "child conversation already exists or idempotency payload differs" });
-        return true;
+        if (receipt?.requestHash === requestHash) { forkReply(res, 200, { ...(receipt.response as Record<string, unknown>), replayed: true }); return true; }
+        // #3025: an existing child WITHOUT a matching receipt is not settled
+        // here — it may be a stamped-first race victim still eligible for
+        // in-place late completion. The locked section decides under both
+        // locks; genuine conflicts still end in CHILD_CONFLICT.
+        return false;
     };
     try { if (await replay()) return; }
     catch (err) { return forkReply(res, 503, { ok: false, status: "unavailable", code: "FORK_FAILED", error: String(err) }); }
-    if (conversations.has(request.childConversationId) || pendingRegisters.some((r) => r.conversationId === request.childConversationId) || (registeredIds.has(request.childConversationId) && !forkChildHeldBySameParent(request.childConversationId, request.parentConversationId))) return forkReply(res, 409, { ok: false, code: "CHILD_CONFLICT", error: "child conversation already registered" });
+    // #3025: registration may win the race against adoption. Only an
+    // unforked, zero-block candidate bypasses the registration gate; the full
+    // prefix/ref identity is checked again under parent -> child locks below.
+    const lateCandidate = async (): Promise<boolean> => {
+        const candidate = await resolveForkConversation(request.childConversationId);
+        return !!candidate && candidate.metadata.publicForkReceipt === undefined && candidate.metadata.parentConversationId === undefined && candidate.state.blocks.length === 0;
+    };
+    const registrationConflict = (): boolean => conversations.has(request.childConversationId) || pendingRegisters.some((r) => r.conversationId === request.childConversationId) || (registeredIds.has(request.childConversationId) && !forkChildHeldBySameParent(request.childConversationId, request.parentConversationId));
+    if (!(await lateCandidate()) && registrationConflict()) return forkReply(res, 409, { ok: false, code: "CHILD_CONFLICT", error: "child conversation already registered" });
     const parent = await resolveForkConversation(request.parentConversationId);
     if (!parent) return forkReply(res, 404, { ok: false, code: "PARENT_NOT_FOUND", error: "parent conversation not found" });
     acquireInFlight(parent);
@@ -2144,7 +2354,7 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
         // Promise<T>, so the lock scope and ordering are unchanged.
         await withSessionLock(parent, async () => {
             if (await replay()) return;
-            if (conversations.has(request.childConversationId) || pendingRegisters.some((r) => r.conversationId === request.childConversationId) || (registeredIds.has(request.childConversationId) && !forkChildHeldBySameParent(request.childConversationId, request.parentConversationId))) return forkReply(res, 409, { ok: false, code: "CHILD_CONFLICT", error: "child conversation already registered" });
+            if (!(await lateCandidate()) && registrationConflict()) return forkReply(res, 409, { ok: false, code: "CHILD_CONFLICT", error: "child conversation already registered" });
             // #3011/#5140: the child's raw baseline must come from the SAME source
             // view the snapshot is served from — retained copy, recent raw view,
             // verified storage reconstruction, or the authoritative egress log (residency gaps lose the first;
@@ -2167,183 +2377,37 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             }
             const prefix = snapshot.orderedMessages.slice(0, request.branchPoint.messageCount);
             if (prefix.length !== request.branchPoint.messageCount || forkOrderHash(request.orderedMessages) !== request.branchPoint.orderHash || stableJson(prefix) !== stableJson(request.orderedMessages)) return forkReply(res, 409, { ok: false, code: "BRANCH_POINT_CONFLICT", error: "ordered prefix/hash does not match parent" });
-            // #6262 principle 1 (msgid identity track): the byte check above is
-            // final for the prefix AS CLAIMED (the client copies the parent's
-            // identities verbatim, including the drift region). When the client
-            // additionally claims host-stable ids for the prefix and every one
-            // equals the parent's rawId at its slot (host-pinned parents: the
-            // rawId IS the host id), the region [driftFrom, messageCount) is
-            // identity-stable byte drift — the host re-rendered those messages
-            // after the parent saw them but kept their ids. Blocks and refs are
-            // keyed by rawId, and the child's pinned ids match the parent's, so
-            // everything copied below stays valid in the child: accept and mark
-            // the receipt. Gate failure (parent not host-pinned — its rawIds are
-            // content digests, never host ids — or any id/length mismatch) → the
-            // byte-verified fork proceeds EXACTLY as before: strict, no 409.
-            let forkDriftFrom: number | undefined;
-            if (request.prefixMsgIds !== undefined && request.prefixMsgIds.length === prefix.length && request.prefixMsgIds.every((id, k) => id === prefix[k]!.rawId)) {
-                forkDriftFrom = request.driftFrom;
-            }
-            const rawIds = new Set(prefix.map((m) => m.rawId));
-            const child = createSession(request.childConversationId, { ...parent.meta, label: request.childConversationId });
-            const crossing = parent.state.blocks.filter((b) => b.effectiveMessageIds.some((id) => rawIds.has(id)) && !b.effectiveMessageIds.every((id) => rawIds.has(id)));
-            const blocks = parent.state.blocks.filter((b) => b.effectiveMessageIds.length > 0 && b.effectiveMessageIds.every((id) => rawIds.has(id)));
-            const blockIds = new Set(blocks.map((b) => b.blockId));
-            const expandedChildren = new Set(crossing.flatMap((b) => b.directBlockIds));
-            for (const b of [...blocks, ...crossing]) {
-                const content = parent.blockContents.get(b.blockId);
-                if (!content || !content.full || typeof content.full.text !== "string" || !content.full.text || b.directBlockIds.some((id) => !parent.state.blocks.some((childBlock) => childBlock.blockId === id))) return forkReply(res, 409, { ok: false, status: "unavailable", code: "PARENT_STATE_INCOMPLETE", error: "nested block/original content unavailable" });
-            }
-            for (const b of blocks) {
-                if (b.directBlockIds.some((id) => !blockIds.has(id))) return forkReply(res, 409, { ok: false, status: "unavailable", code: "PARENT_STATE_INCOMPLETE", error: "nested block outside matched prefix" });
-                child.state.blocks.push({ ...structuredClone(b), ...(expandedChildren.has(b.blockId) ? { active: false, expanded: true } : {}) });
-                child.blockContents.set(b.blockId, structuredClone(parent.blockContents.get(b.blockId)!));
-            }
-            // Keep the issued ref namespace reserved, including dead refs, to prevent reuse.
-            child.state.messageRefs = structuredClone(parent.state.messageRefs);
-            for (const { rawId, ref } of prefix) {
-                // #2620: ref null = intentionally unaddressable; keep the raw id reserved under
-                // the kernel sentinel exactly as the parent holds it. byRef/tokenSnapshot are
-                // numeric-ref spaces and never see the sentinel.
-                child.state.messageRefs.byRaw[rawId] = ref ?? BLOCKED_REF;
-                if (ref !== null) {
-                    child.state.messageRefs.byRef[ref] = rawId;
-                    if (parent.state.tokenSnapshot[ref] !== undefined) child.state.tokenSnapshot[ref] = parent.state.tokenSnapshot[ref];
+            const lateChild = await resolveForkConversation(request.childConversationId);
+            if (lateChild) {
+                // #3025 late completion: the child's stamped request landed before
+                // adoption. Complete the inheritance IN PLACE only while the child
+                // is provably still the pure prefix — strict full-length identity
+                // (any own turn or self-fold disqualifies) plus a per-ref
+                // consistency assertion: numbering divergence means refuse, never
+                // corrupt. Re-checked after taking the child lock: state may have
+                // moved meanwhile. Parent → child is the only two-lock order in
+                // the proxy, so this cannot deadlock.
+                const eligible = (): boolean => lateChild.metadata.publicForkReceipt === undefined
+                    && lateChild.metadata.parentConversationId === undefined
+                    && lateChild.state.blocks.length === 0
+                    && Array.isArray(lateChild.lastMessages)
+                    && lateChild.lastMessages.length === request.orderedMessages.length
+                    && lateChild.lastMessages.every((m, i) => forkMessageIdentityHash(m) === request.orderedMessages[i]!.identityHash)
+                    && request.orderedMessages.every(({ rawId, ref }) => lateChild.state.messageRefs.byRaw[rawId] === (ref ?? BLOCKED_REF));
+                if (!eligible()) return forkReply(res, 409, { ok: false, code: "CHILD_CONFLICT", error: "child conversation already exists or idempotency payload differs" });
+                acquireInFlight(lateChild);
+                try {
+                    await withSessionLock(lateChild, async () => {
+                        if (!eligible()) return forkReply(res, 409, { ok: false, code: "CHILD_CONFLICT", error: "child conversation already exists or idempotency payload differs" });
+                        await completeForkTarget(res, lateChild, parent, snapshot, request, requestHash, source, true);
+                    });
+                } finally {
+                    releaseInFlight(lateChild);
                 }
+                return;
             }
-            child.state.nextBlockId = parent.state.nextBlockId;
-            child.state.nextRunId = parent.state.nextRunId;
-            child.state.lastPassIds = prefix.map((m) => m.rawId);
-            child.state.rules = structuredClone(parent.state.rules);
-            child.state.nextRuleId = parent.state.nextRuleId;
-            const forkRefs = new Set(prefix.map((m) => m.ref));
-            child.state.hiddenOrphanRefs = parent.state.hiddenOrphanRefs?.filter((ref) => forkRefs.has(ref));
-            // #3939 ③: only latch entries whose messages rode the forked
-            // prefix — the child never sees the others, so their entries
-            // would be dead weight (and retire on the next latch pass anyway).
-            child.state.emergencyTruncateLatch = parent.state.emergencyTruncateLatch?.filter((e) => forkRefs.has(e.ref));
-            // #3939 ②: deferred refs are content-keyed (byRaw ids) — keep only
-            // the ones whose carrier rode the forked prefix.
-            child.state.renderDeferredRefs = parent.state.renderDeferredRefs?.filter((r) => forkRefs.has(r));
-            // #3939 ⑤: view-latch entries are ref-keyed — keep only the
-            // carriers that rode the forked prefix.
-            if (parent.state.viewLatches) {
-                child.state.viewLatches = Object.fromEntries(
-                    Object.entries(parent.state.viewLatches).filter(([r]) => forkRefs.has(r)),
-                );
-            }
-            if (parent.state.viewLatchConfigDigest) {
-                child.state.viewLatchConfigDigest = parent.state.viewLatchConfigDigest;
-            }
-            // #5608/#5609: carry the timestamp ledger (raw-id-keyed cache bytes,
-            // same content-addressed discipline as the ref seeding above) so the
-            // child's first replay re-renders the provider-cached time= attrs
-            // instead of minting "now" for inherited history.
-            seedTimestampsFromParent(child, parent);
-            // #5608-B: uniform arm on recognized continuations — carried
-            // parent stamps win over mints; bounds boundary-turn fresh ids.
-            child.state.suppressMintingOnce = true;
-            // #5608-C: inherit the parent's visibility mark with its number
-            // space (see fork-adoption.ts for the byte-parity rationale).
-            // Guarded: a markless parent must not materialize the key on the child.
-            if (parent.state.timestampsHighWaterRefSeq !== undefined)
-                child.state.timestampsHighWaterRefSeq = parent.state.timestampsHighWaterRefSeq;
-            // #2362: inverse of the orphan filter — a dead ref whose message IS
-            // in the forked prefix is visible again in the child; refs outside
-            // it stay dead (their messages are absent from the child too).
-            child.state.deadRefs = parent.state.deadRefs?.filter((ref) => !forkRefs.has(ref));
-            child.state.stats.tokensCompressed = child.state.blocks.filter((b) => b.active).reduce((sum, b) => sum + b.compressedTokens, 0);
-            child.state.stats.compressionCount = blocks.length;
-            if (prefix.length === snapshot.orderedMessages.length) child.state.nudge = structuredClone(parent.state.nudge);
-            child.pluginSnapshot = structuredClone(source.messages.slice(0, request.branchPoint.messageCount));
-            const forkView = prune(child.pluginSnapshot, child.state);
-            // Hiding the original pair is safe only if its summary survives the fork.
-            child.state.absorbed = structuredClone(parent.state.absorbed?.filter((a) =>
-                rawIds.has(a.callMessageId) && rawIds.has(a.resultMessageId) && (
-                    (a.absorbCallId !== undefined && forkView.some((m) => m.contentType === "tool-call" && m.toolCallId === a.absorbCallId)) ||
-                    child.state.blocks.some((b) => b.active && !b.expanded && a.summary.length > 0 && b.summary.includes(a.summary))
-                )) ?? []);
-            child.lastMessages = structuredClone(child.pluginSnapshot);
-            child.lastMessagesFolded = false;
-            const parentStore = contentStoreOf(parent);
-            for (const { ref, rawId } of prefix) {
-                if (ref === null) continue;
-                const entry = parentStore.byRef[ref];
-                if (entry && (entry.rawId !== rawId || typeof parentStore.byHash[entry.hash] !== "string")) return forkReply(res, 409, { ok: false, status: "unavailable", code: "PARENT_STATE_INCOMPLETE", error: "CCR original unavailable or alias inconsistent" });
-            }
-            child.contentStore = cloneStoreForRefs(parentStore, new Set(prefix.filter((m) => m.ref !== null).map((m) => m.ref!))) ?? undefined;
-            child.metadata.publicSnapshotTextComparable = true;
-            child.metadata.publicSnapshotStoredRefs = Object.keys(child.contentStore?.byRef ?? {});
-            for (const key of ["pluginAgent", "lastModel", "effectiveConfig", "effectiveConfigEpoch", "effectiveCcr", "effectiveContextLimit", "reservedContextLimit", "lastWindowSource", "systemPromptTokens", "egressAuthority"]) if (parent.metadata[key] !== undefined) child.metadata[key] = structuredClone(parent.metadata[key]);
-            child.metadata.parentConversationId = request.parentConversationId;
-            child.metadata.parentRevision = request.parentRevision;
-            child.stats.contextTokens = prune(child.pluginSnapshot, child.state).reduce((sum, m) => sum + countMessageTokens(m), 0) + (typeof child.metadata.systemPromptTokens === "number" ? child.metadata.systemPromptTokens : 0);
-            child.stats.contextTokensSource = "estimate";
-            recordContextObservation(child, child.stats.contextTokens, "estimate");
-            // Seed the nudge sizing fallback (#728 lane). The receipt starts
-            // the child on a FRESH stats block: no usage-grade baseline (billing
-            // isolation is deliberate) and no per-turn localInputEstimate yet,
-            // so effectiveTokenCount feeds the kernel tokenCount 0 and every
-            // nudge trigger goes dark on the child's first turn — exactly when
-            // the inherited context is at its fullest. A mid-history model
-            // switch onto a smaller window then falls straight into the
-            // preflight summarization marathon on every request (field repro:
-            // dsh fork at branch point 93, 671 msgs, "nudge idle: usage=0%
-            // (0/936000)" with 929710 pending, 19-round preflight per request).
-            // The receipt's own estimate describes the child's exact next
-            // outbound view: seeding it keeps the nudge live from turn 1. It
-            // errs EARLY only (char-count upper bound), a real usage report
-            // takes precedence immediately (#728 invariant), and every prepare*
-            // overwrites it with the measured outbound each turn.
-            child.stats.localInputEstimate = child.stats.contextTokens;
-            // #4805: the child inherits the parent's membership needle — its
-            // resent history IS the parent's, so the probe must not
-            // cold-start (an auxiliary persona striking the fork child first
-            // would sail through an unplanted needle and pollute the fresh
-            // anchor before any guard has evidence).
-            if (parent.transient?.latestKnownMsgId) {
-                (child.transient ??= {}).latestKnownMsgId = parent.transient.latestKnownMsgId;
-                child.transient.needlePayloadUpper = parent.transient.needlePayloadUpper;
-            }
-            // #5123: inheriting zero fold state while the parent held blocks means the
-            // branch point collapsed below every block — the child will replay raw on
-            // its next turn. Flag it `degraded` in the response (server-authoritative,
-            // computed from the server's own ledger — the client need not re-derive it
-            // from a count it may not have) so the client degrades instead of claiming
-            // "adopted" (which sets publicForkReceipt and skips the #1486
-            // resume-inheritance recovery path). Old clients ignore the additive flag.
-            const forkDegraded = blocks.length === 0 && parent.state.blocks.length > 0;
-            // #5123: block-inheritance status independent of prefix-match status — an
-            // "exact" prefix can still inherit zero folds, which misleads receipt readers.
-            const blockStatus = blocks.length > 0 ? "inherited" : forkDegraded ? "none-inherited" : "nothing-to-inherit";
-            if (forkDegraded) {
-                loggerLog("warn", `fork ${request.childConversationId} from ${parent.id}: inherited 0 of ${parent.state.blocks.length} parent blocks (branch point ${request.branchPoint.messageCount}/${snapshot.orderedMessages.length}); child replays raw until resume-inheritance recovers (#5123)`);
-            }
-            const response = { ok: true, status: forkDriftFrom !== undefined ? (crossing.length > 0 ? "expanded+drifted" : "drifted") : crossing.length > 0 ? "expanded" : "exact", protocolVersion: 2, parentConversationId: request.parentConversationId, childConversationId: request.childConversationId, sessionId: child.id, parentRevision: request.parentRevision, childRevision: forkSnapshot(child).parentRevision, branchPoint: request.branchPoint, blockStatus, degraded: forkDegraded, parentBlocks: parent.state.blocks.length, ...(forkDriftFrom !== undefined ? { driftFrom: forkDriftFrom } : {}), expandedBlocks: crossing.map((b) => b.blockId), inheritedBlocks: child.state.blocks.map((b) => ({ id: b.blockId, tier: b.tier, active: b.active, expanded: b.expanded === true })), replayed: false };
-            child.metadata.publicForkReceipt = { requestHash, response };
-            await publishForkSession(child, parent.id);
-            recordPluginSession(request.childConversationId, child.id);
-            // [#2399 stage 2] the host's session_start identity register claimed
-            // this id with the same parent (see forkChildHeldBySameParent) — the
-            // fork-created conversation supersedes it; a lingering entry would
-            // re-bind plugin mode on the child's next request, which the map
-            // binding already does without dragging the derived-parent path in.
-            registeredIds.delete(request.childConversationId);
-            (child.transient ??= {}).pluginMessages = { processed: structuredClone(child.pluginSnapshot), original: structuredClone(child.pluginSnapshot) };
-            // #2077: the parent snapshot is now an external contract — this child
-            // was cut from it, and later forks/replays depend on its continuity.
-            // The receipt lives on the CHILD only, so without this sticky flag a
-            // lazily-persisted parent would drop its snapshot on disk and the next
-            // restart would 409. Flush eagerly (publishForkSession precedent) so
-            // the flag and the snapshot land in one write.
-            // #5140 item 4 / #3011: only a SUCCESSFUL fork retains the served source —
-            // when it came from a non-resident view (recent raw tail or verified
-            // storage reconstruction), materialize it on the parent so the flushSync
-            // below persists the real raw copy for continuity (GET never does).
-            if (source.fromTail) parent.pluginSnapshot = structuredClone(source.messages);
-            parent.metadata.publicSnapshotRetained = true;
-            if (!getStore().flushSync(parent)) loggerLog("warn", `fork ${request.childConversationId}: parent snapshot flush failed (${parent.id}); the debounced save will retry`);
-            forkReply(res, 201, response);
+            const child = createSession(request.childConversationId, { ...parent.meta, label: request.childConversationId });
+            await completeForkTarget(res, child, parent, snapshot, request, requestHash, source, false);
         });
     } catch (err) {
         forkReply(res, 503, { ok: false, status: "unavailable", code: "FORK_FAILED", error: String(err) });
