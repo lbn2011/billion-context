@@ -62,7 +62,6 @@ function writeLine(level: string, scope: string, fields: Record<string, unknown>
   }
 }
 
-export type LogLevel = "error" | "warn" | "info" | "debug";
 
 export function closeLogStream(): void {
 }

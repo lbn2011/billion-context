@@ -9,12 +9,12 @@ import { logWarn } from "./log.js";
 /** Default TUI shortcut for the acp_delegate fleet inspector. Moved off
  *  "ctrl+alt+f" (also claimed by pi-subagents) to avoid a cross-extension
  *  conflict Pi's loader only warns about — last-loaded silently wins (#412). */
-export const DEFAULT_FLEET_SHORTCUT = "ctrl+alt+d";
+const DEFAULT_FLEET_SHORTCUT = "ctrl+alt+d";
 
 /** Per-role delegate defaults. Lets long-lived automation pin a cheaper or
  *  more capable model and a thinking level per delegate role, so the main
  *  agent doesn't have to fill them in on every `acp_delegate()` call. */
-export interface DelegateRoleConfig {
+interface DelegateRoleConfig {
   /** Default model for this role, as `"provider/id"`. Resolution priority:
    *  per-call `model` > this role default > parent agent's current model. A
    *  value that isn't a valid `"provider/id"` is ignored (treated as unset).
@@ -184,7 +184,7 @@ export interface CompressSettings {
 
 /** Per-provider compression overrides. Carries the same tuning fields as the
  *  global level, plus an optional per-model map keyed by model id. */
-export interface ProviderCompress extends CompressSettings {
+interface ProviderCompress extends CompressSettings {
   /** Per-model overrides within this provider, keyed by model id
    *  (e.g. "claude-sonnet-4-5"). */
   models?: Record<string, CompressSettings>;
@@ -511,7 +511,7 @@ export interface HostSessionConfig {
   customMessageTypes?: string[];
 }
 
-export interface ResolvedHostSession {
+interface ResolvedHostSession {
   countCustomMessages: boolean;
   /** Present only when countCustomMessages is on and a valid allowlist was
    *  configured (#578). */

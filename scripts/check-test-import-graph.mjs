@@ -53,6 +53,9 @@ const ENTRY_FILES = new Set([
     "src/zcode/bootstrap-hook.ts",
     "src/agent/dsh-native-client.ts",
     "src/salvage.ts",
+    "src/agent/pi-inprocess/index.ts",
+    "src/agent/pi-inprocess/contract-entry.ts",
+    "src/codex/bootstrap-hook.ts",
 ]);
 
 // Intentionally-unreachable modules a test MAY import without a marker.

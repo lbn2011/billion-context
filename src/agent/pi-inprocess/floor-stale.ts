@@ -70,7 +70,7 @@ export function usageAnchorPredatesCompression(entries: AnchorEntry[]): boolean 
   return scan.lastCompressIdx > scan.lastUsageIdx;
 }
 
-export interface AnchorStaleness {
+interface AnchorStaleness {
   // anchor still reflects the pre-compression request
   predates: boolean;
   // Σ max(0, compressedTokens − summary) over active blocks whose compress

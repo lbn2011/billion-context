@@ -66,7 +66,7 @@ export function resolveDegenerationGuard(cfg?: boolean | DegenerationGuardConfig
 }
 
 /** One maximal run of a repeated codepoint. */
-export interface DegenerateRun {
+interface DegenerateRun {
   /** The repeated codepoint (string of length 1 or 2 — surrogate pairs kept whole). */
   char: string;
   /** Run length in codepoints. */
@@ -155,7 +155,7 @@ export function collapseDegenerateRuns(text: string, minRun: number): string {
 }
 
 /** Evidence of one rewritten message: which blocks changed and what was collapsed. */
-export interface CollapseEvidence {
+interface CollapseEvidence {
   /** Index of the rewritten message in the input array. */
   msgIndex: number;
   /** Block kinds rewritten ("content" for string content, else "text"/"thinking"). */

@@ -17,7 +17,7 @@ import { fetchProxyVersion, waitForProxyVersion } from "./shared.js";
 /** Lane-facing event sink: logHostEvent for the process-owned lanes, the
  *  client-visible event bus for dsh. Level set matches logHostEvent's
  *  "info" | "error" usage below. */
-export type NativeLaneEventHandler = (level: "info" | "error", message: string) => void;
+type NativeLaneEventHandler = (level: "info" | "error", message: string) => void;
 
 /** Everything lane-specific the shared lifecycle needs. Pure transposition:
  *  pi/omp/opencode differ only in strings and publish side effects today;

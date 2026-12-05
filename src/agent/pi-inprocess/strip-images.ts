@@ -30,7 +30,7 @@ export function apiToStripProtocol(api: string | undefined): StripProtocol {
   }
 }
 
-export interface StripImagesOutcome {
+interface StripImagesOutcome {
   /** Replacement body to send, or undefined when the payload is unchanged. */
   body?: unknown;
   /** Number of image parts removed (0 = untouched). */

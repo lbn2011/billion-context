@@ -32,7 +32,7 @@ export const ADAPTIVE_DEFAULT_MIN = 10000;
  *  worst-case bulk-read scenario). */
 export const ADAPTIVE_DEFAULT_MAX = 200000;
 
-export interface AdaptiveBounds {
+interface AdaptiveBounds {
     /** Seed / fallback step when fewer than MIN_SAMPLES samples are present. */
     base: number;
     /** Lower clamp for the adaptive step. */

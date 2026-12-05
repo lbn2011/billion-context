@@ -35,7 +35,7 @@ import { parsePercent } from "./config.js";
 export const OVERFLOW_MARKER =
   /prompt is too long|prompt_too_long|prompt_is_too_long|prompt too long; exceeded (?:max )?context length|request_too_large|exceeds the context window|exceeds the (maximum |model['’]s )?limit|maximum context length|maximum context size|max context length|context length exceeded|context[_ ]length[_ ]exceeded|exceeded model token limit|input token count.*exceeds|reduce the length of the messages|token limit exceeded|input is too long for requested model|maximum prompt length is|exceeds the maximum allowed input length|is longer than the model['’]?s context length|exceeds the available context size|greater than the context length|context window exceeds limit|too large for model with \d+ maximum context length|but the configured context size is|model_context_window_exceeded|range of input length should be/i;
 
-export interface OverflowInfo {
+interface OverflowInfo {
   isOverflow: boolean;
   /** The real context window, when the provider stated it in the error. */
   window?: number;
@@ -64,7 +64,7 @@ export function inspectOverflowMessage(haystack: string | undefined | null): Ove
 // malformed request — see the note in messages.ts), so it is a POSSIBLE
 // overflow only, armed by the wiring when OverflowEpisode.onNoBody4xx()
 // corroborates it (usage ratio or consecutive count).
-export const NO_BODY_4XX_MARKER = /^4(?:00|13)\s*(?:status code)?\s*\(no body\)/i;
+const NO_BODY_4XX_MARKER = /^4(?:00|13)\s*(?:status code)?\s*\(no body\)/i;
 
 export function isNoBody4xxError(haystack: string | undefined | null): boolean {
   const body = (haystack ?? "").trim();
@@ -77,7 +77,7 @@ export function isNoBody4xxError(haystack: string | undefined | null): boolean {
 export const NO_BODY_ARM_RATIO = 0.5;
 
 /** Decision returned by OverflowEpisode.onNoBody4xx(). */
-export interface NoBodyDecision {
+interface NoBodyDecision {
   arm: boolean;
   /** Consecutive no-body 4xx errors since the last successful assistant turn. */
   consecutive: number;

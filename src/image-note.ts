@@ -162,7 +162,7 @@ export interface ImagePlaceholderNote {
 /** One note per carried image: `[image: png 1024x768]`, degrading to
  *  `[image: png]` / `[image]` as detail becomes unavailable. Dimensions come
  *  from decodeImageDims (container-header scan only — no full decode). */
-export function imagePlaceholderNotes(m: CoreMessage): ImagePlaceholderNote[] {
+function imagePlaceholderNotes(m: CoreMessage): ImagePlaceholderNote[] {
     return messageImages(m).map((ref) => {
         // #3398: opaque payloads have no pixels to describe — a distinct
         // `[media: …]` marker so readers don't mistake them for restorable images.

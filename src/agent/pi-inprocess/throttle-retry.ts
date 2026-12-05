@@ -44,7 +44,7 @@ export interface ThrottleRetryConfig {
   backoffMode?: "exponential" | "fixed";
 }
 
-export interface ResolvedThrottleRetry {
+interface ResolvedThrottleRetry {
   enabled: boolean;
   maxRetries: number;
   baseDelayMs: number;
@@ -52,7 +52,7 @@ export interface ResolvedThrottleRetry {
   backoffMode: "exponential" | "fixed";
 }
 
-export const DEFAULT_THROTTLE_RETRY: ResolvedThrottleRetry = {
+const DEFAULT_THROTTLE_RETRY: ResolvedThrottleRetry = {
   enabled: true,
   maxRetries: 10,
   baseDelayMs: 60_000,
@@ -80,7 +80,7 @@ export function throttleDelayMs(kickNumber: number, r: ResolvedThrottleRetry): n
   return Math.min(delay, r.maxDelayMs);
 }
 
-export interface ThrottleEpisodeState {
+interface ThrottleEpisodeState {
   attempts: number;
   kicks: number;
   candidate: boolean;

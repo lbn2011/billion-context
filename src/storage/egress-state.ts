@@ -1052,7 +1052,7 @@ export function egressWriteCheckpoint(db: SqliteDatabase, sessionId: string, opS
  * ring is a derived table; a missed snapshot is self-healed by the next
  * trigger, and a crash before the snapshot just loses the floor — the
  * recovery falls back to the full-history replay). */
-export function egressCheckpointTrigger(db: SqliteDatabase, sessionId: string, firstOpSeq: number, lastOpSeq: number): void {
+function egressCheckpointTrigger(db: SqliteDatabase, sessionId: string, firstOpSeq: number, lastOpSeq: number): void {
     const everyOps = egressCheckpointEveryOps();
     if (Math.floor(lastOpSeq / everyOps) <= Math.floor((firstOpSeq - 1) / everyOps)) return;
     const blockOpSeq = db

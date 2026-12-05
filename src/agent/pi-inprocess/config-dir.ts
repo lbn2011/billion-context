@@ -3,10 +3,10 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import * as path from "node:path";
 
-export type HostConfigSurface = { CONFIG_DIR_NAME?: unknown; getAgentDir?: unknown };
+type HostConfigSurface = { CONFIG_DIR_NAME?: unknown; getAgentDir?: unknown };
 
 /** Pi's name — the fallback, and what releases before fork-host resolution used on every host. */
-export const PI_CONFIG_DIR_NAME = ".pi";
+const PI_CONFIG_DIR_NAME = ".pi";
 
 function isDirName(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value !== "." && value !== ".." && !/[\\/]/.test(value);

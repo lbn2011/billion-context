@@ -77,7 +77,7 @@ export function setRunNpmForTest(impl: NpmRunner): void {
   runNpmImpl = impl;
 }
 
-export type NodeRunner = (
+type NodeRunner = (
   args: string[],
   opts: { timeout: number },
 ) => Promise<{ code: number; stdout: string; stderr: string }>;
@@ -277,7 +277,7 @@ export async function findExtensionDir(): Promise<string | undefined> {
   }
 }
 
-export type InstallOutcome = "ok" | "failed" | "rolled-back" | "read-only";
+type InstallOutcome = "ok" | "failed" | "rolled-back" | "read-only";
 
 // A permission failure means the install prefix itself is not writable (e.g. an
 // `npm i -g` global prefix owned by root). Re-running npm install can never fix
@@ -300,7 +300,7 @@ function declaredEntries(pkg: PackageJson): string[] {
 // cannot load can never auto-update itself back to health. That is a permanent
 // brick, so verify before declaring success: files present, version matches,
 // and the entry imports cleanly in a child process.
-export async function verifyInstall(
+async function verifyInstall(
   npmDir: string,
   latest: string,
 ): Promise<{ ok: boolean; reason?: string }> {

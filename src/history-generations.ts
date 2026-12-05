@@ -4,7 +4,7 @@ import type { BlockContent, Session } from "./session.js";
 /** Read-only compatibility payload for archives written before CCR retirement.
  * Live sessions use the message ledger and block originals; this shape never
  * restores the removed kernel content-store pipeline. */
-export type ArchivedContentStore = {
+type ArchivedContentStore = {
     version: 1;
     byRef: Record<string, { hash: string; rawId: string; [key: string]: unknown }>;
     byHash: Record<string, string>;
@@ -206,7 +206,7 @@ export function generationContentStore(
     return Object.keys(byRef).length > 0 ? { version: 1, byHash, byRef } : undefined;
 }
 
-export type FoundArchivedBlock = { generation: HistoryGeneration; block: CompressionBlock };
+type FoundArchivedBlock = { generation: HistoryGeneration; block: CompressionBlock };
 type FoundArchivedRef = { generation: HistoryGeneration; text: string };
 
 export function findArchivedBlock(generations: readonly HistoryGeneration[], blockId: string): FoundArchivedBlock | null {
@@ -251,7 +251,7 @@ export function archivedBlockHeader(found: FoundArchivedBlock): string {
     return `[Block ${found.block.blockId} content — read-only from history generation ${gen.generation} (${gen.cause}, closed ${when})]`;
 }
 
-export function archivedStoredText(gen: HistoryGeneration, ref: string): string | null {
+function archivedStoredText(gen: HistoryGeneration, ref: string): string | null {
     const entry = gen.contentStore?.byRef[ref];
     if (!entry) return null;
     const text = gen.contentStore?.byHash[entry.hash];

@@ -152,14 +152,14 @@ const PLUGIN_COMPRESSION_HEADER = "x-bili-plugin-compression";
  *  default for every non-codex/non-claude signal), this declaration is
  *  vestigial: hosts keep stamping it for protocol compatibility with older
  *  proxies, but current proxies key verbatim regardless. */
-export const PLUGIN_INSTRUCTIONS_MUTABLE_HEADER = "x-bili-plugin-instructions-mutable";
+const PLUGIN_INSTRUCTIONS_MUTABLE_HEADER = "x-bili-plugin-instructions-mutable";
 /** #1406: the client's project directory (the agent host's process.cwd()).
  *  The proxy records it as session metadata for project-level rules file
  *  resolution (<cwd>/rules.md, acp-kernel#446 follow-up). Protocol-internal
  *  like the other runtime headers; launcher lanes that cannot stamp headers
  *  ride the register payload instead. */
-export const PLUGIN_CWD_HEADER = "x-bili-plugin-cwd";
-export const MAX_CLIENT_CWD_LENGTH = 4096;
+const PLUGIN_CWD_HEADER = "x-bili-plugin-cwd";
+const MAX_CLIENT_CWD_LENGTH = 4096;
 /** #1699: the host's per-request persona/agent id (opencode v2 stamps its own
  *  taxonomy — "title", "build", "plan", ...). Carries INTENT the request body
  *  cannot express: opencode v2 title-gen requests carry NO max_tokens (options
@@ -890,7 +890,7 @@ export function rememberPluginMessages(sessionId: string, processed: CoreMessage
 // (server.ts binding step): that session becomes plugin-mode (native tools,
 // wire injection suppressed) and the conversation id becomes its tool-API key
 // — no x-bili-plugin headers required.
-export type PendingPluginRegister = { conversationId: string; agent: string; ts: number; parentConversationId?: string; cwd?: string };
+type PendingPluginRegister = { conversationId: string; agent: string; ts: number; parentConversationId?: string; cwd?: string };
 
 /** Runtime-info protocol entry (#955): what the client's OWN config says it
  *  will run — reported at plugin bootstrap and on model switch, before (and

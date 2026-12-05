@@ -14,7 +14,7 @@ export interface LiveRefOrigin {
 /** One-time marker persisted in a child sidecar when deriveChildState ran
  *  (#364): proves this session's state was explicitly derived from a parent,
  *  so later loads never re-derive. */
-export interface DerivedFrom {
+interface DerivedFrom {
   parentSessionId: string;
   derivedAt: number;
 }

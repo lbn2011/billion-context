@@ -11,7 +11,7 @@ import { debug } from "./log.js";
 /** User-facing config keys (subset of AdapterConfig). Loaded from
  *  ~/.<CONFIG_DIR_NAME>/acp.json (global) and <cwd>/.<CONFIG_DIR_NAME>/acp.json
  *  (project-local overrides project-global). Project wins over global. */
-export interface UserAcpConfig {
+interface UserAcpConfig {
   enabled?: boolean;
   debug?: boolean;
   autoUpdate?: boolean;
@@ -68,7 +68,7 @@ export async function loadUserConfig(cwd: string): Promise<UserAcpConfig> {
   return merged;
 }
 
-export interface AcpJsonParse {
+interface AcpJsonParse {
   status: "ok" | "repaired" | "failed";
   value?: Record<string, unknown>;
   reason?: string;

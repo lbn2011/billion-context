@@ -3,7 +3,7 @@ import type { SessionMessageEntry } from "@earendil-works/pi-coding-agent";
 type AgentMessage = SessionMessageEntry["message"];
 type AnyBlock = { type?: string; id?: string };
 
-export interface ToolPairSanitizeResult {
+interface ToolPairSanitizeResult {
   // Same reference as the input when nothing was dropped (byte-for-byte, prefix-cache stable).
   messages: AgentMessage[];
   // toolCallIds of dropped orphan `toolResult` messages whose matching assistant

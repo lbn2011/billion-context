@@ -56,7 +56,7 @@ export function resolveActivePack(
 
 const HOST_VERSION: string = _HOST_VERSION;
 
-export interface SurfaceMeta {
+interface SurfaceMeta {
   pack: string;
   packVersion?: string;
   host: string;
@@ -87,14 +87,14 @@ export function resolveSurfaceMeta(
 
 const ACP_TOOLS: ReadonlySet<string> = new Set(["compress", "decompress", "search_context", "acp_status"]);
 
-export interface PiToolExtras {
+interface PiToolExtras {
   promptSnippet?: string;
   promptGuidelines?: string[];
 }
 
-export type PiToolExtrasConfig = Partial<Record<AcpToolName, PiToolExtras>>;
+type PiToolExtrasConfig = Partial<Record<AcpToolName, PiToolExtras>>;
 
-export interface PiAdapterSurface {
+interface PiAdapterSurface {
   promptSections: Partial<PiPromptSections>;
   toolExtras: PiToolExtrasConfig;
   delegatePrompt?: string | null;
@@ -175,7 +175,7 @@ function mergeToolPrompts(pack?: ToolPromptsConfig, inline?: ToolPromptsConfig):
   return out;
 }
 
-export interface InlineSurface {
+interface InlineSurface {
   prompts?: Partial<Prompts>;
   promptSections?: Partial<PiPromptSections>;
   nudgeSections?: NudgeSectionsConfig;
@@ -183,7 +183,7 @@ export interface InlineSurface {
   delegatePrompt?: string | null;
 }
 
-export interface MergedSurface {
+interface MergedSurface {
   prompts: Partial<Prompts>;
   promptSections: Partial<PiPromptSections>;
   nudgeSections: NudgeSectionsConfig;

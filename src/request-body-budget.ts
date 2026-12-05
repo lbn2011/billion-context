@@ -43,7 +43,7 @@ export class DecodedRequestBusyError extends Error {
  *  the 503 refusal log to report how long the oldest slot has been held. */
 const heldSlots = new Map<DecodedRequestAdmission, number>();
 
-export interface LargeDecodedBudgetStatus {
+interface LargeDecodedBudgetStatus {
     /** Over-band bodies currently holding a slot. */
     held: number;
     /** maxLargeDecodedRequests() at call time. */

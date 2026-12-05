@@ -22,7 +22,7 @@ import { ccrRetrievalTtlMs as knobCcrRetrievalTtlMs } from "./knobs.js";
 import { isDroppedContentStore, blockContentSnapshot, historicalBlockCitations, mayHaveHistoricalCitations, type PendingRetrieval, type Session } from "./session.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
 
-export type CcrSettings = NonNullable<CompressSettings["ccr"]>;
+type CcrSettings = NonNullable<CompressSettings["ccr"]>;
 
 const EFFECTIVE_CCR_KEY = "effectiveCcr";
 

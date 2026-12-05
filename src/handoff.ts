@@ -37,7 +37,7 @@ import { SessionStore } from "./persist.js";
  * and fall back to the ancestor instead of hitting a same-numbered new block.
  */
 
-export const HANDOFF_TOKEN_VERSION = 1;
+const HANDOFF_TOKEN_VERSION = 1;
 
 // base64url alphabet; payload length floor keeps accidental bracket text from
 // matching, ceiling bounds decode cost.
@@ -72,7 +72,7 @@ export function decodeHandoffPayload(payload: string): string | undefined {
     }
 }
 
-export interface HandoffTokenRef {
+interface HandoffTokenRef {
     /** The exact matched token text (per-turn substitution key). */
     token: string;
     sessionId: string;
@@ -145,7 +145,7 @@ export function buildHandoffCarrier(sourceState: CompressionState, sourceId: str
     return parts.join("\n\n");
 }
 
-export type HandoffPlan =
+type HandoffPlan =
     | {
           ok: true;
           carrier: string;
@@ -216,7 +216,7 @@ export function applyHandoff(
     markDirty(target);
 }
 
-export interface HandoffOptions {
+interface HandoffOptions {
     dir?: string;
     output?: string;
 }

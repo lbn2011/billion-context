@@ -2,7 +2,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isPiHost } from "./runtime.js";
 
 /** Which session-entry source API the host exposes (same precedence as readContextEntries). */
-export type EntrySourceKind = "buildContextEntries" | "getBranch";
+type EntrySourceKind = "buildContextEntries" | "getBranch";
 
 type SessionEntrySource = {
   buildContextEntries?: unknown;

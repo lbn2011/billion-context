@@ -88,7 +88,7 @@ function isGlobalScopeControl(cc: unknown): boolean {
 
 /** WC-016: Anthropic rejects any `cache_control` with `scope: "global"` after a
  *  narrower breakpoint in request order (`tools` -> `system` -> `messages`). */
-export function clientCarriesGlobalCacheScope(
+function clientCarriesGlobalCacheScope(
     tools: unknown,
     system: unknown,
     clientCacheControls?: Map<string, unknown>,

@@ -31,14 +31,14 @@ interface CompressCall {
 
 type ApplyInput = Parameters<CompressionCore["applyCompression"]>[0];
 
-export interface RebuildReport {
+interface RebuildReport {
   blocks: number;
   callsApplied: number;
   callsSkipped: number;
   errors: string[];
 }
 
-export interface RebuildResult {
+interface RebuildResult {
   state: CompressionState;
   report: RebuildReport;
 }

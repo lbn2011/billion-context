@@ -11,7 +11,7 @@ import type { AcpRuntime } from "./runtime.js";
 // Vendored locally rather than imported: pi exports isBashToolResult, but omp's
 // compat bundle does not, and a missing named export fails the whole module at
 // load time under omp. The body is just e.toolName === "bash".
-export type BashToolResultEvent = Extract<ToolResultEvent, { toolName: "bash" }>;
+type BashToolResultEvent = Extract<ToolResultEvent, { toolName: "bash" }>;
 export function isBashToolResult(e: ToolResultEvent): e is BashToolResultEvent {
   return e.toolName === "bash";
 }
