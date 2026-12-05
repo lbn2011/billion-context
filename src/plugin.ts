@@ -3639,10 +3639,13 @@ export async function pipePluginChatWithStrip(
         const s = streams.get(`${field}:${index}`);
         return s ? s.filter.flush() : "";
     };
-    const write = (s: string) => {
+    let forwardedReplyEnd = false;
+    const write = (s: string, completesReply = false) => {
         if (res.destroyed || res.writableEnded) return;
         forwardedAny = true;
-        if (!res.write(Buffer.from(s, "utf8"))) {
+        const writable = res.write(Buffer.from(s, "utf8"));
+        if (completesReply) forwardedReplyEnd = true;
+        if (!writable) {
             return awaitDrain(res);
         }
     };
@@ -4256,7 +4259,7 @@ export async function pipePluginChatWithStrip(
                         diagEvents++;
                         diagPushType("[DONE]");
                         sawTerminal = true;
-                        await write(flushTails() + rawEvent + "\n\n");
+                        await write(flushTails() + rawEvent + "\n\n", !sawReplyError);
                         continue;
                     }
                     let ev: Record<string, unknown>;
@@ -4347,7 +4350,7 @@ export async function pipePluginChatWithStrip(
                     // count before the turn may be called empty. The event's output is
                     // dropped only when the retry takes the turn over.
                     if (turnTerminal !== undefined && (await retryEmptyTurn(turnTerminal))) continue;
-                    if (out.length > 0) await write(offsetRetryIndices(out));
+                    if (out.length > 0) await write(offsetRetryIndices(out), sawTerminal && !sawReplyError);
                 }
             }
             if (done) break;
@@ -4398,9 +4401,12 @@ export async function pipePluginChatWithStrip(
         maybeSummarizeStrips();
         settleWitnesses();
         if (res.destroyed || res.writableEnded) {
-            log?.("client aborted mid-stream");
-            // #5293: the partial output of an aborted turn never reports usage — record the pre-abort anchor so the first nudge decision after resume can absorb that debt.
-            if (session) noteAbortedTurn(session);
+            // Hosts can close immediately after the terminal frame. Only a
+            // partial reply can add unreported growth on resume (#5293).
+            if (!forwardedReplyEnd) {
+                log?.("client aborted mid-stream");
+                if (session) noteAbortedTurn(session);
+            }
             // A terminal already arrived before the client left: the reply is
             // complete, so it still belongs in the handoff snapshot.
             if (sawTerminal && !sawReplyError) reply?.save();
@@ -4931,10 +4937,13 @@ export async function pipePluginResponsesWithStrip(
         buf = "";
         return true;
     };
-    const write = (s: string): Promise<void> => {
+    let forwardedReplyEnd = false;
+    const write = (s: string, completesReply = false): Promise<void> => {
         if (res.destroyed || res.writableEnded) return Promise.resolve();
         forwardedAny = true;
-        if (!res.write(Buffer.from(s, "utf8"))) {
+        const writable = res.write(Buffer.from(s, "utf8"));
+        if (completesReply) forwardedReplyEnd = true;
+        if (!writable) {
             return awaitDrain(res);
         }
         return Promise.resolve();
@@ -5439,7 +5448,7 @@ export async function pipePluginResponsesWithStrip(
                             recordContextObservation(session, Math.max(0, acc.inputTokens - credit), credit > 0 ? "estimate" : "usage");
                             markDirty(session);
                         }
-                        await write(rebuild ? rebuildEvent(rawEvent, evOut) : rawEvent + "\n\n");
+                        await write(rebuild ? rebuildEvent(rawEvent, evOut) : rawEvent + "\n\n", type === "response.completed");
                         continue;
                     }
                     if (type === "response.output_text.delta" && typeof ev["delta"] === "string") {
@@ -5534,9 +5543,10 @@ export async function pipePluginResponsesWithStrip(
         maybeSummarizeStrips();
         settleWitnesses();
         if (res.destroyed || res.writableEnded) {
-            log?.("client aborted mid-stream");
-            // #5293: same as the chat lane — record the pre-abort anchor for the post-resume re-anchor.
-            if (session) noteAbortedTurn(session);
+            if (!forwardedReplyEnd) {
+                log?.("client aborted mid-stream");
+                if (session) noteAbortedTurn(session);
+            }
             // Completed turn, dead socket: keep the reply for the handoff render.
             if (replyCompleted) reply?.save();
             return;
