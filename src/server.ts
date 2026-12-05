@@ -3994,6 +3994,31 @@ export function buildWindowShrinkNote(args: {
     return head + `it was aligned down to codex's own window perception; set compress.modelContextLimit explicitly if your upstream serves the larger window.`;
 }
 
+/** #3663: label the wall the preflight fail-fast headline cites. When bili's own
+ *  output-headroom reservation (handle.ts rewrites modelContextLimit in place and
+ *  records NO shrink reason) is what sits between the cited wall and the model's
+ *  native window, name it as the effective INPUT budget and point at the setting
+ *  that controls it — calling that budget "the model window" made readers chase
+ *  model metadata instead of compress.outputHeadroomMaxPct / max_tokens. Every
+ *  other shape keeps today's wording byte-identical: operator/codex shrink reasons
+ *  carry their own notes (#736), and a wall strictly below config.modelContextLimit
+ *  means the stated-wall overflow arm (#3450) bound, not headroom. */
+export function buildEffectiveWallClause(args: {
+    limit: number;
+    configuredLimit: number;
+    nativeWindow?: number;
+    shrinkReason: "operator" | "codex" | undefined;
+}): string {
+    const { limit, configuredLimit, nativeWindow, shrinkReason } = args;
+    const headroomShrunk = shrinkReason === undefined
+        && nativeWindow !== undefined
+        && limit === configuredLimit
+        && configuredLimit < nativeWindow;
+    return headroomShrunk
+        ? `the effective input budget ${limit} (model window ${nativeWindow}, ${nativeWindow - configuredLimit} tokens reserved for model output via compress.outputHeadroomMaxPct)`
+        : `the model window ${limit}`;
+}
+
 // #5000/#4543: the core-text byte floor (estimateCoreMessagesUpperBytes) prices
 // only m.text — tools[], tool_calls[].function.arguments, the system prompt and
 // the JSON envelope are invisible to it, so a body can ride multi-MB over the
@@ -4432,6 +4457,10 @@ export async function preflightCompressIfNeeded(
         upstreamEndpoint: route?.rewrittenUrl,
         knownKeys: Object.keys(opts.routes),
     });
+    // #3663 / #7537: the headroom label also belongs on forward diagnostics now
+    // that a local estimate no longer refuses the payload. Keep other shapes unchanged.
+    const diagnosticWallClause = buildEffectiveWallClause({ limit, configuredLimit: config.modelContextLimit, nativeWindow: resolvedNativeWindow, shrinkReason: windowShrinkReason });
+    const effectiveBudgetNote = diagnosticWallClause.startsWith("the effective input budget") ? `; effective limit is ${diagnosticWallClause}` : "";
     const probeForEvidence = !growthArmed && !unknownBaseline && session.stats.lastInputTokens > 0 && baselineFloor <= 0 && prepared.processedMessages.length > 0;
     if (probeForEvidence && !wireMeter) {
         // #2490: mathematically-doomed probe guard. The forward-once below bets
@@ -4471,7 +4500,7 @@ export async function preflightCompressIfNeeded(
             // answer with its own real numbers; bili logs the local
             // measurement as evidence next to the passthrough (see the
             // upstream size-error annotation in relay.ts, same issue).
-            log("warn", `[${session.id}] preflight size profile: core text alone ~${coreTextBytes} bytes (≥ ~${Math.ceil(coreTextBytes / DOOMED_PROBE_BYTES_PER_TOKEN)} tok at the densest observed density, #2122) vs window ${limit} (model=${model}${trustedForward ? `; upstream reality ~${session.stats.lastInputTokens} tok, ${evidenceSource}` : ""}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative${shrinkNote}`);
+            log("warn", `[${session.id}] preflight size profile: core text alone ~${coreTextBytes} bytes (≥ ~${Math.ceil(coreTextBytes / DOOMED_PROBE_BYTES_PER_TOKEN)} tok at the densest observed density, #2122) vs window ${limit} (model=${model}${trustedForward ? `; upstream reality ~${session.stats.lastInputTokens} tok, ${evidenceSource}` : ""}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative${shrinkNote}${effectiveBudgetNote}`);
             log("info", `[${session.id}] preflight forward core-text profile: ${describeCoreTextDuplication(prepared.processedMessages)}`);
             return prepared;
         }
@@ -4557,9 +4586,12 @@ export async function preflightCompressIfNeeded(
         const imageNote = remainingImageTokens >= limit
             ? ` Images alone account for ~${remainingImageTokens} estimated tokens (≥ window ${limit}); reduce the remaining image payload or raise the window.`
             : "";
+        // #3663: label the cited wall by what actually set it (native window vs
+        // headroom-reserved effective input budget) instead of always "model window".
+        const wallClause = buildEffectiveWallClause({ limit, configuredLimit: config.modelContextLimit, nativeWindow: resolvedNativeWindow, shrinkReason: windowShrinkReason });
         const sizeClause = foldedTokens !== undefined && foldedTokens < tokenCount
-            ? `context ~${foldedTokens} tokens (down from ~${tokenCount} before preflight) exceeds the model window ${limit}`
-            : `context ~${tokenCount} tokens exceeds the model window ${limit}`;
+            ? `context ~${foldedTokens} tokens (down from ~${tokenCount} before preflight) exceeds ${wallClause}`
+            : `context ~${tokenCount} tokens exceeds ${wallClause}`;
         const rangesClause = rangesLeft !== undefined ? `, with ${rangesLeft} compressible range(s) still visible` : "";
         // #736: when the wall is bili's own shrunken window, say so — "raise the
         // model context window" otherwise sends operators to the upstream when
@@ -5118,7 +5150,7 @@ export async function preflightCompressIfNeeded(
         const doomBytes = estimateCoreMessagesUpperBytes(outMsgs);
         if (doomBytes > Math.max(DOOMED_PROBE_ABSOLUTE_BYTES, limit * DOOMED_PROBE_BYTES_PER_TOKEN)) {
             // #7537: byte-math doom after maximum folding — forward anyway.
-            log("warn", `[${session.id}] core text alone is ~${doomBytes} bytes even after ${result.compressedRanges} fold(s) (≥ ~${Math.ceil(doomBytes / DOOMED_PROBE_BYTES_PER_TOKEN)} tok at the densest observed density vs window ${limit}, model=${model}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative${shrinkNote}`);
+            log("warn", `[${session.id}] core text alone is ~${doomBytes} bytes even after ${result.compressedRanges} fold(s) (≥ ~${Math.ceil(doomBytes / DOOMED_PROBE_BYTES_PER_TOKEN)} tok at the densest observed density vs window ${limit}, model=${model}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative${shrinkNote}${effectiveBudgetNote}`);
             log("info", `[${session.id}] preflight forward core-text profile: ${describeCoreTextDuplication(outMsgs)}`);
             return outbound;
         }
@@ -5187,7 +5219,7 @@ export async function preflightCompressIfNeeded(
             return failFast(413, f?.detail ?? "the payload still exceeds the window after preflight compression — the upstream has already proved this wall and nothing more can fold", false, result.compressedRanges > 0 ? foldedCalibratedSize : undefined, result.rangesRemaining);
         }
         const fwdMsgs = outbound.processedMessages.length > 0 ? outbound.processedMessages : outbound.originalMessages;
-        log("warn", `[${session.id}] fold walk exhausted deterministically (nothing more can fold and the payload is still over window ${limit} by local estimate (~${Math.round(result.payloadEstimate)} tok, ${result.compressedRanges} range(s) folded) — no proven upstream wall on record — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative${shrinkNote}`);
+        log("warn", `[${session.id}] fold walk exhausted deterministically (nothing more can fold and the payload is still over window ${limit} by local estimate (~${Math.round(result.payloadEstimate)} tok, ${result.compressedRanges} range(s) folded) — no proven upstream wall on record — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative${shrinkNote}${effectiveBudgetNote}`);
         log("info", `[${session.id}] preflight forward core-text profile: ${describeCoreTextDuplication(fwdMsgs)}`);
         return outbound;
     }
