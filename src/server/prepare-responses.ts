@@ -7,7 +7,7 @@ import type { CompressReasoningConfig } from "../reasoning-drop.js";
 import { resolveAbsorbSettings } from "../compress-settings.js";
 import { effectivePromptCacheRouting, resolveCompressProtocol, type CompressSettings, type ProxyOptions } from "../config.js";
 import { currentCalibrationFactor, strippedResponseIdWarning } from "../util.js";
-import { applyReasoningDrop, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, planReasoningDrop, reapOrphansLogged, resolveKnownOutputCeiling, runNudgeDecision, stripKernelSummaries, usageGradeInputBaseline, warnResponsesReasoningPairs, type Prepared } from "../server.js";
+import { applyReasoningDrop, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, noteRebasePricing, postRebaseTokenCount, planReasoningDrop, reapOrphansLogged, resolveKnownOutputCeiling, runNudgeDecision, stripKernelSummaries, usageGradeInputBaseline, warnResponsesReasoningPairs, type Prepared } from "../server.js";
 import { isSubagentPrompt } from "../session-title.js";
 import { collectSeparatorManifest, repairResponsesAssistantOrdering, type SeparatorSlot } from "./responses-ordering.js";
 import { recordNudgeObservation } from "../context-analysis.js";
@@ -92,7 +92,8 @@ export async function prepareResponses(
     // #3222: #651's reasoning-drop plan, computed on the INBOUND history before
     // core.processTurn — see planReasoningDrop for why the post-turn view is too late.
     let reasoningPlan = new Set<string>();
-    if (reconcileNativeCompactionBoundary(session)) {
+    let earlyRebased = reconcileNativeCompactionBoundary(session);
+    if (earlyRebased) {
         log("info", `[${sessionId}] reconciled ACP state after native Responses compact boundary`);
     }
 
@@ -296,7 +297,7 @@ export async function prepareResponses(
             const rebase = covered.size === 0 || gap !== null;
             if (rebase) {
                 markNativeCompactionBoundary(session);
-                reconcileNativeCompactionBoundary(session);
+                earlyRebased = reconcileNativeCompactionBoundary(session) || earlyRebased;
             }
             session.metadata.codexNativeCompactionKey = checkpoint;
             markDirty(session);
@@ -417,7 +418,16 @@ export async function prepareResponses(
         if (opts.debug) {
             log("info", `[${sessionId}] input items: ${Array.isArray(parsed.input) ? parsed.input.map((i: ResponseInputItem) => i.type).join(",") : "(string)"}`);
         }
-        const { tokens: tokenCount, source: tokenCountSource } = effectiveTokenCount(session, renderMsgs, imageReserveFor(session, "responses", parsed, opts, billingUpstream ?? upstreamOrigin));
+        const imageReserve = imageReserveFor(session, "responses", parsed, opts, billingUpstream ?? upstreamOrigin);
+        // #3712: an early native-compaction rebase (a boundary marked by a previous
+        // request's forged-compact handoff) already wiped the sizing anchors this
+        // request's tokenCount would otherwise derive from — re-measure the current
+        // view instead of feeding a stale/zero value into decideNudge.
+        let { tokens: tokenCount, source: tokenCountSource } = earlyRebased ? postRebaseTokenCount(parsed, imageReserve) : effectiveTokenCount(session, renderMsgs, imageReserve);
+        if (earlyRebased) {
+            noteRebasePricing(session, { tokens: tokenCount, source: tokenCountSource });
+            log("info", `[${sessionId}] post-rebase pricing: ${tokenCount} tok (${tokenCountSource}) — nudge meter re-based off the current compacted view (#3712)`);
+        }
         // Absorb markers ride in the kernel's processTurn output (gated by
         // config.absorb). The marker/text protocol has no native tool channel,
         // so strip absorb from the loop config there (both modes).
@@ -474,7 +484,12 @@ export async function prepareResponses(
                         log("warn", `[${sessionId}] codex local auto-compaction detected (${localGap.matched}/${localGap.expected} covered ids retained) — rebasing ACP state onto the compacted history (#2372)`);
                     }
                     markNativeCompactionBoundary(session);
-                    reconcileNativeCompactionBoundary(session);
+                    if (reconcileNativeCompactionBoundary(session)) {
+                        // #3712: same post-rebase re-measure as the early site above.
+                        ({ tokens: tokenCount, source: tokenCountSource } = postRebaseTokenCount(parsed, imageReserve));
+                        noteRebasePricing(session, { tokens: tokenCount, source: tokenCountSource });
+                        log("info", `[${sessionId}] post-rebase pricing: ${tokenCount} tok (${tokenCountSource}) — nudge meter re-based off the current compacted view (#3712)`);
+                    }
                 }
             }
         }
