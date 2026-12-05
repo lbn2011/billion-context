@@ -200,6 +200,10 @@ export const LIVE_FILES = [
     // (like #5046/B's) plus in-process eval workers (like #4762's); binds no
     // ports — the entry is for the SPAWN_RE tripwire alone
     "tests/issue5449-offloop-owner-reap.test.ts",
+    // #4129 (model-stall diagnostic): the EPIPE case spawns one `node --import
+    // tsx` child in a mkdtemp XDG_STATE_HOME dir; no ports bound (targets are
+    // connect-refused loopback), so only the zone band matters
+    "tests/issue4129-model-stall-diagnostic.test.ts",
 ];
 
 /** Band width per live file: the zone ladder drifts +1 per EADDRINUSE retry;
