@@ -300,8 +300,10 @@ const MANGLED_ATTR_OPEN = new RegExp("\x3c[a-zA-Z0-9_-]{1,16}\\s[^<>]*" + ACP_AT
 // </word — so the rule drops [ref][truncated close] together instead of
 // leaving an orphan residue like the acplike-named case does. ASCII names
 // ≤32 mirror the §4 close-name class minus non-ASCII breadth (unattested
-// without the final >), digits included (#8280: </a0 is the same truncated
-// shape as </ap); the $ anchor keeps mid-text occurrences visible.
+// without the final >); the $ anchor keeps mid-text occurrences visible.
+// #8280: the close-name class includes DIGITS — the drift set is open and the
+// attested shape `m01079</a0>` (letters then a digit) failed both this rule and
+// DEAD_REF_CLOSE, leaving the half-tag in the assistant text.
 const TRUNC_REF_CLOSE = new RegExp("m\\d{4,}\\s*\\x3c\\/([a-zA-Z0-9]{0,32})$");
 
 // #2862: a DEAD ref-close unit — a refs run glued to a close-tag head whose
@@ -320,7 +322,18 @@ const TRUNC_REF_CLOSE = new RegExp("m\\d{4,}\\s*\\x3c\\/([a-zA-Z0-9]{0,32})$");
 // close terminates — those belong to the existing close rules. The
 // [\w>] lookbehind mirrors ORPHAN_REF_CLOSE: word-adjacent runs (xm01233) and
 // runs right after a tag terminator (\x3e, #644) are not this unit.
+// #8280: name class widened to letters+DIGITS (`</a0>`, `</ap2`) — the drift
+// set is open and a digits-only suffix escaped the letters-only class.
 const DEAD_REF_CLOSE = new RegExp("(?<![\\w>])" + REFS_RUN + "\\s*\\x3c\\/[a-zA-Z0-9]{0,32}(?![a-zA-Z0-9])(?![^\\x3c\\x3e]{0,32}\\x3e)", "g");
+// #8280: a bare ref glued to a TERMINATED close whose name is alphanumeric
+// (`m01079</a0>`). DEAD_REF_CLOSE excludes terminated closes by design (they
+// belong to LONE_CLOSE/ORPHAN_REF_CLOSE, whose names come from ACP_NAME_ALT),
+// so this shape matched nothing and survived. Genuine prose never puts a naked
+// ref against `</word>` (the kernel wraps refs in tags), so the unit is echo
+// residue by construction — the same evidence rule ECHO_RESIDUE already uses.
+// The name must contain at least one letter: `</0>`-style digit-only names are
+// plausible in quoted markup examples and are not part of the drift census.
+const REF_GLUED_CLOSE = new RegExp("(?<![\\w>])" + REFS_RUN + "\\s*\\x3c\\/(?=[a-zA-Z0-9]{1,32}\\x3e)[a-zA-Z0-9]*[a-zA-Z][a-zA-Z0-9]*\\x3e", "g");
 // The wrapped-turn imitation: the model opens a render tag and writes its
 // payload where the attributes are still open, so the attribute list runs into
 // a `<` instead of ending at its `>`. The recorded shape (architect session
@@ -949,6 +962,9 @@ function stripPass(text: string, dropToolCallEmission: boolean, requestText: str
     if (attested || out !== text) {
         out = out.replace(new RegExp(DEAD_REF_CLOSE.source, "g"), "");
     }
+    // #8280: unconditional — the bare-ref/terminated-close unit is residue by
+    // construction (see REF_GLUED_CLOSE), so it needs no separate attestation.
+    out = out.replace(REF_GLUED_CLOSE, "");
     out = out
         .replace(new RegExp(TRUNC_OPEN.source), "")
         .replace(new RegExp(TRUNC_CLOSE.source), "")
