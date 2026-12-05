@@ -10,7 +10,7 @@ import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed
 import { dropCompressReasoningIds, type CompressReasoningConfig } from "./reasoning-drop.js";
 import type { ProxyOptions, ResignSettings } from "./config.js";
 export type { ProxyOptions } from "./config.js";
-import { loadNamedProviders, loadOptions, loadRoutes } from "./config.js";
+import { isMcpBiliCompress, loadNamedProviders, loadOptions, loadRoutes } from "./config.js";
 import { resetProxyCache } from "./upstream-proxy.js";
 import { withExitDeadline } from "./exit-deadline.js";
 import { configFileEpoch, effectivePromptCacheRouting, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveMessageTimestamps, resolveResignSettings } from "./config.js";
@@ -112,7 +112,7 @@ import { atomicWriteInstanceFile, clearProxyInstanceFile, classifySameLanePeer, 
 import { createServedMarkerWriter, peerStillContests, processStartMs, reapStaleWriterMarkers, writerMarkerDir, type ServedMarkerWriter } from "./served-markers.js";
 import { recordSplitBrainContest, registerSplitBrainEvidenceCheck } from "./storage/runtime-status.js";
 import { holderProbeOrigin, mayClobberPointer, probeHolderForHint, probeOwnerInfo, resolvePortClaim, verifyEntryOwnsPort } from "./port-owner.js";
-import { armEventLoopWatchdog } from "./event-loop-watchdog.js";
+import { armEventLoopWatchdog, otherOwnerCount } from "./event-loop-watchdog.js";
 import { tcpConnectable } from "./liveness.js";
 import { hoistTrappedToolItems } from "./tool-pair-order.js";
 import { reconcileSystemAnchor } from "./system-anchor.js";
@@ -526,6 +526,14 @@ export interface EngineContext {
     adminCtx: Parameters<typeof handleAdminRoute>[2];
 }
 
+// #7: BILI_PARENT_PID is seeded per-process by the spawning hook. Resolve it
+// once so both creation sites (the engine context and the early watchdog
+// arming below it) agree on what "the spawning owner" means for this process.
+function resolveSpawnOwnerPid(): number | null {
+    const p = Number.parseInt(process.env.BILI_PARENT_PID ?? "", 10);
+    return Number.isInteger(p) && p > 0 && p !== process.pid ? p : null;
+}
+
 export async function createEngineContext(opts: ProxyOptions): Promise<EngineContext> {
     // Resolve the private-log retention policy BEFORE the logger opens a file:
     // this is the acyclic startup boundary (config.ts + knobs.ts import logger.ts,
@@ -588,8 +596,7 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
     // the first spawner does. Per-server like instanceId above; armed here
     // (before listen) so a racing first registration can never observe an
     // unarmed watchdog.
-    const parentWatchPid = Number.parseInt(process.env.BILI_PARENT_PID ?? "", 10);
-    const initialWatcherPid = Number.isInteger(parentWatchPid) && parentWatchPid > 0 && parentWatchPid !== process.pid ? parentWatchPid : null;
+    const initialWatcherPid = resolveSpawnOwnerPid();
     const proxyWatchers = new Set<number>();
     if (initialWatcherPid !== null) proxyWatchers.add(initialWatcherPid);
     // #3544: last-heartbeat timestamps for watchers that opted in (hb:true on
@@ -751,9 +758,32 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
     // plugin-injection mode never calls startServer, so the host process can
     // still never trip the self-exit.
     const watchLogFile = configureLogger(opts.logFile ?? defaultLogFile());
+    // #5449: arming precedes engine-context creation (#4762 early-arm window),
+    // where proxyWatchers does not exist yet — resolve the owner pid locally
+    // and hand the worker a ref populated as soon as the context lands.
+    // Pre-listen attaches are impossible (no socket yet), so reading 0 during
+    // that window is sound: a dead spawner mid-startup IS an orphan.
+    const offloopOwnerPid = resolveSpawnOwnerPid();
+    let liveWatchers: Set<number> | undefined;
     armEventLoopWatchdog({
         logFile: watchLogFile,
         version: VERSION,
+        // #5449 off-loop owner-reap axis: the worker probes this pid from its own
+        // event loop, so an orphaned proxy whose loop no longer yields regularly
+        // is reaped ~15-45s after the owner dies instead of holding port + DB
+        // write lock for minutes. Manual `bili start` (no BILI_PARENT_PID) gets
+        // parentPid 0 — axis disabled, zero behavior change.
+        parentPid: offloopOwnerPid,
+        // #7 shared-proxy semantics ride on every beat: the worker only reaps
+        // when NO OTHER owner is attached, so a multi-host proxy dies when the
+        // LAST host exits. The probed spawner itself is excluded from the count:
+        // its death is exactly what the probe measures, and removing it from the
+        // set needs the in-loop reaper — starved by the very wedge this axis
+        // exists for (#5449). Without the exclusion the guard freezes at ≥1 and
+        // the off-loop reap degenerates back into the in-loop path. A wedged
+        // loop freezes the last known value — sound, because attaching during a
+        // wedge needs an HTTP answer.
+        getWatcherCount: () => otherOwnerCount(liveWatchers, offloopOwnerPid),
         onSpawnFailure: (err) => logMsg(opts, "warn", `[event-loop-watchdog] could not arm (${String(err)}) — continuing unwatched (#4762)`),
     });
 
@@ -820,6 +850,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
 
     const engine = await createEngineContext(opts);
     const { core, config, log, instanceId, instanceStartedAt, proxyWatchers, watcherLastSeen, initialWatcherPid, adminCtx } = engine;
+    liveWatchers = proxyWatchers;
 
     const dispatch = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
         armRequestWatchdog(req, res, log);
@@ -3045,18 +3076,34 @@ export function warnResponsesReasoningPairs(
  *  block with recorded refs needs exact matching) and each call's args are
  *  parsed at most ONCE, whereas the old per-block scan reparsed them for
  *  every block. */
-function buildCarrierIndex(messages: BiliMessage[]): { callIds: Set<string>; compressCalls: BiliMessage[]; ensureRangePairs: () => Map<string, Set<string>> } {
+// Mirrored from src/plugin.ts (#7497) / kernel parseLineEntry: matches
+// line-format compress headers ("m00150–m00220 topic") inside plain-string content.
+const CARRIER_LINE_REF_PAIR = /^([mb]\d{1,7})\s*(?:[-–—…~−－]|\.{2,3}|to)\s*([mb]\d{1,7})\b/gim;
+
+function normalizeCarrierRef(raw: string): string {
+    const trimmed = raw.trim();
+    const m = /^([mb])(\d+)$/i.exec(trimmed);
+    if (!m) return trimmed;
+    const digits = String(parseInt(m[2]!, 10));
+    return m[1]!.toLowerCase() === "b" ? `b${digits}` : `m${digits.padStart(5, "0")}`;
+}
+
+function carrierRangeKey(startRef: string, endRef: string): string {
+    return `${normalizeCarrierRef(startRef)}\0${normalizeCarrierRef(endRef)}`;
+}
+
+function buildCarrierIndex(messages: BiliMessage[]): { callIds: Set<string>; compressCalls: BiliMessage[]; ensureUniqueRangeKeys: () => Set<string> } {
     const callIds = new Set<string>();
     const compressCalls: BiliMessage[] = [];
     for (const m of messages) {
         if (m.contentType !== "tool-call") continue;
         if (m.toolCallId) callIds.add(m.toolCallId);
-        if (m.toolName === COMPRESS_TOOL_NAME) compressCalls.push(m);
+        if (typeof m.toolName === "string" && isMcpBiliCompress(m.toolName)) compressCalls.push(m);
     }
-    let rangePairs: Map<string, Set<string>> | null = null;
-    const ensureRangePairs = (): Map<string, Set<string>> => {
-        if (!rangePairs) {
-            rangePairs = new Map<string, Set<string>>();
+    let uniqueRangeKeys: Set<string> | null = null;
+    const ensureUniqueRangeKeys = (): Set<string> => {
+        if (!uniqueRangeKeys) {
+            const counts = new Map<string, number>();
             for (const c of compressCalls) {
                 let parsed: unknown;
                 try {
@@ -3064,23 +3111,45 @@ function buildCarrierIndex(messages: BiliMessage[]): { callIds: Set<string>; com
                 } catch {
                     continue;
                 }
-                const obj = parsed as { startId?: string; endId?: string; content?: unknown };
-                const ranges: Array<{ startId?: string; endId?: string }> = Array.isArray(obj?.content) ? (obj.content as Array<{ startId?: string; endId?: string }>) : [obj];
-                for (const r of ranges) {
-                    if (typeof r?.startId !== "string" || !r.startId || typeof r?.endId !== "string" || !r.endId) continue;
-                    let ends = rangePairs.get(r.startId);
-                    if (!ends) { ends = new Set<string>(); rangePairs.set(r.startId, ends); }
-                    ends.add(r.endId);
+                const obj = parsed as { startId?: unknown; endId?: unknown; content?: unknown } | null;
+                if (!obj || typeof obj !== "object") continue;
+                const seenInCall = new Set<string>();
+                if (Array.isArray(obj.content)) {
+                    for (const item of obj.content) {
+                        const r = item as { startId?: unknown; endId?: unknown } | null;
+                        if (typeof r?.startId === "string" && r.startId && typeof r?.endId === "string" && r.endId) {
+                            seenInCall.add(carrierRangeKey(r.startId, r.endId));
+                        }
+                    }
+                } else if (typeof obj.content === "string") {
+                    for (const match of obj.content.matchAll(CARRIER_LINE_REF_PAIR)) {
+                        seenInCall.add(carrierRangeKey(match[1]!, match[2]!));
+                    }
+                } else if (typeof obj.startId === "string" && obj.startId && typeof obj.endId === "string" && obj.endId) {
+                    seenInCall.add(carrierRangeKey(obj.startId, obj.endId));
+                }
+                for (const key of seenInCall) {
+                    counts.set(key, (counts.get(key) ?? 0) + 1);
                 }
             }
+            uniqueRangeKeys = new Set<string>();
+            for (const [key, count] of counts) {
+                if (count === 1) uniqueRangeKeys.add(key);
+            }
         }
-        return rangePairs;
+        return uniqueRangeKeys;
     };
-    return { callIds, compressCalls, ensureRangePairs };
+    return { callIds, compressCalls, ensureUniqueRangeKeys };
 }
 
 export function stripKernelSummaries(messages: BiliMessage[], state: CompressionState): BiliMessage[] {
-    const { callIds, compressCalls, ensureRangePairs } = buildCarrierIndex(messages);
+    const { callIds, compressCalls, ensureUniqueRangeKeys } = buildCarrierIndex(messages);
+    const activeBlockRangeCounts = new Map<string, number>();
+    for (const b of state.blocks) {
+        if (!b.active || !b.startRef || !b.endRef) continue;
+        const key = carrierRangeKey(b.startRef, b.endRef);
+        activeBlockRangeCounts.set(key, (activeBlockRangeCounts.get(key) ?? 0) + 1);
+    }
     const carried = new Set<string>();
     for (const b of state.blocks) {
         if (!b.active || !b.compressCallId) continue;
@@ -3093,9 +3162,17 @@ export function stripKernelSummaries(messages: BiliMessage[], state: Compression
         // (zero carriers).
         // Preflight blocks (no compressCallId) keep skipping above: no tool
         // call exists for them, so their anchor is the only carrier.
-        const present = isPluginFoldCallId(b.compressCallId)
-            ? (!b.startRef || !b.endRef ? compressCalls.length > 0 : ensureRangePairs().get(b.startRef)?.has(b.endRef) ?? false)
-            : callIds.has(b.compressCallId);
+        let present: boolean;
+        if (isPluginFoldCallId(b.compressCallId)) {
+            if (!b.startRef || !b.endRef) {
+                present = compressCalls.length > 0;
+            } else {
+                const key = carrierRangeKey(b.startRef, b.endRef);
+                present = activeBlockRangeCounts.get(key) === 1 && ensureUniqueRangeKeys().has(key);
+            }
+        } else {
+            present = callIds.has(b.compressCallId);
+        }
         if (present) {
             carried.add(`acp_summary_${b.blockId}`);
         }
@@ -3347,6 +3424,44 @@ export function effectiveTokenCount(session: Session, msgs: CoreMessage[], inbou
  *  describes real billing. 0 reads as "unknown" to the kernel. */
 export function usageGradeInputBaseline(session: Session): number {
     return session.stats.lastInputTokensSource === "usage" ? session.stats.lastInputTokens : 0;
+}
+
+// #3712: a native-compaction rebase (#2432/#2373) calls resetSessionCompression,
+// which wipes every sizing anchor effectiveTokenCount reads (lastInputTokens → 0,
+// lastUsageGradeTokens deleted, localInputEstimate cleared) — and the value
+// computed BEFORE the rebase describes the PRE-compaction payload. Feeding either
+// into the immediate decideNudge strands the meter: a stale-low usage gates off
+// firstSightMassReady (usage >= minContextLimitPct) while the real ready mass sits
+// undrained until unrelated growth crosses the band (the #3712 permanent-degradation
+// deadlock, blocked: T1 (cadence) forever); a naive post-rebase read is just 0.
+// Re-measure the CURRENT compacted view with the tokenizer-consistent fit-gate
+// estimator preflight uses (defaultCountTokens, same basis as the kernel's own
+// count) — truthful, so a genuinely over-window payload still hits its band while
+// code/JSON payloads do NOT fire a phantom EMERGENCY the way the char-count upper
+// bound would (#1839 ghost class).
+// The measure is taken over the RAW outbound body, not just the message array:
+// the usage-grade baseline this replaces (upstream prompt_tokens) prices the FULL
+// request — tool schemas and system frame included. A messages-only count drops
+// exactly that delta (measured on the #3712 incident payload: 97 tool schemas ≈
+// 23.6K tok + largest system frame ≈ 8.9K tok), re-introducing an underprice that
+// can sit a near-gate payload below minContextLimitPct. estimateRawBodyTokens walks
+// every string leaf of the parsed body through defaultCountTokens (binary image
+// fields excluded — inboundImageTokens charges those separately); its residual
+// overcount is structural strings only (ids/roles), a conservative bias of ~1%.
+export function postRebaseTokenCount(parsed: unknown, inboundImageTokens = 0): { tokens: number; source: "estimate" } {
+    return { tokens: estimateRawBodyTokens(parsed) + inboundImageTokens, source: "estimate" };
+}
+
+// #3712: stamp how the rebased turn priced its context onto the native-compaction
+// boundary itself. stats.contextTokens is refreshed by the turn's usage report into
+// the freshest upstream figure, so this event-scoped record is the only place that
+// keeps the compaction landing's OWN pricing visible afterwards (panel/status) — the
+// stale pre-compaction sample that stranded the meter is exactly what must NOT be the
+// surviving number.
+export function noteRebasePricing(session: Session, priced: { tokens: number; source: "usage" | "estimate" }): void {
+    const boundary = session.metadata.nativeCompactionBoundary;
+    if (!boundary || typeof boundary !== "object") return;
+    (boundary as Record<string, unknown>).priced = priced;
 }
 
 // #1403: top-level prompt_cache_key is NOT part of the Anthropic Messages API.
@@ -5630,7 +5745,7 @@ function logMsg(opts: ProxyOptions, level: string, msg: string): void {
     loggerLog(level, msg);
 }
 
-export { getUnrecognizedPathStats, logDumpFailure, logUnrecognizedPath, _resetUnrecognizedPathStatsForTest } from "./server/observability.js";
+export { getUnrecognizedPathStats, getUnroutedModelEndpointStats, logUnroutedModelEndpoint, logDumpFailure, logUnrecognizedPath, _resetUnrecognizedPathStatsForTest } from "./server/observability.js";
 export { BILI_HOP_HEADER, parseLauncherModelWindows, anthropicBetaContextWindow, anthropicBetaMessageThreads, capRegistryWindowByStandard, expandedContextSuffixWindow } from "./server/context-window.js";
 export { BILI_TOOL_NAMES, isAudioOutputCall, isSideRequest, isStructuredOutputCall, outputBudgetField, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools, _resetNoOutputCeilingWarningsForTest, _resetDshMidBandWarningsForTest, OUTPUT_RESTORE_ABSOLUTE_FLOOR, type OutputBudgetField } from "./server/side-request.js";
 export { countSystemAndToolsTokens, estimateInputTokens, estimateWireOverhead, clampOutputBudget, emergencyNudge, projectThinkingMass, type ThinkingMassInput } from "./server/budget.js";

@@ -63,7 +63,7 @@ type Dict = Record<string, string>;
 // conversation.session.header subtree. Resolve lazily inside the inject callback
 // (host calls it after locale dicts are registered) but hand back a string.
 type SlotOptions =
-    | { name: string; id: string; order: number; label: string; locale: string }
+    | { name: string; id: string; order: number; label: string; locale: string; inject?: (sessionId: string) => Record<string, unknown> }
     | { name: string; key: string; locale: string };
 
 type ClientContext = {
@@ -211,7 +211,11 @@ function parseCtxStatus(raw: unknown): CtxStatus | undefined {
         panelPresent: o.panel !== undefined,
         sessionId: typeof o.sessionId === "string" && o.sessionId.length > 0 ? o.sessionId : null,
         conversationId: typeof o.conversationId === "string" && o.conversationId.length > 0 ? o.conversationId : null,
-        viaFallback: o.viaFallback === true,
+        // #6534: the server emits `fallback` (plugin.ts handlePluginStatus),
+        // not `viaFallback` — read the real field, keep the legacy name as a
+        // defensive alias so an older/foreign build answering the URL still
+        // degrades correctly instead of silently passing the ownership gate.
+        viaFallback: o.fallback === true || o.viaFallback === true,
     };
 }
 
@@ -535,6 +539,8 @@ const zh: Dict = {
     "upstreams_down_one": "1 个上游不可用",
     "upstreams_down_many": "{n} 个上游不可用",
     "upstream_retry_hint": "约 {s}s 后重试",
+    "upstreams_ok": "上游已恢复",
+    "upstream_dismiss": "关闭上游告警",
     "probe_error": "连接 bili 代理失败——最近一次探测报出的错误（可复制，便于反馈）：",
     "copy": "复制",
     "copied": "已复制",
@@ -564,6 +570,8 @@ const en: Dict = {
     "upstreams_down_one": "1 upstream unavailable",
     "upstreams_down_many": "{n} upstreams unavailable",
     "upstream_retry_hint": "~{s}s until retry",
+    "upstreams_ok": "Upstreams recovered",
+    "upstream_dismiss": "Dismiss upstream alert",
     "probe_error": "Failed to reach the bili proxy — last probe error (copyable for reporting):",
     "copy": "Copy",
     "copied": "Copied",
@@ -794,13 +802,20 @@ export function apply(ctx: ClientContext): void {
             };
         }, []);
         // The host names this conversation to every conversation.view entry
-        // (props.sessionId — the same id the dsh lane stamps on
-        // x-bili-plugin-conversation), so the poll targets OUR session. Old
-        // hosts pass nothing ⇒ the legacy literal path (unchanged).
+        // via the slot inject callback (props.hostSessionId — the same id the
+        // dsh lane stamps on x-bili-plugin-conversation), so the poll targets
+        // OUR session. #6534: newer DSH builds no longer put the id in the
+        // standard kit, so props.sessionId is undefined there — inject is the
+        // documented, version-stable carrier (the official trajectory plugin
+        // uses it too). Older hosts that still expose it in the standard kit
+        // are covered by the props.sessionId fallback; hosts that pass
+        // nothing ⇒ the legacy literal path (unchanged).
         const hostSessionId =
-            props !== undefined && typeof props.sessionId === "string" && props.sessionId.length > 0
-                ? props.sessionId
-                : undefined;
+            props !== undefined && typeof props.hostSessionId === "string" && props.hostSessionId.length > 0
+                ? props.hostSessionId
+                : props !== undefined && typeof props.sessionId === "string" && props.sessionId.length > 0
+                    ? props.sessionId
+                    : undefined;
         const statusPath = ctxStatusPathFor(hostSessionId);
         const [origin, setOrigin] = useState<string | undefined>(readOrigin());
         // #2559: pin the frame palette to the host ground, same discipline as
@@ -885,15 +900,18 @@ export function apply(ctx: ClientContext): void {
         const lang = t("nav") === zhDict.nav ? "zh" : "en";
         // Ownership gate: a fallback-resolved row describes whatever ran LAST
         // globally — possibly a sibling conversation or a delegate sub-agent.
-        // With a known host identity such a row is not ours ⇒ fall through to
+        // With a KNOWN host identity such a row is not ours ⇒ fall through to
         // the not-yet hint instead of framing someone else's session page.
-        // Exact hits are trusted unconditionally; legacy responses (field
-        // absent) behave exactly as before.
+        // #6534: an UNKNOWN host identity likewise refuses — the old
+        // `hostSessionId === undefined` clause short-circuited the whole gate
+        // to true, so a host that passed no identity framed whatever the
+        // fallback=latest pool resolved (the reported "always the recent
+        // session" bug). Unknown id ⇒ hint, never a guess. Exact hits (our
+        // conversation id, not a fallback) are the only rows we frame; legacy
+        // responses (field absent) keep the historical render.
         const sessionOurs =
-            hostSessionId === undefined ||
-            status === undefined ||
-            status.viaFallback !== true ||
-            status.conversationId === hostSessionId;
+            hostSessionId !== undefined &&
+            (status === undefined || (status.conversationId === hostSessionId && status.viaFallback !== true));
         // #4281: framed ⇒ fill the whole conversation view (full-height
         // column, no outer padding, borderless frame on flex:1, slim top
         // action row); every hint state keeps its own breathing room.
@@ -1131,44 +1149,140 @@ export function apply(ctx: ClientContext): void {
             ),
         );
     };
-    // #4254 defect ②: frame-level upstream-unavailable pill (shell.overlay slot).
+    // #4254 defect ② / #5701: frame-level upstream notice (shell.overlay slot).
     // Polls the loopback-gated GET /__bili/upstreams read surface (#4257) and
-    // renders one row per unreachable upstream; returns null while every upstream
-    // is reachable, so the banner auto-dismisses when circuits close + alerts clear.
+    // raises ONE host-style toast whenever the set of unreachable upstreams
+    // changes — never a persistent banner that sits over host UI. A clean report
+    // after a failure raises the recovery toast. Presentation follows the host
+    // Toast primitive: same theme tokens, box metrics, 6s hold and 1s fade; no
+    // literal colors and no portal (shell.overlay is already a frame-wide layer).
     // Purely additive UI — no request path changes. Display identity is the
     // forwarded host:port (bili is a transparent pipe); provider/model reverse
     // lookup stays host-side.
-    const upstreamBanner = (): ((props?: Record<string, unknown>) => unknown) => () => {
+    const BILI_TOAST_HOLD_MS = 6_000;
+    const BILI_TOAST_FADE_MS = 1_000;
+
+    type ToastTone = "warning" | "success";
+    type ToastNotice = { seq: number; tone: ToastTone; text: string };
+
+    const biliToastIcon = (tone: ToastTone): unknown =>
+        createElement(
+            "span",
+            {
+                "aria-hidden": true,
+                style: {
+                    display: "grid",
+                    placeItems: "center",
+                    flex: "none",
+                    color: tone === "success" ? "var(--dsw-alias-state-success-primary)" : "var(--dsw-alias-state-warn-label)",
+                },
+            },
+            tone === "success"
+                ? createElement(
+                    "svg",
+                    { width: 16, height: 16, viewBox: "0 0 16 16", fill: "none" },
+                    createElement("path", { d: "M3 8.4 6.4 11.8 13 4.6", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round", strokeLinejoin: "round" }),
+                )
+                : createElement(
+                    "svg",
+                    { width: 16, height: 16, viewBox: "0 0 16 16", fill: "none" },
+                    createElement("path", { d: "M8 1.8 15 14H1L8 1.8Z", stroke: "currentColor", strokeWidth: 1.4, strokeLinejoin: "round" }),
+                    createElement("path", { d: "M8 6v3.4", stroke: "currentColor", strokeWidth: 1.4, strokeLinecap: "round" }),
+                    createElement("circle", { cx: 8, cy: 11.7, r: 0.8, fill: "currentColor" }),
+                ),
+        );
+
+    const biliToastStyle = (phase: "in" | "shown" | "out"): Record<string, unknown> => ({
+        position: "fixed",
+        top: 40,
+        left: "50%",
+        zIndex: 1100,
+        pointerEvents: "none",
+        display: "flex",
+        alignItems: "center",
+        gap: 10,
+        width: "max-content",
+        maxWidth: "min(640px, 100vw - 48px)",
+        padding: "12px 16px",
+        borderRadius: "var(--dsw-radius-lg)",
+        background: "var(--dsw-alias-toast-bg)",
+        color: "var(--dsw-alias-toast-label)",
+        boxShadow: "var(--dsw-shadow-lv3)",
+        fontSize: 14,
+        lineHeight: "22px",
+        opacity: phase === "shown" ? 1 : 0,
+        transform: phase === "in" ? "translate(-50%, -6px)" : "translate(-50%, 0)",
+        transition: phase === "out" ? "opacity 1s ease, transform 1s ease" : "opacity .16s ease-out, transform .16s ease-out",
+    });
+
+    const upstreamToast = (): ((props?: Record<string, unknown>) => unknown) => () => {
         const [origin, setOrigin] = useState<string | undefined>(readOrigin());
-        const [rows, setRows] = useState<UpstreamRow[]>([]);
+        const [notice, setNotice] = useState<ToastNotice | null>(null);
+        const [phase, setPhase] = useState<"in" | "shown" | "out">("in");
+        const lastSig = useRef<string | undefined>(undefined);
+        const seqRef = useRef(0);
         useEffect(() => probeOrigin((o) => setOrigin(o)), []);
+        useEffect(() => {
+            // Mount paints at opacity 0; the effect commits the visible state so
+            // the browser has a frame to transition from (same 160ms ease-out as
+            // the host toast), then fades out after the hold.
+            if (notice === null) return;
+            setPhase("shown");
+            const hold = setTimeout(() => setPhase("out"), BILI_TOAST_HOLD_MS);
+            const done = setTimeout(() => setNotice(null), BILI_TOAST_HOLD_MS + BILI_TOAST_FADE_MS);
+            return () => {
+                clearTimeout(hold);
+                clearTimeout(done);
+            };
+        }, [notice?.seq]);
         useEffect(() => {
             if (origin === undefined) return;
             let cancelled = false;
             const load = (): void => {
                 void fetch(`${origin}/__bili/upstreams`)
                     .then((res) => res.json() as Promise<unknown>)
-                    .then((raw) => { if (!cancelled) setRows(parseUpstreamHealth(raw)); })
-                    .catch(() => { if (!cancelled) setRows([]); });
+                    .then((raw) => {
+                        if (cancelled) return;
+                        const rows = parseUpstreamHealth(raw);
+                        const sig = rows.map((r) => `${r.host}|${r.kind}|${r.code ?? ""}`).sort().join(",");
+                        if (lastSig.current === sig) return;
+                        const prev = lastSig.current;
+                        lastSig.current = sig;
+                        if (sig === "") {
+                            if (prev !== undefined) {
+                                seqRef.current += 1;
+                                setNotice({ seq: seqRef.current, tone: "success", text: t("upstreams_ok") });
+                            }
+                            return;
+                        }
+                        const header = rows.length === 1 ? t("upstreams_down_one") : t("upstreams_down_many").replace("{n}", String(rows.length));
+                        const detail = rows
+                            .map((r) => {
+                                const code = r.code !== undefined ? ` ${r.code}` : "";
+                                return `${r.host} · ${r.kind}${code} ×${r.count}`;
+                            })
+                            .join("；");
+                        seqRef.current += 1;
+                        setNotice({ seq: seqRef.current, tone: "warning", text: `${header}：${detail}` });
+                    })
+                    .catch(() => {
+                        // A failed poll is not a state change: keep the last known notice.
+                    });
             };
             load();
             const timer: ReturnType<typeof setInterval> = setInterval(load, UPSTREAM_POLL_MS);
-            return () => { cancelled = true; clearInterval(timer); };
+            return () => {
+                cancelled = true;
+                clearInterval(timer);
+            };
         }, [origin]);
-        if (rows.length === 0) return null;
-        const header = rows.length === 1 ? t("upstreams_down_one") : t("upstreams_down_many").replace("{n}", String(rows.length));
+        if (notice === null) return null;
         return createElement(
             "div",
-            { role: "status", style: { display: "flex", flexDirection: "column", gap: 4, maxWidth: 520, padding: "8px 12px", borderRadius: 8, border: "1px solid rgba(217,63,11,0.5)", background: "rgba(217,63,11,0.1)" } },
-            createElement("div", { style: { fontSize: 13, fontWeight: 600 } }, header),
-            ...rows.map((r) => {
-                const code = r.code !== undefined ? ` ${r.code}` : "";
-                // #6026: 0 means fail-fast already lifted (probe-eligible, and probes are
-                // request-driven — bili never auto-retries), so a countdown would be a lie.
-                const s = r.nextProbeInMs !== undefined && r.nextProbeInMs > 0 ? Math.ceil(r.nextProbeInMs / 1000) : undefined;
-                const eta = s !== undefined ? ` · ${t("upstream_retry_hint").replace("{s}", String(s))}` : "";
-                return createElement("div", { key: r.host, style: { fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: 12, lineHeight: 1.5 } }, `${r.host} · ${r.kind}${code} ×${r.count}${eta}`);
-            }),
+            { role: "alert", style: biliToastStyle(phase) },
+            biliToastIcon(notice.tone),
+            createElement("span", { style: { minWidth: 0 } }, notice.text),
+            createElement("button", { type: "button", "aria-label": t("upstream_dismiss"), onClick: () => setNotice(null), style: { pointerEvents: "auto", border: 0, background: "transparent", color: "inherit", cursor: "pointer", fontSize: 14, lineHeight: 1, padding: "0 2px" } }, "×"),
         );
     };
     // #6436: dsh.settingsTab=false (config file / web settings) skips the
@@ -1200,14 +1314,32 @@ export function apply(ctx: ClientContext): void {
     if (!ctxGate.hidden) {
         ctx.slots.inject(
             "conversation.view",
-            () => ctx.slots.register({ name: "conversation.view", id: "bili-context", order: 30, label: ctxGate.label ?? "billion-context", locale: NS }, contextPanel()),
+            () => ctx.slots.register(
+                {
+                    name: "conversation.view",
+                    id: "bili-context",
+                    order: 30,
+                    label: ctxGate.label ?? "billion-context",
+                    locale: NS,
+                    // #6534: the host hands us the CURRENT conversation id
+                    // (api-contracts v3 §8 — the same id the lane stamps on
+                    // x-bili-plugin-conversation) as the inject callback's
+                    // first arg. A TOP-LEVEL key (not under `hooks`, which the
+                    // renderer converts into a use<Name>() hook) so it lands
+                    // on props.hostSessionId. This is the version-stable
+                    // carrier: newer DSH builds stopped putting the id in the
+                    // standard kit, so props.sessionId is no longer reliable.
+                    inject: (sessionId: string) => ({ hostSessionId: sessionId }),
+                },
+                contextPanel(),
+            ),
         );
     }
-    // #4254 defect ②: frame-level upstream-unavailable pill. Deferred injection
-    // is fail-open on hosts whose build lacks the shell.overlay slot (same
+    // #4254 defect ②: frame-level upstream toast. Deferred injection is
+    // fail-open on hosts whose build lacks the shell.overlay slot (same
     // discipline as the session Context tab above).
     ctx.slots.inject(
         "shell.overlay",
-        () => ctx.slots.register({ name: "shell.overlay", id: "bili-upstreams", order: 100, label: t("upstreams_label"), locale: NS }, upstreamBanner()),
+        () => ctx.slots.register({ name: "shell.overlay", id: "bili-upstreams", order: 100, label: t("upstreams_label"), locale: NS }, upstreamToast()),
     );
 }

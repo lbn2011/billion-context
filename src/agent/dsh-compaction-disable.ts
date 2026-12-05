@@ -55,6 +55,7 @@
 // #7169 landed-checkpoint rebase clobber are all that engine firing.
 
 import { configureNativeCompaction, selectiveCompactionEnabled } from "./dsh-native-compaction.js";
+import { logHostEvent } from "./host-log.js";
 
 /** The two dsh packages whose backends must not instantiate while bili owns the lane. */
 const DSH_COMPACTION_BASIC_PACKAGE = "@deepseek-ai/dsh-compaction-basic";
@@ -81,6 +82,24 @@ export const BILI_COMPACTION_DISABLE_SERVICE = "biliBasicCompactionPolicy";
 // bili-native hands the lane back to stock dsh compaction, with the wire-level
 // refusal guard (#1729) as backstop.
 const DSH_COMPACTION_VERDICT_KEY = "__BILI_DSH_COMPACTION_VERDICT__";
+/** #7117: post-declaration callbacks ride the same globalThis channel. The
+ *  gate entry's one-shot loader callback can run BEFORE bili-native declares
+ *  (real-host order: presets mount ~140ms and the gate callback fires with
+ *  them, the declaration lands ~960ms), so the gate registers here instead of
+ *  reconciling once on the spot. */
+const DSH_COMPACTION_DECLARED_CALLBACKS_KEY = "__BILI_DSH_COMPACTION_DECLARED_CALLBACKS__";
+
+type DeclaredCallback = () => void;
+
+function declaredCallbacks(): Set<DeclaredCallback> {
+    const store = globalThis as Record<string, unknown>;
+    let callbacks = store[DSH_COMPACTION_DECLARED_CALLBACKS_KEY] as Set<DeclaredCallback> | undefined;
+    if (callbacks === undefined) {
+        callbacks = new Set();
+        store[DSH_COMPACTION_DECLARED_CALLBACKS_KEY] = callbacks;
+    }
+    return callbacks;
+}
 
 type DshCompactionVerdict = { active: true; keepCommandCompact?: boolean };
 
@@ -93,6 +112,13 @@ export function declareDshCompactionActive(options?: { keepCommandCompact?: bool
     const verdict: DshCompactionVerdict = { active: true };
     if (options?.keepCommandCompact === true) verdict.keepCommandCompact = true;
     (globalThis as Record<string, unknown>)[DSH_COMPACTION_VERDICT_KEY] = verdict;
+    for (const callback of [...declaredCallbacks()]) {
+        try {
+            callback();
+        } catch {
+            // A failing consumer must never break the declaration.
+        }
+    }
 }
 
 function readDshCompactionVerdict(): DshCompactionVerdict | null {
@@ -115,9 +141,25 @@ export function dshCompactionKeepCommandCompact(): boolean {
     return readDshCompactionVerdict()?.keepCommandCompact === true;
 }
 
+/** #7117: register a callback that runs the moment the verdict lands — or
+ *  immediately, if the declaration already happened (the host's entry order is
+ *  not guaranteed). An absent declaration never fires it: stock stays stock. */
+export function onDshCompactionDeclared(callback: DeclaredCallback): void {
+    const callbacks = declaredCallbacks();
+    callbacks.add(callback);
+    if (!isDshCompactionActive()) return;
+    callbacks.delete(callback);
+    try {
+        callback();
+    } catch {
+        // A failing consumer must never break the registration.
+    }
+}
+
 /** Test hook: forget any declaration (back to "bili-native never ran"). */
 export function _resetDshCompactionVerdictForTest(): void {
     delete (globalThis as Record<string, unknown>)[DSH_COMPACTION_VERDICT_KEY];
+    delete (globalThis as Record<string, unknown>)[DSH_COMPACTION_DECLARED_CALLBACKS_KEY];
 }
 
 // #3962: the gate entry and bili-native are SEPARATE bundles (module state
@@ -139,6 +181,11 @@ export type DshCompactionGateTelemetry = {
     /** #7190: the register() wrap is installed — from here a runtime zero is
      *  a covered zero, not an unknown. */
     runtimeWrapped?: boolean;
+    /** #7169: true once the runtime agentPresets.register() wrapper is
+     *  installed (covers presets registered at runtime, not just via the
+     *  internal/config hook). Absent on telemetry records created before
+     *  this field existed — readers should treat undefined as false. */
+    runtimePresetHookInstalled?: boolean;
 };
 
 function noteGateCoverage(entryName: string, rows: number, isFactory: boolean): void {
@@ -176,6 +223,7 @@ function noteRuntimeWrapped(): void {
     const telemetry: DshCompactionGateTelemetry = current ?? { covered: [], sawFactoryPreset: false };
     if (telemetry.runtime === undefined) telemetry.runtime = [];
     telemetry.runtimeWrapped = true;
+    telemetry.runtimePresetHookInstalled = true;
     store[DSH_COMPACTION_GATE_TELEMETRY_KEY] = telemetry;
 }
 
@@ -193,7 +241,9 @@ export function _resetDshCompactionGateTelemetryForTest(): void {
 
 /** #6770: one-line coverage summary shared by the durable profile notes (#3962)
  *  and bili-native's first-request log line. Pure over the record; "no entry
- *  rewritten" is the honest frame because preset configs resolve lazily. */
+ *  rewritten" is the honest frame because preset configs resolve lazily.
+ *  #7169: also reports the runtime agentPresets.register() wrapper state, so
+ *  a zero-rewrite process can still show the runtime hook is in place. */
 export function compactionCoverageText(telemetry: DshCompactionGateTelemetry | null = dshCompactionGateTelemetry()): string {
     let base: string;
     if (telemetry === null || telemetry.covered.length === 0) {
@@ -211,6 +261,9 @@ export function compactionCoverageText(telemetry: DshCompactionGateTelemetry | n
             ? "register() covered — no runtime preset registrations so far"
             : `${runtime.length} runtime preset ${runtime.length === 1 ? "registration" : "registrations"} rewritten (${runtime.map((r) => `${r.entry}\u00d7${r.rows}`).join(", ")})`;
         base = `${base}; ${fragment}`;
+    }
+    if (telemetry?.runtimePresetHookInstalled && !telemetry.runtimeWrapped) {
+        base += " (runtime agentPresets.register() wrapper installed)";
     }
     return base;
 }
@@ -373,6 +426,13 @@ export type CompactionDisableHost = {
     // strict flag). `strict=false` also reports a service whose provider
     // fiber is still activating.
     get?: (name: string, strict?: boolean) => unknown;
+    /** #7169: cordis inject — the gate uses it to wrap agentPresets.register()
+     *  for runtime-registered presets. Absent on hosts that predate the
+     *  inject API; the wrapper is skipped in that case (fail-safe). The
+     *  callback's sub-context is typed as `unknown` here (the host's
+     *  PluginContext carries the injected services as properties; the gate
+     *  extracts `agentPresets` with a structural cast inside the callback). */
+    inject?: (deps: readonly string[], callback: (sub: unknown) => void) => unknown;
 };
 type MiddlewareSelf = { entry?: { options?: { name?: unknown } } | undefined };
 
@@ -403,24 +463,46 @@ export function registerCompactionDisable(ctx: CompactionDisableHost): void {
             // #3662: honor the process verdict — without an active declaration
             // from bili-native every row passes through stock.
             if (!isDshCompactionActive()) return resolved;
+            const rawName = entryNameOf(fiber);
+            const entryName = typeof rawName === "string" ? rawName : "unnamed-entry";
+            // #3712: this middleware is global and fires for EVERY package's config
+            // resolution — anything other than the factory preset is an expected
+            // pass-through (logging it would spam), so only the preset's outcomes
+            // below are observable. The genuine silent-miss there: we ARE the preset
+            // (gate satisfied) but its resolved shape changed so the overlay cannot
+            // reach the nested compaction rows — dsh native compaction would run
+            // while bili owns compression, and pre-fix that was indistinguishable
+            // from success using only bili.log.
+            const isFactoryPreset = entryName === DSH_AGENT_PRESET_PACKAGE;
+            const config = (resolved ?? {}) as { plugins?: unknown };
+            if (!Array.isArray(config.plugins)) {
+                if (isFactoryPreset) logHostEvent("warn", "[dsh-client]", `compaction-disable overlay MISSED on ${DSH_AGENT_PRESET_PACKAGE}: resolved config has no plugins array — nested compaction rows were NOT stood down (#3354)`);
+                return resolved;
+            }
             // #4147: match STRUCTURALLY, not by entry name — custom presets run
             // their compaction inside nested rows under their own entry, and a
             // name filter leaves exactly those armed. Rewrite only when the
             // tree actually nests a compaction row, so unrelated entries keep
             // their resolved config object identity.
-            const config = (resolved ?? {}) as { plugins?: unknown };
-            if (!Array.isArray(config.plugins)) return resolved;
             const keepCommandCompact = dshCompactionKeepCommandCompact();
-            const rawName = entryNameOf(fiber);
-            const entryName = typeof rawName === "string" ? rawName : "unnamed-entry";
             const compactionRows = countCompactionRows(config.plugins, keepCommandCompact);
             if (compactionRows === 0) {
+                if (isFactoryPreset && !selectiveCompactionEnabled()) logHostEvent("warn", "[dsh-client]", `compaction-disable overlay MISSED on ${DSH_AGENT_PRESET_PACKAGE}: resolved plugins tree has no compaction rows — dsh native compaction NOT stood down (#3354)`);
                 if (!selectiveCompactionEnabled() || entryName !== DSH_AGENT_PRESET_PACKAGE) return resolved;
                 return { ...config, plugins: selectiveBasicCompaction(config.plugins) };
             }
             noteGateCoverage(entryName.slice(0, 120), compactionRows, entryName === DSH_AGENT_PRESET_PACKAGE);
+            if (isFactoryPreset && !selectiveCompactionEnabled()) logHostEvent("info", "[dsh-client]", `compaction-disable overlay applied to ${DSH_AGENT_PRESET_PACKAGE}: nested compaction rows stood down (${compactionRows} rows, #3354)`);
             return { ...config, plugins: selectiveCompactionEnabled() ? selectiveBasicCompaction(config.plugins) : disableBasicCompaction(config.plugins, { keepCommandCompact }) };
         }, { global: true });
+    }
+    // #7169: services can appear after this entry applies. Reuse the same
+    // idempotent wrapper for injected and immediately available registries.
+    if (typeof ctx.inject === "function") {
+        ctx.inject(["agentPresets"], (sub) => {
+            if (sub === null || typeof sub !== "object") return;
+            installRuntimePresetCoverage(sub as CompactionDisableHost);
+        });
     }
     // Publish only after the middleware is registered; the host owns both lifetimes.
     ctx.reflect?.provide?.(BILI_COMPACTION_DISABLE_SERVICE, Object.freeze({ owner: "billion-context", issue: "#3354" }));
@@ -440,7 +522,13 @@ type CompactionOverlayGap = "no-config-hook" | "no-service-provide";
  *  preset inject latch never opens — either way dsh native basic compaction
  *  stays ARMED. Exposed so the caller can turn the SILENT fail-safe degradation
  *  into a loud boot-time alarm (#3806) instead of letting the user discover an
- *  armed compactor days later through a destroyed fold base. */
+ *  armed compactor days later through a destroyed fold base.
+ *  #7169: an absent `inject` is deliberately NOT a gap — the loader-path
+ *  overlay (the internal/config hook) still latches without it, so the
+ *  "could not latch / likely ARMED" alarm would over-claim. Hosts that predate
+ *  the inject API also predate the runtime agentPresets.register() surface,
+ *  and the wire-level refusal guard (#1729) stays their backstop; the wrapper
+ *  state is observable through the telemetry/coverage text instead. */
 export function detectCompactionOverlayGap(ctx: CompactionDisableHost): CompactionOverlayGap | null {
     if (typeof ctx.on !== "function") return "no-config-hook";
     if (typeof ctx.reflect?.provide !== "function") return "no-service-provide";
@@ -491,9 +579,12 @@ type ReconcileEntry = {
  *  restarts each entry and the `internal/config` middleware above rewrites the
  *  rows exactly as it does on a cold resolve. Entries that never nest a
  *  compaction row, and hosts whose entries expose no `update`, are left alone.
- *  Returns how many entries were re-submitted (0 = nothing to do, which is the
- *  only outcome a missing gate service can now produce). */
+ *  Honors the process verdict exactly like the overlay: an absent declaration
+ *  means bili-native never ran and the presets must stay STOCK, so nothing is
+ *  reconciled. Returns how many entries were re-submitted (0 = nothing to do,
+ *  which is the only outcome a missing gate service can now produce). */
 export function reconcileLoadedPresets(entries: Iterable<unknown>): number {
+    if (!isDshCompactionActive()) return 0;
     let touched = 0;
     for (const raw of entries) {
         if (raw === null || typeof raw !== "object") continue;

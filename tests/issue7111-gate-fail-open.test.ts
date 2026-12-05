@@ -81,10 +81,29 @@ test("#7111: a preset that was already mounted is re-submitted with its compacti
     }
 });
 
+test("#7111: with no verdict (bili-native never ran) the presets stay STOCK — nothing is reconciled", () => {
+    _resetDshCompactionVerdictForTest();
+    try {
+        const { entry, updates } = presetEntry();
+        assert.equal(reconcileLoadedPresets([entry]), 0);
+        assert.equal(updates.length, 0, "an absent verdict must not stand down native compaction");
+        const row = entry.options.config.plugins[0]!.config![0]! as { disabled?: boolean };
+        assert.equal(row.disabled, undefined, "the nested compaction row must stay live");
+    } finally {
+        _resetDshCompactionVerdictForTest();
+    }
+});
+
 test("#7111: entries without a nested compaction row, without update, or non-objects are left alone", () => {
-    const plain = { options: { id: "llm-deepseek", config: { retryPolicy: {} } }, update: () => { throw new Error("must not run") } };
-    const frozen = { options: { config: { plugins: [{ name: "@deepseek-ai/dsh-compaction-basic" }] } } };
-    assert.equal(reconcileLoadedPresets([plain, frozen, null, undefined, 42]), 0);
+    _resetDshCompactionVerdictForTest();
+    declareDshCompactionActive();
+    try {
+        const plain = { options: { id: "llm-deepseek", config: { retryPolicy: {} } }, update: () => { throw new Error("must not run") } };
+        const frozen = { options: { config: { plugins: [{ name: "@deepseek-ai/dsh-compaction-basic" }] } } };
+        assert.equal(reconcileLoadedPresets([plain, frozen, null, undefined, 42]), 0);
+    } finally {
+        _resetDshCompactionVerdictForTest();
+    }
 });
 
 test("#7111: the gate entry reconciles through the optional loader and still provides the service", () => {
@@ -108,6 +127,35 @@ test("#7111: the gate entry reconciles through the optional loader and still pro
         assert.equal(updates.length, 1, "an already-mounted preset must be reconciled");
         scan?.({ loader: undefined });
         assert.equal(updates.length, 1, "a missing loader must not throw or reconcile again");
+    } finally {
+        _resetDshCompactionVerdictForTest();
+        _resetDshCompactionGateTelemetryForTest();
+    }
+});
+
+test("#7117: real-host order — the one-shot loader callback fires BEFORE the verdict, the reconcile must wait for it", () => {
+    _resetDshCompactionVerdictForTest();
+    _resetDshCompactionGateTelemetryForTest();
+    try {
+        const { entry, updates } = presetEntry();
+        let scan: ((inner: { loader?: { entries?: () => Iterable<unknown> } }) => void) | undefined;
+        gate.apply({
+            on: () => {},
+            reflect: { provide: () => {} },
+            inject: (_deps: string[], callback: (inner: { loader?: { entries?: () => Iterable<unknown> } }) => void) => {
+                scan = callback;
+            },
+        } as unknown as CompactionDisableHost);
+
+        // Real-host order (dsh 0.2.2-rc.4): presets mount ~140ms and the gate
+        // callback fires with them, while bili-native declares ~960ms later.
+        scan?.({ loader: { entries: () => [entry] } });
+        assert.equal(updates.length, 0, "no verdict yet: nothing is reconciled");
+
+        declareDshCompactionActive();
+        assert.equal(updates.length, 1, "the declaration must trigger the pending reconcile");
+        const row = updates[0]!.plugins[0]!.config![0]!;
+        assert.equal(row.disabled, true, "the nested compaction row must be stood down");
     } finally {
         _resetDshCompactionVerdictForTest();
         _resetDshCompactionGateTelemetryForTest();

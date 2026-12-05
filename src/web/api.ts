@@ -341,7 +341,16 @@ export async function handleConfigPut(
         if (next.compress !== undefined && next.compress !== null && parseCompressSettings(next.compress) === undefined) return sendError(res, 400, "invalid compress settings");
         // #4899: same loud validation for the billing block in whole-file saves.
         if (next.billing !== undefined && next.billing !== null && parseBillingSettings(next.billing) === undefined) return sendError(res, 400, 'invalid billing settings (expected { prices: { "<model>": { input, output?, cacheRead?, cacheWrite? } } }, prices in $/Mtok)');
-        if (next.cacheKeepalive !== undefined && next.cacheKeepalive !== null && parseCacheKeepaliveSettings(next.cacheKeepalive) === undefined) return sendError(res, 400, "invalid cacheKeepalive settings");
+        if (next.cacheKeepalive !== undefined && next.cacheKeepalive !== null) {
+            // #4200 follow-up: the strict parser THROWS on invalid values — catch it so a bad
+            // whole-file save gets the same clean 400 as every other field instead of an
+            // unhandled rejection that leaves the client's PUT with no response at all.
+            try {
+                if (parseCacheKeepaliveSettings(next.cacheKeepalive) === undefined) return sendError(res, 400, "invalid cacheKeepalive settings");
+            } catch (error) {
+                return sendError(res, 400, String(error));
+            }
+        }
         // The chain references named recipes — validate the expansion against
         // the providers table BEING SAVED (not the on-disk one), so a save
         // cannot strand the config on a dangling reference. Only enabled

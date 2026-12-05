@@ -67,7 +67,8 @@ test("bucket: deterministic, in range, id-independent of percent", () => {
     assert.equal(rollout.rolloutBucket("salt", id), rollout.rolloutBucket("salt", id));
     const b = rollout.rolloutBucket("salt", id);
     assert.ok(b >= 0 && b < rollout.BP_MAX);
-    assert.notEqual(b, rollout.rolloutBucket("other-salt", id));
+    // A single draw collides across salts with probability 1/BP_MAX (observed on CI) — assert over the sample.
+    assert.ok(ids.some((i) => rollout.rolloutBucket("salt", i) !== rollout.rolloutBucket("other-salt", i)));
 });
 
 test("unknown feature with no config is OFF (fail closed)", () => {
@@ -223,11 +224,13 @@ test("rolloutDecisions: sorted, one per registered feature, real install id", ()
         assert.equal(zeta.enabled, false);
         // percent-0 still flows through the bucketing tier (bucket < 0bp is
         // never true) — "off" is reserved for features with no percent at all,
-        // plus base-nested members whose base cohort excludes this install
-        // (#5643: watermarkV6MsgId nests under pluginFullResendWatermark).
+        // and for nested features whose base cohort is not enabled (#6776:
+        // pluginIncrementalCompactRetouch nests under pluginIncrementalTurns,
+        // which is percent-0 here → the nested feature reports "off").
+        const byFeature = new Map(ds.map((d) => [d.feature, d]));
         for (const d of ds) {
-            const baseExcluded = d.base !== undefined && !ds.some((x) => x.feature === d.base && x.enabled);
-            assert.equal(d.source, baseExcluded ? "off" : "bucket", d.feature);
+            const baseDisabled = d.base !== undefined && byFeature.get(d.base)?.enabled === false;
+            assert.equal(d.source, baseDisabled ? "off" : "bucket", d.feature);
         }
     });
 });

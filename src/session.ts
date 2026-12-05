@@ -1866,6 +1866,10 @@ export function resetSessionCompression(session: Session): void {
         (typeof session.metadata.orphanJournalGeneration === "number" ? session.metadata.orphanJournalGeneration : 0) + 1;
     // #1343: rebase wipes the queued injections (context rebuilt), so clear
     // the carrier too.
+    delete session.metadata.publicSnapshotStoredRefs;
+    delete session.metadata.publicSnapshotWireHash;
+    delete session.metadata.publicSnapshotBytes;
+    delete session.metadata.publicSnapshotTextComparable;
     session.pendingRetrievals.length = 0;
     session.stats.lastInputTokens = 0;
     // #857: a zeroed baseline carries no provenance — drop any stale flag.

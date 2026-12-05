@@ -806,7 +806,7 @@ test("install: an unattributed oversized request is refused before direct send (
         });
         assert.equal(res.status, 422);
         assert.equal(res.headers.get("x-bili-gate"), "oversize-refusal-unattributed-bytes");
-        const err = (await res.json()) as { error: { retryable: boolean; type?: string } };
+        const err = (await res.json()) as { error: { retryable: boolean; type?: string; message: string; silentBytes?: number; capBytes?: number; laneKey?: string } };
         assert.equal(err.error.retryable, true);
         assert.equal(err.error.type, "invalid_request_error", "the /messages shape carries the refusal as a typed error");
         // the code lives on the non-/messages wire shape — pin it there:
@@ -818,6 +818,12 @@ test("install: an unattributed oversized request is refused before direct send (
         const err2 = (await res2.json()) as { error: { retryable: boolean; code?: string } };
         assert.equal(err2.error.retryable, true);
         assert.equal(err2.error.code, "context_too_large", "unified oversize code (#7244)");
+        // #7102: the 422 now carries the measured size, the cap, and the lane
+        // (hostname) so a model-switch deadlock is diagnosable from the body.
+        assert.equal(err.error.silentBytes, MAX_SILENT_DIRECT_BODY_BYTES + 1);
+        assert.equal(err.error.capBytes, MAX_SILENT_DIRECT_BODY_BYTES);
+        assert.equal(err.error.laneKey, "127.0.0.1");
+        assert.match(err.error.message, /lane is 127\.0\.0\.1/);
     });
     assert.deepEqual(sink, [], "the oversized request must not reach the provider");
 });
@@ -2443,4 +2449,57 @@ test("#4566: dsh-compaction divert drops the stale hop like the other loopback s
     });
     assert.deepEqual(sink.map((c) => c.url), ["http://127.0.0.1:41007/bili/https://api.deepseek.com/v1/chat/completions"]);
     assert.ok(!("proxy" in (sink[0].init ?? {})), "stale hop must not ride the diverted dispatch");
+});
+
+test("#8189: withHeaders preserves trusted stamps when input is a Request and init.headers is set", async () => {
+    // Under Fetch semantics, fetch(request, init) replaces the Request's
+    // headers with init.headers. Pre-fix, withHeaders rebuilt the Request
+    // with the merged headers (input.headers + extra) but returned the
+    // original init unchanged — so init.headers (without the stamps)
+    // replaced the stamped headers on the wire. The fix normalizes the
+    // effective headers from init.headers ?? input.headers, applies the
+    // trusted stamps to that effective set, and returns them in BOTH the
+    // rebuilt Request and init.headers.
+    const state: NativeInterceptState = {
+        origin: "http://127.0.0.1:41008",
+        ready: Promise.resolve("http://127.0.0.1:41008"),
+        headersFor: () => ({ "x-bili-test": "stamped" }),
+    };
+    const { sink } = await withPatchRecording(state, async (fetch) => {
+        const request = new Request("http://127.0.0.1:8199/v1/messages", {
+            method: "POST",
+            headers: { "x-session-affinity": "original" },
+            body: "{}",
+        });
+        await fetch(request, {
+            headers: { "x-session-affinity": "different" },
+            method: "POST",
+        });
+    });
+    assert.equal(sink.length, 1);
+    // The trusted stamp must survive the fetch(Request, {headers}) call.
+    assert.equal(sink[0].headers["x-bili-test"], "stamped");
+    // init.headers wins over input.headers (Fetch semantics).
+    assert.equal(sink[0].headers["x-session-affinity"], "different");
+});
+
+test("#8189: withHeaders preserves trusted stamps when input is a Request and init.headers is absent", async () => {
+    // Negative control: the existing behavior (init.headers absent) must
+    // still work — the stamps ride the rebuilt Request's headers.
+    const state: NativeInterceptState = {
+        origin: "http://127.0.0.1:41009",
+        ready: Promise.resolve("http://127.0.0.1:41009"),
+        headersFor: () => ({ "x-bili-test": "stamped" }),
+    };
+    const { sink } = await withPatchRecording(state, async (fetch) => {
+        const request = new Request("http://127.0.0.1:8199/v1/messages", {
+            method: "POST",
+            headers: { "x-session-affinity": "original" },
+            body: "{}",
+        });
+        await fetch(request, { method: "POST" });
+    });
+    assert.equal(sink.length, 1);
+    assert.equal(sink[0].headers["x-bili-test"], "stamped");
+    assert.equal(sink[0].headers["x-session-affinity"], "original");
 });

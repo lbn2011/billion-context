@@ -7,7 +7,7 @@ import type { CompressReasoningConfig } from "../reasoning-drop.js";
 import { resolveAbsorbSettings } from "../compress-settings.js";
 import { effectivePromptCacheRouting, resolveCompressProtocol, type CompressSettings, type ProxyOptions } from "../config.js";
 import { currentCalibrationFactor, strippedResponseIdWarning } from "../util.js";
-import { applyReasoningDrop, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, nudgeDiagLogLevel, planReasoningDrop, reapOrphansLogged, resolveKnownOutputCeiling, runNudgeDecision, stripKernelSummaries, usageGradeInputBaseline, warnResponsesReasoningPairs, type Prepared } from "../server.js";
+import { applyReasoningDrop, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, noteRebasePricing, postRebaseTokenCount, nudgeDiagLogLevel, planReasoningDrop, reapOrphansLogged, resolveKnownOutputCeiling, runNudgeDecision, stripKernelSummaries, usageGradeInputBaseline, warnResponsesReasoningPairs, type Prepared } from "../server.js";
 import { isSubagentPrompt } from "../session-title.js";
 import { collectSeparatorManifest, repairResponsesAssistantOrdering, type SeparatorSlot } from "./responses-ordering.js";
 import { recordNudgeObservation } from "../context-analysis.js";
@@ -103,6 +103,7 @@ export async function prepareResponses(
     // #3222: #651's reasoning-drop plan, computed on the INBOUND history before
     // core.processTurn — see planReasoningDrop for why the post-turn view is too late.
     let reasoningPlan = new Set<string>();
+    let earlyRebased = false;
     // Codex cloud compaction: the DSH codex adapter names the checkpoint it
     // installed, so the boundary is wire truth instead of a text guess. A
     // `reuse` signal (or a repeated fresh id/seq after a crash) never rebases
@@ -157,6 +158,7 @@ export async function prepareResponses(
             checkpointId,
         });
         if (rebased) {
+            earlyRebased = true;
             session.metadata[CODEX_CHECKPOINT_METADATA_KEY] = {
                 id: checkpointId,
                 seq,
@@ -171,7 +173,8 @@ export async function prepareResponses(
         session.metadata[CODEX_CHECKPOINT_METADATA_KEY] = codexCheckpointRecord(checkpointSignal, checkpointRecord?.at ?? Date.now());
         markDirty(session);
     }
-    if (reconcileNativeCompactionBoundary(session)) {
+    earlyRebased = reconcileNativeCompactionBoundary(session) || earlyRebased;
+    if (earlyRebased) {
         log("info", `[${sessionId}] reconciled ACP state after native Responses compact boundary`);
     }
 
@@ -382,7 +385,7 @@ export async function prepareResponses(
                 if (rebase) {
                     recordConflict(session, "native-compaction", `codex native opaque checkpoint landed (${gap ? `${gap.matched}/${gap.expected}` : "0/0"} covered id(s) retained); rebasing ACP state (#4929)`);
                     markNativeCompactionBoundary(session);
-                    reconcileNativeCompactionBoundary(session);
+                    earlyRebased = reconcileNativeCompactionBoundary(session) || earlyRebased;
                 }
                 session.metadata.codexNativeCompactionKey = checkpoint;
                 session.metadata.codexCheckpointFp = checkpoint;
@@ -505,7 +508,16 @@ export async function prepareResponses(
         if (opts.debug) {
             log("info", `[${sessionId}] input items: ${Array.isArray(parsed.input) ? parsed.input.map((i: ResponseInputItem) => i.type).join(",") : "(string)"}`);
         }
-        const { tokens: tokenCount, source: tokenCountSource } = effectiveTokenCount(session, renderMsgs, imageReserveFor(session, "responses", parsed, opts, billingUpstream ?? upstreamOrigin));
+        const imageReserve = imageReserveFor(session, "responses", parsed, opts, billingUpstream ?? upstreamOrigin);
+        // #3712: an early native-compaction rebase (a boundary marked by a previous
+        // request's forged-compact handoff) already wiped the sizing anchors this
+        // request's tokenCount would otherwise derive from — re-measure the current
+        // view instead of feeding a stale/zero value into decideNudge.
+        let { tokens: tokenCount, source: tokenCountSource } = earlyRebased ? postRebaseTokenCount(parsed, imageReserve) : effectiveTokenCount(session, renderMsgs, imageReserve);
+        if (earlyRebased) {
+            noteRebasePricing(session, { tokens: tokenCount, source: tokenCountSource });
+            log("info", `[${sessionId}] post-rebase pricing: ${tokenCount} tok (${tokenCountSource}) — nudge meter re-based off the current compacted view (#3712)`);
+        }
         // Absorb markers ride in the kernel's processTurn output (gated by
         // config.absorb). The marker/text protocol has no native tool channel,
         // so strip absorb from the loop config there (both modes).
@@ -563,8 +575,13 @@ export async function prepareResponses(
                         log("warn", `[${sessionId}] codex local auto-compaction detected (${localGap.matched}/${localGap.expected} covered ids retained) — rebasing ACP state onto the compacted history (#2372)`);
                     }
                     markNativeCompactionBoundary(session);
-                    reconcileNativeCompactionBoundary(session);
-                    localCompactRebased = true;
+                    if (reconcileNativeCompactionBoundary(session)) {
+                        localCompactRebased = true;
+                        // #3712: same post-rebase re-measure as the early site above.
+                        ({ tokens: tokenCount, source: tokenCountSource } = postRebaseTokenCount(parsed, imageReserve));
+                        noteRebasePricing(session, { tokens: tokenCount, source: tokenCountSource });
+                        log("info", `[${sessionId}] post-rebase pricing: ${tokenCount} tok (${tokenCountSource}) — nudge meter re-based off the current compacted view (#3712)`);
+                    }
                 }
             }
         }

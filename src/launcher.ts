@@ -4348,6 +4348,13 @@ export function attachConfigDriftNote(residentEpoch: string | undefined, current
     if (residentEpoch === currentEpoch) return undefined;
     return "attached helper is serving STALE config — you edited your config file (billion-context.json or your BILI_CONFIG_FILE / -c target) after this helper started, so process-level settings (compress.*, providers table, subagentSplit, modelContextLimit, …) are NOT applied yet. Fix: stop this helper (POST /__bili/shutdown) and let the host respawn it, or save the config from the bili panel.";
 }
+// #5072: sentinel fragment embedded in the launcher's terminal error when the
+// stale-client evidence triple fires (every live same-lane candidate refused
+// for code-fingerprint-mismatch + child twin signal exit-3 + failed adopt).
+// Lane owners (pi-native.ts bootstrap catch) sniff this exact wording in the
+// error chain to upgrade their generic "goes direct (uncompressed)" log into
+// the actionable restart directive — keep both sides in lockstep.
+export const STALE_CLIENT_RESTART_SIGNAL = "RESTART THE HOST PROCESS";
 
 /** #1232: every healthy live instance — not just the last writer of the
  *  single proxy-origin file. With per-lane proxies (#1225/#1231) that file
@@ -4368,7 +4375,7 @@ interface BusyProbeConfig {
 
 async function probeLiveInstances(
     readInstance: () => ProxyInstanceFile | { origin: string } | undefined,
-    fetchHealthInfo: (origin: string) => Promise<HealthInfo | undefined>,
+    fetchHealthInfo: (origin: string, opts?: { noKeepAlive?: boolean }) => Promise<HealthInfo | undefined>,
     diag?: (msg: string) => void,
     isConnectable: (origin: string) => Promise<boolean> = tcpConnectable,
     busy?: BusyProbeConfig,
@@ -4380,7 +4387,16 @@ async function probeLiveInstances(
     const checked = await Promise.all(
         [...seen.values()].map(async (c): Promise<{ inst: ProxyInstanceFile; health: HealthInfo | undefined } | undefined> => {
             if (!isPidAlive(c.pid)) { diag?.(`native-attach: drop ${c.origin} (pid ${c.pid}): owner process gone`); return undefined; }
-            let health = await fetchHealthInfo(c.origin);
+            // #6881: probe on a FRESH connection (Connection: close) — a
+            // draining instance has closed its listener but still answers its
+            // established keep-alive connections, so a pooled socket would
+            // report it "alive" and discovery would attach to a dead address
+            // (the incident: H2 attached to P1's draining tail). A fresh
+            // connect is refused once the listener is closed, so the instance
+            // is correctly dropped. A BUSY instance (accept queue still drains)
+            // still TCP-connects on a fresh socket, so the #3654/#4811 BUSY
+            // keep below is unaffected.
+            let health = await fetchHealthInfo(c.origin, { noKeepAlive: true });
             if (!health || !health.ok) {
                 // #3654: a refused connection and a saturated event loop both
                 // fail this probe — tell them apart in the log: connect-but-
@@ -6017,6 +6033,18 @@ export async function ensureProxyRunning(
         // e.g. into Pi's input draft after herdr session restore.
         attachDiag(`bili: attaching to running proxy at ${inst.origin} (pid ${inst.pid})`);
         const reg = await registerOwner(inst);
+        // #6881: the watcher registration result was invisible in bili.log —
+        // success logged nothing and failure only hit console.error (a raw
+        // console.* on the attach path, #3404). Log it on the host-safe
+        // channel so a "failed" (watchdog not active) or "refused" (no
+        // watchdog) attach is visible right next to the attach line above.
+        if (reg === "ok") {
+            attachDiag(`bili: session-watcher registered at ${inst.origin} (pid ${inst.pid}) — lifecycle watchdog active`);
+        } else if (reg === "failed") {
+            attachDiag(`bili: session-watcher registration FAILED at ${inst.origin} (pid ${inst.pid}) — lifecycle watchdog NOT active; the proxy will outlive this session's cleanup until a heartbeat recovers it`);
+        } else {
+            attachDiag(`bili: session-watcher registration refused (409) at ${inst.origin} (pid ${inst.pid}) — proxy has no session-lifecycle watchdog (started without BILI_PARENT_PID)`);
+        }
         // #3544: keep re-asserting our liveness so the proxy's watchdog ages us
         // out by HEARTBEAT expiry, not just kill(pid,0) (identity-blind under
         // Windows pid reuse). No-op unless we own the pid.
@@ -6807,6 +6835,10 @@ export async function ensureProxyRunning(
             throw new Error(`bili: proxy spawn failed (${detail}) (runtime: ${runtime}) (log: ${logPath})`);
         }
         if (childExit) {
+            // #5072: set below when the stale-client evidence triple holds —
+            // appended to the terminal throw so lane owners can recognize and
+            // re-emit the actionable restart directive in their own log.
+            let staleClient: string | undefined;
             // #3654: exit code 3 is the child's twin-collision signal (#3044
             // listen-policy): a live same-lane same-build instance already
             // serves the port. Discovery above declared it unhealthy or missed
@@ -6816,6 +6848,26 @@ export async function ensureProxyRunning(
                 const adopted = await adoptServingTwin();
                 if (adopted !== undefined) return adopted;
                 attachDiag("bili: serving-twin adoption failed verification — continuing with the standard post-exit re-discovery");
+                // #5072: evidence triple — the exit-3 proves the serving holder
+                // runs byte-identical code to the CURRENT disk script (the
+                // child executed exactly that script), the adopt above just
+                // re-applied the SAME instanceCompatible gate and found
+                // nothing rideable, so when EVERY live same-lane candidate was
+                // fingerprint-refused the difference sits INSIDE this process:
+                // its loaded build ≠ disk build. The host holds a stale bili
+                // plugin and only a host-process restart clears it. Evidence-
+                // based: no version-string trust needed — fingerprint equality
+                // did the proof. (Re-judged against a fresh discovery rather
+                // than parsed from the diag stream — same inputs, no string
+                // coupling.)
+                if (opts.lane !== undefined) {
+                    const liveSameLane = (deps.listAdoptCandidates ?? discoverLiveInstances)()
+                        .filter((inst) => isPidAlive(inst.pid) && inst.lane === opts.lane);
+                    if (liveSameLane.length > 0 && liveSameLane.every((inst) =>
+                        instanceCompatible(inst, opts, codeFingerprint, foreignLanes) === "code-fingerprint-mismatch")) {
+                        staleClient = `(#5072 stale client: every live ${opts.lane} candidate was refused for code-fingerprint-mismatch while the exited child's twin signal proves the serving holder matches the CURRENT disk script — this process loaded v${VERSION} while the disk build differs ⇒ compression is DISABLED for this host process; ${STALE_CLIENT_RESTART_SIGNAL} so it reloads the updated plugin — model requests go direct (uncompressed) until then)`;
+                    }
+                }
             }
             // #1903: the child died before becoming healthy. Under strictPort
             // that death is almost certainly EADDRINUSE — proof the pinned port
@@ -6831,7 +6883,7 @@ export async function ensureProxyRunning(
             const detail = childExit.code !== null
                 ? `code ${childExit.code}${childExit.code === TWIN_ADOPT_EXIT_CODE ? " (twin-collision signal)" : ""}`
                 : childExit.signal ? `signal ${childExit.signal}` : "unknown reason";
-            throw new Error(`bili: proxy child exited before becoming healthy (${detail}) — ${(await diagnosePort(false)).text} (at spawn: ${initialPortNote}) (runtime: ${runtime}) (log: ${logPath}${logTail()})${failureHint()}`);
+            throw new Error(`bili: proxy child exited before becoming healthy (${detail}) — ${(await diagnosePort(false)).text}${staleClient !== undefined ? " " + staleClient : ""} (at spawn: ${initialPortNote}) (runtime: ${runtime}) (log: ${logPath}${logTail()})${failureHint()}`);
         }
         // #4994: where THIS child says it bound, parsed from its own log
         // segment ([spawnLogOffset..end] — no other spawn's lines can answer;

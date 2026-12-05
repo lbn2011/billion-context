@@ -5,12 +5,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { CoreMessage } from "acp-kernel";
+import type { BiliMessage } from "acp-kernel/wire";
 import { judgeInboundOutbound, maybeRunInvariantJudge, maybeJudgeContinuity, _setInvariantJudgeForTest, activeBlockCoveredIds, type JudgeVerdict } from "../src/invariant-judge.js";
 import { setLogCapture } from "../src/logger.js";
 import { createInitialState, type CompressionBlock } from "acp-kernel";
 
 let n = 0;
-function mk(role: CoreMessage["role"], contentType: CoreMessage["contentType"], text?: string, extra: Partial<CoreMessage> = {}): CoreMessage {
+function mk(role: CoreMessage["role"], contentType: CoreMessage["contentType"], text?: string, extra: Partial<BiliMessage> = {}): BiliMessage {
   n++;
   return { id: `m${String(n).padStart(5, "0")}`, role, contentType, ...(text !== undefined ? { text } : {}), ...extra };
 }
@@ -55,6 +56,69 @@ test("a __acp_crush tool-result is a rewrite again — crush removed from the ke
   // The deterministic-crush exemption was removed with the feature: the
   // envelope no longer decodes to a legal diff, so the judge flags it.
   assert.equal(judgeInboundOutbound(entry, exit).ok, false);
+});
+
+const SHED_NOTE = "[image: png 1024x768 m00042 omitted for size limit]";
+
+test("I1 egress-shed archived image twin is exempt (#5049 item 2)", () => {
+  const entry = [mk("user", "text", "[image]", { imagePart: true }), mk("assistant", "text", "done")];
+  const exit = [mk("user", "text", SHED_NOTE), mk("assistant", "text", "done")];
+  const v = judgeInboundOutbound(entry, exit);
+  assert.equal(v.ok, true);
+  assert.equal(v.matched, 2);
+});
+
+test("I1 shed note with ZERO bits (malformed media type, no dims, no ref) is exempt (#5049 item 2)", () => {
+  // shedNote yields `[image:  omitted for size limit]` (two spaces) when mime,
+  // dims and ref are all absent — the token run is optional, so the degenerate
+  // note still matches the single-producer format and the image twin is clean.
+  const entry = [mk("user", "text", "[image]", { imagePart: true })];
+  const exit = [mk("user", "text", "[image:  omitted for size limit]")];
+  const v = judgeInboundOutbound(entry, exit);
+  assert.equal(v.ok, true, JSON.stringify(v.violations));
+});
+
+test("I1 shed note among stable neighbors stays clean (realistic mixed cell)", () => {
+  const entry = [mk("user", "text", "look at this"), mk("user", "text", "[image]", { imagePart: true }), mk("user", "text", "and this too")];
+  const exit = [mk("user", "text", "look at this"), mk("user", "text", SHED_NOTE), mk("user", "text", "and this too")];
+  assert.equal(judgeInboundOutbound(entry, exit).ok, true);
+});
+
+test("NEG shed-note-shaped text against a NON-image twin still red (#5049 item 2)", () => {
+  // The directional proof requires an image inbound twin — plain text that
+  // merely carries the note string is a mid-history rewrite, not an archive.
+  const entry = [mk("user", "text", "the placeholder reads [image: png omitted for size limit] here"), mk("assistant", "text", "ok")];
+  const exit = [mk("user", "text", SHED_NOTE), mk("assistant", "text", "ok")];
+  const v = judgeInboundOutbound(entry, exit);
+  assert.equal(v.ok, false);
+  assert.ok(v.violations.some((x) => x.kind === "mid-history-rewrite"));
+});
+
+test("NEG a real rewrite of an image cell (non-note text) still red (#5049 item 2)", () => {
+  const entry = [mk("user", "text", "[image]", { imagePart: true })];
+  const exit = [mk("user", "text", "[image: png omitted]")];
+  const v = judgeInboundOutbound(entry, exit);
+  assert.equal(v.ok, false);
+  assert.ok(v.violations.some((x) => x.kind === "mid-history-rewrite" || x.kind === "mid-history-drop"));
+});
+
+test("NEG malformed note shape against an image twin still red (#5049 item 2)", () => {
+  // Missing the trailing phrase / extra bracket — only the exact single-producer
+  // format qualifies, so a tampered or model-echoed near-miss stays flagged.
+  const entry = [mk("user", "text", "[image]", { imagePart: true })];
+  const exit = [mk("user", "text", "[image: png omitted for size limit")];
+  const v = judgeInboundOutbound(entry, exit);
+  assert.equal(v.ok, false);
+});
+
+test("NEG note-shaped text embedded in a longer exit cell stays red (anchored full-string, #1456)", () => {
+  // The exemption matches the producer's WHOLE-cell format, never a substring —
+  // an image twin whose outbound cell merely contains the note is a rewrite.
+  const entry = [mk("user", "text", "[image]", { imagePart: true })];
+  const exit = [mk("user", "text", `archived, see ${SHED_NOTE} for details`)];
+  const v = judgeInboundOutbound(entry, exit);
+  assert.equal(v.ok, false);
+  assert.ok(v.violations.some((x) => x.kind === "mid-history-rewrite" || x.kind === "mid-history-drop"));
 });
 
 test("I1 tool-call id re-mint with identical content does not false-positive (#2821)", () => {
@@ -937,4 +1001,51 @@ test("#8153 NEG: an ARRAY-form original stubbed is not sanctioned (kernel only r
   const exit = [head, mk("assistant", "tool-call", LINEFORM_STUB, { toolName: "compress", toolCallId: callId }), mk("tool", "tool-result", LINEFORM_STUB_RECEIPT, { toolName: "compress", toolCallId: callId })];
   const v = judgeInboundOutbound(entry, exit);
   assert.equal(v.ok, false, JSON.stringify(v.violations));
+});
+
+test("#4003 cap: bodies over JUDGE_BODY_CAP (4 MiB) skip the judge silently — no parse, no verdict, no throw", () => {
+  const seen: JudgeVerdict[] = [];
+  const lines: Array<[string, string]> = [];
+  _setInvariantJudgeForTest(true, (v) => seen.push(v));
+  setLogCapture((level, msg) => lines.push([level, msg]));
+  try {
+    // 5 MiB of filler in ONE field: a would-be rewrite hides inside so a judge
+    // that (wrongly) parsed it would go red — the cap must skip instead.
+    const big = "x".repeat(5 * 1024 * 1024);
+    const body = JSON.stringify({ model: "m", messages: [
+      { role: "user", content: big },
+      { role: "assistant", content: "hi REWRITTEN BY DEFECT" },
+    ] });
+    maybeRunInvariantJudge({ originalMessages: [], body, protocol: "openai", sessionId: "s-cap" });
+    assert.equal(seen.length, 0, "oversized body must not produce a verdict");
+    const hit = lines.find(([, m]) => m.includes("skipping"));
+    assert.ok(hit, "skip must be observable at debug");
+    assert.equal(hit![0], "debug");
+    // Buffer input takes the same path (relays hand Buffers too).
+    maybeRunInvariantJudge({ originalMessages: [], body: Buffer.from(body, "utf8"), protocol: "openai", sessionId: "s-cap" });
+    assert.equal(seen.length, 0);
+    // Absent body: the gate owns the empty case — zero verdicts, accurate log.
+    maybeRunInvariantJudge({ originalMessages: [], protocol: "openai", sessionId: "s-cap" });
+    assert.equal(seen.length, 0);
+    // Continuity lane: prev oversized OR next oversized → skip both.
+    const small = JSON.stringify({ model: "m", messages: [{ role: "user", content: "q" }] });
+    maybeJudgeContinuity(body, small, "openai", "s-cap");
+    maybeJudgeContinuity(small, body, "openai", "s-cap");
+    assert.equal(seen.length, 0);
+    // Continuity skips are observable at debug too (#4021 spec: both entries log).
+    const contSkips = lines.filter(([, m]) => m.includes("continuity") && m.includes("skipping"));
+    assert.ok(contSkips.length >= 2, "both continuity skips must be observable");
+    assert.ok(contSkips.every(([lvl]) => lvl === "debug"));
+    // Sanity: a small body still judges (cap did not brick the happy path).
+    const tiny = JSON.stringify({ model: "m", messages: [
+      { role: "user", content: "hello" },
+      { role: "assistant", content: "hi REWRITTEN BY DEFECT" },
+    ] });
+    maybeRunInvariantJudge({ originalMessages: [mk("user", "text", "hello"), mk("assistant", "text", "hi")], body: tiny, protocol: "openai", sessionId: "s-cap" });
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].ok, false);
+  } finally {
+    _setInvariantJudgeForTest(false);
+    setLogCapture(null);
+  }
 });

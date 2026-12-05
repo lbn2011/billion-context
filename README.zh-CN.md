@@ -123,7 +123,7 @@ QQ群:
 | **goose**(Goose CLI) | `bili goose`(启动器)—— rustls 不信任任何 CA 文件,无法 cert-MITM:openai/anthropic 腿经 `OPENAI_HOST`/`ANTHROPIC_HOST`,自定义 provider 经重新生成的 `GOOSE_PATH_ROOT` overlay(#1049) |
 | **其余所有**（没有上下文 hook） | [`billion-context`](https://github.com/ranxianglei/billion-context) —— `bili <client>`（启动器，优先）或 `/bili/` 前缀 |
 
-**原生模式 vs 独立扩展。** 宿主原生插件(`bili plugin install …`)与独立进程内扩展(`billion-context-pi`、`opencode-acp`)**互斥** —— 两者同时生效意味着双重压缩。安装器负责切换:替换旧条目(裸名、`npm:` 别名、带版本号、路径形式都认,数组/对象两种形态都处理),原配置快照到 `.bili-bak`;**项目级**安装不会被碰 —— 需手动移除。作为手动安装的运行期安全网,原生入口在加载时同步设置 `BILLION_CONTEXT_NATIVE=<host>`,让独立扩展在动作时自动退出。pi 一侧该标记需要 `billion-context-pi` **0.1.72+**。
+**原生模式 vs 独立扩展。** 宿主原生插件(`bili plugin install …`)与独立进程内扩展(`billion-context-pi`、`opencode-acp`)**互斥** —— 两者同时生效意味着双重压缩。安装器负责切换:替换旧条目(裸名、`npm:` 别名、带版本号、路径形式都认,数组/对象两种形态都处理),原配置快照到 `.bili-bak`;**项目级**安装不会被碰 —— 需手动移除。作为手动安装的运行期安全网,原生入口在加载时同步设置 `BILLION_CONTEXT_NATIVE=<host>`,让独立扩展在动作时自动退出。对 pi 而言这基本已是历史:#1988 之后默认 pi 泳道就是 billion-context 自己的进程内入口(`dist/agent/pi-inprocess.js`,无 server),独立的 `billion-context-pi` 包已弃用、待下线 —— 它的状态文件(`.acp.json` sidecar)由新入口原样读取,≥ 0.1.72 的构建见到我们的标记会自动退出。更早的构建没有该标记,所以两个 pi 入口都会扫描全局 + 项目级 pi 配置,发现残留的旧 `billion-context-pi` 时大声告警 —— 若有一个残留,你看到的是告警而不是静默。
 
 
 ## 安装
@@ -190,6 +190,7 @@ pi / omp / kimi / claude 没有客户端侧通道 —— 它们的配置条目�
 
 注意:
 
+- **pi 可选压缩入口(#1988):** 显式加载 `dist/agent/pi-inprocess.js`(也通过 `billion-context/pi` 导出),使用移入本仓库的压缩核心,流量直连上游、无 fetch patch。只加载一个 bili 扩展。此入口不提供原生车道的内置子代理及代理专属 Web UI/图片计费;`BILI_PI_INPROC=0/false/off/no` 委托给当前原生姿态(包括 `pi.inline`)。包的默认入口保持带内置子代理的原生车道。宿主适配导出见 [docs/host-adapter.md](docs/host-adapter.md)。
 - 原生模式与独立进程内扩展(`billion-context-pi`、`opencode-acp`)**互斥** —— 安装器负责换条目并把原配置快照(`.bili-bak`)。
 - **pi:** 原生安装默认自带子代理功能(`acp_delegate` / `acp_delegate_wait` / `acp_delegate_cancel`)—— 如何关闭它们并保留上下文压缩:[Pi 内置子代理](#pi-内置子代理)。
 - OpenCode 旧会话、V1/V2 插件形态与全部注意事项:[OpenCode](docs/clients.zh-CN.md#opencode)。
@@ -290,7 +291,7 @@ bili --version
 **怎么查缓存命中率？** 不用翻日志——`/acp-cache` 直接在客户端里打一份**文字总结报告**，顶部带一个可点击的 **Web UI 链接**，点进去是网页版会话页（**折线图 + 逐断点归因**）：
 
 ![网页会话页：缓存命中率折线图 + 归因（中文界面）](docs/cache-web-session.zh-CN.png)
-报告五块，一眼定位：**GRAND LEDGER**（总账：总输入/总命中/hit%，直接给出 `HEALTHY` 或异常判定；miss 拆解为 new content 新增内容 / compress re-pay 压缩重付 / upstream-ttl-or-client-rewrite 上游 TTL 或客户端重写）· **FOLD ECONOMICS**（每次折叠的经济账：净省多少、是否回本）· **PRICED ECONOMICS**（模型能匹配 models.dev 或配置了绝对单价时：按真实美元给出累计节省 / 一次性成本 / 净节省，每个 $ 数字都配上对应 token 数——压缩输出本身的花费也算进去；#2478）· **LINE ITEMS**（只列异常行：hit<85% 或 miss≥5000）。经验值：**压缩本身只吃掉 ≤2%**，健康会话稳在 **96–99%**；低于这个值时，归因按概率排序：①上游缓存 TTL 到期（报告里表现为 stable-prefix miss，top spikes 会点出闲置时长）②切换了模型 ③bili 的 bug（带报告页提 issue）④其他/未知。`/acp-cache [full]` 列每一折每一行；自 #2478 起各 Web 面一律以 TOKEN 为主显示（金额是估算，可能不准）：已计价会话（models.dev 行或配置的绝对单价）在总览卡片节省值下方、SAVED 列、详情卡各加一行小字 ≈$，未计价模型维持纯 token 显示，报告 JSON 带对应 `priced` 字段；HTTP 同款：`GET /__bili/cache-report`；每个请求的 `[acp-usage]` 行仍会落日志，供深挖。
+报告五块，一眼定位：**GRAND LEDGER**（总账：总输入/总命中/hit%，直接给出 `HEALTHY` 或异常判定；miss 拆解为 new content 新增内容 / compress re-pay 压缩重付 / upstream-ttl-or-client-rewrite 上游 TTL 或客户端重写）· **FOLD ECONOMICS**（每次折叠的经济账：净省多少、是否回本）· **PRICED ECONOMICS**（模型能匹配 models.dev 或配置了绝对单价时：按真实美元给出累计节省 / 一次性成本 / 净节省，每个 $ 数字都配上对应 token 数——压缩输出本身的花费也算进去；#2478）· **LINE ITEMS**（只列异常行：hit<85% 或 miss≥5000）。每行时间戳带日期（`MM-DD HH:MM:SS`），标题下的 `SESSION SPAN … (Nd)` 表示跨天跨度；`#N` 为会话全局序号。经验值：**压缩本身只吃掉 ≤2%**，健康会话稳在 **96–99%**；低于这个值时，归因按概率排序：①上游缓存 TTL 到期（报告里表现为 stable-prefix miss，top spikes 会点出闲置时长）②切换了模型 ③bili 的 bug（带报告页提 issue）④其他/未知。`/acp-cache [full]` 列每一折每一行；自 #2478 起各 Web 面一律以 TOKEN 为主显示（金额是估算，可能不准）：已计价会话（models.dev 行或配置的绝对单价）在总览卡片节省值下方、SAVED 列、详情卡各加一行小字 ≈$，未计价模型维持纯 token 显示，报告 JSON 带对应 `priced` 字段；HTTP 同款：`GET /__bili/cache-report`；每个请求的 `[acp-usage]` 行仍会落日志，供深挖。
 
 **`/acp` 显示什么?** 带原生插件的客户端(opencode、dsh)里,`/acp` 直接从代理取当前会话的 ACP 状态面板(会话、块、可压缩区间、用量);首个模型请求到来前显示空闲提示。`/acp-cache [full]` 打印上面的缓存报告。
 
@@ -531,7 +532,7 @@ bili storage migrate [--dry-run]  # (#5599) 一次性把全部 legacy JSON 会�
 
 早期。协议处理和压缩已通过 mock 测试(500+ 项通过)。真实模型集成测试是下一里程碑。预期会有粗糙的地方。
 
-针对 pi / omp / opencode 的客户端插件随 `billion-context` 一起发布(`dist/agent/*.js`),用于协作代理路径。三者(`billion-context`、独立的 `billion-context-pi`、`opencode-acp`)如何取舍,见上文「该选哪个?」一节。
+针对 pi / omp / opencode 的客户端入口随 `billion-context` 一起发布(`dist/agent/*.js`):pi 同时拥有进程内引擎(默认,#1988)与 server 版原生(`BILI_PI_INPROC=0`),omp / opencode 走协作代理路径。`billion-context`、独立的 `opencode-acp` 与已弃用的 `billion-context-pi` 如何取舍,见上文「该选哪个?」一节。
 
 ## 额外署名要求（在 MIT 之上的一条附加条款）
 

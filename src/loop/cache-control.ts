@@ -26,6 +26,18 @@ import { noCacheControl as knobNoCacheControl } from "../knobs.js";
  * marks take at most min(3, the budget left after client marks and
  * non-message breakpoints) (see computeAnthropicMessageMarks).
  *
+ * #5519 fork exception to "accumulate from zero": a session that just
+ * adopted its parent's compression state (applyForkAdoption arms
+ * metadata.cacheMarkLadderInitPending) has NO mark history of its own, but
+ * its stable region already runs hundreds of messages long — the plain
+ * single-tail push would leave its first turns one anchor deep while most of
+ * the shared prefix sits behind no cached segment at all. The child has sent
+ * nothing under its own identity yet, so its INITIAL layout owes no
+ * byte-stability debt: the first mark pass seeds the full ladder across the
+ * stable region (tail + half + quarter) instead of the single tail, then
+ * hands back to the sticky cumulative dynamics above unchanged (from turn 2
+ * on, marks are frozen at the cap exactly like any other session).
+ *
  * Client-managed caching: in PROXY mode, any pre-existing client
  * cache_control (message/block-level or on tools entries) makes the request
  * pure-client-managed — bili adds no message marks and no system stamp, and
@@ -141,6 +153,24 @@ export function computeAnthropicMessageMarks(
     const kept = ((session.metadata["anthropicCacheMarkIds"] as string[] | undefined) ?? [])
         .filter((id) => markableIds.has(id))
         .slice(0, availableForBiliMessages);
+
+    // #5519: seed only a child's first mark layout, within the shared budget.
+    const ladderInitPending = session.metadata["cacheMarkLadderInitPending"] === true;
+    if (availableForBiliMessages > 0) delete session.metadata["cacheMarkLadderInitPending"];
+    const lastIndex = processed.length - 1 - ephemeralTailCount;
+    if (ladderInitPending && kept.length === 0 && !hasClientMsgMarks && lastIndex >= 3) {
+        const fractions = availableForBiliMessages >= 3 ? [0.25, 0.5, 1]
+            : availableForBiliMessages === 2 ? [0.5, 1] : availableForBiliMessages === 1 ? [1] : [];
+        for (const fraction of fractions) {
+            for (let i = Math.floor(lastIndex * fraction); i >= 0; i--) {
+                const id = processed[i]?.id;
+                if (typeof id === "string" && markableIds.has(id) && !kept.includes(id)) {
+                    kept.push(id);
+                    break;
+                }
+            }
+        }
+    }
 
     if (kept.length < availableForBiliMessages) {
         let searchStart = processed.length - 1 - ephemeralTailCount;

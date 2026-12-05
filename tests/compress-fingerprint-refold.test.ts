@@ -119,8 +119,8 @@ test("#1294 P1: long two-section summary yields an exact fingerprint line", () =
     // clean success carries exactly the stop signal.
     assert.deepEqual(
         out.split("\n").slice(2),
-        [STEERING_2544, "", "All compressible ranges offered this turn are folded — continue the task and do not re-issue compress(). This covers only the ranges you were offered, not a verdict that the session is at its minimum: the proxy's preflight pass keeps auto-compressing any residual overflow."],
-        "header + fingerprint + #2544 steering + #1387 stop tail only",
+        [STEERING_2544, RECEIPT_TASK_NOTE_3538, "", "All compressible ranges offered this turn are folded — continue the task and do not re-issue compress(). This covers only the ranges you were offered, not a verdict that the session is at its minimum: the proxy's preflight pass keeps auto-compressing any residual overflow."],
+        "header + fingerprint + #2544 steering + #3538 task note + #1387 stop tail only",
     );
 });
 
@@ -319,6 +319,8 @@ test("#1615: lone surrogates in the input summary get scrubbed from both excerpt
 });
 
 const STEERING_2544 = "Every summary is stored in full — to retrieve a specific detail from a new block, call search_context({ query }) first; decompress only if that doesn't answer it.";
+// #3538: static task-state reminder appended to every successful receipt.
+const RECEIPT_TASK_NOTE_3538 = "Compression only folds history — it completes no task. Before declaring done, re-check every still-unmet acceptance criterion in your `Open objectives:` entries.";
 
 test("#2544: receipt states summaries are stored in full and steers to search_context before decompress", () => {
     _setStoreForTest(new SessionStore({ enabled: false }));

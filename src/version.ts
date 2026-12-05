@@ -4,23 +4,36 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import type { PinRecord } from "./update-pin.js";
 
+const PACKAGE_NAME_CONST = "billion-context";
+
 // The proxy's own identity, read from package.json at runtime — works in both
-// dev (tsx: src/version.ts → ../package.json) and bundled (tsup: dist/*.js →
-// ../package.json). Single source for the CLI banner, the /acp panel header,
-// and the acp_status surface-meta host line.
+// dev (tsx: src/** → repo root) and bundled (tsup: dist/**/*.js → package
+// root). Walks UP from the module's directory so nested entries (dist/agent/*)
+// resolve too, and accepts only the package named "billion-context" so an
+// unrelated ancestor package.json (monorepo roots, stray copies) can never
+// supply a foreign version/name. Single source for the CLI banner, the /acp
+// panel header, and the acp_status surface-meta host line.
 function readPkgField(field: string, fallback: string): string {
-    const here = fileURLToPath(import.meta.url);
-    // Flat dist entries sit at dist/<entry>.js (one level up = package root);
-    // subdirectory bundles (dist/agent/*.js) need one more level — the flat
-    // assumption made every subdirectory entry report VERSION="dev".
-    for (const rel of ["..", "../.."]) {
-        try {
-            return (JSON.parse(readFileSync(path.join(path.dirname(here), rel, "package.json"), "utf8"))[field] as string) ?? fallback;
-        } catch {
-            // try the next candidate, then the fallback
+    try {
+        let dir = path.dirname(fileURLToPath(import.meta.url));
+        for (let i = 0; i < 6; i++) {
+            let parsed: unknown;
+            try {
+                parsed = JSON.parse(readFileSync(path.join(dir, "package.json"), "utf8"));
+            } catch {
+                dir = path.dirname(dir);
+                continue;
+            }
+            if (parsed !== null && typeof parsed === "object" && (parsed as Record<string, unknown>).name === PACKAGE_NAME_CONST) {
+                const v = (parsed as Record<string, unknown>)[field];
+                return typeof v === "string" ? v : fallback;
+            }
+            dir = path.dirname(dir);
         }
+        return fallback;
+    } catch {
+        return fallback;
     }
-    return fallback;
 }
 
 export const VERSION = readPkgField("version", "dev");
@@ -32,7 +45,7 @@ export const PACKAGE_NAME = readPkgField("name", "billion-context");
 // now bundles into dist/chunks/*.js — one level deeper than the flat
 // single-file entries every fixed-depth `dirname(here)/..` formula was
 // written for (dist/agent/*.js needed the same treatment historically — see
-// readPkgField's ".."/"../.." pair). Dev checkouts land at the repo root,
+// readPkgField's bounded upward search). Dev checkouts land at the repo root,
 // which also carries package.json, so tsx runs resolve identically.
 export function packageRootFrom(fromUrl: string): string {
     let dir = path.dirname(fileURLToPath(fromUrl));

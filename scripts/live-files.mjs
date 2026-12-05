@@ -195,12 +195,27 @@ export const LIVE_FILES = [
     // mkdtemp-isolated per test; the entry is for the SPAWN_RE tripwire alone,
     // like #4612/#5046/B
     "tests/issue5236-rm-vacuum-writer-guard.test.ts",
+    // #7176: the pinned-attach decision test. Every origin is a listen(0)
+    // pick (the dead arm binds :0, reads the port, closes it and requires
+    // ECONNREFUSED there), so no fixed port and no zone band is involved; no
+    // child process is spawned either — the entry is for the SPAWN_RE
+    // tripwire alone (its hit is the identifier "spawn-fallback" wording plus
+    // _setSpawnForTest). Both arms reset the module-level origin plane in
+    // `finally`, so rows cannot leak into each other.
+    "tests/issue7176-dead-attach-origin-release.test.ts",
     // #7156: the close-time cache-refresh gate test spawns ONE bare `node -e`
     // dummy child purely as a live PID holder for the <db>.lock fixture — no
     // ports, no servers, mkdtemp-isolated per test, SIGKILL'd in t.after, so
     // the zone band is irrelevant; the entry is for the tripwire, like
     // #5046/#4612.
     "tests/storage-integrity-cache.test.ts",
+    // #5241 phase-0 startup-contract stakes: both spawn children — verify-attach
+    // drives one child per lane (sequential await), latches drives the stderr
+    // flip child. No shared ports (mock bili server + spawn stubs are listen(0)
+    // or unbound), so no real zone band is needed — the entries exist for the
+    // spawn tripwire alone, like #3890's
+    "tests/contract-v2-stake-latches.test.ts",
+    "tests/contract-v2-stake-verify-attach.test.ts",
     // #7156: the only child is spawnSync("true") in freshDeadPid() — a
     // guaranteed-dead pid for the stale-lock fixture; no ports, no servers,
     // mkdtemp-isolated per test, so the zone band is irrelevant; the entry is
@@ -251,6 +266,14 @@ export const LIVE_FILES = [
     // with cleanup between cases. Registration is for the SPAWN_RE comment hit;
     // concurrency reviewed (#1248), and appending preserves existing zone slots.
     "tests/issue4125-spawn-log-segment.test.ts",
+    // #5449: spawns one bare `node -e` child purely as a live/dead PID fixture
+    // (like #5046/B's) plus in-process eval workers (like #4762's); binds no
+    // ports — the entry is for the SPAWN_RE tripwire alone
+    "tests/issue5449-offloop-owner-reap.test.ts",
+    // #4129 (model-stall diagnostic): the EPIPE case spawns one `node --import
+    // tsx` child in a mkdtemp XDG_STATE_HOME dir; no ports bound (targets are
+    // connect-refused loopback), so only the zone band matters
+    "tests/issue4129-model-stall-diagnostic.test.ts",
 ];
 
 /** Band width per live file: the zone ladder drifts +1 per EADDRINUSE retry;

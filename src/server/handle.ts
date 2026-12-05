@@ -7,7 +7,7 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { defaultPrompts, type CompressionCore, type Config, type PackSurface, type Prompts } from "acp-kernel";
 import { conversationSignalAnthropic, conversationSignalGoogle, conversationSignalOpenai, conversationIdentityResponses, conversationSignalResponses, googleSystemText, responsesToCore, type AnthropicRequestBody, type GoogleRequestBody, type OpenAIRequestBody, type ResponsesRequestBody } from "acp-kernel/wire";
-import { applyAdaptiveNudgeStep, resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig, type CompressSettings } from "../compress-settings.js";
+import { applyAdaptiveNudgeStep, piProjectPacksAllowed, resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig, type CompressSettings } from "../compress-settings.js";
 import { ADAPTIVE_WINDOW } from "../nudge-adaptive.js";
 import { storeUnpromptedGate } from "../unprompted-gate.js";
 import { FALLBACK_EFFECTIVE_WINDOW_FLOOR, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveDeclaredProtocol, resolveModelEntry, type ProxyOptions } from "../config.js";
@@ -37,7 +37,7 @@ import { enterSessionContext, log as loggerLog } from "../logger.js";
 import { codexCompactGatePre, codexCompactMode, hasCompactionTrigger, isCodexHost, replaceBiliCompactionItems } from "../codex-compact.js";
 import { emitPreflightError, preflightFailFastBody } from "../stream-error.js";
 import { agentProviderRecipes } from "../agent-providers.js";
-import { affinityToken, claudeAnthropicPersonaOrderApplies, conversationHeaderSource, claudeSubagentAgentId, claudeSubagentSplit, claudeSubagentLaneTokenOf, clientConversationHeader, codexTurnIdentity, dshPersonaFingerprintApplies, instructionsFingerprintApplies, openaiSystemTextForPersona, preferPromptCacheKeyIdentity, preferZedThreadIdIdentity, qoderSideTaskConversation, zcodeMemoryConversation } from "../session-id.js";
+import { affinityToken, claudeAnthropicPersonaOrderApplies, claudeRequestClassOf, conversationHeaderSource, claudeSubagentAgentId, claudeSubagentSplit, claudeSubagentLaneTokenOf, clientConversationHeader, codexTurnIdentity, dshPersonaFingerprintApplies, instructionsFingerprintApplies, openaiSystemTextForPersona, preferPromptCacheKeyIdentity, preferZedThreadIdIdentity, qoderSideTaskConversation, zcodeMemoryConversation } from "../session-id.js";
 import { preferKiroConversationIdentity } from "../kiro.js";
 import { personaConversationOrder, type SessionOrderResolution } from "../session-resolve.js";
 
@@ -56,7 +56,7 @@ import { resetThreadTailTracking } from "./thread-tracking.js";
 import { FastpathV6IdentityFault } from "./fastpath-v6.js";
 import { resolveClaudeTranscriptLineage } from "../claude-transcript-lineage.js";
 import { opencodeForkParent } from "../opencode-fork-lineage.js";
-import { consumePluginRegisterFor, PLUGIN_PURPOSE_CONVERSATION, pluginAgentHeader, pluginCompressionProxyHeader, pluginConversationHeader, pluginHeadersMatchModel, pluginPurposeHeader, pluginReportedContextWindow, pluginReportedMaxOutput, pluginReportedModel, pluginRequestAgentHeader, pluginRuntimeInfoFor, pluginRuntimeInfoForConversation, preparePluginWireMetadata, publicForkInputCheck, recordChainVerdict, recordPluginSession, rememberPluginMessages, resolveConversation, runtimeConversationId, takePendingPluginRegister } from "../plugin.js";
+import { consumePluginRegisterFor, PLUGIN_PURPOSE_CONVERSATION, pluginAgentHeader, pluginCompressionProxyHeader, pluginConversationHeader, pluginHeadersMatchModel, pluginPurposeHeader, pluginReportedContextWindow, pluginReportedCwd, pluginReportedMaxOutput, pluginReportedModel, pluginRequestAgentHeader, pluginRuntimeInfoFor, pluginRuntimeInfoForConversation, preparePluginWireMetadata, publicForkInputCheck, recordChainVerdict, recordPluginSession, rememberPluginMessages, resolveConversation, retainPreflight, runtimeConversationId, takePendingPluginRegister } from "../plugin.js";
 import { scheduleAffinityPersist } from "../affinity-persist.js";
 import { evaluateChain, extractChainCarriers } from "../chain-checkpoint.js";
 import { consumeHostIdChannel, HOSTID_BODY_FIELD } from "../hostid-channel.js";
@@ -1332,7 +1332,9 @@ async function handleRequest(
             const compressCfg = resolveCompress(opts.routes, embeddedUrl, model, opts.compress);
             resolvedSearchPlanAware = compressCfg.search?.planAware === true;
             reqPrompts = resolveCompressPrompts(compressCfg);
-            const surfaceRes = resolveCompressSurfaceDetailed(compressCfg);
+            // #2529: untrusted pi projects may not inject project prompt packs — gate the
+            // project source on the per-request trust header (fail closed on anything but "1").
+            const surfaceRes = resolveCompressSurfaceDetailed(compressCfg, undefined, piProjectPacksAllowed(pluginAgentHeader(req.headers), headerValue(req, "x-bili-project-trusted")));
             reqSurface = surfaceRes.surface;
             reqSurfacePack = surfaceRes.packName;
         }
@@ -1803,17 +1805,20 @@ async function handleRequest(
                            ))
                      : claudeAnthropicPersonaOrderApplies(req.headers) && opts.subagentSplit !== false
                        && !sideRequestLike && personaSystemText !== ""
+                       && claudeRequestClassOf(req.headers) !== "main"
                        // #4352: header-less claude code subagents (VS Code
                        // build) ride the raw parent id; the resolver is
                        // consulted only so a #5095 lane token can carve the
                        // dispatch onto its own lane (#2944; the |sub:<fp>
                        // fork retired with the #7525 GA content ladder).
                        // #5095 D1-C: when the bili SubagentStart hook's token
-                       // rides the first user message, the resolver keys the
-                       // dispatch per-TOKEN — parallel same-type dispatches
-                       // stop merging on the persona fingerprint (token wins:
-                       // uniqueness by construction, no prompt-collision bet).
-                       // Without a token the stamped id rides verbatim.
+                       // rides the opening turn (first user message or
+                       // immediately following role:"system" SubagentStart
+                       // carrier), the resolver keys the dispatch per-TOKEN —
+                       // parallel same-type dispatches stop merging on the
+                       // persona fingerprint. Explicit `main` class headers
+                       // never enter this branch. Without a token the stamped
+                       // id rides verbatim.
                        ? personaConversationOrder(
                            anthropicIdentity?.value ?? anthropicSignal,
                            personaSystemText,
@@ -2180,6 +2185,13 @@ async function handleRequest(
         // request (route/model can change it — latest wins). Persisted with the
         // session so post-hoc forensics never needs config-mtime archaeology.
         session.meta.activePack = reqSurfacePack;
+        // #1406: per-request cwd wins over launcher registration seeds and
+        // follows a client's mid-session directory change.
+        const reportedCwd = pluginReportedCwd(req.headers);
+        if (reportedCwd !== undefined && session.metadata.clientCwd !== reportedCwd) {
+            session.metadata.clientCwd = reportedCwd;
+            markDirty(session);
+        }
         if (externalSummaryEnabled(reqConfig)) session.meta.summaryInstructions = buildCompressSystemPrompt(reqPrompts, messageTimestampSections(reqSurface?.promptSections));
         else delete session.meta.summaryInstructions;
         // #1082: rebuild-cost signal for the session-file GC — token estimate
@@ -2285,6 +2297,7 @@ async function handleRequest(
                 pluginAgent = identityAgent.agent;
                 pluginConversation = clientConv ?? conversation;
                 derivedParent = identityAgent.parentConversationId;
+                if (identityAgent.cwd !== undefined && session.metadata.clientCwd === undefined) session.metadata.clientCwd = identityAgent.cwd;
             }
         }
         if (!pluginAgent && session.stats.requests === 0 && codexTurnIdentity(req.headers) === undefined && claudeSub === undefined && zcodeMemory === undefined) {
@@ -2305,6 +2318,7 @@ async function handleRequest(
                 pluginAgent = pending.agent;
                 pluginConversation = pending.conversationId;
                 derivedParent = pending.parentConversationId;
+                if (pending.cwd !== undefined && session.metadata.clientCwd === undefined) session.metadata.clientCwd = pending.cwd;
             }
         }
         if (!pluginAgent && typeof session.metadata.pluginAgent === "string") pluginAgent = session.metadata.pluginAgent;
@@ -2476,11 +2490,31 @@ async function handleRequest(
             }
             if (!resume) {
                 const affinityList = affinityMessageList();
-                const matched = derivedParent !== undefined
+                const strict = derivedParent !== undefined
                     ? prefixAffinity.findResumeParentWithin(derivedParent, affinityList, sessionId)
                     : prefixAffinity.findResumeParent(affinityList, sessionId);
+                let matched: { sessionId: string; sharedDepth: number } | null = strict;
+                let matchedVia = strict !== null ? `${strict.sharedDepth} msg(s) byte-exact prefix` : "";
+                if (!matched && derivedParent === undefined) {
+                    // #5738: a host FORK replays the parent's history as a
+                    // prefix copy under a fresh id — equal-depth or shorter.
+                    // The strictly-deeper resume gate above models CONTINU-
+                    // ATION, so fork shapes structurally miss it while the
+                    // anonymous lane adopts the same shape (#629). Detect
+                    // them here (undeclared scope only: a DECLARED parent is
+                    // already linked + adopted unconditionally by the #1333
+                    // weak path below, no byte match required). Adoption
+                    // stays COPY semantics downstream (per-block raw-id
+                    // judged), so the equal-depth duplicate-vs-branch
+                    // ambiguity #1486 rejected cannot misattribute bytes.
+                    const forked = prefixAffinity.findForkParent(affinityList, sessionId);
+                    if (forked) {
+                        matched = { sessionId: forked.sessionId, sharedDepth: forked.sharedDepth };
+                        matchedVia = `fork ${forked.shape} (${forked.sharedDepth} msg(s) byte-exact)`;
+                    }
+                }
                 if (matched) {
-                    resume = { sessionId: matched.sessionId, sharedDepth: matched.sharedDepth, via: `${matched.sharedDepth} msg(s) byte-exact prefix` };
+                    resume = { sessionId: matched.sessionId, sharedDepth: matched.sharedDepth, via: matchedVia };
                 } else {
                     // #4264: a miss must not be silent — equal-depth replay,
                     // parent-chain absence and head break need completely
@@ -3515,6 +3549,11 @@ async function handleRequest(
                 respondFailFast: boolean,
                 overflowWindow?: number,
             ) => Promise<{ body: string | Buffer; prepared: Prepared | null } | null>) | undefined = async (respondFailFast, overflowWindow) => {
+                // #6199 × #4753: the retained preflight closure re-enters
+                // runPrepare AFTER releaseRequestInput (post-forward) has nulled
+                // `parsed`, so capture the parsed body once here — re-prepares
+                // must read the original body, not the released slot.
+                const inboundParsed = parsed;
                 const runPrepareInner = async (recoverOverflow: boolean): Promise<Prepared> => {
                     const failureShrinkArmed = session.stats.lastInputTokensSource === "estimate" && session.stats.emergencyShrinkAt !== undefined;
                     const prepareConfig = recoverOverflow || failureShrinkArmed
@@ -3625,7 +3664,7 @@ async function handleRequest(
                     // Eviction rides along (best-effort, throttled to once a minute).
                     if (protocol && !countTokens) {
                         session.incomingImageIndex = bodyMayCarryImages
-                            ? buildIncomingImageIndex(parsed, protocol, session.state, session.id)
+                            ? buildIncomingImageIndex(inboundParsed, protocol, session.state, session.id)
                             : new Map<string, IndexedImage[]>();
                         if (session.lastImgPrune === undefined || Date.now() - session.lastImgPrune > 60_000) {
                             session.lastImgPrune = Date.now();
@@ -3634,7 +3673,7 @@ async function handleRequest(
                     } else if (session.incomingImageIndex) {
                         session.incomingImageIndex = undefined;
                     }
-                    const work = parsed;
+                    const work = inboundParsed;
                     // #3211: pair this request's per-route k̂ calibration policy
                     // (providers[<key>].calibration) onto the session so the NEXT
                     // usage settle applies it at k̂ publication time — same
@@ -3949,6 +3988,15 @@ async function handleRequest(
                 // upstream: preflight would burn summarization rounds for a
                 // reply that is already forged (#3008 prompt form).
                 if (!countTokens && !responsesCompact && !prepared.codexForge && !prepared.threadsLane) {
+                    if (pluginAgent) {
+                        // #6199: the host may ask to fold before its own compaction
+                        // (/__bili/plugin/compress); it re-enters this same call.
+                        const call = { prepared: { ...prepared, stream: false }, reqConfig, nativeWindow, requestModel, resolvedNativeWindow, windowShrinkReason, route, affinity, anonymous: anonAffinity !== null };
+                        retainPreflight(session, async (holdRes) => {
+                            const again = await preflightCompressIfNeeded(call.prepared, runPrepare, req, bodyBuffer, holdRes, opts, core, call.reqConfig, call.nativeWindow, call.requestModel, call.resolvedNativeWindow, call.windowShrinkReason, call.route, call.affinity, call.anonymous, log, instanceId);
+                            return isPreflightFailFast(again) ? "failed" : again !== call.prepared ? "folded" : "unchanged";
+                        });
+                    }
                     const outcome = await preflightCompressIfNeeded(
                         prepared,
                         runPrepare,

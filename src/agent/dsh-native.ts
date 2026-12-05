@@ -64,12 +64,13 @@ import { adminRelayEnabled, loadConfigFile, resolveResignSettings } from "../con
 import { decodeRequestBody } from "../content-encoding.js";
 import { dshContextTabEnabled, dshContextTabLabel, dshSettingsTabEnabled, limitsDecodedBytes, dshKeepCommandCompactEnabled } from "../knobs.js";
 import { MIN_ASSUMED_WINDOW_TOKENS, resolveContextLimitValue } from "../util.js";
+import { tcpConnectable } from "../liveness.js";
 import { markNativeHost, nativeAttachOrigin, nativeBootstrapGate, nativeProxyScriptPath, proxyEnvOrigin, singleFlight } from "./native-bootstrap.js";
 import { bodyOverWindowDetail as sharedBodyOverWindowDetail, getDeclaredModelEndpoints, installNativeFetchIntercept, liveStateSlotEffect, noteRoutedOrigin, observeRoutedOrigin, routedBiliModelUrl, setDeclaredModelEndpoints, type GateVerdict, type NativeInterceptState } from "./native-intercept.js";
 import { matchModelEndpoint, loadDeclaredModelEndpoints } from "../model-endpoints.js";
 import { runOutsideFetchChain } from "./fetch-chain/index.js";
 import { installNativeWebSocketIntercept } from "./native-ws-intercept.js";
-import { asciiHeaderValue, fetchManifest, fetchProxyManifestVersion, fetchProxyVersion, fetchStatus, fetchStatusLatest, forwardTool, isTransientConnectionError, reportAttributionHealth, reportRuntimeInfo, reportUnroutedEndpoints, waitForProxyVersion, withConnectionRetry, type ManifestTool } from "./shared.js";
+import { asciiHeaderValue, fetchManifest, fetchProxyManifestVersion, fetchProxyVersion, fetchStatus, fetchStatusLatest, forwardTool, isTransientConnectionError, reportAttributionHealth, reportRuntimeInfo, reportUnroutedEndpoints, reportUnroutedModelEndpoint, waitForProxyVersion, withConnectionRetry, type ManifestTool } from "./shared.js";
 import { createForkAdopter, sideShapedBody } from "./fork-adopt.js";
 import { detectWireFormat } from "acp-kernel/wire";
 import { coreAlignEnvelopeIds, laneMsgIdsForOpenAiWire, laneMsgIdsForResponsesWire, laneMsgIdsForWire } from "./pi-msgids.js";
@@ -78,7 +79,7 @@ import { clearIncrementalProbe, createPrepareDirectSend, INCREMENTAL_TURN_MARKER
 import { compactionCoverageText, declareDshCompactionActive, detectCompactionOverlayGap, dshCompactionGateTelemetry, dshCompactionKeepCommandCompact } from "./dsh-compaction-disable.js";
 import { maskUrlForDiagnostics } from "../log-mask.js";
 import { mediaBytesOfWireBody } from "./media-bytes.js";
-import { conversationRecallStats, learnConversation, recallBoundaryOfMessages, recallConversation, recallHistoryFingerprints, recallLaneHasEntries, recallLaneKey } from "./conversation-recall.js";
+import { conversationRecallStats, learnConversation, recallBoundaryOfMessages, recallConversation, recallConversationGlobal, recallHasAnyEntries, recallHistoryFingerprints, recallLaneHasEntries, recallLaneKey } from "./conversation-recall.js";
 export { sideShapedBody } from "./fork-adopt.js";
 export { mediaBytesOfWireBody } from "./media-bytes.js";
 
@@ -455,7 +456,7 @@ function reportDshSessionName(base: string | undefined, sid: string | undefined,
     const key = `${base}\u0000${sid}`;
     const prev = lastReportedTitles.get(key);
     if (prev === name || (name === "" && prev === undefined)) return;
-    lastReportedTitles.set(key, name);
+    rememberTitle(lastReportedTitles, key, name);
     fetch(`${base}/__bili/plugin/session-name`, {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -530,21 +531,23 @@ const MODEL_INFO_CACHE_CAP = 32;
 // against its unconfigured fallback. A failed resolve now retries after this
 // cooldown instead of latching.
 const MODEL_INFO_RETRY_COOLDOWN_MS = 30_000;
+// #8199: how long the first send may wait for the host's model-info resolve
+// after an adapter update. A stalled resolver must not hold sends
+// indefinitely — the send proceeds headerless (proxy fallback window) and a
+// late result still warms the cache for the current adapter generation.
+const MODEL_INFO_RESOLVE_BUDGET_MS = 1500;
 function modelInfoRetryCooldownMs(): number {
     // BILI_MODEL_INFO_RETRY_MS: test hook to exercise the retry cadence without wall-clock waits.
     const raw = process.env.BILI_MODEL_INFO_RETRY_MS;
     const parsed = raw === undefined ? Number.NaN : Number(raw);
     return Number.isFinite(parsed) && parsed >= 0 ? parsed : MODEL_INFO_RETRY_COOLDOWN_MS;
 }
-// How long after a resolve starts a dispatch may wait on it before its first
-// fetch; a slow or hung resolver must never stall the stream beyond this.
-const MODEL_INFO_DISPATCH_WAIT_MS = 2_000;
 const modelInfo: {
     byKey: Map<string, ModelInfoEntry>;
-    refreshingKeys: Map<string, Promise<void>>;
+    pending: Map<string, Promise<void>>;
     retryAtByKey: Map<string, number>;
     services?: { llm?: PluginContext["llm"]; agentDefaultModel?: PluginContext["agentDefaultModel"] };
-} = { byKey: new Map(), refreshingKeys: new Map(), retryAtByKey: new Map() };
+} = { byKey: new Map(), pending: new Map(), retryAtByKey: new Map() };
 
 function modelInfoKey(provider: string, model: string): string {
     return `${provider}\u0000${model}`;
@@ -659,9 +662,15 @@ export function bodyOverWindowDetail(
     return sharedBodyOverWindowDetail(body?.bytes, rawBodyStringOf(init), declaredWindow);
 }
 
-// Returns a wait handle for the target's in-flight resolve (settles when it
-// lands, or MODEL_INFO_DISPATCH_WAIT_MS after it started), undefined when
-// there is nothing to wait for.
+// Adapter updates carry no provider id. Replace the pending map as well as
+// clearing cached limits: a lookup started on a retired adapter must not
+// publish metadata or remove the new adapter's in-flight lookup.
+function invalidateModelInfo(): void {
+    modelInfo.byKey.clear();
+    modelInfo.retryAtByKey.clear();
+    modelInfo.pending = new Map();
+}
+
 function refreshModelInfo(origin: string | undefined, target?: { provider: string; model: string }): Promise<void> | undefined {
     const svc = modelInfo.services;
     if (svc === undefined) return;
@@ -677,7 +686,8 @@ function refreshModelInfo(origin: string | undefined, target?: { provider: strin
     if (cached !== undefined && cached.contextWindow !== undefined) return;
     const retryAt = modelInfo.retryAtByKey.get(key);
     if (cached !== undefined && retryAt !== undefined && Date.now() < retryAt) return;
-    if (modelInfo.refreshingKeys.has(key)) return modelInfo.refreshingKeys.get(key);
+    const pending = modelInfo.pending;
+    if (pending.has(key)) return pending.get(key);
     // The host registers llm as a service object, so resolveModelInfo needs its
     // receiver; called detached below, this threw
     // "Cannot read properties of undefined (reading 'resolveModelInfoFor')"
@@ -690,9 +700,10 @@ function refreshModelInfo(origin: string | undefined, target?: { provider: strin
         return;
     }
     modelInfo.retryAtByKey.set(key, Date.now() + modelInfoRetryCooldownMs());
-    const flight = Promise.resolve()
+    const lookup = Promise.resolve()
         .then(() => resolve(provider, model))
         .then((info) => {
+            if (modelInfo.pending !== pending) return;
             // Per-key commit (#2381): the entry belongs to its OWN key, so a
             // model switch mid-resolve can no longer strand or clobber it —
             // stamping reads only the live request's key, and a switched-away
@@ -712,13 +723,15 @@ function refreshModelInfo(origin: string | undefined, target?: { provider: strin
             if (modelInfo.byKey.get(key)?.contextWindow !== undefined) modelInfo.retryAtByKey.delete(key);
         })
         .catch(() => {
+            if (modelInfo.pending !== pending) return;
             // Resolution failed (transient catalog read, model offline): keep
             // the model id (usable for registry lookup) without window claims.
             modelInfo.byKey.set(key, { provider, model });
             evictModelInfoEntries();
         })
         .finally(() => {
-            modelInfo.refreshingKeys.delete(key);
+            if (modelInfo.pending !== pending) return;
+            pending.delete(key);
             const entry = modelInfo.byKey.get(key);
             if (entry !== undefined && origin !== undefined) {
                 void reportRuntimeInfo(origin, {
@@ -730,13 +743,42 @@ function refreshModelInfo(origin: string | undefined, target?: { provider: strin
                 }).catch(() => {});
             }
         });
-    const waitable = Promise.race([flight, new Promise<void>((done) => { setTimeout(done, MODEL_INFO_DISPATCH_WAIT_MS).unref?.(); })]);
-    modelInfo.refreshingKeys.set(key, waitable);
-    return waitable;
+    // Bound the first send even if the host resolver stalls. Late results
+    // still warm the cache, but only for the current adapter generation.
+    const ready = new Promise<void>(done => {
+        const timer = setTimeout(done, MODEL_INFO_RESOLVE_BUDGET_MS);
+        void lookup.then(() => {
+            clearTimeout(timer);
+            done();
+        });
+    });
+    pending.set(key, ready);
+    return ready;
+}
+
+async function awaitModelInfo(ctx: PluginContext): Promise<void> {
+    let generation;
+    do {
+        generation = modelInfo.pending;
+        const ready = refreshModelInfo(register.base, sessionModelTargetOf(ctx));
+        if (ready === undefined) return;
+        await ready;
+    } while (generation !== modelInfo.pending);
 }
 
 function errMessage(err: unknown): string {
     return err instanceof Error ? err.message : String(err);
+}
+
+const MAX_THROWN_STACK_FRAMES = 8;
+// #5066: a thrown attribution error's stack rides the durable log so the
+// wedged-gate shape (host scope dead + over-window body) is diagnosable from
+// bili.log alone. Bounded frames — a pathological stack must not flood the log.
+function thrownStackFramesForLog(stack: string | undefined): string[] {
+    if (stack === undefined || stack.length === 0) return [];
+    const frames = stack.split("\n").map((f) => f.trim()).filter((f) => f.length > 0);
+    if (frames.length <= MAX_THROWN_STACK_FRAMES) return frames;
+    return [...frames.slice(0, MAX_THROWN_STACK_FRAMES), `[stack truncated: ${frames.length - MAX_THROWN_STACK_FRAMES} more frame(s)]`];
 }
 
 // #1158/#2831: GUI hosts swallow process stderr, so a bootstrap failure that
@@ -760,6 +802,12 @@ async function bootstrap(): Promise<string | undefined> {
         if (gen !== originGen) return handle.origin;
         state.origin = handle.origin;
         register.base = handle.origin;
+        // #6881: a fresh-spawn landing must clear the old base's backoff — a
+        // stale retryAt/failStreak from a dead base would gate the NEW base's
+        // first registration behind the old base's wall (the incident's
+        // backoff carried into the new world, delaying the first registration).
+        register.retryAt = 0;
+        register.failStreak = 0;
         // #983: do NOT write BILLION_CONTEXT_PROXY — dsh has no reader for it
         // here (tools use register.base, /acp uses it too), and a frozen env
         // turns a later same-process re-apply (cordis deactivate/reactivate)
@@ -940,6 +988,11 @@ async function spawnFallback(attachOrigin: string, note: string, gen: number): P
         if (landingOwnsRegister(attachOrigin)) {
             register.base = origin;
             state.origin = origin;
+            // #6881: a fresh-spawn landing clears the old base's backoff so the
+            // new base's first registration is not gated behind the dead base's
+            // wall (the incident's backoff carried into the new world).
+            register.retryAt = 0;
+            register.failStreak = 0;
         }
         return origin;
     });
@@ -1194,7 +1247,7 @@ async function registerTools(ctx: PluginContext): Promise<void> {
         register.failStreak = 0;
         register.lastRegistrationError = undefined;
     })()
-        .catch((err: unknown) => {
+        .catch(async (err: unknown) => {
             if (owner !== toolsOwner || owner.closed) return;
             register.toolsReady = false;
             // Cordis deactivates the plugin context while the host tears down
@@ -1214,6 +1267,23 @@ async function registerTools(ctx: PluginContext): Promise<void> {
             register.lastRegistrationError = errMessage(err);
             if (register.failStreak === REG_GIVE_UP_NOTICE_STREAK) {
                 persistClientEvent(`bili tools still unavailable after ${register.failStreak} failed registrations (last: ${register.lastRegistrationError}) — model requests ride bili WITHOUT identity headers (wire mode: no compression, anonymous sessions). Restart dsh to restore; retries continue in the background.`);
+            }
+            // #6881: a manifest failure against a base that no longer accepts
+            // connections is a DEAD base, not a transient fault — and backing
+            // off against it strands the register: maybeRetry's respawn branch
+            // only runs when register.base is undefined, so a dead-but-set base
+            // re-fetches the dead manifest on every tick and never respawns
+            // (the first model request then rides wire mode into an anonymous
+            // session). Probe the listening side directly: a refused connect
+            // (a draining instance closed its listener) clears the base so the
+            // respawn self-heal takes over; a BUSY instance (accept queue still
+            // drains while its loop is inside a large fold) stays put (#3654).
+            if (register.base === base && !(await tcpConnectable(base))) {
+                persistClientEvent(`manifest base ${base} stopped accepting connections — clearing the dead base so the respawn self-heal takes over (#6881)`);
+                register.base = undefined;
+                register.retryAt = 0;
+                armRecoveryTimer();
+                return;
             }
             // Scope the back-off to the base that actually failed: if the
             // register moved on while this manifest fetch was in flight (the
@@ -1310,6 +1380,12 @@ function maybeRetry(ctx: PluginContext): void {
                 if (gen !== originGen) return;
                 register.base = origin;
                 state.origin = origin;
+                // #6881: a fresh-spawn landing clears the old base's backoff so
+                // the new base's first registration is not gated behind the
+                // dead base's wall (the incident's backoff carried into the new
+                // world, delaying the first registration).
+                register.retryAt = 0;
+                register.failStreak = 0;
                 void registerTools(ctx).catch(() => {});
             })
             .catch(() => {});
@@ -1348,7 +1424,7 @@ type GateAttribution =
     // request BY DECLARATION instead of content-guessing (#6880).
     | { state: "ok"; sid: string; purpose?: string }
     | { state: "none"; initiatorPresent: boolean }
-    | { state: "threw"; message: string };
+    | { state: "threw"; message: string; stack?: string };
 
 // #4082: session identity carried by the REQUEST OBJECT, not the async chain.
 // dsh's `llm/stream` waterfall stamps `options.sessionId` on every model
@@ -1591,7 +1667,15 @@ function attributionOf(ctx: PluginContext): GateAttribution {
         if (typeof sid === "string" && sid.length > 0) return { state: "ok", sid };
         return { state: "none", initiatorPresent: init !== undefined && init !== null };
     } catch (err) {
-        return { state: "threw", message: err instanceof Error ? err.message : String(err) };
+        return {
+            state: "threw",
+            message: err instanceof Error ? err.message : String(err),
+            // #5066: the thrown MESSAGE names the error class but not WHERE the
+            // host threw — the stack is what separates a disposed-scope DI error
+            // (cordis "cannot get required service ... in inactive context")
+            // from anything else, and it was missing from every durable line.
+            ...(err instanceof Error && typeof err.stack === "string" ? { stack: err.stack } : {}),
+        };
     }
 }
 
@@ -1691,6 +1775,47 @@ function noteForkGateOnce(key: string, level: "info" | "warn", line: string): vo
     if (forkGateNoted.has(key)) return;
     forkGateNoted.add(key);
     logHostEvent(level, "[dsh-client]", line);
+}
+
+export const TITLE_MEMO_MAX = 512;
+
+export function rememberTitle(memo: Map<string, string>, key: string, name: string, max: number = TITLE_MEMO_MAX): void {
+    memo.delete(key);
+    memo.set(key, name);
+    while (memo.size > Math.max(1, max)) {
+        const oldest = memo.keys().next();
+        if (oldest.done === true) return;
+        memo.delete(oldest.value);
+    }
+}
+
+export function forgetSessionTitles(memo: Map<string, string>, sid: string): number {
+    if (sid.length === 0) return 0;
+    let dropped = 0;
+    for (const key of [...memo.keys()]) {
+        const sep = key.lastIndexOf("\u0000");
+        if (sep < 0 || key.slice(sep + 1) !== sid) continue;
+        memo.delete(key);
+        dropped += 1;
+    }
+    return dropped;
+}
+
+export function forgetSessionForkNotes(noted: Set<string>, sid: string): number {
+    if (sid.length === 0) return 0;
+    const gateSuffix = `:${sid}`;
+    let dropped = 0;
+    for (const key of [...noted]) {
+        if (key !== `lineage:${sid}` && !(key.startsWith("gate:") && key.endsWith(gateSuffix))) continue;
+        noted.delete(key);
+        dropped += 1;
+    }
+    return dropped;
+}
+
+function forgetDshSessionState(sid: string): void {
+    forgetSessionTitles(lastReportedTitles, sid);
+    forgetSessionForkNotes(forkGateNoted, sid);
 }
 
 function noteForkVerdict(verdict: Extract<ForkChildVerdict, { ok: false }>): void {
@@ -2172,21 +2297,39 @@ const pendingNegotiatedStamps = new WeakMap<object, string>();
 
 /** #4082: gate-side recall. Attribution is `none` (retry / model switch /
  * post-resume resend ran outside the agent scope). If the body's history
- * contains a remembered boundary for this lane — provably a known session's
- * continuation — claim the request for the plugin lane; beforeSend stamps the
- * negotiated sid. No evidence or ambiguity ⇒ undefined ⇒ today's refusal. */
+ * contains a remembered boundary — provably a known session's continuation —
+ * claim the request for the plugin lane; beforeSend stamps the negotiated sid.
+ * The lane-scoped recall is the fast path; #7102 adds a GLOBAL fallback for
+ * the model-switch shape (the session was learned on the previous model's
+ * lane, so the new hostname's lane is empty and the lane-scoped recall finds
+ * nothing). No evidence or ambiguity ⇒ undefined ⇒ today's refusal. */
 async function maybeNegotiatedClaim(url: string, init: RequestInit | undefined): Promise<string | undefined> {
     if (init === undefined) return undefined;
     const laneKey = recallLaneKey(url);
     // #4082 review: probe before parsing — agentless sidecars (title-gen etc.)
     // hit this path constantly, and multi-MB quota-retry bodies must not pay
     // full JSON.parse + per-message hashing when no session was ever learned.
-    if (!recallLaneHasEntries(laneKey)) return undefined;
+    // #7102: the probe is now "any lane" — a model switch lands on a lane that
+    // has NEVER been attributed (the lane probe would bail and the recall net
+    // would be dead for the switch), but the session IS learned on the
+    // previous model's lane. The global fallback below needs the parse, so the
+    // probe must see entries anywhere; the cold case (no session learned at
+    // all) still bails before any parse, so sidecars keep paying nothing.
+    if (!recallHasAnyEntries()) return undefined;
     const body = await bodyJsonOf(init);
     if (body === undefined || typeof body !== "object") return undefined;
     const messages = (body as { messages?: unknown }).messages;
     if (!Array.isArray(messages) || messages.length === 0) return undefined;
-    const sid = recallConversation(laneKey, recallHistoryFingerprints(messages));
+    const fps = recallHistoryFingerprints(messages);
+    if (fps.size === 0) return undefined;
+    // Fast path: the lane-scoped recall (uniqueness within the lane) — the
+    // common case where the session was learned on this same lane.
+    let sid = recallLaneHasEntries(laneKey) ? recallConversation(laneKey, fps) : undefined;
+    // #7102 fallback: a model switch rides a NEW hostname (a lane with no
+    // entries of its own); the session was learned on the previous model's
+    // lane, so recall GLOBALLY (uniqueness across every remembered session —
+    // strictly stronger, "never guess" still holds).
+    if (sid === undefined) sid = recallConversationGlobal(fps);
     if (sid === undefined) return undefined;
     pendingNegotiatedStamps.set(init, sid);
     const stats = conversationRecallStatsLine();
@@ -2320,6 +2463,8 @@ export async function apply(ctx: PluginContext): Promise<void> {
         table.push({ kind: "global", name: "__BILI__", value: withDshFace(origin !== undefined && adminRelayEnabled() ? { origin: null, relay: true } : { origin: origin ?? null }) });
     });
 
+    ctx.on?.("llm/adapters-updated", invalidateModelInfo);
+
     // #2604: follow the host session name (dsh-session-title service). Every
     // titled session emits `session/title` (fallback creation, LLM acceptance,
     // user rename — latest-wins); `session/created` seeds resumed sessions
@@ -2334,6 +2479,9 @@ export async function apply(ctx: PluginContext): Promise<void> {
             const title = event.data?.title;
             if (typeof title !== "string" || title.length === 0) return;
             reportDshSessionName(register.base, typeof session.id === "string" ? session.id : undefined, title);
+        });
+        ctx.on("session/disposed", (session: { id?: unknown }) => {
+            if (typeof session?.id === "string") forgetDshSessionState(session.id);
         });
     }
 
@@ -2542,6 +2690,10 @@ export async function apply(ctx: PluginContext): Promise<void> {
     // flooding it; #3651's one-shot sidecar lanes (a handful per worker
     // lifetime) each stay exactly one line.
     const DIRECT_SEND_LOG_EVERY = 10;
+    // #5066: endpoints whose wedged detail (thrown message + stack) already hit
+    // the durable log — every retry re-logs the doom line, so the detail must
+    // fire once per endpoint or it floods the stack again per request.
+    const doomDetailLogged = new Set<string>();
     const gateKeyOf = (url: string): string => {
         try {
             const u = new URL(url);
@@ -2569,6 +2721,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
             since: attrHealth.since,
             ...(attrHealth.error !== undefined ? { error: attrHealth.error } : {}),
             ...(attrHealth.endpoint !== undefined ? { endpoint: attrHealth.endpoint } : {}),
+            ...(attrHealth.wedged === true ? { wedged: true } : {}),
         }).catch(() => undefined);
     };
     // #3651 (owner contract, #3651 thread): 「正常拦截不报告，报告必须可诊断」.
@@ -2583,13 +2736,20 @@ export async function apply(ctx: PluginContext): Promise<void> {
     // error, never legitimate agentless evidence (#1158 L2) — keeps the
     // #3581a cadence (first refusal immediate, then count doubling) and now
     // carries the thrown message + masked endpoint as diagnostics.
-    const noteAttrRefusal = (state: "none" | "threw", detail?: { message?: string; endpoint?: string }): void => {
+    const noteAttrRefusal = (state: "none" | "threw", detail?: { message?: string; endpoint?: string; wedged?: boolean }): void => {
         if (state === "none") return;
         if (detail?.message !== undefined) attrHealth.error = detail.message;
         if (detail?.endpoint !== undefined) attrHealth.endpoint = detail.endpoint;
+        // #5066: sticky within the episode — once one request proved scope-dead
+        // AND over-window, the session is wedged until recovery resets it.
+        if (detail?.wedged === true) attrHealth.wedged = true;
         const diag = {
             ...(attrHealth.error !== undefined ? { error: attrHealth.error } : {}),
             ...(attrHealth.endpoint !== undefined ? { endpoint: attrHealth.endpoint } : {}),
+            // #5066: the ok→refusal transition below REPLACES the record
+            // wholesale — wedged must ride the replacement or the first
+            // wedge of an episode would be silently dropped.
+            ...(attrHealth.wedged === true ? { wedged: true } : {}),
         };
         if (attrHealth.state === "ok") {
             attrHealth = { state, refusals: 1, since: Date.now(), ...diag };
@@ -2636,6 +2796,11 @@ export async function apply(ctx: PluginContext): Promise<void> {
                 : " (body size unknown — streamed/unreadable; the over-window fuse could not run)";
             const line = `bili-native-dsh: model request sent DIRECT (uncompressed) — takeover gate refused ${key}: ${reason} — refusals so far: ${count}${suffix}${sizeNote}`;
             persistClientEvent(line);
+            // #5066: a fresh/changed threw state adds WHERE the host threw —
+            // the line above carries the message, these carry the frames.
+            for (const frame of attr.state === "threw" ? thrownStackFramesForLog(attr.stack) : []) {
+                persistClientEvent(`bili-native-dsh:   attribution stack: ${frame}`);
+            }
         }
         if (attr.state !== "ok") {
             noteAttrRefusal(attr.state, {
@@ -2645,35 +2810,22 @@ export async function apply(ctx: PluginContext): Promise<void> {
         }
         return false;
     };
-    // #2924 direction 2: `threw` is an INTERNAL error in the host's
-    // attribution lookup (a disposed/closing agent scope), never evidence of
-    // a legitimate agentless lane — and the scope often settles within a tick
-    // or two. Give it a bounded settle-retry before deciding: claiming the
-    // request after recovery is the only path that RESTORES an over-window
-    // session (the host's own compaction and the #1117 direct fallback must
-    // both ship the full history upstream, which 400s once it exceeds the
-    // window — all recovery paths vanish the instant the gate lets go).
-    const settleThrewAttribution = async (message: string, url: string, body: { bytes: number } | undefined, init: RequestInit | undefined): Promise<GateVerdict> => {
-        // #3581: after giveUpStreak consecutive requests whose settle-retry
-        // exhausted STILL threw, stop re-settling — a disposed ctx stays
-        // disposed for the host's whole lifetime (#3578), so retrying the same
-        // dead scope per request is pure latency. The gate's single cheap
-        // attributionOf probe per request keeps self-heal alive: the first ok
-        // claim (new agent scope) clears the streak and resumes normal retries.
-        if (threwStreak < threwRetry.giveUpStreak) {
-            for (let attempt = 1; attempt < threwRetry.attempts; attempt++) {
-                await new Promise<void>((resolve) => {
-                    setTimeout(resolve, threwRetry.delayMs);
-                });
-                const again = attributionOf(ctx);
-                if (again.state === "ok") {
-                    persistClientEvent(`bili-native-dsh: takeover gate attribution recovered after ${attempt} settle-retr${attempt === 1 ? "y" : "ies"} — ${gateKeyOf(url)} claimed (#2924)`);
-                    noteAttrRecovery();
-                    return true;
-                }
-                if (again.state === "none") return refuseUnattributed(url, again, body, init);
+    const noteWedgedAttribution = (attr: Extract<GateAttribution, { state: "threw" }>, url: string): void => {
+        const key = gateKeyOf(url);
+        if (!doomDetailLogged.has(key)) {
+            if (doomDetailLogged.size >= 256) doomDetailLogged.clear();
+            doomDetailLogged.add(key);
+            persistClientEvent(`bili-native-dsh: takeover gate WEDGED on ${key} — currentInitiator() threw: ${attr.message}`);
+            for (const frame of thrownStackFramesForLog(attr.stack)) {
+                persistClientEvent(`bili-native-dsh:   attribution stack: ${frame}`);
             }
         }
+    };
+    // #4841: the threw-state verdict once settle-retry is done OR deliberately
+    // skipped — shared by settleThrewAttribution's exhausted tail and the gate's
+    // no-init sync fast path below, so both shapes judge oversize identically
+    // (one doom call, one event wording).
+    const threwExhaustedVerdict = (attr: Extract<GateAttribution, { state: "threw" }>, url: string, body: { bytes: number } | undefined, init: RequestInit | undefined): GateVerdict => {
         // #2924 direction 1: still `threw` AND the body cannot fit — fail
         // this one request locally instead of handing upstream a request
         // that can only 400 (and, on a >window history, kills the session).
@@ -2696,14 +2848,48 @@ export async function apply(ctx: PluginContext): Promise<void> {
         const declared = effectiveContextWindow(ctx);
         const doom = bodyOverWindowDetail(body, init, declared ?? MIN_ASSUMED_WINDOW_TOKENS);
         if (doom !== undefined) {
+            const key = gateKeyOf(url);
             const windowNote = declared === undefined
                 ? `no window declared; assuming the ${MIN_ASSUMED_WINDOW_TOKENS.toLocaleString("en-US")} floor`
                 : `declared ${doom.declaredWindow.toLocaleString("en-US")}; never assumes below ${MIN_ASSUMED_WINDOW_TOKENS.toLocaleString("en-US")}`;
-            persistClientEvent(`bili-native-dsh: takeover gate refused ${gateKeyOf(url)} LOCALLY (422) — attribution threw and body est ~${doom.estTokens.toLocaleString("en-US")} tok ${doom.provablyOver ? "(the optimistic floor alone already exceeds the window)" : `(calibrated estimate over; the optimistic floor ${doom.floorTokens.toLocaleString("en-US")} tok still sits under it)`} vs window ${doom.window.toLocaleString("en-US")} (${windowNote}) — core ${doom.coreBytes.toLocaleString("en-US")}B${doom.mediaBytes > 0 ? `, ${doom.mediaBytes.toLocaleString("en-US")}B media excluded` : ""} (#2924/#4111/#5613/#5907); a direct send would 400 upstream`);
-            noteAttrRefusal("threw", { message, endpoint: maskUrlForDiagnostics(gateKeyOf(url)) });
+            persistClientEvent(`bili-native-dsh: takeover gate refused ${key} LOCALLY (422) — attribution threw and body est ~${doom.estTokens.toLocaleString("en-US")} tok ${doom.provablyOver ? "(the optimistic floor alone already exceeds the window)" : `(calibrated estimate over; the optimistic floor ${doom.floorTokens.toLocaleString("en-US")} tok still sits under it)`} vs window ${doom.window.toLocaleString("en-US")} (${windowNote}) — core ${doom.coreBytes.toLocaleString("en-US")}B${doom.mediaBytes > 0 ? `, ${doom.mediaBytes.toLocaleString("en-US")}B media excluded` : ""} (#2924/#4111/#5613/#5907); a direct send would 400 upstream`);
+            // #5066: expose the thrown stack once per endpoint.
+            noteWedgedAttribution(attr, url);
+            noteAttrRefusal("threw", { message: attr.message, endpoint: maskUrlForDiagnostics(key), wedged: true });
             return "refuse-oversized";
         }
         return refuse(url, attributionOf(ctx), body);
+    };
+    // #2924 direction 2: `threw` is an INTERNAL error in the host's
+    // attribution lookup (a disposed/closing agent scope), never evidence of
+    // a legitimate agentless lane — and the scope often settles within a tick
+    // or two. Give it a bounded settle-retry before deciding: claiming the
+    // request after recovery is the only path that RESTORES an over-window
+    // session (the host's own compaction and the #1117 direct fallback must
+    // both ship the full history upstream, which 400s once it exceeds the
+    // window — all recovery paths vanish the instant the gate lets go).
+    const settleThrewAttribution = async (attr: Extract<GateAttribution, { state: "threw" }>, url: string, body: { bytes: number } | undefined, init: RequestInit | undefined): Promise<GateVerdict> => {
+        // #3581: after giveUpStreak consecutive requests whose settle-retry
+        // exhausted STILL threw, stop re-settling — a disposed ctx stays
+        // disposed for the host's whole lifetime (#3578), so retrying the same
+        // dead scope per request is pure latency. The gate's single cheap
+        // attributionOf probe per request keeps self-heal alive: the first ok
+        // claim (new agent scope) clears the streak and resumes normal retries.
+        if (threwStreak < threwRetry.giveUpStreak) {
+            for (let attempt = 1; attempt < threwRetry.attempts; attempt++) {
+                await new Promise<void>((resolve) => {
+                    setTimeout(resolve, threwRetry.delayMs);
+                });
+                const again = attributionOf(ctx);
+                if (again.state === "ok") {
+                    persistClientEvent(`bili-native-dsh: takeover gate attribution recovered after ${attempt} settle-retr${attempt === 1 ? "y" : "ies"} — ${gateKeyOf(url)} claimed (#2924)`);
+                    noteAttrRecovery();
+                    return true;
+                }
+                if (again.state === "none") return refuseUnattributed(url, again, body, init);
+            }
+        }
+        return threwExhaustedVerdict(attr, url, body, init);
     };
 
     // #4068/#4079: `none` keeps #1117 direct semantics by design — an
@@ -2796,10 +2982,24 @@ export async function apply(ctx: PluginContext): Promise<void> {
                     hostDyingNoticed = true;
                     persistClientEvent(`bili-native-dsh: the host is quitting or restarting (session identity lost: ${attr.message}) — bili now refuses model requests locally (422) instead of sending them uncompressed; fully quit and reopen the app to continue, the conversation is saved on disk (#8051)`);
                 }
-                noteAttrRefusal("threw", { message: attr.message, endpoint: maskUrlForDiagnostics(gateKeyOf(url)) });
+                const wedged = bodyOverWindowDetail(body, init, effectiveContextWindow(ctx) ?? MIN_ASSUMED_WINDOW_TOKENS) !== undefined;
+                if (wedged) noteWedgedAttribution(attr, url);
+                noteAttrRefusal("threw", { message: attr.message, endpoint: maskUrlForDiagnostics(gateKeyOf(url)), ...(wedged ? { wedged: true } : {}) });
                 return "refuse-host-dying";
             }
-            return settleThrewAttribution(attr.message, url, body, init).then((verdict) => {
+            // #4841: preserve a synchronous no-init verdict. The WS consumer
+            // now awaits inside its deferred window (#5838), so this also avoids
+            // a settle round-trip for bodyless calls. The verdict is exactly the
+            // exhausted-settle tail (without init
+            // there is no body to decode or doom-check, and the settle-retry's
+            // tick-scale recovery is unreachable synchronously — the top-of-gate
+            // probe re-runs on every call, so self-heal is not lost). Streak
+            // untouched: this path attempts no settle, so it consumes no
+            // give-up budget.
+            if (init === undefined) {
+                return threwExhaustedVerdict(attr, url, body, init);
+            }
+            return settleThrewAttribution(attr, url, body, init).then((verdict) => {
                 if (verdict === true) {
                     threwStreak = 0;
                     threwGiveUpNoticed = false;
@@ -2841,12 +3041,13 @@ export async function apply(ctx: PluginContext): Promise<void> {
         unroutedEndpoints.add(key);
         const line = `bili-native-dsh: request sent DIRECT (uncompressed) — ${key} is not a recognized model endpoint, so bili did not route it through the proxy. bili only compresses known protocol paths (/chat/completions, /v1/messages, /responses, …) or endpoints declared via modelEndpointPatterns in the global config.`;
         persistClientEvent(line);
-        // #3714: the log above is host-side only — GUI hosts swallow stderr. Report
-        // the accumulated set to the proxy so acp_status + the panel can NAME these
-        // endpoints instead of leaving the user to dig through logs.
-        const base = register.base;
+        // #6641: report the bypass to the proxy so acp_status can surface
+        // "lane bypassed, compression inactive" instead of the misleading
+        // "0 messages / nothing compressible". Fire-and-forget.
+        const base = register.base ?? state.origin;
         if (base !== undefined) {
             void reportUnroutedEndpoints(base, { agent: name, paths: [...unroutedEndpoints] }).catch(() => undefined);
+            void reportUnroutedModelEndpoint(base, key).catch(() => undefined);
         }
     };
 
@@ -2972,7 +3173,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
         refreshModelInfo(register.base, target);
         const scopedId = dispatchScope.getStore()?.conversationId;
         const agent = compactionGenerationIsolation() && scopedId === undefined ? compactionAgentOf(ctx, sid) : undefined;
-        const headers: Record<string, string> = { "x-bili-plugin": "dsh", "x-bili-plugin-conversation": scopedId ?? compactionConversationId(agent, sid) };
+        const headers: Record<string, string> = { "x-bili-plugin": "dsh", "x-bili-plugin-conversation": scopedId ?? compactionConversationId(agent, sid), "x-bili-plugin-cwd": process.cwd() };
         // #6880: the declared purpose rides its own header (ASCII-gated like
         // the model header below — an odd value degrades to no header, and
         // the server falls back to its content heuristics). Post-#6883 this is
@@ -3046,6 +3247,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
         await maybeIncrementalNative(url, init);
         await maybeStampEnvelopeMsgIds(ctx, url, init);
         emitHostParseDiagnostic(init);
+        await awaitModelInfo(ctx);
     };
     // #3304: the dsh swap stamps the turn id atomically with the body, so the
     // strict shared guard applies — mutated + unrestorable ⇒ refuse locally.
@@ -3554,9 +3756,7 @@ export function _resetRegisterForTest(base: string | undefined, toolsReady = fal
     register.lastRegistrationError = undefined;
     register.giveUpSeq = 0;
     regAdoptLogged = false;
-    modelInfo.byKey.clear();
-    modelInfo.refreshingKeys.clear();
-    modelInfo.retryAtByKey.clear();
+    invalidateModelInfo();
     modelInfo.services = undefined;
 }
 
@@ -3721,15 +3921,15 @@ export function _setThrewRetryForTest(cfg?: Partial<typeof DEFAULT_THREW_RETRY>)
 // per host process); _resetAttributionHealthForTest isolates test scenarios.
 // error/endpoint ride along on `threw` reports only (#3651 diagnosable-
 // failure contract) — `none` episodes never report at all.
-let attrHealth: { state: "ok" | "none" | "threw"; refusals: number; since: number; error?: string; endpoint?: string } = { state: "ok", refusals: 0, since: 0 };
+let attrHealth: { state: "ok" | "none" | "threw"; refusals: number; since: number; error?: string; endpoint?: string; wedged?: boolean } = { state: "ok", refusals: 0, since: 0 };
 let attrReportedRefusals = 0;
 let threwStreak = 0;
 let threwGiveUpNoticed = false;
 let hostDyingNoticed = false;
 
 /** Test hook (#3581): snapshot the attribution-health counters and give-up latch. */
-export function _attributionHealthForTest(): { state: "ok" | "none" | "threw"; refusals: number; since: number; error?: string; endpoint?: string; threwStreak: number; gaveUp: boolean; hostDying: boolean } {
-    return { state: attrHealth.state, refusals: attrHealth.refusals, since: attrHealth.since, ...(attrHealth.error !== undefined ? { error: attrHealth.error } : {}), ...(attrHealth.endpoint !== undefined ? { endpoint: attrHealth.endpoint } : {}), threwStreak, gaveUp: threwGiveUpNoticed, hostDying: hostDyingNoticed };
+export function _attributionHealthForTest(): { state: "ok" | "none" | "threw"; refusals: number; since: number; error?: string; endpoint?: string; wedged?: boolean; threwStreak: number; gaveUp: boolean; hostDying: boolean } {
+    return { state: attrHealth.state, refusals: attrHealth.refusals, since: attrHealth.since, ...(attrHealth.error !== undefined ? { error: attrHealth.error } : {}), ...(attrHealth.endpoint !== undefined ? { endpoint: attrHealth.endpoint } : {}), ...(attrHealth.wedged === true ? { wedged: true } : {}), threwStreak, gaveUp: threwGiveUpNoticed, hostDying: hostDyingNoticed };
 }
 
 /** Test hook (#3581): reset the attribution-health counters between scenarios. */

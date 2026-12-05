@@ -250,6 +250,25 @@ export async function reportCompactionBoundary(proxyBase: string, conversationId
     }, COMPACT_TIMEOUT_MS);
 }
 
+// The fold before a host compaction runs summarization rounds upstream; the
+// host shows its own compaction indicator meanwhile and can abort it.
+const PRE_COMPACT_FOLD_TIMEOUT_MS = 300_000;
+
+/** #6199: ask the proxy to fold the conversation now, before the host's own
+ *  auto-compaction is cancelled (pi session_before_compact). Resolves the
+ *  proxy's answer when it said ok, undefined otherwise; throws on timeout,
+ *  abort or a network error. Callers fail open: the cancel goes ahead. */
+export async function requestPreCompactFold(proxyBase: string, conversationId: string, signal?: AbortSignal): Promise<{ folded?: boolean; skipped?: string } | undefined> {
+    const { ok, json } = await fetchJson(`${proxyBase}/__bili/plugin/compress`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ conversationId }),
+    }, PRE_COMPACT_FOLD_TIMEOUT_MS, signal);
+    if (!ok || !json || typeof json !== "object" || (json as { ok?: unknown }).ok !== true) return undefined;
+    const answer = json as { folded?: unknown; skipped?: unknown };
+    return { ...(typeof answer.folded === "boolean" ? { folded: answer.folded } : {}), ...(typeof answer.skipped === "string" ? { skipped: answer.skipped } : {}) };
+}
+
 /** Identity register (#162/#1333/#1362): tell the proxy which conversation
  *  this host session is (identity: true), optionally declaring the
  *  conversation it was derived from (parentConversationId). The proxy binds
@@ -261,7 +280,7 @@ export async function postIdentityRegister(proxyBase: string, conversationId: st
     const res = await fetch(`${proxyBase}/__bili/plugin/register`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ conversationId, agent, identity: true, ...(parentConversationId ? { parentConversationId } : {}) }),
+        body: JSON.stringify({ conversationId, agent, identity: true, ...(parentConversationId ? { parentConversationId } : {}), cwd: process.cwd() }),
         signal: AbortSignal.timeout(COMPACT_TIMEOUT_MS),
     });
     if (!res.ok) throw new Error(`register HTTP ${res.status}`);
@@ -372,6 +391,11 @@ type AttributionHealthReport = {
     error?: string;
     /** #3651: masked endpoint (origin+pathname) of the last refused request. */
     endpoint?: string;
+    /** #5066: the episode contains a LOCAL oversize refusal — host attribution
+     *  dead AND body provably over the model window, so every retry stays
+     *  refused until the host restarts (the session is wedged). Sticky until
+     *  recovery resets the episode. */
+    wedged?: boolean;
 };
 
 /** Takeover-attribution health report (#3581, contract reworked by #3651):
@@ -406,6 +430,20 @@ export async function reportUnroutedEndpoints(proxyBase: string, report: Unroute
         body: JSON.stringify(report),
     }, STATUS_TIMEOUT_MS);
     if (!ok) throw new Error(`unrouted report failed (${status})`);
+}
+
+/** #6641: client-side bypass report — a host plugin (dsh lane) detected a
+ *  model request whose URL is not a recognized model endpoint and sent it
+ *  DIRECT (uncompressed), so the proxy never saw it. Fire-and-forget: a missed
+ *  report delays visibility, never touches the request path. The host reports
+ *  each distinct endpoint once per process (bounded at the call site). */
+export async function reportUnroutedModelEndpoint(proxyBase: string, url: string): Promise<void> {
+    const { ok, status } = await fetchJson(`${proxyBase}/__bili/plugin/bypass`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ url }),
+    }, STATUS_TIMEOUT_MS);
+    if (!ok) throw new Error(`bypass report failed (${status})`);
 }
 
 /** #2204: business outcome of a forwarded tool call. ok:true means the tool

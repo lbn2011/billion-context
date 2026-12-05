@@ -83,7 +83,7 @@ bili 永不拥有用户数据:每个被启动的客户端都跑在**真实 home*
 | 代理注入的 `compress` 工具 | 无 —— agent 原生注册 4 个 ACP 工具 | 4 个上下文工具(启用时) |
 | 代理注入的 nudge | **有** —— agent 自己没有 nudge 通道,代理侧 nudge 就是主动压缩触发器(仅预检只在硬上限才触发;#451) | 有(启用时) |
 
-**为什么载体不同。** 插件模式下 agent 拥有压缩权:`compress` 调用 + 结果都在 agent 自己的历史里、每轮重发,所以摘要搭在工具调用上,agent 视图从不渲染内核的 `acp_summary` 兜底(`billion-context-pi` 的 `src/messages.ts` 跳过 `acp_summary_*`)。代理模式下客户端不是 ACP 原生的,由代理在服务端执行 `compress`;工具调用从不进入客户端历史,预检块则根本没有工具调用 —— 于是内核的 `acp_summary` 消息成为唯一载体。内核把它渲染为 role `system`,但严格的 OpenAI 兼容后端(SGLang)要求 index 0 处恰好一条 system 消息,所以 `systemToUser`(`src/util.ts`)把它改声为 `user` 消息,留在原锚点位置。这使头部 system 消息(前缀缓存锚点)在压缩轮之间保持字节稳定,新块不会使整段对话前缀失效。
+**为什么载体不同。** 插件模式下 agent 拥有压缩权:`compress` 调用 + 结果都在 agent 自己的历史里、每轮重发,所以摘要搭在工具调用上,agent 视图从不渲染内核的 `acp_summary` 兜底(移入本仓库的 `src/agent/pi-inprocess/messages.ts`,原 `billion-context-pi`,跳过 `acp_summary_*`)。代理模式下客户端不是 ACP 原生的,由代理在服务端执行 `compress`;工具调用从不进入客户端历史,预检块则根本没有工具调用 —— 于是内核的 `acp_summary` 消息成为唯一载体。内核把它渲染为 role `system`,但严格的 OpenAI 兼容后端(SGLang)要求 index 0 处恰好一条 system 消息,所以 `systemToUser`(`src/util.ts`)把它改声为 `user` 消息,留在原锚点位置。这使头部 system 消息(前缀缓存锚点)在压缩轮之间保持字节稳定,新块不会使整段对话前缀失效。
 
 **为什么是 `user`,而不是 `system` 或伪造的工具调用。** 流中间的 `system` 消息正是 SGLang 拒绝的东西(#377)。伪造一个 `compress` 工具调用是「更纯粹」的载体,但在代理模式下需要按 id 捏造 assistant `tool_calls` + user `tool_result` 对、在请求里声明该工具、还要处理没有真实调用的预检块 —— 远比改声一条独立笔记侵入得多。`user` 消息允许出现在对话任何位置,是同时满足 SGLang 单 system 规则与前缀缓存稳定的最小改动。接受的取舍:摘要是被折叠历史的替身,把它改声成 user 回合是一种模型能容忍的语义错位(它被明确标记为 `[Compressed conversation section]`)。
 
@@ -291,3 +291,15 @@ v6 是对上文 v5 水位线的一次**彻底重构**(owner 裁定 2026-11-04;PR
 灰度:`rollout.features.pluginDeltaResend`(默认 0 —— **关**)。delta body 对未上车的服务端不可处理,故保持 0 直到客户端发送端就位;env 覆盖 `BILI_ROLLOUT_PLUGIN_DELTA_RESEND`。带 `x-bili-pf-delta` 的请求打到灰度关的服务端得到同样的 400 重锚(rollout-off 门)——绝不静默错解。所有 pf-* 头保持上游 hop(转发模型前剥掉)。
 
 实测(10w 条原始会话,loopback):全量重发 15.9s/轮 → 12.7s/轮(入站 155MB → KB 量级;残余成本是整份渲染视图的出站重建——真实压缩场景见下)。压缩稳态(上下文 ≈ 10w token ≈ 400KB body):36ms/轮 全量 → 21ms/轮 delta;≈ 30w token ≈ 1.2MB body:128ms → 53ms。1w 条原始会话:880ms → 550ms。
+
+## 离环 owner 死亡回收 —— 看门狗第二轴(#5449)
+
+#4762 看门狗覆盖 ≥5 分钟的连续卡死,但 #5449 事故(dsh/Windows)暴露了中间地带:DSH 宿主在代理事件循环卡死且让出稀疏(日志密度 1–7 行/分钟)时死亡。环内父进程监视器(2 秒 tick)只有循环让出时才能检测/回收,而把死掉的 spawner 从 `proxyWatchers` 里移除的唯一路径正是这个被饿死的回收器——于是孤儿进程以 ~51% 单核 CPU 占住 `index.db` 写锁与首选端口长达 33 分钟,接替实例漂移到 18790,钉在 18789 上的调用方 826 秒零字节。
+
+设计:#4762 的 worker 线程增加第二条独立轴。worker 在自己的事件循环上每 tick 用 `process.kill(pid, 0)` 探测 spawner 的 owner pid(`BILI_PARENT_PID`,以 `parentPid` 传入)——EPERM 记为存活(#3890 纪律),被复用的 pid 读作存活,所以探测可能漏回收但绝不会误杀。仅当三者同时成立才触发:死亡连续 ≥ `WATCHDOG_OWNER_DEAD_CONFIRM_TICKS`(3 次)、主循环静默 ≥ `WATCHDOG_SOFT_WARN_MS`(30 秒)、无其他 owner 附着(计数随每次心跳采样)。循环静默门保证不越权:仍在让出的循环会先走到环内回收器的优雅路径(~11 秒)。计数为 `otherOwnerCount()`——环内监视集减去被探测 pid(它的移除依赖被饿死的回收器;不排除则守卫冻结在 ≥1,该轴退化回环内路径)。卡死的循环冻结最后已知计数——合理,因为卡死期间附着新 owner 需要 HTTP 应答。
+
+净效果:稀疏让出卡死下的孤儿占用,从数分钟收敛到 owner 死亡后 ~15–45 秒。FATAL 行携带最后一次探测的 errno(Windows 上 errno 是归因假死 episode 的唯一线索,#3890)。
+
+行为变更(已披露):旧 = owner 死亡后卡死的代理只由环内 tick 回收(受让出频率限制——事故中为分钟级)或 #4762 全卡死退出(≥5 分钟)。新 = 额外地,worker 在确认 owner 死亡 ×3 tick + 循环静默 ≥30 秒 + 零其他 watcher 后 ~15–45 秒退出进程。不变:手动 `bili start`(无 `BILI_PARENT_PID` → 轴禁用,逐字节一致);健康/慢让出循环(优雅关闭仍获胜);多 owner 共享代理(最后 owner 守卫);全部 wire/config/持久化面(未触碰)。范围外:#5449 Part 2(漂移端口上的滞留调用方)另行跟踪(#5834)。
+
+测试:`tests/issue5449-offloop-owner-reap.test.ts`(`ownerReapVerdict` 与 `otherOwnerCount` 纯谓词边界表 + 真实 worker 触发/不触发矩阵:死 owner+卡死+空集以 reason `parent-gone` 触发;死 spawner 仍在集合中经生产计数器触发;另有活 owner 附着绝不触发;活 owner 绝不触发;健康心跳循环绝不触发(不越权);计数随心跳更新而非 init 快照;无 `parentPid` 时轴禁用)。

@@ -121,7 +121,7 @@ Pick by your client:
 | **goose** (Goose CLI) | `bili goose` (launcher) — rustls trusts no CA file, so no cert-MITM: openai/anthropic legs via `OPENAI_HOST`/`ANTHROPIC_HOST`, custom providers via a regenerated `GOOSE_PATH_ROOT` overlay (#1049) |
 | **everything else** (no context hook) | [`billion-context`](https://github.com/ranxianglei/billion-context) — `bili <client>` (launcher, preferred) or `/bili/` prefix |
 
-**Native mode vs standalone extensions.** The host-native plugins (`bili plugin install …`) and the standalone in-process extensions (`billion-context-pi`, `opencode-acp`) are **mutually exclusive** — both active means double compression. The installer makes the switch: it replaces the legacy entries (bare name, `npm:` alias, versioned, path form; array or object shape) and snapshots the original config to `.bili-bak` once; a **project-local** install is not touched — remove that one by hand. As a runtime safety net for manual installs, the native entries set `BILLION_CONTEXT_NATIVE=<host>` synchronously at load so a standalone extension can stand down at action time. On the pi side the marker needs `billion-context-pi` **0.1.72+**, and the pi-native entry scans both pi settings files once its proxy is up and warns loudly when it spots a co-resident legacy entry the installer never saw — that warning is the only visible signal while an old `billion-context-pi` silently double-compresses.
+**Native mode vs standalone extensions.** The host-native plugins (`bili plugin install …`) and the standalone in-process extensions (`opencode-acp`, legacy `billion-context-pi`) are **mutually exclusive** — both active means double compression. The installer makes the switch: it replaces the legacy entries (bare name, `npm:` alias, versioned, path form; array or object shape) and snapshots the original config to `.bili-bak` once; a **project-local** install is not touched — remove that one by hand. As a runtime safety net for manual installs, the native entries set `BILLION_CONTEXT_NATIVE=<host>` synchronously at load so a standalone extension can stand down at action time. For pi this is now mostly history: since #1988 the default pi lane IS billion-context's own in-process entry (`dist/agent/pi-inprocess.js`, no server), and the standalone `billion-context-pi` package is deprecated pending retirement — its state files (`.acp.json` sidecars) are read as-is by the new entry, and builds ≥ 0.1.72 stand down automatically on our marker. Older builds predate the marker, so BOTH pi entries scan the global + project pi settings files and warn loudly when they spot a co-resident legacy `billion-context-pi` — that warning, not silence, is what you get if one lingers.
 
 
 ## Install
@@ -243,6 +243,7 @@ install <client>` writes their config entries for you (kimi's declarative
 
 Notes:
 
+- **pi alternate compression entry (#1988):** explicitly load `dist/agent/pi-inprocess.js` (also exported as `billion-context/pi`) for the vendored compression core with direct upstream traffic and no fetch patch. Load only one bili extension. This entry omits the native lane's built-in subagents and proxy-only Web UI/image billing; `BILI_PI_INPROC=0/false/off/no` delegates to the current native posture (including `pi.inline`). The package default remains the native entry with built-in subagents. Host-adapter exports: [docs/host-adapter.md](docs/host-adapter.md).
 - Native mode is **mutually exclusive** with the standalone in-process extensions (`billion-context-pi`, `opencode-acp`) — the installer swaps the entries and snapshots the original config (`.bili-bak`).
 - **pi:** native installs wire in built-in subagents by default (`acp_delegate` / `acp_delegate_wait` / `acp_delegate_cancel`) — how to disable them while keeping context compression: [Pi built-in subagents](#pi-built-in-subagents).
 - OpenCode legacy sessions, V1/V2 shapes and caveats: [OpenCode](docs/clients.md#opencode).
@@ -364,7 +365,7 @@ economics: net tokens saved, paid-back verdicts) · **PRICED ECONOMICS** (when t
 model matches models.dev or uses configured unit prices: gross / one-time cost
 / net savings in real $, each figure paired with its token count — the
 compression output's own cost is counted too; #2478) · **LINE ITEMS** (anomalies
-only: hit<85% or miss≥5000). Rule of thumb: **compression itself costs ≤2%** —
+only: hit<85% or miss≥5000). Every row's timestamp carries its date (`MM-DD HH:MM:SS`) and a `SESSION SPAN … (Nd)` line sits under the header; `#N` is session-global across days. Rule of thumb: **compression itself costs ≤2%** —
 a healthy session sits at **96–99%**. When you see less, the attribution tells
 you which of the usual suspects it was, in this order: ① upstream cache TTL
 expiry (shows up as stable-prefix misses — the top-spikes line names idle
@@ -793,7 +794,7 @@ bili storage repair [--from f.db] # with --from: verify the source (quick_check 
 
 Early. Protocol handling and compression work against mock tests (500+ passing). Real-model integration testing is the next milestone. Expect rough edges.
 
-Client-side plugins for pi / omp / opencode ship inside `billion-context` (`dist/agent/*.js`) for the cooperative-proxy path. See the **"Which do I need?"** section above for how `billion-context`, the standalone `billion-context-pi`, and `opencode-acp` relate.
+Client-side entries for pi / omp / opencode ship inside `billion-context` (`dist/agent/*.js`): pi gets both the in-process engine (default, #1988) and the server-based native (`BILI_PI_INPROC=0`), while omp / opencode ride the cooperative-proxy path. See the **"Which do I need?"** section above for how `billion-context`, the standalone `opencode-acp`, and the deprecated `billion-context-pi` relate.
 
 ## Attribution requirement (one term on top of MIT)
 

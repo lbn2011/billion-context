@@ -82,7 +82,11 @@ type SnapshotResponse = {
 
 type ForkAdoptionResult =
     | { outcome: "adopted"; branchPoint: number; replayed: boolean }
-    | { outcome: "degraded"; reason: string };
+    // #3011: retryable carries the server's structured verdict (its error
+    // code / status class), NOT a re-parse of the reason string — the old
+    // regex /^(snapshot|fork) (error|http 5\d\d)/ missed the proxy's own
+    // documented-retryable 409 SNAPSHOT_UNAVAILABLE and gave up forever.
+    | { outcome: "degraded"; reason: string; retryable: boolean };
 
 function forkStableJson(value: unknown): string {
     if (Array.isArray(value)) return `[${value.map(forkStableJson).join(",")}]`;
@@ -97,11 +101,30 @@ function forkHash(value: unknown): string {
     return createHash("sha256").update(forkStableJson(value), "utf8").digest("hex");
 }
 
-/** Byte-identical to src/plugin.ts forkMessageIdentityHash: both-sides-only
- *  field set — thinkingTokens (host-projected metering mass, never present in
- *  the client's bytes) is excluded; signed thinking content rides
- *  thinkingSignature / googleThoughtSignature; the opaque redacted_thinking
- *  payload digests itself (its projected text is a constant label). */
+// #5122/#5123: canonicalize the identity inputs so serialization/projection
+// noise cannot truncate fork prefix matching on either side of the wire. Two
+// relaxations vs the historical tuple, both owner-approved after forensics
+// showed every break on affected sessions was noise, not content loss (97.6%~
+// 99.8% of rows align once these two are applied): (1) contentType drops out
+// — a reasoning cell and a text cell with the same text ARE the same history
+// cell (hosts re-project reasoning↔text); signed-thinking cells stay
+// distinguished because their carrier rides thinkingSignature /
+// googleThoughtSignature below. (2) tool-call text is JSON-canonicalized —
+// re-stringified arguments differ only in whitespace. Must stay byte-identical
+// to src/plugin.ts forkCanonicalText + forkMessageIdentityHash.
+function forkCanonicalText(text: unknown, contentType: unknown): unknown {
+    if (contentType === "tool-call" && typeof text === "string") {
+        try { return JSON.stringify(JSON.parse(text)); } catch { return text; }
+    }
+    return text ?? null;
+}
+
+// Both-sides-only field set — byte-identical to what src/plugin.ts
+// forkMessageIdentityHash digests: thinkingTokens (host-projected metering
+// mass, never present in the client's bytes) is excluded; signed thinking
+// content rides thinkingSignature / googleThoughtSignature; the opaque
+// redacted_thinking payload digests itself (its projected text is a constant
+// label).
 function redactedPayloadDigest(message: CoreMessage): string | null {
     const block = (message as CoreMessage & { rawAnthropicBlock?: { type?: unknown; data?: unknown } }).rawAnthropicBlock;
     if (!block || block.type !== "redacted_thinking" || typeof block.data !== "string") return null;
@@ -111,7 +134,7 @@ function redactedPayloadDigest(message: CoreMessage): string | null {
 export function forkIdentityHashOf(message: CoreMessage): string {
     const m = message as CoreMessage & { thinkingSignature?: string; googleThoughtSignature?: string; toolIsError?: boolean };
     const toolIsError = m.toolIsError === true;
-    return forkHash([m.role, m.contentType, m.text ?? null, m.toolName ?? null, m.toolCallId ?? null, m.thinkingSignature ?? null, m.googleThoughtSignature ?? null, m.summaryOfBlockId ?? null, toolIsError, redactedPayloadDigest(m)]);
+    return forkHash([m.role, forkCanonicalText(m.text, m.contentType), m.toolName ?? null, m.toolCallId ?? null, m.thinkingSignature ?? null, m.googleThoughtSignature ?? null, m.summaryOfBlockId ?? null, toolIsError, redactedPayloadDigest(m)]);
 }
 
 /** Byte-identical to src/plugin.ts forkOrderHash (plain JSON.stringify over
@@ -536,7 +559,12 @@ async function readBoundedErrorBody(res: Response): Promise<{ code: string; erro
  * failure path returns { outcome: "degraded" } — the child then simply starts
  * a fresh conversation, exactly today's behavior; adoption is best effort.
  * A 409 PARENT_REVISION_CONFLICT (parent mutated between snapshot and fork)
- * is retried once with a fresh snapshot before degrading.
+ * is retried once with a fresh snapshot before degrading. Degraded results
+ * carry `retryable` (#3011): whether a LATER attempt can succeed — network /
+ * 5xx / 409 SNAPSHOT_UNAVAILABLE are states the parent can outlive (a fresh
+ * parent request re-establishes its raw view); deterministic 4xx verdicts
+ * (unknown parent, diverged prefix, conflicting child) cannot change in this
+ * process. Consumers classify by the field, never by the reason text.
  */
 export async function tryForkAdoption(opts: {
     base: string;
@@ -558,10 +586,10 @@ export async function tryForkAdoption(opts: {
     // projected above with pinned parity (#2469 stage 2).
     const wire = detectWireFormat(opts.body);
     if (wire === "google") {
-        return { outcome: "degraded", reason: `wire unsupported (${wire})` };
+        return { outcome: "degraded", reason: `wire unsupported (${wire})`, retryable: false };
     }
     const core = chatBodyToCore(opts.body);
-    if (core === null || core.length === 0) return { outcome: "degraded", reason: "body unmappable" };
+    if (core === null || core.length === 0) return { outcome: "degraded", reason: "body unmappable", retryable: true };
     // #6262 principle 1: the only check this module performs on msgIds is the
     // core-alignment length lock — host-pinned parents expose the host ids as
     // snapshot rawIds, so a misaligned array can never match and the byte track
@@ -577,19 +605,25 @@ export async function tryForkAdoption(opts: {
                 // SNAPSHOT_UNAVAILABLE + why) instead of hiding them behind a
                 // bare status code.
                 const detail = await readBoundedErrorBody(res);
-                return { outcome: "degraded", reason: `snapshot http ${res.status}${detail.code ? ` ${detail.code}` : ""}${detail.error ? ` (${detail.error})` : ""}` };
+                // #3011: classify by the proxy's structured verdict, not by
+                // re-parsing the reason string. 5xx and 409
+                // SNAPSHOT_UNAVAILABLE are conditions the parent can outlive
+                // (a fresh parent request re-establishes its raw view); every
+                // other 4xx names a state this process cannot fix.
+                const retryable = res.status >= 500 || (res.status === 409 && detail.code === "SNAPSHOT_UNAVAILABLE");
+                return { outcome: "degraded", reason: `snapshot http ${res.status}${detail.code ? ` ${detail.code}` : ""}${detail.error ? ` (${detail.error})` : ""}`, retryable };
             }
             snapshot = snapshotOf(await res.json());
         } catch (err) {
-            return { outcome: "degraded", reason: `snapshot error ${err instanceof Error ? err.message : String(err)}` };
+            return { outcome: "degraded", reason: `snapshot error ${err instanceof Error ? err.message : String(err)}`, retryable: true };
         }
-        if (snapshot === null) return { outcome: "degraded", reason: "snapshot malformed" };
+        if (snapshot === null) return { outcome: "degraded", reason: "snapshot malformed", retryable: false };
         // #5509: role+text-first so a folded parent ledger cannot collapse the
         // match to zero; the host-declared boundary caps the count when its
         // message is locatable. Both are pure functions of body+snapshot, so a
         // zero here is terminal by construction (retrying changes nothing).
         const resolved = resolveForkBranchPoint(core, snapshot, opts.boundary);
-        if (resolved.count === 0) return { outcome: "degraded", reason: opts.boundary !== undefined ? "boundary unresolved (child replay shares no prefix with the parent snapshot)" : "no prefix match" };
+        if (resolved.count === 0) return { outcome: "degraded", reason: opts.boundary !== undefined ? "boundary unresolved (child replay shares no prefix with the parent snapshot)" : "no prefix match", retryable: false };
         // #6262 principle 1 (msgid identity track, discussion #6262): when the lane
         // hands us host-stable message ids, identity outranks bytes. A parent whose
         // messages were host-pinned carries the host ids AS its snapshot rawIds, so
@@ -641,15 +675,31 @@ export async function tryForkAdoption(opts: {
                 signal: AbortSignal.timeout(FORK_TIMEOUT_MS),
             });
         } catch (err) {
-            return { outcome: "degraded", reason: `fork error ${err instanceof Error ? err.message : String(err)}` };
+            return { outcome: "degraded", reason: `fork error ${err instanceof Error ? err.message : String(err)}`, retryable: true };
         }
         if (res.status === 201 || res.status === 200) {
             let replayed = false;
+            let degraded = false;
+            let inheritedBlocks = 0;
+            let parentBlocks: number | undefined;
             try {
-                const parsed = await res.json() as { replayed?: unknown };
+                const parsed = await res.json() as { replayed?: unknown; degraded?: unknown; inheritedBlocks?: unknown; parentBlocks?: unknown };
                 replayed = parsed.replayed === true;
+                degraded = parsed.degraded === true;
+                inheritedBlocks = Array.isArray(parsed.inheritedBlocks) ? parsed.inheritedBlocks.length : 0;
+                parentBlocks = typeof parsed.parentBlocks === "number" ? parsed.parentBlocks : undefined;
             } catch {
                 replayed = false;
+            }
+            // #5123: server-authoritative degenerate flag — zero inherited fold state while
+            // the parent held blocks (branch point collapsed below every block). Claiming
+            // "adopted" sets publicForkReceipt and skips resume-inheritance, so the child
+            // replays raw on its next turn. Degrade instead: the receipt stays unset, so
+            // the #1486 ref-overlap recovery runs. The server computes this from its own
+            // ledger, so no reliance on a count a mixed-version peer may lack (#5123).
+            if (degraded) {
+                opts.log?.(`fork child ${opts.childConversationId} from parent ${opts.parentConversationId} inherited 0 of ${parentBlocks ?? "?"} blocks (inherited ${inheritedBlocks}, branch point ${branchPoint}/${core.length}); degrading to resume-inheritance (#5123)`);
+                return { outcome: "degraded", reason: `fork inherited 0 of ${parentBlocks ?? "?"} parent blocks (branch point ${branchPoint}/${core.length})`, retryable: false };
             }
             opts.log?.(`fork child ${opts.childConversationId} adopted parent ${opts.parentConversationId} at branch point ${branchPoint} (${resolved.via}${resolved.cappedByBoundary ? ", boundary-capped" : ""})${replayed ? " (replayed)" : ""} (#2399/#5509)`);
             return { outcome: "adopted", branchPoint, replayed };
@@ -659,9 +709,12 @@ export async function tryForkAdoption(opts: {
             opts.log?.(`fork for ${opts.childConversationId} hit parent revision conflict, retrying once with a fresh snapshot (#2399)`);
             continue;
         }
-        return { outcome: "degraded", reason: `fork http ${res.status}${code ? ` ${code}` : ""}` };
+        // CHILD_CONFLICT / PARENT_STATE_INCOMPLETE / BRANCH_POINT_CONFLICT and
+        // friends are deterministic verdicts about THIS child's state — only
+        // 5xx can still change under a later attempt (#3011).
+        return { outcome: "degraded", reason: `fork http ${res.status}${code ? ` ${code}` : ""}`, retryable: res.status >= 500 };
     }
-    return { outcome: "degraded", reason: "parent revision conflict retry exhausted" };
+    return { outcome: "degraded", reason: "parent revision conflict retry exhausted", retryable: false };
 }
 
 const forkCapabilityCache = new Map<string, boolean>();
@@ -670,16 +723,28 @@ export function resetForkCapabilityCacheForTest(): void {
     forkCapabilityCache.clear();
 }
 
-/** Old proxies have no fork endpoints at all; probing manifest keeps adoption
- *  off their request path (and avoids harmless 404 noise). Cached per base —
- *  register.base changes when the extension re-registers with a new proxy. */
-export async function manifestForkCapable(base: string, fetchImpl?: typeof fetch): Promise<boolean> {
+/** Capability-probe result. `definitive` separates two DIFFERENT "not capable"
+ *  outcomes that must drive different retry policy (#4266 item ⑨):
+ *  - definitive=true  — the manifest was READ but does not advertise fork (an
+ *    old proxy with no fork endpoints). Terminal: retrying can never change the
+ *    answer, so adoption closes on the first probe (keeps such proxies off the
+ *    request path and avoids repeated 404 noise).
+ *  - definitive=false — the manifest could not be read RIGHT NOW (proxy still
+ *    starting up / restarting / port changing: !res.ok, timeout, network error).
+ *    Transient: the window stays open so a later request retries within the
+ *    attempt budget instead of permanently retiring the child.
+ *  Only definitive results are cached per base (register.base changes when the
+ *  extension re-registers with a new proxy); a failed read is never cached, so a
+ *  later probe re-hits the wire and self-heals once the proxy is reachable. */
+type ForkCapabilityProbe = { capable: boolean; definitive: boolean };
+
+export async function probeForkCapability(base: string, fetchImpl?: typeof fetch): Promise<ForkCapabilityProbe> {
     const cached = forkCapabilityCache.get(base);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) return { capable: cached, definitive: true };
     const doFetch = fetchImpl ?? fetch;
     try {
         const res = await doFetch(`${base}/__bili/plugin/manifest`, { signal: AbortSignal.timeout(5000) });
-        if (!res.ok) return false;
+        if (!res.ok) return { capable: false, definitive: false };
         const manifest = await res.json() as { capabilities?: { fork?: { protocolVersion?: unknown } } };
         // #2671 Phase 2b: fork protocol v2 proxies advertise protocolVersion 2;
         // v1 proxies advertise 1. The adoption payload stays v1 during the
@@ -687,10 +752,16 @@ export async function manifestForkCapable(base: string, fetchImpl?: typeof fetch
         const version = manifest.capabilities?.fork?.protocolVersion;
         const capable = version === 1 || version === 2;
         forkCapabilityCache.set(base, capable);
-        return capable;
+        return { capable, definitive: true };
     } catch {
-        return false;
+        return { capable: false, definitive: false };
     }
+}
+
+/** Boolean convenience kept for direct callers/tests: true only when the probe
+ *  is capable (a failed read reports false, matching the pre-#4266 contract). */
+export async function manifestForkCapable(base: string, fetchImpl?: typeof fetch): Promise<boolean> {
+    return (await probeForkCapability(base, fetchImpl)).capable;
 }
 
 export type ForkAdoptInput = {
@@ -748,9 +819,22 @@ export function createForkAdopter(log: (line: string) => void, opts?: { maxAttem
             done.add(input.child);
             return;
         }
-        if (!(await manifestForkCapable(input.base, opts?.fetchImpl))) {
-            log(`fork adoption for ${input.child} skipped — the proxy does not advertise the fork capability (#2399)`);
-            done.add(input.child);
+        const capability = await probeForkCapability(input.base, opts?.fetchImpl);
+        if (!capability.capable) {
+            if (capability.definitive) {
+                // Manifest read OK but fork not advertised (old proxy): terminal —
+                // retrying can never change the answer.
+                log(`fork adoption for ${input.child} skipped — the proxy does not advertise the fork capability (#2399)`);
+                done.add(input.child);
+            } else {
+                // Manifest unreadable right now (proxy starting/restarting/port
+                // changing) — transient. Leave the window open so a later request
+                // retries within the budget instead of permanently retiring the
+                // child (#4266 item ⑨).
+                const attempt = attempts.get(input.child) ?? 0;
+                log(`fork adoption for ${input.child} deferred — could not confirm fork capability yet (attempt ${attempt}/${maxAttempts}) (#2399/#4266)`);
+                if (attempt >= maxAttempts) done.add(input.child);
+            }
             return;
         }
         const result = await tryForkAdoption({
@@ -767,15 +851,21 @@ export function createForkAdopter(log: (line: string) => void, opts?: { maxAttem
             done.add(input.child);
             return;
         }
-        log(`fork adoption for ${input.child} degraded (${result.reason}) — the session continues without inherited compression state (#2399/#2469)`);
-        // Only transient failures (network / 5xx / unmappable body) leave the
-        // window open so a later request retries up to maxAttempts; every other
-        // outcome is terminal. Once this child's stamped request has landed, a
-        // retry can only ever meet CHILD_CONFLICT (the server registers the
-        // child conversation before any later fork POST), which latches here as
-        // a non-transient outcome (#2403 review).
-        const transient = /^(snapshot|fork) (error|http 5\d\d)/.test(result.reason) || result.reason === "body unmappable";
-        if (!transient || (attempts.get(input.child) ?? 0) >= maxAttempts) done.add(input.child);
+        // #3011: classify by the server's structured verdict on the result
+        // (retryable), never by re-parsing the reason string — the old regex
+        // missed 409 SNAPSHOT_UNAVAILABLE and gave up after one attempt.
+        // Transient outcomes leave the window open for later requests up to
+        // maxAttempts; every other outcome is terminal. Once this child's
+        // stamped request has landed, a retry can only ever meet
+        // CHILD_CONFLICT (the server registers the child conversation before
+        // any later fork POST), which latches here as non-retryable (#2403).
+        const exhausted = !result.retryable || (attempts.get(input.child) ?? 0) >= maxAttempts;
+        if (exhausted) {
+            log(`fork adoption for ${input.child} degraded (${result.reason}) — permanently disabled, no further retries in this process; the session continues without inherited compression state (#3011/#2399/#2469)`);
+            done.add(input.child);
+        } else {
+            log(`fork adoption for ${input.child} degraded (${result.reason}) — transient, will retry on a later request (attempt ${attempts.get(input.child)}/${maxAttempts}); the session continues without inherited compression state until adopted (#3011/#2399/#2469)`);
+        }
     };
     return {
         async maybeAdopt(input): Promise<void> {
