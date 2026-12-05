@@ -245,44 +245,9 @@ export const LIVE_FILES = [
     // children SIGKILL'd in t.after, so the zone band is irrelevant — the
     // entry is for the SPAWN_RE tripwire alone, like #5046/#4612.
     "tests/issue8167-lock-lifecycle.test.ts",
-    // #5241 phase-0 startup-contract stakes: both spawn children — verify-attach
-    // drives one child per lane (sequential await), latches drives the stderr
-    // flip child. No shared ports (mock bili server + spawn stubs are listen(0)
-    // or unbound), so no real zone band is needed — the entries exist for the
-    // spawn tripwire alone, like #3890's
-    "tests/contract-v2-stake-latches.test.ts",
-    "tests/contract-v2-stake-verify-attach.test.ts",
-    // #8126: the runtime row spawnSyncs ONE one-shot node child running the
-    // generated shim against a fake ESM entry in its own mkdtemp dir; no
-    // ports, no network, no servers, so the zone band is irrelevant — the
-    // entry is for the tripwire alone, like #3890/#5114
-    "tests/kimi-plugin-manifest.test.ts",
-    // MCP stdio children talk only to each case's listen(0) HTTP fixture;
-    // teardown reaps each child and closes its listener. No shared port or state.
-    "tests/mcp-initialize-metadata.test.ts",
-    // #6987: spawnSyncs one bare node child (--import tsx) that arms the real
-    // background quick_check (child-process scan) on a per-run mkdtemp fixture
-    // DB and process.exit()s mid-scan; the spawn is synchronous (blocks the
-    // shard runner while it runs), the child binds no port and does no network
-    // I/O, so no zone band is needed — the entry is for the tripwire alone,
-    // like #3890/#5114/#5940
-    "tests/issue6987-quickcheck-shutdown.test.ts",
-    // #4125: children, HTTP probes and the clock are injected; no real process
-    // or socket is created. The fixed 47891 port is only a temp log-file key,
-    // with cleanup between cases. Registration is for the SPAWN_RE comment hit;
-    // concurrency reviewed (#1248), and appending preserves existing zone slots.
-    "tests/issue4125-spawn-log-segment.test.ts",
-    // #5449: spawns one bare `node -e` child purely as a live/dead PID fixture
-    // (like #5046/B's) plus in-process eval workers (like #4762's); binds no
-    // ports — the entry is for the SPAWN_RE tripwire alone
-    "tests/issue5449-offloop-owner-reap.test.ts",
-    // #4129 (model-stall diagnostic): the EPIPE case spawns one `node --import
-    // tsx` child in a mkdtemp XDG_STATE_HOME dir; no ports bound (targets are
-    // connect-refused loopback), so only the zone band matters
-    "tests/issue4129-model-stall-diagnostic.test.ts",
-    // #6831: runs the import-graph gate script as a child process against a
-    // throwaway git fixture; no sockets — the entry is for the tripwire
-    "tests/check-test-import-graph.test.ts",
+    // #7680: idle node children prove foreign-writer liveness for private
+    // mkdtemp databases; no ports or production storage, children reaped.
+    "tests/issue7680-wal-reclaim-guard.test.ts",
 ];
 
 /** Band width per live file: the zone ladder drifts +1 per EADDRINUSE retry;

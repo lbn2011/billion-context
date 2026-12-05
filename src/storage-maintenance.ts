@@ -130,15 +130,17 @@ async function runRm(store: SessionStore, target: string | undefined, json: bool
     let vacuumed = false;
     let vacuumNote: string | undefined;
     if (!noVacuum && unified) {
-        const writer = store.unifiedActiveWriter();
-        if (writer !== null) {
-            // #4612/#5236/#7681: full VACUUM holds the exclusive write lock
-            // across the whole O(db-size) rewrite and would starve the peer.
-            // Its TRUNCATE also reclaims the WAL + -shm index under a live
-            // peer (#7156). The deletion is already committed; skip only the
-            // shrink, same as the SQLITE_BUSY path below. Incremental vacuum
-            // does not truncate the WAL and remains an online-safe option.
-            vacuumNote = `shrink skipped: another process (pid ${writer}) is actively writing index.db (live foreign writer pid ${writer}) — deletion committed; the default full VACUUM rewrites the whole database under an exclusive write lock and would starve that process's writes (#4612), and its TRUNCATE would reclaim the WAL under the live peer (#7156). Freed pages return on the next gc/vacuum after the peer exits, or run 'bili storage gc --vacuum incremental' for an online-safe shrink.`;
+        // #7156/#7681: a full VACUUM holds the exclusive write lock across the
+        // whole O(db-size) rewrite (#4612 starvation shape) and its TRUNCATE
+        // checkpoint reclaims the WAL + -shm index under a live peer (#7156
+        // corruption shape). The #4612 guard covers gc full-vacuum but not this
+        // path. Skip the shrink when a live foreign writer is present — the
+        // deletion above is already committed; freed pages return on the next
+        // gc/vacuum after the peer exits. Same skip-with-note semantics as the
+        // SQLITE_BUSY catch below.
+        const foreignWriter = store.unifiedActiveWriter();
+        if (foreignWriter !== null) {
+            vacuumNote = `shrink skipped (live foreign writer pid ${foreignWriter}) — deletion committed; the full VACUUM would hold the exclusive write lock across the whole rewrite and starve the peer (#4612), and its TRUNCATE would reclaim the WAL under the live peer (#7156). Freed pages return on the next gc/vacuum after the peer exits`;
         } else {
             try {
                 store.unifiedVacuum("full");

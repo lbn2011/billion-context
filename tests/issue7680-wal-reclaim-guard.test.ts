@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -41,12 +41,22 @@ import { runSessionsCommand } from "../src/storage-maintenance.ts";
  * peer -> reclaim runs).
  */
 
+const savedEnv = {
+    BILI_PERSIST_ZSTD: process.env.BILI_PERSIST_ZSTD,
+    BILI_STORAGE_UNIFIED: process.env.BILI_STORAGE_UNIFIED,
+    BILI_CONFIG_FILE: process.env.BILI_CONFIG_FILE,
+};
+const configDir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-7680-wal-reclaim-"));
 process.env.BILI_PERSIST_ZSTD = "0";
 process.env.BILI_STORAGE_UNIFIED = "full";
-process.env.BILI_CONFIG_FILE = path.join(
-    fs.mkdtempSync(path.join(os.tmpdir(), "bili-7680-wal-reclaim-")),
-    "no-config.json",
-);
+process.env.BILI_CONFIG_FILE = path.join(configDir, "no-config.json");
+after(() => {
+    for (const [key, value] of Object.entries(savedEnv)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+    }
+    fs.rmSync(configDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+});
 
 function alive(pid: number): boolean {
     try {
@@ -169,6 +179,7 @@ test("#7680 site 1: gc (no vacuum) with NO foreign writer — the between-batch 
     try {
         assert.equal(store.activeForeignWriter(), null, "clean open: no foreign writer");
         seedZeroRefContent(dbPath, 5);
+        assert.ok(fs.statSync(`${dbPath}-wal`).size > 0, "the fixture has committed WAL frames to reclaim");
         const lines: string[] = [];
         setLogCapture((_level, msg) => { lines.push(msg); });
         let result!: { archived: number; contentRowsDeleted: number };
@@ -180,6 +191,7 @@ test("#7680 site 1: gc (no vacuum) with NO foreign writer — the between-batch 
         assert.equal(result.contentRowsDeleted, 5, "zero-ref deletes commit");
         const skips = lines.filter((m) => SKIP_RE.test(m));
         assert.equal(skips.length, 0, "no skip: the TRUNCATE runs when no peer is present");
+        assert.equal(fs.statSync(`${dbPath}-wal`).size, 0, "the no-peer checkpoint actually reclaims the WAL");
     } finally {
         store.close();
         fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
