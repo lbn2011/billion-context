@@ -67,6 +67,10 @@ test("iot notice id is a dismissible builtin (no 400 on close)", () => {
     assert.equal(dismissUpgradeNotice(IOT_INCOMPAT_NOTICE_ID, process.env), true);
 });
 
+test("iot notice id is a dismissible builtin (no 400 on close)", () => {
+    assert.equal(dismissUpgradeNotice(IOT_INCOMPAT_NOTICE_ID, process.env), true);
+});
+
 test("visibleNotices: dismissing one hides only that one", () => {
     assert.equal(dismissUpgradeNotice(WM_FASTPATH_INTRO_ID, process.env), true);
     const v = visibleNotices();

@@ -4,12 +4,9 @@
 // other file touches per-notice code again. Display semantics (tone color,
 // action words) come from the web layer; activity predicates live HERE so the
 // server-side judgment never scatters back into route handlers.
-import fs from "node:fs";
-import path from "node:path";
 import { effectivePromptCacheRouting, loadConfigFile } from "./config.js";
 import { fileStorageBackend, fileStorageJsonWriter, fileStorageUnified, persistEnabled, resolveJsonWriterChoice, resolveStorageMode, unifiedSelectionIsSqlite } from "./knobs.js";
-import { resolveDshHome } from "./client-config.js";
-import { dshProfileDirs } from "./dsh-channel.js";
+import { dshIotThinkingActive } from "./dsh-channel.js";
 import { featureOverrideAbsent } from "./rollout.js";
 import { resolveBackendName } from "./storage/backend.js";
 import { getBlindTunnelStats } from "./mitm.js";
@@ -116,40 +113,6 @@ export function blindTunnelNoticeActive(env: NodeJS.ProcessEnv = process.env): b
     } catch {
         return false;
     }
-}
-
-/** Uncached: does ANY dsh profile carry the iot-thinking plugin? Never throws
- *  (no profiles / unreadable home ⇒ false — an advisory must not fail a page). */
-export function probeDshIotThinking(env: NodeJS.ProcessEnv = process.env): boolean {
-    let dirs: string[];
-    try {
-        dirs = dshProfileDirs(env);
-    } catch {
-        return false;
-    }
-    for (const dir of dirs) {
-        try {
-            if (fs.existsSync(path.join(dir, "node_modules", "dsh-plugin-iot-thinking", "package.json"))) return true;
-        } catch {
-            // unreadable profile: keep scanning the rest
-        }
-    }
-    return false;
-}
-
-/** Installed AND effective-enabled. The plugin's own default is enabled
- *  (its config-store seeds enabled: true), so a missing/unreadable config
- *  keeps the warning; only an explicit enabled: false silences it. */
-export function dshIotThinkingActive(env: NodeJS.ProcessEnv = process.env): boolean {
-    if (!probeDshIotThinking(env)) return false;
-    try {
-        const raw = fs.readFileSync(path.join(resolveDshHome(env), "plugin-data", "iot-thinking", "config.json"), "utf8");
-        const doc: unknown = JSON.parse(raw);
-        if (doc !== null && typeof doc === "object" && (doc as { enabled?: unknown }).enabled === false) return false;
-    } catch {
-        // absent/broken config ⇒ plugin runs on its default (enabled)
-    }
-    return true;
 }
 
 /** Currently-visible notices, in registry order. Never throws. */

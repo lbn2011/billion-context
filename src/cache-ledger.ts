@@ -23,6 +23,7 @@ import { billInputUsage } from "./billing.js";
 import { CALIBRATION_PROVENANCE_TEXT_ONLY, normalizeUpstreamOrigin } from "./util.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
 import { cacheLedgerLinesMax } from "./knobs.js";
+import { isProxyManagedCredential } from "./codex-integration/cc-switch.js";
 
 // Render window for handleAcpCache's detail:"full" text view (#1489). The
 // ledger itself is unbounded — this only bounds how many lines the text
@@ -716,7 +717,7 @@ export function credentialFingerprint(headers: Record<string, string> | undefine
             // Strip the auth-scheme envelope so "Bearer X" (authorization) and
             // a bare "X" (x-api-key) hash to the SAME credential identity.
             const v = value.trim().replace(/^Bearer\s+/i, "").trim();
-            if (v !== "") {
+            if (v !== "" && !isProxyManagedCredential(v)) {
                 // #1884 resign lane: SDK-HMAC-SHA256 authorization lines are
                 // re-signed EVERY request (Signature is an HMAC over the
                 // per-request date + body hash), so hashing the raw line
