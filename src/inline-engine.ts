@@ -376,18 +376,30 @@ function makeHttpDispatch(ctx: EngineContext): InlineEngine["dispatchHttp"] {
             const e = err as { name?: string; message?: string };
             const clientAbort = (e?.name === "AbortError" || /abort/i.test(String(e?.message ?? ""))) && (res.destroyed || res.writableEnded);
             if (clientAbort) ctx.log("info", `client aborted mid-stream: ${msg}`);
-            else if (err instanceof Error && err.stack) ctx.log("error", `${msg}\n${err.stack.split("\n").slice(1, 8).join("\n")}`);
-            else ctx.log("error", msg);
+            else if (!isExpectedFailFast(err)) {
+                if (err instanceof Error && err.stack) ctx.log("error", `${msg}\n${err.stack.split("\n").slice(1, 8).join("\n")}`);
+                else ctx.log("error", msg);
+            }
             if (res.destroyed) return;
             if (!res.headersSent) {
-                const status = msg.includes("exceeds") ? 413 : 502;
-                res.writeHead(status, { "content-type": "application/json" });
-                res.end(JSON.stringify({ error: "acp-proxy failure", detail: msg }));
+                const { status, headers, body } = buildProxyFailureResponse(msg, err);
+                res.writeHead(status, headers);
+                res.end(body);
             } else {
                 res.end();
             }
         }
     };
+}
+
+let liveWsBridge: ReturnType<typeof startInlineWsBridge> | undefined;
+
+/** Test seam: close the real inline bridge without replacing the engine. */
+export async function _closeInlineWsBridgeForTest(): Promise<void> {
+    const pending = liveWsBridge;
+    liveWsBridge = undefined;
+    const bridge = await pending?.catch(() => undefined);
+    await bridge?.close();
 }
 
 let engineFactory: () => Promise<InlineEngine> = startInlineEngine;
@@ -472,6 +484,7 @@ async function startInlineEngine(): Promise<InlineEngine> {
         isEgressProxied: (url) => resolveProxyDecision(opts.routes, opts.proxy, url, opts.proxyFallback).proxy !== undefined,
         instanceId: ctx.instanceId,
     });
+    liveWsBridge = bridge;
     const wsOrigin = bridge
         .then(b => b.origin)
         .catch((err: unknown) => {
