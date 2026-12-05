@@ -11,6 +11,7 @@ import {
     type Prompts,
     type PackSurface,
     type NudgeDecision,
+    type RenderStrategy,
 } from "acp-kernel";
 import { createHash } from "node:crypto";
 import { yieldToEventLoop } from "./yield-loop.js";
@@ -281,6 +282,14 @@ export interface PreflightDeps {
     prompts: Prompts;
     surface?: PackSurface;
     protocol: PreflightProtocol;
+    /** The render strategy the lane's prepare actually used for the outbound
+     *  processTurn (Prepared.renderTags). The CPU-only size probes must render
+     *  with the SAME strategy as the outbound so the estimate's tag-byte caliber
+     *  matches what is really forwarded — a hardcoded "text-only" under-counts
+     *  tool-result tags once a lane renders "text-plus-tool-result" (#8260) and
+     *  over-counts text tags under "none" (ACP_RENDER_NONE). Absent → "text-only"
+     *  (legacy behavior, byte-identical). */
+    renderTags?: RenderStrategy;
     url: string;
     headers: Record<string, string>;
     /** #3226: re-sign hook for body-covering signature lanes (CodeArts APIG
@@ -1893,7 +1902,7 @@ function recentZoneBoundaryRef(deps: PreflightDeps, messages: CoreMessage[], tok
         state: deps.session.state,
         config: noEmergencyTruncate(ccrLoopConfig(deps.session, deps.config)),
         tokenCount,
-        renderTags: "text-only",
+        renderTags: deps.renderTags ?? "text-only",
         contentStore: contentStoreOf(deps.session),
     });
     let boundary = -1;
@@ -2371,7 +2380,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
         const measureEst = (): number => {
             const turn = deps.core.processTurn({
                 messages, state: deps.session.state, config: noEmergencyTruncate(ccrLoopConfig(deps.session, activeConfig)),
-                tokenCount: currentTokens, renderTags: "text-only", contentStore: contentStoreOf(deps.session),
+                tokenCount: currentTokens, renderTags: deps.renderTags ?? "text-only", contentStore: contentStoreOf(deps.session),
             });
             measuredNudge = turn.nudge;
             deps.session.state = turn.state;
@@ -2625,7 +2634,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             state: deps.session.state,
             config: noEmergencyTruncate(ccrLoopConfig(deps.session, activeConfig)),
             tokenCount: currentTokens,
-            renderTags: "text-only",
+            renderTags: deps.renderTags ?? "text-only",
             contentStore: contentStoreOf(deps.session),
         });
         deps.session.state = turn.state;
@@ -2807,7 +2816,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                         state: deps.session.state,
                         config: noEmergencyTruncate(ccrLoopConfig(deps.session, next)),
                         tokenCount: currentTokens,
-                        renderTags: "text-only",
+                        renderTags: deps.renderTags ?? "text-only",
                         contentStore: contentStoreOf(deps.session),
                     });
                     // #2638: structural verdicts hold under relax too (coverage-based, zone-independent) — dead mass cannot close the gap either.
