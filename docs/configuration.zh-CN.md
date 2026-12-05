@@ -450,9 +450,7 @@ helper 只在启动时把配置文件读入进程内存一次，之后不会自�
 | Key | Type | Default | Env | Description |
 |-----|------|---------|-----|-------------|
 | `BILI_DSH_AUTHORED_COMPACTION` | boolean | true (on, #3901 flip) | — | 让 bili 本地应答 dsh 压缩摘要请求（返回折叠快照而非拒绝，#3733）：身份头 + 内核渲染格式的块摘要，零出口流量；重放经 #2432 再基线识别。 |
-| `BILI_DSH_CONTEXT_TAB` | boolean | true | — | dsh.contextTab 的 env 层（#4237）：0/false 移除 DSH 顶栏会话标签页（默认名 "billion-context"，其余一切照常工作）；其他取值强制开启并覆盖文件层；缺省 = 按文件层取值（默认 true）。下次页面加载 / dsh 重启生效。 |
-| `BILI_DSH_KEEP_COMMAND_COMPACT` | boolean | false | — | dsh.keepCommandCompact 的 env 层（#4872）：1/true 在 #3354 加载期 overlay 下保留 @deepseek-ai/dsh-command-compact 启用（只禁自动压缩 compaction-basic），恢复显式 /compact 命令给通过 ctx.commands.find(agent, "compact") 桥接的第三方插件；0/false 或缺省 = 现状两包同禁。下次 dsh 重启生效。 |
-| `BILI_DSH_AUTOREVIEW_BLOCK` | boolean | true (on by default, #4634) | — | dsh.autoReviewBlock 的 env 层（#4634）：0/false 恢复把 dsh auto-review 流量转发上游；其他值强制开启本地拦截并覆盖文件层；未设 = 文件层生效（默认开）。每请求读取，无需重启。 |
+| `BILI_DSH_CONTEXT_TAB` | boolean | true | — | dsh.contextTab 的 env 层（#4237）：0/false 移除 DSH 顶栏「上下文」标签页（其余一切照常工作）；其他取值强制开启并覆盖文件层；缺省 = 按文件层取值（默认 true）。下次页面加载 / dsh 重启生效。 |
 | `BILI_DSH_MAX_TESTED_VERSION` | string | 0.2.0-rc.2 (CI e2e anchor) | — | “dsh native lane 启动提示的“我们测过的最高版本”上限（#4545）：从注入包上方最近的 node_modules/@deepseek-ai/dsh/package.json 读出运行中的构建,**严格高于**上限才弹一条启动提示(持久日志 + 横幅),建议先回滚到上限版本。只覆盖"更新"一个方向:≤ 上限保持静默(旧版已知坏法有专门的失锁探测)。只提示、绝不拦截或阻断流量;新版本验证通过后抬高上限,空字符串 = 关闭本 lane 检查;解析不了的版本按静默处理;**读不到**(布局探测不可见,如桌面版把宿主包打进 app.asar,#5302)则弹一条「未能检测到」的显式提示而非保持沉默(关闭检查时同样闭嘴)。” |
 | `BILI_IDENTITY_HARVEST` | string | off | — | #5825 身份信道接线的采集开关（灰度门控下的回环本地转录/SQLite 采集）：缺省关闭、完全惰性；`all` 或逗号列表（`claude,codebuddy,mcode`）开启对应来源，且仅对回环身份请求生效，同时要求 pluginLaneServerHistory 灰度为开。任何无法判定的情形整轮退化为接线前路径，绝不做部分映射。设计上是开发/验证开关而非调参旋钮。 |
 | `BILI_STORAGE_BACKEND` | sqlite\|mysql | sqlite | — | storage.backend 的环境变量层（#3931）：sqlite（默认）或 mysql（已接线，#3388 第二+三步 —— 保存经异步影子队列入 mysql,同步读走 JSON 信封,replicas/ext/GC/fork 走异步孪生（#4911）;export 同样支持）。优先于文件层。 |
