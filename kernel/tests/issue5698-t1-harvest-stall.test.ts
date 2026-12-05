@@ -156,7 +156,7 @@ test("#5698 (A): partial fold sets the stall; T2 fires ahead of T1; distill clea
   });
   assert.equal(distilled.result.errors.length, 0, JSON.stringify(distilled.result));
   state = distilled.state;
-  assert.equal(state.nudge.t1HarvestStall, false, "distill clears the stall");
+  assert.equal(state.nudge.t1HarvestStall, undefined, "distill clears the stall without storing a false latch");
 
   turn = core.processTurn({ messages, state, config, tokenCount: 60_000 });
   state = turn.state;

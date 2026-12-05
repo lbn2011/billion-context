@@ -998,24 +998,27 @@ export function createCore(ports: Ports = {}): CompressionCore {
       // tracked — a fresh cadence starts from a clean slate.
       state.nudge.absorbedDebt = 0;
       state.nudge.absorbCount = 0;
-      // #5698: T1 harvest-stall accounting (consume-once). The tier-1 fire
-      // banked its offered pending; this fold answers it. A distill (any new
-      // block above tier 1) proves the distillation channel delivers — clear
-      // the stall. A message-shaped fold harvesting < STALL_HARVEST_RATIO of
-      // the offered pending is partial compliance: the T1 channel is not
-      // draining while the block pile keeps growing (#5671 treadmill) — set
-      // the stall so arbitration can route to mass-qualified distillation.
-      const distilled = state.blocks
-        .filter((b) => !preFoldBlockIds.has(b.blockId))
-        .some((b) => (b.tier ?? 1) > 1);
-      const firePending = state.nudge.lastT1FirePending;
-      if (distilled) {
-        state.nudge.t1HarvestStall = false;
-        state.nudge.lastT1FirePending = undefined;
-      } else if (firePending !== undefined && firePending > 0) {
-        state.nudge.t1HarvestStall =
-          tokensCompressed < STALL_HARVEST_RATIO * firePending;
-        state.nudge.lastT1FirePending = undefined;
+      // T1 harvest-stall measurement (#5698): compare what this fold actually
+      // reclaimed against the raw mass the last T1 nudge offered. A
+      // distillation fold (new tier >= 2 block) clears the flag regardless of
+      // ratio — progress on the higher tiers by definition; otherwise a
+      // harvest below STALL_HARVEST_RATIO latches the flag so decideNudge stops
+      // spending slots re-firing the unresponsive channel. Consume-once
+      // either way; no-op calls (blocksCreated === 0) leave the armed value in
+      // place, so only real folds count as evidence.
+      const producedDistillation = state.blocks.some(
+        (b) => !preFoldBlockIds.has(b.blockId) && b.tier >= 2,
+      );
+      const armedT1Pending = state.nudge.lastT1FirePending;
+      state.nudge.lastT1FirePending = undefined;
+      // Absent-only storage (#5698): "no stall" is the ABSENCE of the key, never a stored
+      // false — a stored false would serialize into every measured session's snapshot
+      // and drift the persistence goldens for zero information.
+      if (!producedDistillation && armedT1Pending !== undefined && armedT1Pending > 0) {
+        if (tokensCompressed / armedT1Pending < STALL_HARVEST_RATIO) state.nudge.t1HarvestStall = true;
+        else delete state.nudge.t1HarvestStall;
+      } else if (producedDistillation) {
+        delete state.nudge.t1HarvestStall;
       }
       // A successful compression is by definition viable progress — restart
       // the terminal-floor streak so the escape signal can only fire again
@@ -1629,6 +1632,9 @@ const nudgeNode: PipelineNode = {
           ...stamped.lastShownByTier,
           [nudge.tier]: ctx.tokenCount,
         };
+        // Rotation memory (#509): survives the compression-success reset so a
+        // compliant model draining raw ranges cannot restart every T1/T2 tie.
+        stamped.lastInjectedTier = nudge.tier;
       }
       // #5698: bank the offered tier-1 mass as the compliance denominator —
       // the first applyCompression after this fire compares its harvest
@@ -2396,6 +2402,13 @@ function decideNudge(input: NudgeInput): NudgeDecision {
   // nudge.tierGrowthTokens.{t1,t2,t3} may pin each mass trigger independently;
   // each unset tier keeps its derived default (T1 = growth step, T2/T3 = the
   // shared multiplier threshold), so absent config decides byte-identically.
+  // On the growth path a count-ready tier is NEVER short-circuited behind a
+  // ready T1 (#509): slots alternate — T1 keeps first pick until it has gone
+  // (nudge.lastInjectedTier), then the count-ready tier with the oldest
+  // cadence stamp wins (never-shown = oldest; tie -> lower tier) — so an
+  // explicitly lowered trigger is heard in sessions whose raw pending stays
+  // high, and neither side starves even if the model keeps ignoring or
+  // complying with one of them.
   const tier2Threshold = Math.round(
     nudgeGrowthTokens * (config.nudge.tier2GrowthMultiplier ?? 1.5),
   );
@@ -2543,6 +2556,29 @@ function decideNudge(input: NudgeInput): NudgeDecision {
           : `${label} T${best} distill: max pending ${bestPending} (T1 effective ${t1Eff}, T2 ${t2Pen}, T3 ${t3Pen}), usage ${Math.round(usage * 100)}%`;
     }
   } else if (growthReady) {
+    // Explicit count-triggered candidates (#509): reachable on the growth path
+    // REGARDLESS of t1Eff. The old T1-first short-circuit made an explicitly
+    // lowered tier2Trigger/tier3Trigger dead in any session whose raw
+    // compressible mass stayed >= nudgeGrowthTokens (billion-context-pi#628:
+    // 22 T1 blocks, t1Eff 100K-400K, zero T2 nudges across the session).
+    // Token-mass paths keep the legacy cascade below (implicit-vs-implicit,
+    // #379); with the default triggers (1000/2000) this pool stays empty ->
+    // byte-identical default behavior.
+    const countCandidates: CompressionTier[] = [];
+    if (config.tiers.enabled) {
+      if (t2CountReady) {
+        const lastShown = state.nudge.lastShownByTier[2] ?? 0;
+        if (lastShown === 0 || tokenCount - lastShown >= growthFloor) {
+          countCandidates.push(2);
+        }
+      }
+      if (t3CountReady) {
+        const lastShown = state.nudge.lastShownByTier[3] ?? 0;
+        if (lastShown === 0 || tokenCount - lastShown >= growthFloor) {
+          countCandidates.push(3);
+        }
+      }
+    }
     // #5698 stall escalation: while the T1 channel is proven non-draining,
     // a distill tier whose own mass qualifies may fire ahead of T1 — without
     // the normal `> t1Eff` dominance requirement (the treadmill state has
@@ -2571,6 +2607,37 @@ function decideNudge(input: NudgeInput): NudgeDecision {
         stallEscalated = true;
         injectedReason = `T2 distill ready: ${tiers[2]!.targetBlocks.length} tier-1 blocks (${t2Pen} tokens) >= ${tierThresholds[2]}${config.nudge.tierGrowthTokens?.t2 === undefined ? " (1.5x)" : ""}, usage ${Math.round(usage * 100)}%`;
       }
+    }
+    if (injectedTier === null && countCandidates.length > 0) {
+      // Slot rotation (#509): T1 keeps first pick until it has gone
+      // (lastInjectedTier !== 1 — fresh state, or the previous slot was a
+      // distill); then the slot hands to a count-ready tier, oldest cadence
+      // stamp first (never-shown = oldest, tie -> lower tier), and back to T1
+      // the next cycle. lastInjectedTier survives the compression-success
+      // reset, so a model that keeps draining raw ranges cannot restart every
+      // tie at T1 (the billion-context-pi#628 shape).
+      const t1Ready = t1Eff >= tierThresholds[1];
+      let chosen: CompressionTier;
+      if (t1Ready && (state.nudge.lastInjectedTier ?? null) !== 1) {
+        chosen = 1;
+      } else {
+        chosen = countCandidates[0]!;
+        let chosenStamp = state.nudge.lastShownByTier[chosen] ?? 0;
+        for (let i = 1; i < countCandidates.length; i++) {
+          const stamp = state.nudge.lastShownByTier[countCandidates[i]!] ?? 0;
+          if (stamp < chosenStamp) {
+            chosenStamp = stamp;
+            chosen = countCandidates[i]!;
+          }
+        }
+      }
+      injectedTier = chosen;
+      injectedReason =
+        chosen === 1
+          ? `T1 effective ${t1Eff} >= ${tierThresholds[1]}, growth ${growthSinceReference}, usage ${Math.round(usage * 100)}%`
+          : chosen === 2
+            ? `T2 distill ready: ${t2Count} tier-1 blocks >= tier2Trigger ${config.tiers.tier2Trigger} (${t2Pen} tokens), usage ${Math.round(usage * 100)}%`
+            : `T3 condense ready: ${t3Count} tier-2 blocks >= tier3Trigger ${config.tiers.tier3Trigger} (${t3Pen} tokens), usage ${Math.round(usage * 100)}%`;
     }
     if (injectedTier === null && t1Eff >= tierThresholds[1]) {
       injectedTier = 1;
