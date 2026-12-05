@@ -4430,7 +4430,12 @@ export async function preflightCompressIfNeeded(
         // would block cannot acquire upstream evidence: use the normal fold
         // path instead, without recording a persistent route refusal.
         const coreTextBytes = estimateCoreMessagesUpperBytes(prepared.processedMessages);
-        if (coreTextBytes > Math.max(DOOMED_PROBE_ABSOLUTE_BYTES, limit * DOOMED_PROBE_BYTES_PER_TOKEN)) {
+        const byteFloorTokens = Math.ceil(coreTextBytes / DOOMED_PROBE_BYTES_PER_TOKEN);
+        const overDoomBar = coreTextBytes > Math.max(DOOMED_PROBE_ABSOLUTE_BYTES, limit * DOOMED_PROBE_BYTES_PER_TOKEN);
+        const multiRoundInFlight = overDoomBar
+            && session.state.blocks.length > 0
+            && (prepared.nudge?.compressibleRanges ?? []).length > 0;
+        if (overDoomBar && !multiRoundInFlight) {
             // #7537 (owner ruling 2026-11-22): NO estimate-based refusal. The
             // doom math is a local guess multiplied by a window value that is
             // itself often wrong (fallback windows, #7205) — refusing on their
@@ -4449,7 +4454,12 @@ export async function preflightCompressIfNeeded(
             ? measuredOutbound(prepared) : undefined;
         const probeBlockedByEgress = probeMeasurement !== undefined
             && probeMeasurement.tokens > Math.max(declaredWindow, MIN_ASSUMED_WINDOW_TOKENS);
-        if (localRefusalHere) {
+        if (multiRoundInFlight) {
+            // #4920: fall out of the probe block into the fold-first regime below —
+            // do NOT forward the raw payload (that is the bet this bar exists to
+            // prevent), and do NOT refuse (the campaign continues).
+            log("warn", `[${session.id}] preflight trigger fired on estimate only (~${Math.round(textChannel)} text + ~${imageTokens} image vs window ${limit}) and the raw payload is past the doom bar (~${coreTextBytes} B ≈ ≥~${byteFloorTokens} tok; ${describeCoreTextDuplication(prepared.processedMessages)}) — continuing the multi-round convergence walk instead of refusing: active fold state plus compressible range(s) still visible, so folding can still close the gap (#4920); the post-fold doom check guards the actual forward`);
+        } else if (localRefusalHere) {
             // #3846: bili already refused this scope locally — the estimate-only
             // bet is spent. Fall through to fold/fail-fast instead of re-forwarding.
             log("warn", `[${session.id}] preflight trigger fired on estimate only (~${Math.round(textChannel)} text + ~${imageTokens} image vs window ${limit}) but this origin/model was locally refused (413) at an equal or wider window — NOT re-forwarding for evidence; falling through to fold/fail-fast (#3846)`);
