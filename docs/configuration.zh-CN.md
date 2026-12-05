@@ -329,6 +329,7 @@ helper 只在启动时把配置文件读入进程内存一次，之后不会自�
 | `compress.rules` | boolean | false | — | 通过注入的 acp_rule 工具提供持久模型提醒——对折叠硬保护；pi/omp 提供 /acp-rule 命令。仅代理模式生效——插件模式下宿主自管工具面，此项无效。 |
 | `compress.injectTool` | boolean | true | ACP_COMPRESS_TOOL | 向客户端注册 acp_compress 工具（仅全局层级生效）。 |
 | `compress.injectNudge` | boolean | true | ACP_COMPRESS_NUDGE | 窗口填满过程中发送增长提醒（仅全局层级生效）。 |
+| `compress.timeoutSeconds` | number \| null | unset (advertised tool budget with a 60 s floor) | — | compress 工具调用的客户端侧硬超时（#2524）：正数 = N 秒后中止；0/null = 关闭上限；未设置 = 沿用代理公布的工具预算（至少 60 秒）（仅全局层级生效）。 |
 | `compress.reasoning` | { drop?, threshold?, tail? } | drop true · threshold 2048 · tail false | — | 丢弃超过 2048 字符的已结束轮次推理块（drop 默认 true）；严格推理上游需设 drop:false。 |
 | `compress.absorb` | object | opt-in (disabled) | — | 可选即时蒸馏：把工具结果蒸馏成短摘要，原文进内容库。默认仅图片类结果参与。 |
 | `compress.degenerateRetry` | object | 1 attempt (built-in nudge) | — | 零可见输出回合（退化终端回合）的重试预算与 nudge 句配置。续接 nudge 只附在重试请求体上——不写入会话状态，客户端下一轮不重放。 |
@@ -1830,9 +1831,9 @@ ACP 原生 agent（当前为 `pi` 扩展）会在每个进程内向代理上报�
 - **状态：** ACTIVE
 - **说明：** 消息时间戳（#4313，PR #5236；缓存审计跟进后改为默认开）：bili 在每条消息首次出现时铸一个不可变的本地时间戳并渲染出来——线上每条 `<acp>` 压缩标签带上 `time="yyyy-MM-dd HH:mm:ss"` 属性、每次 compress 回执的指纹行追加 `[start – end]` 覆盖跨度、渲染出的块摘要带 Occurred 行。可见成本约每条消息 8 token。存戳是确定性渲染输入（只读存储值、不读墙钟），历史重发逐轮字节稳定——生产会话审计显示开关前后提示词缓存命中率相同。设为 `false` 可精确复现特性前（pre-#4313）的线上字节（无 time 属性、原提示词文案、无指纹跨度）。存储层无论开关都会记录时间戳，之后翻开开关即可浮现全史、无需丢数据。标志首次解析为开的那个重启，每个活跃会话付一次冻结前缀缓存重写。解析顺序：env（`BILI_MESSAGE_TIMESTAMPS`；`0` 强制关，其他任何值强制开，约定同 BILI_RESIGN）＞配置文件，且在每个代理实例启动时一次性解析——改开关需要重启实例。
 
-### 注入开关（仅全局生效）
+### 仅全局生效的设置（注入开关 + compress 超时）
 
-这两个开关只在**全局**层级生效。在按 provider 或按模型的 `compress` 块中设置它们无效。
+以下设置只在**全局**层级生效。在按 provider 或按模型的 `compress` 块中设置它们无效。
 
 #### `injectTool`
 
@@ -1847,6 +1848,13 @@ ACP 原生 agent（当前为 `pi` 扩展）会在每个进程内向代理上报�
 - **默认值：** `true`
 - **状态：** ACTIVE
 - **说明：** 当使用率越过阈值时注入自动压缩 nudge 消息。设为 `false`（或 `ACP_COMPRESS_NUDGE=0`）可禁用 nudge 注入。同时禁用 `injectTool` 和 `injectNudge` 在功能上类似 `passthrough`，区别在于代理仍会跟踪 token 使用量。
+
+#### `timeoutSeconds`
+
+- **类型：** `number` \| `null`
+- **默认值：** 未设置（应用内置 60s 兜底）
+- **状态：** ACTIVE
+- **说明：** agent 侧 `compress` 工具调用的可配置硬超时（#2524）。设为正数时，通过 agent 扩展（pi / omp / dsh / opencode 各通道）转发的 `compress` 执行将在 N 秒后被中止，并以错误形式报告给宿主（`timeout after …ms (compress.timeoutSeconds)`）；`0` 或 `null` 完全关闭硬上限（宿主自身的回合取消仍然有效）；未设置保持现状 —— 固定 60s 兜底。仅适用于 plugin 模式的宿主：proxy 模式的压缩在服务端执行、不受影响；provider HTTP 流式超时（`httpIdleTimeoutMs`）是独立的机制。每次调用时实时读取配置文件 —— 无需重启。
 
 ### 为什么第一次压缩要到 200k 才触发？
 

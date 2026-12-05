@@ -329,6 +329,7 @@ This index is generated from `website/config-reference/*.yaml` — edit the seed
 | `compress.rules` | boolean | false | — | Persistent model reminders delivered through an injected acp_rule tool, hard-protected from folds; pi/omp expose an /acp-rule command. Proxy-mode only — inert in plugin mode, where the host owns the tool surface. |
 | `compress.injectTool` | boolean | true | ACP_COMPRESS_TOOL | Register the acp_compress tool for clients (global level only). |
 | `compress.injectNudge` | boolean | true | ACP_COMPRESS_NUDGE | Send growth nudges as the window fills (global level only). |
+| `compress.timeoutSeconds` | number \| null | unset (advertised tool budget with a 60 s floor) | — | Hard timeout for the agent-side compress tool call (#2524): positive = abort after N seconds; 0/null = disable the cap; unset = advertised tool budget with a 60 s floor (global level only). |
 | `compress.reasoning` | { drop?, threshold?, tail? } | drop true · threshold 2048 · tail false | — | Drop finished-round reasoning runs longer than 2048 chars (drop: true by default); strict-reasoning upstreams need drop:false. |
 | `compress.absorb` | object | opt-in (disabled) | — | Opt-in instant distillation of tool results into short abstracts; originals go to the content store. By default only image-bearing results qualify. |
 | `compress.degenerateRetry` | object | 1 attempt (built-in nudge) | — | Retry budget and nudge sentences for turns that end with zero client-visible output (degenerate terminal turns). The continuation nudge rides the retry body only — it is never persisted into session state and never replayed on the client's next request. |
@@ -1845,9 +1846,9 @@ Independent of the zero-byte-cut re-issue (#2171), which keeps its own one-shot 
 - **Status:** ACTIVE
 - **Description:** Message timestamps (#4313, PR #5236; ON by default since the leak-audit follow-up): bili mints each message one immutable local-time stamp at first sight and renders it — a `time="yyyy-MM-dd HH:mm:ss"` attribute on every `<acp>` compression tag on the wire, a `[start – end]` coverage span appended to each compress-receipt fingerprint line, and an Occurred line in rendered block summaries. Cost is about 8 tokens per message when visible. Stamps are deterministic render inputs (rendered from stored values, never wall clock), so re-rendered history stays byte-stable turn over turn; live-session audits showed identical prompt-cache hit rates with the flag on vs off. Set `false` to reproduce the pre-#4313 bytes exactly (no time attribute, original prompt texts, no fingerprint span). Storage records the stamps either way, so opting in later surfaces full history without data loss. The first restart after which the flag resolves true pays one frozen-prefix cache rewrite per active session. Resolution is env (`BILI_MESSAGE_TIMESTAMPS`; `0` forces off, any other value forces on, same convention as BILI_RESIGN) over the config file, resolved once per proxy instance — changing the flag needs a restart.
 
-### Injection toggles (global only)
+### Global-only settings (injection toggles + compress timeout)
 
-These two toggles are honoured only at the **global** level. Setting them inside a per-provider or per-model `compress` block has no effect.
+These settings are honoured only at the **global** level. Setting them inside a per-provider or per-model `compress` block has no effect.
 
 #### `injectTool`
 
@@ -1862,6 +1863,13 @@ These two toggles are honoured only at the **global** level. Setting them inside
 - **Default:** `true`
 - **Status:** ACTIVE
 - **Description:** Inject automatic compression-nudge messages when usage thresholds are crossed. Set `false` (or `ACP_COMPRESS_NUDGE=0`) to disable nudge injection. Disabling both `injectTool` and `injectNudge` is functionally similar to `passthrough`, except the proxy still tracks token usage.
+
+#### `timeoutSeconds`
+
+- **Type:** `number` \| `null`
+- **Default:** unset (advertised tool budget with a 60 s floor applies)
+- **Status:** ACTIVE
+- **Description:** Configurable hard timeout for the agent-side `compress` tool call (#2524). When set to a positive number, a `compress` execution forwarded through an agent extension (pi / omp / dsh / opencode lanes) is aborted after N seconds and reported to the host as an error (`timeout after …ms (compress.timeoutSeconds)`); `0` or `null` disables the hard cap entirely (the host's own turn cancellation still works); unset keeps today's behavior — a advertised tool budget with a 60 s floor. Applies to plugin-mode hosts only: proxy-mode compression runs server-side and is unaffected, and provider HTTP streaming timeouts (`httpIdleTimeoutMs`) are a separate mechanism. Read live from the config file on each call — no restart needed.
 
 ### Why the first compaction waits until 200k
 
