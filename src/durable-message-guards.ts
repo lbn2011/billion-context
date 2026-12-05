@@ -11,9 +11,11 @@
 // contents — changes), and the agent-loop runtime-context snapshot (#2481:
 // sandbox/approval policy state, self-declared "supersedes earlier
 // runtime-context snapshots" — resent only when the runtime context CHANGES,
-// not every turn) — plus a FOURTH carrier from the dsh PLUGIN ecosystem
+// not every turn) — plus TWO carriers from the dsh PLUGIN ecosystem
 // (#2446: dsh-skill-mcp-manager's \x3cmcp_catalog\x3e block, the first entry
-// whose emitter is not dsh core). ACP compression treats every history
+// whose emitter is not dsh core; #4495: dsh-mnemon's runtime memory snapshot
+// — the user profile + working reference, re-injected only when the rendered
+// text CHANGES). ACP compression treats every history
 // message as consumable, so one fold of any carrier silently kills its
 // guidance forever (the host will not resend what it believes is already
 // present). The structured source.kind these hosts stamp internally never
@@ -271,6 +273,29 @@ export function dshRuntimeContextPath(msg: CoreMessage): string | undefined {
         : undefined;
 }
 
+/** dsh mnemon memory-snapshot identity (#4495): the durable runtime memory
+ *  snapshot injected by the THIRD-PARTY plugin dsh-mnemon — the user's
+ *  always-on persona context (USER.md user profile + MEMORY.md working
+ *  reference) carried as ONE plain user/text message whose body starts with
+ *  the header line "MNEMON RUNTIME MEMORY SNAPSHOT" followed by a Revision
+ *  line and \x3cruntime-memory-file name=…\x3e sections (source:
+ *  dsh-mnemon/lib/index.js memorySnapshotMessage(); author-reported shape,
+ *  verified against a live session in the #4495 report). The plugin gates
+ *  re-injection on exact-text equality (injectedMemoryText), so a stable
+ *  profile is injected ONCE and never again — one fold silently kills the
+ *  session's persona forever (same fingerprint-gate contract as #2419;
+ *  second entry whose emitter is the dsh plugin ecosystem rather than dsh
+ *  core, cf. #2446). The marker matches the header line rather than any
+ *  inner section tag so a layout change cannot silently disarm the
+ *  classifier; matching stays narrow on purpose (a false positive is benign
+ *  — a matching message simply stays visible). #2766: assistant-role
+ *  messages are never carriers (see dshSkillCatalogPath). */
+export function dshMnemonMemoryPath(msg: CoreMessage): string | undefined {
+    return msg.role !== "assistant" && msg.contentType === "text" && typeof msg.text === "string" && msg.text.includes("MNEMON RUNTIME MEMORY SNAPSHOT")
+        ? "durable/mnemon-memory"
+        : undefined;
+}
+
 /** #2286 wire shape (AUTO_INJECTED_NOTIFICATION_PREFIXES in src/server.ts):
  *  the dsh agent loop injects one timestamp notice before each turn,
  *  "Time sampled while preparing turn N, step M: <ts> …". Kept local — this
@@ -498,8 +523,8 @@ function startsWithAsciiCI(hay: string, needle: string): boolean {
     return true;
 }
 
-/** dsh lane classifier: any of the fourteen evidence-backed identities → its
- *  canonical path (five durable carriers + nine foldable one-shot injections).
+/** dsh lane classifier: any of the fifteen evidence-backed identities → its
+ *  canonical path (six durable carriers + nine foldable one-shot injections).
  *  Every classified message loses Rule-3 last-user anchor eligibility (#5109/
  *  #5173); only `durable/*` paths are actually pinned by the default policy —
  *  the oneshot/ families ride here purely so an injection can never displace
@@ -511,6 +536,7 @@ function dshDurableToolPath(msg: CoreMessage): string | undefined {
         dshWorkspaceInstructionsPath(msg) ??
         dshRuntimeContextPath(msg) ??
         dshMcpCatalogPath(msg) ??
+        dshMnemonMemoryPath(msg) ??
         dshTimeContextPath(msg) ??
         dshPastedImagePath(msg) ??
         dshToolJobNoticePath(msg) ??
@@ -597,6 +623,7 @@ export const oneShotCarrierPaths: Record<string, DurableMessageClassifier> = {
         dshWorkspaceInstructionsPath(msg) ??
         dshRuntimeContextPath(msg) ??
         dshMcpCatalogPath(msg) ??
+        dshMnemonMemoryPath(msg) ??
         dshTimeContextPath(msg) ??
         dshPastedImagePath(msg) ??
         dshToolJobNoticePath(msg) ??
@@ -609,17 +636,12 @@ export const oneShotCarrierPaths: Record<string, DurableMessageClassifier> = {
 };
 
 /** #5142: raw-content pre-filter markers for the stored-row backfill — the
- *  exact marker strings of the fourteen dsh classifiers above (twenty markers:
- *  the workspace-instructions family contributes four, the runtime-context
- *  family two — the pre-0.2.2-rc.3 "Current runtime context" literal and the
- *  0.2.2-rc.3 lead-in without its trailing colon, which both the
- *  first-snapshot and re-send intros share, #7085 — the mnemon family
- *  contributes two, the agent-relay family two, the image-offload family two,
- *  and #7264 skill-load and #8177 memory-recall contribute one each), so a
- *  unified-store row can be screened with cheap substring checks BEFORE
- *  JSON.parse (rows may carry megabytes of base64 media). Lockstep with the
- *  classifiers is enforced in
- *  tests/issue5142-expected-rebase.test.ts. */
+ *  exact marker strings of the fifteen dsh classifiers above (twenty-one raw
+ *  markers, including workspace-instruction revisions, both runtime-context
+ *  lead-ins, the mnemon variants, and both image-offload variants). Screen
+ *  unified-store rows with cheap substring checks BEFORE JSON.parse (rows may
+ *  carry megabytes of base64 media). Lockstep with the classifiers is enforced
+ *  in tests/issue5142-expected-rebase.test.ts. */
 export const dshCarrierRawMarkers: readonly string[] = [
     "\x3cavailable_skills\x3e",
     "\x3cskill_content name=",
@@ -636,6 +658,7 @@ export const dshCarrierRawMarkers: readonly string[] = [
     "[MNEMON] ",
     "[MNEMON RUNTIME MEMORY",
     "\x3crelevant-memories\x3e",
+    "MNEMON RUNTIME MEMORY SNAPSHOT",
     "Background subagent ",
     " sent a message: ",
     "; request preview ",

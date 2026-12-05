@@ -469,7 +469,7 @@ describe("#5142 carrier classifier units", () => {
     test("dshCarrierRawMarkers stay in lockstep with the dsh lane classifiers", () => {
         const cls = oneShotCarrierPaths.dsh;
         assert.ok(cls !== undefined, "dsh lane must have a classifier registry entry");
-        assert.ok(dshCarrierRawMarkers.length >= 20, "twenty raw markers for the fourteen known dsh carrier families (including skill-load and memory-recall)");
+        assert.ok(dshCarrierRawMarkers.length >= 21, "twenty-one raw markers for the fifteen known dsh carrier families (including skill-load, memory-recall, and mnemon-memory)");
         // Markers that only occur mid-template need their fixed left context to
         // be a standalone classifiable shape (the relay wrapper's sender-id slot
         // varies, so the joint alone cannot classify).
