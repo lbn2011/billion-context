@@ -18,7 +18,7 @@ import { codexAlignedWindow, codexWindowNetsOutputHeadroom } from "../codex-mode
 import { DecodedRequestAdmission, DecodedRequestBusyError } from "../request-body-budget.js";
 import { hostIdForLog, maskHeadersForLog, maskUrlForLog, maskUrlsInText } from "../log-mask.js";
 import { bodyMightCarryImages, buildIncomingImageIndex, pruneRetrieveImgExports, refreshIncomingImageIndex, type IndexedImage } from "../image-restore.js";
-import { durableMessageToolPaths, withDurableProtection } from "../durable-message-guards.js";
+import { durableMessageToolPaths, withBiliDurableProtection, withDurableProtection } from "../durable-message-guards.js";
 import { biliToolsDeclaredOnWire, countBiliToolUses, declaresMcpBiliToolsOnWire, evaluateSelfHealRound, pluginLaneDegraded, pluginLaneRestore } from "../session-self-heal.js";
 import { acquireInFlight, getSessionAsync, hasProcessedState, markDirty, peekSession, releaseInFlight, storeEffectiveConfig, tickPostRebuildAnchor, withSessionLock, type Session } from "../session.js";
 import { witnessForkedGeneration } from "../generation-boundary.js";
@@ -3383,6 +3383,9 @@ async function handleRequest(
         storeEffectiveConfig(session, reqConfig);
         const durableClassifier = pluginAgent ? durableMessageToolPaths[pluginAgent] : undefined;
         if (durableClassifier !== undefined) reqConfig = withDurableProtection(reqConfig, durableClassifier);
+        // #2555: explicit first-line declarations protect on every lane while
+        // retaining the resolved classifier and configured user predicates.
+        reqConfig = withBiliDurableProtection(reqConfig);
         // acquireInFlight must precede the lock so evictOldest() cannot flush
         // this session between getSession and lock acquisition (inFlight===0
         // window). Released in the outer finally after forward completes.

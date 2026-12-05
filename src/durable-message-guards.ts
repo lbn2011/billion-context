@@ -530,6 +530,31 @@ export const durableMessageToolPaths: Record<string, DurableMessageClassifier> =
     dsh: dshDurableToolPath,
 };
 
+/** #2555: injector-side self-declaration on the first line. This explicit
+ *  opt-in applies to every lane, independently of the host classifier registry.
+ *  kind is diagnostic only; attributed, self-closing and CRLF forms are valid.
+ *  Preserve #2766's role boundary so an assistant echo cannot become durable. */
+export function biliDurableMarkerGuard(msg: CoreMessage): boolean {
+    if (msg.role === "assistant" || msg.contentType !== "text" || typeof msg.text !== "string" || msg.text.length === 0) return false;
+    let firstLine = msg.text.split("\n", 1)[0] ?? "";
+    if (firstLine.endsWith("\r")) firstLine = firstLine.slice(0, -1);
+    if (!firstLine.startsWith("\x3cbili-durable")) return false;
+    const next = firstLine["\x3cbili-durable".length];
+    if (next !== "\x3e" && next !== "/" && next !== " " && next !== "\t") return false;
+    return firstLine.endsWith("\x3e");
+}
+
+/** Keep explicit lane-less declarations alongside existing user-pattern and
+ *  host protection. The function is attached after clone-safe config stamping. */
+export function withBiliDurableProtection(config: Config): Config {
+    const existing = config.isMessageProtected;
+    if (existing === biliDurableMarkerGuard) return config;
+    return {
+        ...config,
+        isMessageProtected: existing ? (msg) => existing(msg) || biliDurableMarkerGuard(msg) : biliDurableMarkerGuard,
+    };
+}
+
 /** True when a pattern list already classifies the durable identity space —
  *  i.e. the user has taken over the durable policy themselves (any pattern
  *  whose first path segment is `durable`, in either protection list). */

@@ -8,7 +8,7 @@ import { maxSessions as knobMaxSessions, sessionWarmMax, sessionWarmMaxBytes, se
 import { configFileEpoch, loadConfigFile, loadNamedProviders } from "./config.js";
 import { applyCompressSettings, combineMessageProtectedPredicate, hasCompressSettings, resolveContextLimitValue, type ResolvedKernelConfig } from "./compress-settings.js";
 import { agentProviderRecipes } from "./agent-providers.js";
-import { durableMessageToolPaths, withDurableProtection } from "./durable-message-guards.js";
+import { durableMessageToolPaths, withBiliDurableProtection, withDurableProtection } from "./durable-message-guards.js";
 import type { AnonymousProvenance } from "./anon-provenance.js";
 import type { WireProtocol } from "./util.js";
 import type { InboundSlot, SeamSlot } from "./cache-ledger.js";
@@ -924,7 +924,7 @@ export function effectiveConfig(session: Session | undefined, fallback: Config):
         const live = liveFileOverlayConfig(fallback);
         const lane = typeof session?.metadata["pluginAgent"] === "string" ? session.metadata["pluginAgent"] : undefined;
         const classifier = lane ? durableMessageToolPaths[lane] : undefined;
-        return classifier && !live.messagePathOf ? withDurableProtection(live, classifier) : live;
+        return withBiliDurableProtection(classifier && !live.messagePathOf ? withDurableProtection(live, classifier) : live);
     }
     const base = stored && typeof stored === "object" ? { ...fallback, ...(stored as Partial<Config>) } : fallback;
     // #2446 follow-up (CI regression): the per-lane durable classifier is a
@@ -937,7 +937,7 @@ export function effectiveConfig(session: Session | undefined, fallback: Config):
     const restored = restoreProtectedUserPatterns(base);
     const lane = typeof session?.metadata["pluginAgent"] === "string" ? session.metadata["pluginAgent"] : undefined;
     const classifier = lane ? durableMessageToolPaths[lane] : undefined;
-    return classifier && !restored.messagePathOf ? withDurableProtection(restored, classifier) : restored;
+    return withBiliDurableProtection(classifier && !restored.messagePathOf ? withDurableProtection(restored, classifier) : restored);
 }
 
 /** Rebuild the host isMessageProtected predicate from the clone-safe
