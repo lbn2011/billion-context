@@ -18,8 +18,8 @@ import { preflightCompress, type PreflightDeps } from "../src/preflight.ts";
 // range) the range never folds at all. Reproduced live in gate:local
 // (gate-1025, session pfa-b2e6ad642ba303ae: "64 chars"/"77 chars" rejections).
 //
-// Fix: splitChunks' minUnits floor applies in BOTH baseline regimes — a chunk
-// below the min-chars floor is merged forward with the oversized message
+// Fix: the minimum-token floor applies in BOTH baseline regimes — a chunk
+// below the token gate is merged forward with the oversized message
 // instead of being emitted as a standalone span.
 //
 // Discriminator: the summarization request must carry BOTH the call marker and
@@ -39,7 +39,7 @@ function pairFixture(): { core: ReturnType<typeof createCore>; config: ReturnTyp
     const config = defaultConfig(WINDOW, {
         preserveRecentMessages: 1,
         preserveRecentTokens: 2000,
-        compress: { minCompressRange: 5000, maxSummaryLength: 20000, minSummaryLength: 50 },
+        compress: { minCompressRange: 1250, maxSummaryLength: 20000, minSummaryLength: 50 },
     });
     const messages: CoreMessage[] = [
         { id: "u1", role: "user", contentType: "text", text: "U1 ".repeat(5000) },

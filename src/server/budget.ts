@@ -445,7 +445,7 @@ export function dshLedgerFloorTokens(metadata: Record<string, unknown> | undefin
 // compress would atomically reject — the nudge-vs-compress/acp_status
 // contradiction of #2104, which fed a compress-loop (4 rejected/burned calls
 // in 9 steps). Gate the override on the SAME submit gate compress applies —
-// chars >= minCompressRange (#847, the postCompressTail/handleAcpStatus
+// tokens >= minCompressRange (#847, the postCompressTail/handleAcpStatus
 // filter, mirroring the kernel's own pendingByTier expression): the emergency
 // line may only advertise ranges that are executable. minCompressRange 0
 // (default) preserves the legacy any-non-empty-list semantics for direct
@@ -474,7 +474,7 @@ export function emergencyNudge(nudge: NudgeDecision | null | undefined, escalati
     // cycle) — this early-advertising arm must not re-arm against the same
     // bad reading. Hand-built decisions without the bit keep pre-fix semantics.
     if ((nudge.breakdown?.pressureDeferredNoSample ?? 0) === 1) return false;
-    if (!nudge.compressibleRanges.some((r) => minCompressRange <= 0 || (r.chars ?? r.tokens * 4) >= minCompressRange)) return false;
+    if (!nudge.compressibleRanges.some((r) => minCompressRange <= 0 || r.tokens >= minCompressRange)) return false;
     const b = nudge.breakdown;
     const minBenefit = b?.minPressureBenefit;
     return !(typeof minBenefit === "number" && Number.isFinite(minBenefit) && minBenefit > 0 && (b.maxPending ?? 0) < minBenefit);

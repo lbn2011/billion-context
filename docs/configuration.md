@@ -302,7 +302,7 @@ This index is generated from `website/config-reference/*.yaml` — edit the seed
 | `compress.streamSummary` | boolean | false (unset) | — | Force preflight summarization to run as a streaming (SSE) call from the first attempt. The error-driven self-learn handles stream-mandating upstreams on its own (any 400 on a non-streaming summary triggers a one-shot SSE probe, #2494) but NEVER arms on gateway timeouts (e.g. Cloudflare HTTP 524): set this where such a gateway sits between bili and the origin, or simply to skip the one probe round-trip. |
 | `compress.preserveRecentMessages` | number | 3 | — | The most recent messages stay soft-protected from folds. |
 | `compress.preserveRecentTokens` | number | kernel ≈5000 | — | The most recent tokens stay soft-protected from folds. |
-| `compress.minCompressRangeChars` | number (deprecated alias: minCompressRange) | kernel ≈5000 | — | Smallest foldable range, in characters; shorter ranges never fold. |
+| `compress.minCompressRange` | number (deprecated alias: minCompressRangeChars) | kernel ≈1250 | — | Smallest foldable range, in tokens; shorter ranges never fold. |
 | `compress.maxSummaryLength` | number | kernel 20000 | — | Hard character cap on ONE generated summary; longer replies are rejected whole (no truncation, no retry). External summarizers are told this exact cap up front (#3635). 0 = unbounded. |
 | `compress.minSummaryLength` | number | kernel 50 | — | Character floor for generated summaries: a single range must meet it alone; a multi-range batch passes when its combined summaries reach it (#5894). 0 = disabled. External summarizers remain held to the per-summary floor (#3635). |
 | `compress.reconcile` | "off" \| "warn" \| "repair" | "repair" | BILI_FOLD_RECONCILE | Reconcile folded state when the client rewinds or rewrites history between turns. |
@@ -365,7 +365,7 @@ This index is generated from `website/config-reference/*.yaml` — edit the seed
 | `compress.reasoning.drop` | boolean | true | — | Drop finished-round reasoning runs longer than the threshold. |
 | `compress.reasoning.threshold` | number | 2048 | — | Character threshold above which finished reasoning runs are dropped. |
 | `compress.reasoning.tail` | boolean | false | — | (#7144 follow-up) Also drop reasoning from any CLOSED round in the protected tail, not only compress turns — a tool call whose result arrived with at least one message after it, or an assistant text turn that is no longer the last message. Those rounds leave the protected window at the next fold anyway, so dropping early reclaims the tokens now; the in-flight round is never touched. Strict-echo upstreams are unaffected: #762/#2169 blank-echo normalization runs after the drop. |
-| `compress.minCompressRange` | number | same as minCompressRangeChars | — | Deprecated alias of minCompressRangeChars (accepted, mapped onto it). _(deprecated)_ |
+| `compress.minCompressRangeChars` | number | same as minCompressRange | — | Deprecated alias of minCompressRange (accepted, mapped onto it; legacy char values are now read as tokens). _(deprecated)_ |
 | `compress.cacheLedgerLinesMax` | number (≥ 0) | 0 | BILI_CACHE_LEDGER_LINES_MAX | Cap on the cache-ledger `lines` array kept in session metadata. The ledger rides inside metadata_json, which is rewritten as one blob on every save; unbounded, one session reached 39,448 lines / 16.7 MiB and made each save multi-second. Off by default (0 = unlimited) because the ledger is a diagnostic history; opt in to bound the per-save cost. |
 | `compress.foldMaxOrder` | number (≥ 1) | 32768 | BILI_FOLD_MAX_ORDER | Length of the fold order backbone (ids + positional canon) persisted in session metadata, and the anchor window kept alongside it. Larger values tolerate longer client resends before the backbone is treated as stale; the default keeps the blob near 4.6 MB on a 1,400-block session. |
 | `compress.foldFastResendDelta` | number (≥ 1) | 512 | BILI_FOLD_FAST_RESEND_DELTA | Largest appended tail (in messages) still recognized as a clean resend: the fold reconcile pass then rolls the backbone forward instead of walking the full claim ladder. On a 78k-message steady-state turn that walk cost 3.2 s of a 7.5 s local turn. |
@@ -1563,18 +1563,18 @@ For each request, the proxy resolves the settings by longest-URL-prefix match (t
 - **Status:** ACTIVE
 - **Description:** Token budget reserved for recent-message protection. Maps to the kernel field `preserveRecentTokens`.
 
-#### `minCompressRangeChars`
-
-- **Type:** `number`
-- **Default:** *(kernel default, typically `5000`)*
-- **Status:** ACTIVE
-- **Description:** Minimum range size, in **characters** (not tokens), for a message range to be eligible for compression; smaller ranges are skipped. English/code averages ~4 chars per token, CJK ~1-2, so the same number reads ~4× more permissive for English text than a token-based mental model. Maps to the kernel field `compress.minCompressRange`.
-
 #### `minCompressRange`
 
 - **Type:** `number`
-- **Status:** DEPRECATED (alias of `minCompressRangeChars`, kept for backward compatibility)
-- **Description:** Legacy name for `minCompressRangeChars` — same kernel mapping (`compress.minCompressRange`), same unit (characters). When both keys are set at the same level the canonical name wins; across levels the deeper level wins regardless of which name it uses.
+- **Default:** *(kernel default, typically `1250`)*
+- **Status:** ACTIVE
+- **Description:** Minimum range size, in **tokens**, for a message range to be eligible for compression; smaller ranges are skipped. Language-neutral: CJK counts ~1 char per token, English/code ~4, so one value encodes the same token budget for any script. Maps to the kernel field `compress.minCompressRange`.
+
+#### `minCompressRangeChars`
+
+- **Type:** `number`
+- **Status:** DEPRECATED (alias of `minCompressRange`, kept for backward compatibility)
+- **Description:** Legacy name for `minCompressRange` — same kernel mapping (`compress.minCompressRange`). Values written under this name were historically interpreted as **characters** and are now reinterpreted as **tokens**: a legacy `5000` now requires ~5000 tokens (≈20000 Latin chars) instead of 5000 chars. When both keys are set at the same level the canonical name wins; across levels the deeper level wins regardless of which name it uses.
 
 #### `maxSummaryLength`
 

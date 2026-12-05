@@ -776,9 +776,9 @@ function truncateSummaryToLimit(text: string, maxChars: number, minChars: number
     return out.length <= maxChars && out.trim().length >= minChars ? out : null;
 }
 
-// #4740: merge away poison fragments — chunks whose char mass is below
-// the kernel's minCompressRange gate. applyCompression counts msg.text
-// chars and rejects such a range ATOMICALLY, so folding it wastes a whole
+// #4740: merge away poison fragments — chunks whose token mass is below
+// the kernel's minCompressRange gate. applyCompression counts message
+// tokens and rejects such a range ATOMICALLY, so folding it wastes a whole
 // round (and in the batch lane, one span per range, the range never folds
 // at all). Extend the FOLLOWING chunk to swallow the fragment; a trailing
 // fragment folds into the previous chunk instead. Budget discipline is
@@ -788,13 +788,16 @@ function truncateSummaryToLimit(text: string, maxChars: number, minChars: number
 function mergeSubMinimumFragments(
     messages: CoreMessage[],
     spans: Array<[number, number]>,
-    minChars: number,
+    minTokens: number,
     isCoveredIdx?: (idx: number) => boolean,
 ): Array<[number, number]> {
-    if (minChars <= 0 || spans.length === 0) return spans;
-    const chars = (s: [number, number]) => {
+    if (minTokens <= 0 || spans.length === 0) return spans;
+    const tokens = (s: [number, number]) => {
         let total = 0;
-        for (let i = s[0]; i <= s[1]; i++) total += (messages[i]?.text ?? "").length;
+        for (let i = s[0]; i <= s[1]; i++) {
+            const message = messages[i];
+            if (message) total += countMessageTokens(message);
+        }
         return total;
     };
     const out: Array<[number, number]> = [];
@@ -803,7 +806,7 @@ function mergeSubMinimumFragments(
         const s = spans[i]!;
         const run: [number, number] = fragStart >= 0 ? [fragStart, s[1]] : [s[0], s[1]];
         const blockedByCoverage = i + 1 < spans.length && (isCoveredIdx?.(spans[i + 1]![0]) ?? false);
-        if (chars(run) < minChars && i < spans.length - 1 && !blockedByCoverage) {
+        if (tokens(run) < minTokens && i < spans.length - 1 && !blockedByCoverage) {
             fragStart = run[0];
             continue;
         }
@@ -815,7 +818,7 @@ function mergeSubMinimumFragments(
         // the covered boundary would fold covered content into a new range —
         // worse than the churn.
         // A trailing fragment (nothing ahead to swallow it) folds backward.
-        if (chars(run) < minChars && out.length > 0) out[out.length - 1]![1] = run[1];
+        if (tokens(run) < minTokens && out.length > 0) out[out.length - 1]![1] = run[1];
         else out.push(run);
         fragStart = -1;
     }
@@ -823,10 +826,11 @@ function mergeSubMinimumFragments(
 }
 
 // minUnits: never close a chunk below this many countText units while more
-// messages remain — a chunk under config.compress.minCompressRange chars is
-// rejected by applyCompression, so such a chunk would waste a whole round.
-// (The char-count regime needs this because its budget can be far smaller
-// than minCompressRange on small windows.)
+// messages remain — a chunk under config.compress.minCompressRange tokens is
+// rejected by applyCompression, so such a chunk would waste a whole round. In
+// the char-count regime (#553) the caller passes the 4× worst-case conversion
+// of that token gate. (That regime needs this because its budget can be far
+// smaller than the gate on small windows.)
 function splitChunks(
     messages: CoreMessage[],
     startIdx: number,
@@ -1957,8 +1961,12 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
     }
     const budget = Math.max(MIN_CHUNK_TOKENS, Math.floor(limit * CHUNK_FRACTION));
     // applyCompression rejects ranges below config.compress.minCompressRange
-    // chars, so never spend a summarization call on a chunk that can't apply.
-    const minChars = deps.config.compress.minCompressRange;
+    // tokens, so never spend a summarization call on a chunk that can't apply.
+    const minTokens = deps.config.compress.minCompressRange;
+    // Char-regime (#553 upper-bound) equivalent of the token gate: worst case is
+    // 4 chars per token (all-Latin), so a span this large always clears the
+    // kernel's token gate regardless of script mix.
+    const minGateChars = minTokens * 4;
     // #4740/#1372: fragment merging must not glue a poison fragment onto a
     // span that begins with an already-covered message — that span's pure
     // "already covered" preview verdict IS the #1372 diagnosable trace.
@@ -2502,7 +2510,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
         // rounds and misreports "N viable ranges tried"; with them gone the
         // empty-list path below can reach the #330 soft-zone relaxation.
         const viable = viableRanges(turn.nudge?.compressibleRanges ?? []);
-        const aboveMin = viable.filter((r) => minChars <= 0 || (r.chars ?? r.tokens * 4) >= minChars);
+        const aboveMin = viable.filter((r) => minTokens <= 0 || r.tokens >= minTokens);
         // #2638: spans whose previews returned a structural "no new compressible
         // messages" verdict can never fold through plain refs — the kernel keeps
         // advertising them, so without this filter every round re-walks and
@@ -2522,8 +2530,8 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
         // ranges existed but were all under the gate.
         if (ranges.length === 0 && aboveMin.length === 0 && viable.length > 0 && !subMinNoted) {
             subMinNoted = true;
-            deps.log("warn", `[preflight] ${viable.length} viable range(s) are below minCompressRange (${minChars} chars); none foldable`);
-            noteSkip(`all ${viable.length} viable range(s) below minCompressRange (${minChars} chars)`);
+            deps.log("warn", `[preflight] ${viable.length} viable range(s) are below minCompressRange (${minTokens} tokens); none foldable`);
+            noteSkip(`all ${viable.length} viable range(s) below minCompressRange (${minTokens} tokens)`);
         }
         rangesRemaining = ranges.length;
         if (ranges.length > 0) result.hadFoldableCandidates = true;
@@ -2583,7 +2591,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                         contentStore: contentStoreOf(deps.session),
                     });
                     // #2638: structural verdicts hold under relax too (coverage-based, zone-independent) — dead mass cannot close the gap either.
-                    const relaxedRanges = filterDeadRanges(deps.session, viableRanges(probe.nudge?.compressibleRanges ?? []).filter((r) => minChars <= 0 || (r.chars ?? r.tokens * 4) >= minChars));
+                    const relaxedRanges = filterDeadRanges(deps.session, viableRanges(probe.nudge?.compressibleRanges ?? []).filter((r) => minTokens <= 0 || r.tokens >= minTokens));
                     const relaxedPotential = resolvableMass(relaxedRanges);
                     if (imageSavingBound(relaxedRanges, probe.messages) > 0 || calibrateFoldMass(relaxedPotential) * FUTILITY_SLACK >= deficit) {
                         activeConfig = relaxedConfig(deps.config);
@@ -2659,7 +2667,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                 break;
             }
             failure = { kind: "exhausted", deterministic: true, detail: relaxed ? relaxedExhaustedDetail : subMinNoted
-                ? `no foldable compressible ranges remain: all ${viable.length} viable range(s) are below minCompressRange (${minChars} chars)`
+                ? `no foldable compressible ranges remain: all ${viable.length} viable range(s) are below minCompressRange (${minTokens} tokens)`
                 : deadNoted
                     ? `no foldable compressible ranges remain: ${deadDroppedTotal} range(s) carry previously-dead structural verdicts (#2638)`
                     : "no compressible ranges remain in the conversation" };
@@ -2816,14 +2824,14 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                         triedKeys.add(skipKey);
                         rangesTried += 1;
                     }
-                    // #4740: the min-chars floor applies in BOTH regimes. With
+                    // #4740: the minimum-token floor applies in BOTH regimes. With
                     // minUnits = 0 a pair range whose tool-result alone exceeds the
                     // budget split into [call-only fragment][oversized result], and
                     // the fragment's preview is atomically rejected by the kernel's
-                    // minCompressRange gate (a 64-char call vs min 5000) — in this
+                    // minCompressRange gate (a ~16-token call vs min 1250) — in this
                     // batch lane the range then never folds at all (one span per
                     // range), and in the walk it burns a preview per round.
-                    const spans = mergeSubMinimumFragments(messages, splitChunks(messages, startIdx, endIdx, budget, baselineKnown ? 0 : minChars, countText), minChars, coveredIdx).slice().reverse();
+                    const spans = mergeSubMinimumFragments(messages, splitChunks(messages, startIdx, endIdx, budget, baselineKnown ? 0 : minGateChars, countText), minTokens, coveredIdx).slice().reverse();
                     const span = spans.pop();
                     if (!span) continue;
                     const [cs, ce] = span;
@@ -3017,7 +3025,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                         // Same span selection as the walk/batch lanes: oldest
                         // full-budget chunk first, sub-minimum fragments merged
                         // back up to the kernel's minCompressRange floor (#4740).
-                        const spans = mergeSubMinimumFragments(messages, splitChunks(messages, startIdx, endIdx, budget, baselineKnown ? 0 : minChars, countText), minChars, coveredIdx).slice().reverse();
+                        const spans = mergeSubMinimumFragments(messages, splitChunks(messages, startIdx, endIdx, budget, baselineKnown ? 0 : minGateChars, countText), minTokens, coveredIdx).slice().reverse();
                         // #1993: a hard 400/413 on this range last round
                         // remembered its halved spans — consume one (largest
                         // first) before retrying the full-size span. Stale
@@ -3224,7 +3232,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                                             // floor the walk gives up on the span; do the
                                             // same (skipSet) instead of halving forever.
                                             const [hs, he] = nom.spanIdx;
-                                            if (he > hs && spanUnitsOf(messages, hs, he, countText) >= 2 * minChars) {
+                                            if (he > hs && spanUnitsOf(messages, hs, he, countText) >= 2 * minGateChars) {
                                                 const mid = Math.floor((hs + he) / 2);
                                                 const halves: Array<[number, number] | null> = [snapToUsableBounds(nom.idxToRef, mid + 1, he), snapToUsableBounds(nom.idxToRef, hs, mid)];
                                                 for (const half of halves) {
@@ -3394,7 +3402,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             // exactly those cases. Bounded by the per-regime call budget below.
             // #4740: floor in both regimes — see the batch nomination comment.
             // Sub-floor fragments were guaranteed-rejected previews, not packing.
-            const spans: Array<[number, number]> = mergeSubMinimumFragments(messages, splitChunks(messages, startIdx, endIdx, budget, baselineKnown ? 0 : minChars, countText), minChars, coveredIdx).slice().reverse();
+            const spans: Array<[number, number]> = mergeSubMinimumFragments(messages, splitChunks(messages, startIdx, endIdx, budget, baselineKnown ? 0 : minGateChars, countText), minTokens, coveredIdx).slice().reverse();
             while (spans.length > 0) {
                 if (decisionTokens < textTarget) break;
                 if (deps.signal?.aborted) {
@@ -3663,7 +3671,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                             // unsplittable spans fall through to the give-up below. The
                             // cascade is bounded by the per-invocation summary budget
                             // (summaryBudget, #1933) via the while-top budgetHit check.
-                            const floorUnits = baselineKnown ? 2 * MIN_CHUNK_TOKENS : 2 * minChars;
+                            const floorUnits = baselineKnown ? 2 * MIN_CHUNK_TOKENS : 2 * minGateChars;
                             if ((err.status === 400 || err.status === 413) && !transient
                                 && ce > cs && spanUnitsOf(messages, cs, ce, countText) >= floorUnits) {
                                 lastUnusableDetail = `HTTP ${err.status}: ${bodySnippet}`;
@@ -3705,7 +3713,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                         skipSet.add(skipKey);
                         break;
                     }
-                    const floorUnits = baselineKnown ? 2 * MIN_CHUNK_TOKENS : 2 * minChars;
+                    const floorUnits = baselineKnown ? 2 * MIN_CHUNK_TOKENS : 2 * minGateChars;
                     if (ce > cs && spanUnitsOf(messages, cs, ce, countText) >= floorUnits) {
                         deps.log("warn", `[preflight] chunk ${startRef}:${endRef} produced no usable summary (${unusableDetail}); retrying with smaller chunks`);
                         pushSpanHalves(maps.idxToRef, spans, cs, ce);
