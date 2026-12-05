@@ -2291,6 +2291,8 @@ export const MESSAGES: Record<Locale, Record<string, string>> = {
         "cfg.q_dsh_ctxtab": "DSH 상단 바 Context 탭 (dsh.contextTab) — 끄면 DSH 대화 영역에서 그 탭만 제거됩니다. 압축에는 영향이 없고 원장은 bili 설정 섹션, 플러그인 상세 페이지, 이 Web UI에서 계속 볼 수 있습니다 (기본 켜짐)",
         "cfg.q_dsh_ctxtab_hint": "다음 페이지 로드 / dsh 재시작 시 적용됩니다. 환경 변수 BILI_DSH_CONTEXT_TAB=0으로도 강제로 숨길 수 있습니다",
         "cfg.q_dsh_ctxtab_label": "DSH Context 탭 라벨 (dsh.contextTabLabel) — 비워 두면 기본 이름 \"Context\"를 유지합니다. 다른 플러그인의 탭과 겹치지 않게 이름을 바꾸세요",
+        "cfg.q_dsh_keepcompact": "DSH /compact 명령(dsh.keepCommandCompact) — 켜면 bili는 자동 압축(compaction-basic)만 끄고 명시적 /compact 명령은 유지합니다. 이 명령을 쓰는 서드파티 플러그인이 다시 동작합니다 (기본 꺼짐)",
+        "cfg.q_dsh_keepcompact_hint": "dsh 재시작 후 적용됩니다. 환경 변수 BILI_DSH_KEEP_COMMAND_COMPACT=1로도 강제로 켤 수 있습니다. /compact가 시작한 압축 호출도 bili wire guard를 거칩니다: 세션에 활성 접기 블록이 있으면 bili가 로컬에서 응답하고, 없으면 거부합니다",
         "cfg.q_absorb": "즉시 도구 결과 흡수 (absorb) — 큰 도구 결과를 도착 즉시 모델이 요약하며, 원본은 다음 접기 라운드까지 숨겨집니다 (기본 꺼짐)",
         "cfg.q_absorb_hint": "기본적으로 이미지가 포함된 결과만 흡수합니다 (#3422). 전체 텍스트를 흡수하려면 mediaOnly: false를 설정하세요. 하위 필드 (minToolTokens, contextThresholdPct, excludeTools)는 아래 JSON 편집기에서 설정합니다",
         "cfg.q_require_nudge": "요청 없는 압축 금지 (compress.requireNudge) — 넛지 크레딧이 살아 있을 때만 compress를 호출할 수 있습니다 (실제로 주입된 마지막 넛지 이후 모델 라운드 20회 이내: 새 넛지로 갱신, 넛지 없는 라운드마다 감소, 접기에 성공해도 소모되지 않음). 그 밖에는 오류 영수증과 함께 거부됩니다 (기본 꺼짐)",
