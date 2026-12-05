@@ -562,6 +562,11 @@ function finishPlan(
         if (!knownBlockIds.has(blockId)) orphanEntries[blockId] = { one: view.one, full: view.full };
     }
     const orphansJson = Object.keys(orphanEntries).length > 0 ? JSON.stringify(orphanEntries) : null;
+    // #5589-C × #6785: NO block rows at all means the live view is complete
+    // authority over the journal — a null/empty journal is an authoritative
+    // clear, not a trimmed live map. Blocks present ⇒ the map may be
+    // LazyBlockContents-trimmed and the journal merges (#4216/#4242).
+    const orphansAuthoritative = session.state.blocks.length === 0;
 
     const deadRefs = (session.state.deadRefs ?? []).map((ref, ord) => ({
         ord,
@@ -657,6 +662,7 @@ function finishPlan(
         createdAt: session.createdAt,
         updatedAt: session.lastSeen,
         orphansJson,
+        orphansAuthoritative,
         nextBlockId: session.state.nextBlockId,
         nextRunId: session.state.nextRunId,
         metaJson: JSON.stringify(session.meta),

@@ -911,7 +911,7 @@ export class MysqlBackend implements StorageBackend {
             );
             // #6785 step 7: orphans ride the orphan_blocks table (the column
             // merges + migrates once, then retires) — same as the sqlite leg.
-            await this.applyOrphanBlocksOn(c, s.sessionId, s.orphansJson ?? null);
+            await this.applyOrphanBlocksOn(c, s.sessionId, s.orphansJson ?? null, s.orphansAuthoritative === true);
             // #6785 step 8: row-backed kstate fields (state_fields table).
             await this.applyStateFieldsOn(c, s.sessionId, input.stateFields ?? {});
             const batchTs = Date.now(); // #4313: one sample per save batch
@@ -1475,12 +1475,14 @@ export class MysqlBackend implements StorageBackend {
     /** #6785 step 7 (MySQL twin of UnifiedStore.applyOrphanBlocks): merge
      *  legacy column ∪ incoming onto the orphan_blocks table, upsert each
      *  entry, then retire the column. */
-    private async applyOrphanBlocksOn(c: PoolConnection | Pool, sessionId: string, incomingJson: string | null): Promise<void> {
+    private async applyOrphanBlocksOn(c: PoolConnection | Pool, sessionId: string, incomingJson: string | null, authoritative = false): Promise<void> {
         const [col] = (await c.query("SELECT orphans_json FROM sessions WHERE session_id = ?", [sessionId])) as unknown as Row[][];
         const colRaw = col.length > 0 ? col[0].orphans_json : null;
         const hadColumn = colRaw !== null && colRaw !== undefined;
         const all: Record<string, unknown> = {};
-        if (hadColumn) {
+        if (hadColumn && !authoritative) {
+            // #5589-C: authoritative clear replaces the journal; the legacy
+            // column is stale by definition and must not be merged back.
             try {
                 const parsed = JSON.parse(str(colRaw)) as unknown;
                 if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) Object.assign(all, parsed as Record<string, unknown>);
@@ -1496,7 +1498,7 @@ export class MysqlBackend implements StorageBackend {
                 /* corrupt incoming → keep existing only */
             }
         }
-        if (Object.keys(all).length === 0 && !hadColumn && incomingJson === null) return; // steady state: nothing to merge, nothing to migrate (PR#6785 review)
+        if (!authoritative && Object.keys(all).length === 0 && !hadColumn && incomingJson === null) return; // steady state: nothing to merge, nothing to migrate (PR#6785 review)
         for (const [blockId, view] of Object.entries(all)) {
             const v = view as { one?: unknown; full?: unknown };
             await c.query(
@@ -1504,6 +1506,15 @@ export class MysqlBackend implements StorageBackend {
                 "ON DUPLICATE KEY UPDATE one_json = VALUES(one_json), full_json = VALUES(full_json)",
                 [sessionId, blockId, v.one === undefined ? null : JSON.stringify(v.one), JSON.stringify(v.full)],
             );
+        }
+        if (authoritative) {
+            // #5589-C: rows the incoming set does not carry are ghosts.
+            const keep = new Set(Object.keys(all));
+            const [rows] = (await c.query("SELECT block_id FROM orphan_blocks WHERE session_id = ?", [sessionId])) as unknown as Row[][];
+            for (const r of rows as Row[]) {
+                const id = str(r.block_id);
+                if (!keep.has(id)) await c.query("DELETE FROM orphan_blocks WHERE session_id = ? AND block_id = ?", [sessionId, id]);
+            }
         }
         if (hadColumn) {
             await c.query("UPDATE sessions SET orphans_json = NULL WHERE session_id = ?", [sessionId]);

@@ -446,6 +446,13 @@ export interface IngestSessionInput {
      *  journal entries survive, because LazyBlockContents means a live
      *  session's in-memory map may not carry entries trimmed earlier. */
     orphansJson?: string | null;
+    /** #5589-C × #6785: explicit authoritative-clear marker. planIngest sets
+     *  this when the session carries NO state.blocks at all — the live view is
+     *  then complete authority over the journal, so entries absent from
+     *  orphansJson are ghosts and are DELETED instead of merged. Absent/false
+     *  keeps #6785's merge/survive semantics (a live session's map may be
+     *  trimmed by LazyBlockContents, so absence is not evidence of death). */
+    orphansAuthoritative?: boolean;
     /** #6785 step 8: the unbounded CompressionState fields as one row each
      *  (field → JSON value) — the kstate slim split. The kstateJson column
      *  keeps only the bounded fields; rows are upserted on change and a row
@@ -1287,14 +1294,17 @@ export class UnifiedStore {
      *  orphans_json column migrates onto the table on first ingest and is
      *  then cleared, so the column stops growing and stops being re-written
      *  on every save. Returns null: the column is deprecated. */
-    private applyOrphanBlocks(sessionId: string, incomingJson: string | null): null {
+    private applyOrphanBlocks(sessionId: string, incomingJson: string | null, authoritative = false): null {
         const existing = this.db
             .prepare("SELECT block_id, one_json, full_json FROM orphan_blocks WHERE session_id = ?")
             .all(sessionId) as { block_id: string; one_json: string | null; full_json: string }[];
         const rowMap = new Map(existing.map((r) => [r.block_id, r]));
         const all: Record<string, unknown> = {};
         const col = this.getOrphansJson(sessionId);
-        if (col !== null) {
+        // #5589-C: on an authoritative clear the incoming set REPLACES the
+        // journal; the legacy column is stale by definition (the session has
+        // no block rows at all) so it must not be merged back in.
+        if (col !== null && !authoritative) {
             try {
                 const parsed = JSON.parse(col) as Record<string, unknown>;
                 if (parsed && typeof parsed === "object") Object.assign(all, parsed);
@@ -1318,6 +1328,15 @@ export class UnifiedStore {
             const row = rowMap.get(blockId);
             if (row && row.one_json === oneJson && row.full_json === fullJson) continue;
             upsert.run(sessionId, blockId, oneJson, fullJson);
+        }
+        if (authoritative) {
+            // #5589-C (#5501-family ruling): an authoritative clear must not
+            // latch a ghost-journal drift — drop rows the incoming set does
+            // not carry. #6785's merge path below is untouched for ordinary
+            // saves, where the live map may be trimmed.
+            const keep = new Set(Object.keys(all));
+            const del = this.db.prepare("DELETE FROM orphan_blocks WHERE session_id = ? AND block_id = ?");
+            for (const r of existing) if (!keep.has(r.block_id)) del.run(sessionId, r.block_id);
         }
         if (col !== null) {
             // Only the legacy migration step writes; steady-state columns are
@@ -1990,7 +2009,7 @@ export class UnifiedStore {
                     // #4216/#4242: orphan journal rides the normal upsert with
                     // MERGE semantics (existing entries survive — LazyBlockContents
                     // means the live map may not carry trimmed entries).
-                    orphansJson: this.applyOrphanBlocks(s.sessionId, s.orphansJson ?? null),
+                    orphansJson: this.applyOrphanBlocks(s.sessionId, s.orphansJson ?? null, s.orphansAuthoritative === true),
                 });
 
             // #6785 step 8: row-backed kstate fields ride the same tx (the
