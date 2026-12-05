@@ -55,7 +55,7 @@ import { randomUUID } from "node:crypto";
 import { ACP_TOOLS_OPENAI, ABSORB_TOOL_OPENAI } from "../compress-tool.js";
 import { opencodeV2MsgIdList, stampedMsgIdsHeaderFromList } from "./opencode-v2-msgids.js";
 import * as pfChannel from "./pf-channel.js";
-import { asciiHeaderValue, fetchManifest, fetchProxyVersion, fetchStatus, fitNoticeDescription, forwardTool, postIdentityRegister, proxyBaseFromEnv, proxyBaseFromUrl, reportCompactionBoundary, reportRuntimeInfoOnChange, V2_SYNTHETIC_TEXT } from "./shared.js";
+import { asciiHeaderValue, fetchManifest, fetchProxyVersion, fetchStatus, fitNoticeDescription, forwardTool, postIdentityRegister, proxyBaseFromEnv, proxyBaseFromUrl, reportCompactionBoundary, reportRuntimeInfoOnChange, isTransientConnectionError, PROXY_TRANSIENT_UNREACHABLE_TEXT, withConnectionRetry, V2_SYNTHETIC_TEXT } from "./shared.js";
 import { createForkAdopter, normalizeForkBoundary, type ForkBoundary } from "./fork-adopt.js";
 import { logHostEvent } from "./host-log.js";
 import { createEnvelopeAttach, envelopeWireEntries } from "./envelope-attach.js";
@@ -140,6 +140,13 @@ export interface V2PluginContext {
     session?: {
         hook?: (name: string, cb: (e: V2HttpRequestEvent) => void | Promise<void>) => V2Registration | void | Promise<V2Registration | undefined>;
         synthetic?: (input: { id?: string; sessionID: string; text: string; description?: string; resume?: boolean }) => Promise<unknown>;
+        /** 2.4.0+ (probed @opencode/plugin 2.4.0): returns the session's
+         *  message list; assistant message parts carry the producing
+         *  provider's `native` replay data (for the built-in claude-agent
+         *  provider that is { sessionID, messageID }, the Claude Code
+         *  subprocess UUID the proxy stores the session under, #7582).
+         *  Older builds expose no such method — callers degrade inertly. */
+        context?: (input: { sessionID: string }) => Promise<unknown> | undefined;
     };
     tool?: {
         transform?: (cb: (editor: V2ToolEditor) => void) => V2Registration | void | Promise<V2Registration | undefined>;
@@ -168,6 +175,50 @@ const TOOL_DELTA_RETRY_MS = 15000;
 
 // Kill switch = fully inert (same semantics as detectProxyBase): gates header stamping, tool forwarding, compaction reporting.
 const pluginDisabled = (): boolean => process.env.BILLION_CONTEXT_PLUGIN === "0";
+
+/** #7582: the built-in claude-agent provider drives a local Claude Code
+ *  subprocess whose traffic the proxy stores under the subprocess UUID (the
+ *  x-claude-code-session-id header), not the OpenCode ses_… id — so a status
+ *  lookup with the ses_… id 404s even after model traffic arrived. OpenCode
+ *  2.4.0+ exposes the UUID on assistant message parts via the producing
+ *  provider's `native` replay data (native.sessionID, set from the Claude Code
+ *  SDK message's session_id). Read it from the session context so acp_status
+ *  can query the proxy with the id the session is actually stored under.
+ *  Returns the most recent part's native.sessionID, or undefined when the API
+ *  is absent (older build), throws, or no part carries one. */
+async function resolveClaudeAgentSessionId(ctx: V2PluginContext, sessionID: string): Promise<string | undefined> {
+    const context = ctx.session?.context;
+    if (typeof context !== "function") return undefined;
+    let messages: unknown;
+    try {
+        messages = await context({ sessionID });
+    } catch {
+        return undefined;
+    }
+    if (!Array.isArray(messages)) return undefined;
+    for (let i = messages.length - 1; i >= 0; i--) {
+        const content = (messages[i] as { content?: unknown } | null)?.content;
+        if (!Array.isArray(content)) continue;
+        for (let j = content.length - 1; j >= 0; j--) {
+            const native = (content[j] as { native?: unknown } | null)?.native;
+            if (!native || typeof native !== "object") continue;
+            const sid = (native as { sessionID?: unknown }).sessionID;
+            if (typeof sid === "string" && sid.length > 0) return sid;
+        }
+    }
+    return undefined;
+}
+
+/** #7582 gate: the claude-agent UUID retry only ever queries the local
+ *  installer-shaped loopback proxy — never a remote or redirecting origin. */
+function isLoopbackOrigin(origin: string): boolean {
+    try {
+        const host = new URL(origin).hostname;
+        return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+    } catch {
+        return false;
+    }
+}
 
 const V2_BILI_TOOLS = [...ACP_TOOLS_OPENAI, ABSORB_TOOL_OPENAI].map((t) => ({
     name: t.function.name,
@@ -639,6 +690,21 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                     const status = await fetchStatus(base, tctx.sessionID);
                     const panel = status?.["panel"];
                     if (typeof panel === "string" && panel.length > 0) return { content: panel };
+                    // #7582: the built-in claude-agent provider stores the session under the
+                    // Claude Code subprocess UUID, not the OpenCode ses_… id, so the lookup
+                    // above 404s even after model traffic arrived. Resolve the UUID from the
+                    // session context (assistant parts' native.sessionID, OpenCode 2.4.0+) and
+                    // retry the panel read with it. Loopback-only and redirects disabled so the
+                    // id is never sent to a remote or redirecting proxy. Panel-only by design:
+                    // on a miss the forwardTool fallback below keeps its current behavior.
+                    if (isLoopbackOrigin(base)) {
+                        const claudeId = await resolveClaudeAgentSessionId(ctx, tctx.sessionID);
+                        if (claudeId && claudeId !== tctx.sessionID) {
+                            const retry = await fetchStatus(base, claudeId, { redirect: "manual" });
+                            const retryPanel = retry?.["panel"];
+                            if (typeof retryPanel === "string" && retryPanel.length > 0) return { content: retryPanel };
+                        }
+                    }
                 }
                 const result = await forwardTool(base, tctx.sessionID, toolName, args, undefined, true, tctx.id);
                 // #2204: the V2 tool shape carries no error flag — a business failure rides the "[decompress FAILED:" receipt text the model reads.
@@ -671,7 +737,7 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                                     name: t.name,
                                     description: t.description,
                                     input: t.inputSchema,
-                                    options: { codemode: false, permission: "allow" },
+                                    options: { codemode: false },
                                     execute: makeToolExecutor(t.name),
                                 });
                             }
@@ -714,7 +780,7 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                     name: t.name,
                     description: t.description,
                     input: t.input,
-                    options: { codemode: false, permission: "allow" },
+                    options: { codemode: false },
                     execute: makeToolExecutor(t.name),
                 });
             }
@@ -775,7 +841,10 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                                 text = "bili: no proxy detected (set BILLION_CONTEXT_PROXY or point the provider at the proxy's /bili/ URL, then run /acp again)";
                             } else {
                                 try {
-                                    const status = await fetchStatus(base, sid);
+                                    // #7758: a fast proxy respawn opens a ~1.4s window where the port is
+                                    // momentarily dead — retry briefly, then a friendly "temporarily
+                                    // unreachable" notice instead of a bare `fetch failed`.
+                                    const status = await withConnectionRetry(() => fetchStatus(base, sid));
                                     if (status && typeof status.panel === "string" && status.panel.length > 0) {
                                         text = status.panel;
                                         webUrl = typeof status.webUrl === "string" && status.webUrl.length > 0 ? status.webUrl : undefined;
@@ -804,7 +873,9 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                                             : "bili: proxy returned no status panel";
                                     }
                                 } catch (err) {
-                                    text = `bili: /acp failed (${err instanceof Error ? err.message : String(err)})`;
+                                    text = isTransientConnectionError(err)
+                                        ? PROXY_TRANSIENT_UNREACHABLE_TEXT
+                                        : `bili: /acp failed (${err instanceof Error ? err.message : String(err)})`;
                                 }
                             }
                         }
@@ -840,12 +911,18 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                                 text = "bili: no proxy detected (set BILLION_CONTEXT_PROXY or point the provider at the proxy's /bili/ URL, then run /acp-cache again)";
                             } else {
                                 try {
-                                    text = (await forwardTool(base, sid, "acp_cache", toolArgs, undefined, true)).text;
+                                    // #7758: same fast-respawn retry as /acp — a momentarily-dead port
+                                    // should not surface as a bare `fetch failed`.
+                                    text = (await withConnectionRetry(() => forwardTool(base, sid, "acp_cache", toolArgs, undefined, true))).text;
                                 } catch (err) {
-                                    const msg = err instanceof Error ? err.message : String(err);
-                                    text = msg.includes("no model request has arrived")
-                                        ? "bili: no ACP session yet for this conversation (send a model request first, then run /acp-cache)"
-                                        : `bili: cache report failed (${msg})`;
+                                    if (isTransientConnectionError(err)) {
+                                        text = PROXY_TRANSIENT_UNREACHABLE_TEXT;
+                                    } else {
+                                        const msg = err instanceof Error ? err.message : String(err);
+                                        text = msg.includes("no model request has arrived")
+                                            ? "bili: no ACP session yet for this conversation (send a model request first, then run /acp-cache)"
+                                            : `bili: cache report failed (${msg})`;
+                                    }
                                 }
                             }
                         }

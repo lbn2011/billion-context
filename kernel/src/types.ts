@@ -124,6 +124,15 @@ export interface CompressionBlock {
    *  Undefined = unstamped traffic or provably-loose coverage; never guessed. */
   startSeq?: number;
   endSeq?: number;
+  /** Nested-compression lineage: id of the newer block that CONSUMED this one.
+   *  Set once at applySingleRange's single consumption site (which deactivates
+   *  every input block). Absent = never consumed — all other deactivation causes
+   *  (orphan GC, host expand, stale-view reconciliation) leave no lineage, so
+   *  storage/web/stats derivations can tell "absorbed into parent" apart from
+   *  every other reason a block went inactive. Round-trips through the
+   *  payload_json serialization; the read-side column mapping lives in
+   *  src/storage/ingest.ts. */
+  supersedesBlockId?: string;
 }
 
 /** A compression block's current ref span, pre-resolved for display. */
@@ -610,6 +619,30 @@ export interface Config {
    *  `(neverPreserveRecentTools ?? built-in) minus preserveRecentTools`;
    *  unset or empty = no subtraction (pure no-op). */
   preserveRecentTools?: string[];
+  /** #4593: per-turn retention — the last N user-initiated turns stay
+   *  verbatim on the wire. A turn boundary is a visible user message (not a
+   *  summary carrier, not already covered by an active block); consecutive
+   *  user messages count as ONE boundary. Everything at or after the
+   *  (N+1)-th-from-last boundary (inclusive) is protected; when fewer than
+   *  N+1 boundaries exist the ENTIRE conversation is retained. Recomputed
+   *  every turn (the window slides with each new user message), so it rides
+   *  the soft-protection set rather than the permanent BLOCKED-ref decision;
+   *  projectUnit enforces it in two tiers — a submitted range PARTIALLY
+   *  overlapping the window is carved at the boundary with an auditable
+   *  receipt warning, a range ENTIRELY inside it is REJECTED (explicit user
+   *  intent aimed at protected content). Fractional N floors (host parse and
+   *  kernel agree). `0`/unset = off. */
+  preserveRecentTurns?: number;
+  /** #4593: hard-exclude every ordinary user text message from compression
+   *  (BLOCKED ref, same semantics as protectedTools): user instructions are
+   *  the only non-regenerable input — once folded they survive only as a
+   *  model-written paraphrase in the summary, which the model later quotes
+   *  as if it were the original. Summary carriers (SUMMARY_HEADER prefix)
+   *  are exempt so tier distillation keeps working; tool results are never
+   *  user-role in core space (they project to role "tool"), so nothing but
+   *  genuine user text — including host-injected runtime-context snapshots,
+   *  which are deliberately protected too — is affected. Unset/false = off. */
+  protectUserMessages?: boolean;
   preserveRecentMessages: number;
   preserveRecentTokens: number;
   modelContextLimit: number;
@@ -681,6 +714,16 @@ export interface CompressibleRange {
    *  has no index gap and the index check alone would let mergeRangesToThreshold
    *  bridge back into one doomed span bracketing the dead ref. */
   noMergeBefore?: boolean;
+  /** Display-only honesty flag (#5508 family): active block ids whose owned
+   *  messages sit in ref-number holes INSIDE this range's label — territory
+   *  invisible on surface-replacing (pruned) views, where the folded messages
+   *  left the array without leaving a gap flag, so a contiguous run renders as
+   *  one label that actually spans an already-folded block. NEVER participates
+   *  in eligibility (KDD #12: the projection/fold gate is the single source of
+   *  truth); it only tells the model which advertised spans already contain
+   *  folded territory (blindly resubmitting such a span nests those blocks
+   *  into a redundant parent fold). Absent on hand-built ranges. */
+  crossesCoveredBy?: string[];
   /** buildCompressibleRanges sets this when the gap immediately before this
    *  range is SPAN-SAFE: composed exclusively of members the apply side
    *  tolerates INSIDE a spanning fold — protected-tool exchanges

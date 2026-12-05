@@ -728,12 +728,22 @@ describe("reconcileFoldCoverage coverage evidence + side-request guard (#2202)",
         assert.ok(cov, "coverage record retained across the drop passes");
         assert.equal(cov.z, 0, "sanctioned reasoning drop never reads as substrate loss");
         assert.equal(session.state.blocks.length, 1, "majority-reasoning block not reaped after 4 drop passes");
+        // #3849: the nine dead reasoning cores retire on their third
+        // evidence-less pass instead of wedging the denominator forever —
+        // one ledger entry, and only the live text cores keep coverage.
+        const dropConflicts = session.metadata.conflictEvents as Array<{ kind: string }>;
+        assert.equal(dropConflicts.filter((e) => e.kind === "absent-retire").length, 1, "one-time absent-retire entry for the dead cores");
+        assert.deepEqual(
+            (session.state.blocks[0] as { effectiveMessageIds: string[] }).effectiveMessageIds,
+            ["t1", "t2", "t3"],
+            "live text cores survive the retirement of the dead span",
+        );
         // Control: a genuine decimation (text substrate gone too) still
         // reaps on the third consecutive loss pass — #2695 semantics intact.
         for (let i = 0; i < 3; i++) reconcileFoldCoverage(session, filler(`dx${i}`), opts);
         assert.equal(session.state.blocks.length, 0, "real substrate loss still reaps after 3 passes");
-        const conflict = (session.metadata.conflictEvents as Array<{ kind: string }>)[0];
-        assert.equal(conflict?.kind, "orphan-reap");
+        const reap = (session.metadata.conflictEvents as Array<{ kind: string }>).find((e) => e.kind === "orphan-reap");
+        assert.ok(reap, "the control decimation records the orphan-reap");
     });
 
     test("short wire requests expanded into many cores never reap main folds", () => {
@@ -1166,7 +1176,7 @@ describe("reconcileFoldCoverage anchor cap boundary (#2334)", () => {
         const snapshot = JSON.stringify(session.metadata);
         resetNormalizedIdentityWork();
         const second = reconcileFoldCoverage(session, msgs, opts);
-        assert.deepEqual(second, { kind: "resend", missing: 0, claims: 0, byPos: 0, byTool: 0, byTwin: 0, bySim: 0, byOrder: 0, byNorm: 0, byTurn: 0, byImage: 0, byShape: 0, reaped: 0, unmatched: 0, expectedRetired: 0 });
+        assert.deepEqual(second, { kind: "resend", missing: 0, claims: 0, byPos: 0, byTool: 0, byTwin: 0, bySim: 0, byOrder: 0, byNorm: 0, byTurn: 0, byImage: 0, byShape: 0, byPrune: 0, reaped: 0, retired: 0, unmatched: 0, expectedRetired: 0 });
         assert.equal(normalizedIdentityWorkCount(), 0,
             "the overflow tail must not be normalized+hashed and dropped AGAIN every pass (#2334)");
         assert.equal(JSON.stringify(session.metadata), snapshot, "steady-state resend leaves metadata byte-stable");
@@ -1617,7 +1627,18 @@ describe("reconcileFoldCoverage model-switch churn (#2636)", () => {
         assert.equal(logs.filter((l) => l.level === "error").length, 0, "sanctioned reasoning drop must not escalate");
         assert.equal(session.metadata.foldDriftStreak, undefined, "tolerated drop accrues no destroy streak");
         assert.equal(session.metadata.foldDriftEscalated, undefined, "the latch must not set on a healthy fold");
-        assert.equal(logs.filter((l) => /covered reasoning core\(s\) dropped by the host/.test(l.msg)).length, 5, "each tolerated pass reports info once");
+        // #3849: the tolerated-drop info runs until the dead cores retire on
+        // their third evidence-less pass; afterwards the passes are clean and
+        // only the live text cores keep coverage.
+        assert.equal(logs.filter((l) => /covered reasoning core\(s\) dropped by the host/.test(l.msg)).length, 3, "tolerated-drop info stops when the dead cores retire");
+        const retired = logs.filter((l) => l.level === "info" && /retired from fold coverage/.test(l.msg));
+        assert.equal(retired.length, 1, "one-time retirement notice for the 12 dead cores");
+        assert.match(retired[0].msg, /12 covered id\(s\)/);
+        assert.deepEqual(
+            (session.state.blocks[0] as { effectiveMessageIds: string[] }).effectiveMessageIds,
+            survivors.map((m) => m.id!),
+            "only the live text cores keep coverage after retirement",
+        );
     });
 
     test("reasoning drop plus one honest user edit still never escalates (#2193 follow-up)", () => {
@@ -1694,4 +1715,66 @@ test("wordBagDigest: non-negative double-safe, order-independent, edit-sensitive
     // Empty bag is its own value (seeded at 1), never aliased by the mix.
     assert.equal(wordBagDigest(""), 1);
     assert.equal(wordBagDigest("   []{}   "), 1, "no word tokens digests as the empty bag");
+});
+
+// ---------------------------------------------------------------------------
+// #2438 F1-a: fold-substrate vacuum — stored folds expose no anchorable
+// covered surface (the host resent history matching none of the folded
+// originals). The covered-empty early exit used to be fully silent: the
+// terminal state showed healthy book values and zero log lines (v0.1.195
+// retest, #2438 floor 18). Now: one ERROR line + one conflict-ledger entry
+// per session lifetime. Zero behaviour change beyond the report.
+describe("reconcileFoldCoverage: fold-substrate vacuum report (#2438 F1-a)", () => {
+    function vacuumSession(blocks: object[]): Session {
+        return { state: { blocks }, metadata: {} } as unknown as Session;
+    }
+    const ten = (): CoreMessage[] => Array.from({ length: 10 }, (_, i) => msg(`v${i}`, "user", `stable body ${i}`));
+    function run(session: Session) {
+        const lines: string[] = [];
+        const result = reconcileFoldCoverage(session, ten(), { mode: "repair", sessionId: "svac", log: (lvl, m) => lines.push(`${lvl}:${m}`) });
+        return { result, lines };
+    }
+
+    test("active block with emptied id list reports once, then stays quiet", () => {
+        const session = vacuumSession([{ active: true, effectiveMessageIds: [] as string[] }]);
+        const first = run(session);
+        assert.equal(first.result.kind, "noop");
+        const errs = first.lines.filter((l) => l.startsWith("error:"));
+        assert.equal(errs.length, 1);
+        assert.match(errs[0], /\[svac\] \[fold-reconcile\] fold substrate vacuum: 1 stored block\(s\)/);
+        assert.match(errs[0], /summaries retained \(#2438 F1-a\)/);
+        assert.equal(conflictEventsOf(session).filter((e) => e.kind === "fold-vacuum").length, 1);
+        const second = run(session);
+        assert.equal(second.lines.length, 0, "dedup latch: one report per session lifetime");
+        assert.equal(conflictEventsOf(session).filter((e) => e.kind === "fold-vacuum").length, 1);
+    });
+
+    test("deactivated block with EMPTY id list reports; intact ids do not (#4050 recovery candidates)", () => {
+        const session = vacuumSession([{ active: false, effectiveMessageIds: [] as string[] }]);
+        const { lines } = run(session);
+        assert.equal(lines.filter((l) => l.startsWith("error:")).length, 1);
+        // #4050: a deactivated lineage whose ids survive re-enters the claim ladder
+        // via recoveryCandidateIds, so covered is non-empty and this is NOT a vacuum.
+        const intact = vacuumSession([{ active: false, effectiveMessageIds: ["a", "b"] }]);
+        const second = run(intact);
+        assert.ok(!second.lines.some((l) => /fold substrate vacuum/.test(l)), "deactivated-with-ids must stay on the #4050 recovery path");
+        assert.equal(conflictEventsOf(intact).filter((e) => e.kind === "fold-vacuum").length, 0);
+    });
+
+    test("fresh session without blocks stays silent", () => {
+        const session = vacuumSession([]);
+        const { result, lines } = run(session);
+        assert.equal(result.kind, "noop");
+        assert.equal(lines.length, 0);
+        assert.equal(conflictEventsOf(session).length, 0);
+    });
+
+    test("healthy coverage does not report and does not set the latch", () => {
+        const msgs = ten();
+        const ids = msgs.map((m) => m.id!);
+        const session = vacuumSession([{ active: true, effectiveMessageIds: ids, directMessageIds: ids }]);
+        const { lines } = run(session);
+        assert.ok(!lines.some((l) => /fold substrate vacuum/.test(l)), `unexpected vacuum line in: ${lines.join(" | ")}`);
+        assert.equal((session.metadata as Record<string, unknown>)["foldVacuumNoted"], undefined);
+    });
 });

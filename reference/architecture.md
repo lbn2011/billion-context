@@ -15,6 +15,7 @@ billion-context/
 │   │   ├── admin.ts              #   /__bili/* + /__acp/* admin route surface (stats/status/overview/sessions/detail/logs/config/plugin/watcher/upstream endpoints), loopback + trusted-origin gated (#1440)
 │   │   ├── budget.ts             #   chars/4 overhead measure outside the kernel fold space
 │   │   ├── chain-artifacts.ts    #   Allocation-free byte pre-filter for chain artifacts (#1421)
+│   │   ├── claude-compaction-guard.ts #   Claude Code native-compaction landing detector (anthropic lane) (#5767)
 │   │   ├── codex-catalog-cache.ts #   Same-credential, bounded offline model metadata for Codex discovery
 │   │   ├── context-window.ts     #   Context-window resolution (launcher model channel, beta headers)
 │   │   ├── dsh-compaction-guard.ts #   Rejects dsh whole-prefix compaction replays (#1729)
@@ -139,10 +140,12 @@ billion-context/
 │   ├── compat-roles.ts           # Wire-compat role rewrite resolution (learn-on-failure)
 │   ├── compat-drop.ts            # compat.dropFields validation
 │   ├── codex-compact.ts          # Codex compact mode intercept/pass (knob-resolved)
+│   ├── codex-checkpoint.ts       # dsh-codex-subscription cloud-checkpoint header truth (parse/dedupe/record)
 │   ├── codex-models.ts           # Codex bundled model-table snapshot
 │   ├── codex-models-snapshot.json # Bundled codex model table data (openai/codex main snapshot)
 │   ├── registry.ts               # models.dev context-window registry (live-first, snapshot floor)
 │   ├── registry-snapshot.json    # Bundled full models.dev snapshot (offline floor)
+│   ├── history-generations.ts    # Read-only history generations: closed ACP blocks/refs/messages + frozen CCR
 │   ├── session.ts                # Session model + in-memory store (bounded, MAX_SESSIONS)
 │   ├── session-id.ts             # Session identity: client value verbatim + persona fork fingerprint
 │   ├── session-title.ts          # Subagent dispatch prompt: prefix matcher + task strip for titles (#7590)
@@ -189,6 +192,7 @@ billion-context/
 │   ├── external-summary-surface.ts # Tool/schema and client-facing summary contract
 │   ├── external-summary-marker.ts # Zero-import marker contract for externally summarized blocks
 │   ├── update.ts                 # Self-updater (load-bearing — no-op release protocol) + install lanes
+│   ├── release-maturity.ts       # pnpm minimumReleaseAge gate for the dsh desktop auto-refresh: host policy resolution (env > project > user > global), exclude matching, registry publish-time fetch + cache, fail-closed verdicts (#7139)
 │   ├── advisory.ts               # Critical-defect advisory watcher (#1481)
 │   ├── plugin-advisory.ts        # dsh cost-advisory detection + TTL cache (#2462)
 │   ├── host-plugin-notice.ts     # Known host-side metering plugin notice + dismiss state (#2861)
@@ -225,6 +229,7 @@ billion-context/
 │   ├── agent/                    # Thin agent-side plugins (per-host, each with a -native variant)
 │   │   ├── shared.ts             #   Host plan/bootstrap shared helpers (BILLION_CONTEXT_PLUGIN gate)
 │   │   ├── media-bytes.ts        #   Shared inline-media byte accounting for native direct-send refusal gates
+│   │   ├── body-encoding.ts      #   Content-encoding decode/re-encode for the degraded direct-send path (#7698)
 │   │   ├── native-bootstrap.ts   #   dist/agent/<entry>.js → dist/index.js resolution
 │   │   ├── native-intercept.ts   #   Model-API fetch routing, attribution and proxy recovery
 │   │   ├── prompt-mass.ts   #   Protocol-shaped prompt-mass pricing for the client-local doom gate (#7106)
@@ -328,6 +333,8 @@ billion-context/
 │   ├── remote-notices.ts         # Remote announcement feed watcher: fail-open polling, last-known-good snapshot (#5548)
 │   ├── request-membership.ts     # Settle-side membership probe: is this usage report ours (#4805)
 │   ├── resolver-wedge.ts         # Persistent local DNS resolver wedge detector + alarm (#5221)
+│   ├── responses-input.ts        # Host-side Responses input transport: opaque item snapshots, delta plan, ack match (#6776)
+│   ├── responses-lane.ts         # Server lane re-entering the Responses pipeline with negotiated incremental input (#6776)
 │   ├── responses-tool-output.ts  # Responses tool-output image parts: projection + patch helpers
 │   ├── rollout.ts                # Feature rollout: per-install uuid, basis-point buckets, nested cohorts (#3062)
 │   ├── runaway-guard.ts          # Intrinsic stream terminator for runaway tag/codepoint enumeration (#2346)

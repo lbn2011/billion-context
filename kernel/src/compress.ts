@@ -24,10 +24,8 @@ import { createRenderRefsNode } from "./render-refs.js";
 import type { RenderStrategy } from "./render-refs.js";
 import {
   collectFailedCompressCallIds,
-  collectLatestProtected,
   collectProtectedToolCallIds,
   hasUnrecoverableMediaPayload,
-  isMessageLatestProtected,
   isMessageProtected,
   isMessageProtectedWithPairing,
 } from "./protected.js";
@@ -409,8 +407,8 @@ export function createCore(ports: Ports = {}): CompressionCore {
     // no-overlapping-active-siblings invariant at the top of this file).
     let preExistingCoverage = collectCoverage(state);
 
-    // Classify every requested range ONCE. The result feeds overlap
-    // skipSpecs, the minCompressRange pre-check, and the per-range loop —
+    // Classify every requested range ONCE. The result feeds the overlap
+    // gate, the minCompressRange pre-check, and the per-range loop —
     // previously each re-resolved and silently swallowed failures, so
     // consumed/unknown ranges produced misleading "too small" errors.
     const classifications = new Map<
@@ -545,27 +543,53 @@ export function createCore(ports: Ports = {}): CompressionCore {
       });
     }
     const sortedRanges = [...rangeSpans].sort((a, b) => a.start - b.start);
-    // Overlapping ranges warn+skip (earliest wins) rather than aborting the
-    // whole batch — see ISSUE-42 / dog/billion-context-pi#21.
-    const skipSpecs = new Set<(typeof input.ranges)[number]>();
+    // Overlapping ranges REJECT THE WHOLE BATCH atomically (#5541): a partial
+    // fold silently discarded the model's summary for the skipped range(s) and
+    // left cross-references inside the surviving block's summary dangling. The
+    // all-or-nothing contract #3003/#3939 established for every other failure
+    // class applies here too; the earlier ISSUE-42 warn+skip (earliest wins)
+    // predates that contract and is retired. Nesting counts as overlap.
+    type RangeSpec = (typeof input.ranges)[number];
+    const overlapConflicts: { spec: RangeSpec; against: RangeSpec }[] = [];
     let acceptedMaxIndex = -1;
+    let acceptedAtMax: RangeSpec | null = null;
     for (const entry of sortedRanges) {
-      if (entry.start <= acceptedMaxIndex) {
-        skipSpecs.add(entry.spec);
-        warnings.push(
-          `Skipped range (${entry.spec.startRef}..${entry.spec.endRef}) — overlaps an earlier range in the batch; the earlier range takes precedence. Keep ranges disjoint.`,
-        );
+      if (entry.start <= acceptedMaxIndex && acceptedAtMax !== null) {
+        overlapConflicts.push({ spec: entry.spec, against: acceptedAtMax });
         continue;
       }
-      if (entry.end > acceptedMaxIndex) acceptedMaxIndex = entry.end;
+      if (entry.end > acceptedMaxIndex) {
+        acceptedMaxIndex = entry.end;
+        acceptedAtMax = entry.spec;
+      }
+    }
+    if (overlapConflicts.length > 0) {
+      const detail = overlapConflicts
+        .map(
+          (c) =>
+            `(${c.spec.startRef}..${c.spec.endRef}) overlaps (${c.against.startRef}..${c.against.endRef})`,
+        )
+        .join("; ");
+      return {
+        state,
+        result: {
+          blocksCreated: 0,
+          tokensCompressed: 0,
+          errors: [
+            `Batch rejected before folding any range — ${overlapConflicts.length} of ${input.ranges.length} requested range(s) overlap another range in the same batch: ${detail}. Nothing was folded, so no prefix was rewritten. Re-issue the batch with disjoint ranges (no message may belong to two ranges; nesting counts as overlap).`,
+            ...classificationErrors,
+          ],
+          warnings: [],
+        },
+      };
     }
 
     if (input.config.compress.minCompressRange > 0 && input.ranges.length > 0) {
       let totalRangeChars = 0;
       let hasBlockBoundaryRange = false;
       let countedRanges = 0;
-      for (const [spec, resolution] of classifications) {
-        if (resolution.status !== "ok" || skipSpecs.has(spec)) continue;
+      for (const [, resolution] of classifications) {
+        if (resolution.status !== "ok") continue;
         if (resolution.resolved.boundaryKind === "block") {
           hasBlockBoundaryRange = true;
           continue;
@@ -616,7 +640,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
         const okBlockedReasons = [
           ...new Set(
             [...classifications.entries()].flatMap(([spec, resolution]) => {
-              if (skipSpecs.has(spec) || resolution.status !== "ok") return [];
+              if (resolution.status !== "ok") return [];
               const decision = refoldDecisions.get(spec);
               return decision?.kind === "blocked" ? decision.reasons : [];
             }),
@@ -664,8 +688,8 @@ export function createCore(ports: Ports = {}): CompressionCore {
           };
         }
         const reversalNotes: string[] = [];
-        for (const [spec, resolution] of classifications) {
-          if (resolution.status === "ok" && !skipSpecs.has(spec)) {
+        for (const [, resolution] of classifications) {
+          if (resolution.status === "ok") {
             const note = resolution.resolved.reversedNote;
             if (note) reversalNotes.push(note);
           }
@@ -737,7 +761,6 @@ export function createCore(ports: Ports = {}): CompressionCore {
     {
       const foldCandidates: ApplyCompressionInput["ranges"][number][] = [];
       for (const spec of input.ranges) {
-        if (skipSpecs.has(spec)) continue;
         const resolution = classifications.get(spec);
         if (resolution === undefined) continue;
         const foldsFresh = resolution.status === "ok";
@@ -842,7 +865,6 @@ export function createCore(ports: Ports = {}): CompressionCore {
       // the seam; the later one shrinks to its own new messages or becomes
       // the #4521 idempotent no-op. Cheap: active blocks × their id sets.
       preExistingCoverage = collectCoverage(state);
-      if (skipSpecs.has(spec)) continue;
       const resolution = classifications.get(spec);
       if (resolution === undefined) continue;
       if (resolution.status === "consumed") {
@@ -1277,14 +1299,29 @@ function createStampTimestampsNode(enabled: boolean): PipelineNode {
 const assignRefsNode: PipelineNode = {
   name: "assign-refs",
   run(io, ctx) {
-    const hasProtection =
+    // Ref-blocking and fold-protection are DECOUPLED (#3999). Only messages that
+    // will NEVER be demoted keep a BLOCKED ref: unrecoverable media (no stored
+    // bytes AND no re-access handle — folding them destroys the payload with no
+    // restore behind it, #1188/#2609; #5620: ref-based media (remote URL / file
+    // id) is NOT here — its handle rides the stored summary (media-refs.ts) and
+    // decompress restores it; archivable inline images are NOT here either, they
+    // stay citable per #2607) and statically-protected messages (protectedTools /
+    // predicates — every instance pinned forever). Latest-per-identity protected
+    // messages are the DEMOTABLE class (durable/* carriers, cumulative-snapshot
+    // tools such as todo_list): they are NUMBERED at birth instead. While one sits
+    // at the tail a fresh tag is append-stable, so its later demotion inserts zero
+    // bytes rather than minting a tag mid-history — the #3837 per-round prefix-
+    // cache break. Their fold exclusion stays at projection time (the
+    // unit-projection.ts / recommend.ts carve via isMessageLatestProtected), which
+    // is independent of the ref value, so numbering them never makes them foldable.
+    // This also matches rebuildCompressionState, which always numbered them.
+    const hasStaticProtection =
       ctx.config.protectedTools.length > 0 ||
       !!ctx.config.isToolProtected ||
       !!ctx.config.isMessageProtected ||
-      (ctx.config.protectedLatestTools?.length ?? 0) > 0;
-    const latest = hasProtection
-      ? collectLatestProtected(io.messages, ctx.config)
-      : undefined;
+      // #4593: hard user-message protection must also run blockedFn. Latest
+      // carriers remain numbered at birth and are protected at projection time.
+      ctx.config.protectUserMessages === true;
     // Refs keep the exact pre-#1947 layout for name-only patterns (a
     // protected call's unnamed result keeps a foldable ref; actual folding
     // paths pair via filterProtectedToolMessages). #1947 path patterns
@@ -1305,20 +1342,12 @@ const assignRefsNode: PipelineNode = {
       ctx.config,
     );
     const pathProtectedCallIds =
-      hasProtection && hasPathPatterns
+      hasStaticProtection && hasPathPatterns
         ? collectProtectedToolCallIds(io.messages, ctx.config)
         : undefined;
-    // Unrecoverable media (no stored bytes AND no re-access handle) rides
-    // outside msg.text; folding one destroys it permanently with no restore
-    // behind it (#1188/#2609), so those messages get a BLOCKED ref — never
-    // advertised, never folded. #5620: ref-based media (remote URL / file id)
-    // is NOT blocked — its handle rides the stored summary (media-refs.ts)
-    // and decompress restores the original. Archivable inline images fold
-    // like text and stay citable by their numeric ref for
-    // decompress({ imageRef }) (#2607).
-    const protectedFn = (m: CoreMessage) =>
+    const blockedFn = (m: CoreMessage) =>
       hasUnrecoverableMediaPayload(m) ||
-      (hasProtection
+      (hasStaticProtection
         ? (pathProtectedCallIds
             ? isMessageProtectedWithPairing(
                 m,
@@ -1326,13 +1355,13 @@ const assignRefsNode: PipelineNode = {
                 pathProtectedCallIds,
                 failedCompressCallIds,
               )
-            : isMessageProtected(m, ctx.config, failedCompressCallIds)) ||
-          (latest ? isMessageLatestProtected(m, latest) : false)
+            : isMessageProtected(m, ctx.config, failedCompressCallIds))
         : false);
     const refResult = assignRefs(io.messages, {
       existing: io.state.messageRefs,
       nextIndex: highestUsedIndex(io.state.messageRefs) + 1,
-      isProtected: protectedFn,
+      isProtected: blockedFn,
+      deadRefs: io.state.deadRefs,
     });
     // #3939 ②/#3805: a BLOCKED→numeric migration mints the ref NOW but the
     // carrier's <acp> tag render is DEFERRED to the next fold boundary —
@@ -2109,7 +2138,13 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
 
   for (const consumedId of consumedBlockIds) {
     const consumed = blockById(input.state, consumedId);
-    if (consumed) consumed.active = false;
+    if (consumed) {
+      consumed.active = false;
+      // Lineage: name the consumer so "inactive" stays diagnosable — an
+      // orphaned inactive block with no supersedes id is a GC/orphan/expand
+      // event, one WITH it was absorbed into that parent fold.
+      consumed.supersedesBlockId = blockId;
+    }
   }
 
   return { tokens: compressedTokens, warnings };

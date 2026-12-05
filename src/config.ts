@@ -264,6 +264,21 @@ export type CompressSettings = {
      *  level wins PER FIELD across global → provider → model, like every
      *  other compress field. */
     minPressureBenefitTokens?: number;
+    /** #7333: minimum net-reclaim (tokens) a model-initiated compress must
+     *  achieve to be committed, BELOW the pressure band. Every committed fold
+     *  rewrites the context prefix and re-bills the prompt-cache tail, so a
+     *  burst of tiny model-initiated folds (one nudge → many small folds)
+     *  re-bills the tail repeatedly for almost no reclaim. This floor refuses
+     *  such sub-benefit folds with a teaching receipt (batch the listed ranges
+     *  into ONE call, or continue) instead of committing them. At/above
+     *  `maxContextLimit` or in emergency the floor drops to 1 — survival folds
+     *  are never blocked. Default: `AUTO_FOLD_MIN_BENEFIT_TOKENS` (4096) — the
+     *  same bar bili's own auto-fold producer already applies (#3444), so both
+     *  fold producers share one benefit floor. Set 0 to restore the legacy
+     *  any-positive-shrink gate. Host-side only (the model-initiated
+     *  `applyRanges` commit gate); does NOT map to a kernel `nudge.*` field.
+     *  Deepest level wins PER FIELD, like every other compress field. */
+    minFoldBenefitTokens?: number;
      /** Phantom-pressure guard: when the decision meter for this round is a
       *  LOCAL ESTIMATE rather than a billing sample (the host passed no usage
       *  report — e.g. right after an aborted turn or a short cache TTL that
@@ -386,11 +401,41 @@ export type CompressSettings = {
      *  Deepest level wins PER FIELD across global → provider → model, like
      *  every other compress field. */
     postComPressTail?: boolean;
+    /** #1997: master switch for throughput-adaptive nudge cadence. When true,
+     *  the fixed {@link nudgeGrowthTokens} step is replaced by an adaptive step
+     *  derived from the session's recent per-call input throughput — large
+     *  per-call arrivals widen it (fewer interruptions during bulk file/log
+     *  reads), small arrivals narrow it (leaner folds during quiet interactive
+     *  work). Clamped to [nudgeGrowthMin, nudgeGrowthMax]; until three samples
+     *  exist it falls back to the clamped {@link nudgeGrowthTokens} seed.
+     *  Default unset/false → the static {@link nudgeGrowthTokens} behavior is
+     *  byte-for-byte unchanged. */
+    nudgeAdaptive?: boolean;
+    /** #1997: lower clamp (tokens) for the adaptive nudge step. Consulted only
+     *  when {@link nudgeAdaptive} is enabled. Default 10000. */
+    nudgeGrowthMin?: number;
+    /** #1997: upper clamp (tokens) for the adaptive nudge step. Consulted only
+     *  when {@link nudgeAdaptive} is enabled. Default 200000. */
+    nudgeGrowthMax?: number;
     /** Trailing messages never offered for compression
      *  (kernel `preserveRecentMessages`). */
     preserveRecentMessages?: number;
     /** Token budget reserved for recent messages (kernel `preserveRecentTokens`). */
     preserveRecentTokens?: number;
+    /** #4593: per-turn retention. All messages of the last N turns (a turn =
+      *  one user message plus everything up to the next user message) join
+      *  the soft-protected zone: a submitted range is truncated/carved at the
+      *  boundary with an auditable warning, and a range entirely inside it is
+      *  rejected. 0 or unset = off. Deepest level wins across global →
+      *  provider → model, like the other compress fields. Maps to kernel
+      *  `preserveRecentTurns` (acp-kernel >= 0.0.164). */
+    preserveRecentTurns?: number;
+    /** #4593: hard-protect every user text message (kernel
+      *  `protectUserMessages`). User instructions are the only non-regenerable
+      *  input in a session — once folded into a summary they can no longer be
+      *  checked verbatim. Off unless explicitly enabled at some level. Maps to
+      *  kernel `protectUserMessages` (acp-kernel >= 0.0.164). */
+    protectUserMessages?: boolean;
     /** Minimum compressible range size, in CHARACTERS (not tokens); smaller
      *  ranges are skipped. English/code averages ~4 chars per token, CJK
      *  ~1-2 chars per token, so the same number is ~4× more permissive for
@@ -1070,6 +1115,13 @@ export type ProxyOptions = {
         injectTool: boolean;
         injectNudge: boolean;
     };
+    /** #5930: the configFileEpoch() generation the compress/routes/namedProviders
+     *  layers above were resolved from — captured once per loadOptions / web Apply /
+     *  reload. storeEffectiveConfig stamps THIS onto session snapshots (not the live
+     *  hash at store time), so the #2960⑥ stale-stamp guard fires as soon as the file
+     *  moves past the generation the snapshot was actually built from. Optional so
+     *  inline test fixtures (which never exercise the guard) stay terse. */
+    configSourceEpoch?: string;
     promptCache: { routing: PromptCacheRouting };
     /** Wire-compat role map (global level; per-provider `compat.roles` overlays
      *  it per key). `{"developer":"system"}` rewrites developer→system on the
@@ -1684,6 +1736,12 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
     // The canonical, user-editable config. Loaded first so env vars below can
     // override it (env wins for environment-specific overrides).
     const fileConfig = loadConfigFile();
+    // #5930: identity of the file generation these options were resolved from.
+    // Captured HERE (not at session-store time): every layer below is built from
+    // this same read, and sessions must be stamped with this generation — stamping
+    // the live hash at store time let a direct edit between refresh and request
+    // mint a fresh-looking stamp onto a pre-edit snapshot (#2960⑥ guard defeated).
+    const configSourceEpoch = configFileEpoch();
 
     // #4899: parse + publish the billing price overrides here so every reload
     // path (startup, web Apply onChanged, /__bili/config reload) funnels
@@ -1813,6 +1871,7 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
             injectTool: (env.ACP_COMPRESS_TOOL ?? (fileConfig.compress?.injectTool === false ? "0" : "1")) !== "0",
             injectNudge: (env.ACP_COMPRESS_NUDGE ?? (fileConfig.compress?.injectNudge === false ? "0" : "1")) !== "0",
         },
+        configSourceEpoch,
         promptCache: {
             routing: parsePromptCacheRouting(env.ACP_PROMPT_CACHE_ROUTING ?? fileConfig.promptCache?.routing),
         },
@@ -2612,9 +2671,9 @@ const KNOWN_TOP_LEVEL_KEYS = new Set([
 // level down under "compress". Keep in sync with parseCompressSettings.
 const COMPRESS_SETTING_FIELDS = new Set([
     "modelContextLimit", "maxContextLimit", "emergencyThresholdPercent",
-    "nudgeGrowthTokens", "minPressureBenefitTokens", "requireUsageSampleForPressure", "maxEstimateHoldRounds", "tierNudgeTokens", "nudgeModelDecided", "nudgeDecisionMaxTokens",
+    "nudgeGrowthTokens", "nudgeAdaptive", "nudgeGrowthMin", "nudgeGrowthMax", "minPressureBenefitTokens", "requireUsageSampleForPressure", "maxEstimateHoldRounds", "tierNudgeTokens", "nudgeModelDecided", "nudgeDecisionMaxTokens",
     "requireNudge", "requireRecommendation", "postComPressTail",
-    "preserveRecentMessages", "preserveRecentTokens",
+    "preserveRecentMessages", "preserveRecentTokens", "preserveRecentTurns", "protectUserMessages",
     "minCompressRange", "minCompressRangeChars",
     "cacheLedgerLinesMax", "foldMaxOrder", "foldFastResendDelta",
     "outputHeadroomMaxPct", "tiers", "protectedLatestTools", "protectedTools",
@@ -3004,7 +3063,7 @@ function warnInertResignPassthrough(obj: Record<string, unknown>): void {
     if (sig === "" || sig === inertResignPassthroughSignature) return;
     inertResignPassthroughSignature = sig;
     const list = inert.map((k) => `resign["${k}"].passthrough`).join(", ");
-    loggerLog("warn", `[acp-config] ${list}=true is INERT — since the #2090 compress-or-refuse contract, unsigned pass-through exists ONLY for the built-in scheme "${RESIGN_BUILTIN_SCHEME}"; those signed requests stay REFUSED until bili ships a re-signer for them. Restore pre-resign handling with resign["<scheme>"].enabled=false or BILI_RESIGN=0 (the upstream will then reject the rewritten bodies).`);
+    loggerLog("warn", `[acp-config] ${list}=true is INERT — since the #2090 compress-or-refuse contract, unsigned pass-through exists ONLY for the built-in scheme "${RESIGN_BUILTIN_SCHEME}"; those signed requests stay REFUSED — per-scheme status (including schemes refused permanently by policy, #4632) is in the bili web UI (Configuration → Signed upstreams). Restore pre-resign handling with resign["<scheme>"].enabled=false or BILI_RESIGN=0 (the upstream will then reject the rewritten bodies).`);
 }
 
 /** #1660: the self-managed zone port base. Every launcher-spawned lane
@@ -3393,7 +3452,7 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
         if (!numberOrPercent(obj[key])) { ok = false; continue; }
         (out as Record<string, unknown>)[key] = typeof obj[key] === "string" ? (obj[key] as string).trim() : obj[key];
     }
-    for (const key of ["nudgeGrowthTokens", "preserveRecentMessages", "preserveRecentTokens", "minCompressRange", "minCompressRangeChars"] as const) {
+    for (const key of ["nudgeGrowthTokens", "nudgeGrowthMin", "nudgeGrowthMax", "preserveRecentMessages", "preserveRecentTokens", "minCompressRange", "minCompressRangeChars"] as const) {
         takeNumber(key);
     }
     // Host-side retention caps for engine state kept inside session.metadata.
@@ -3418,6 +3477,17 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
         const v = obj[key];
         if (typeof v !== "number" || !Number.isFinite(v) || v < 0) ok = false;
         else (out as Record<string, unknown>)[key] = v;
+    }
+    // #4593: an explicit 0 is meaningful (off), so validate >= 0 instead of
+    // takeNumber's plain finite check (same class as minPressureBenefitTokens).
+    if ("preserveRecentTurns" in obj) {
+        const v = obj.preserveRecentTurns;
+        if (typeof v !== "number" || !Number.isFinite(v) || v < 0) ok = false;
+        else out.preserveRecentTurns = Math.floor(v);
+    }
+    if ("protectUserMessages" in obj) {
+        if (typeof obj.protectUserMessages !== "boolean") ok = false;
+        else out.protectUserMessages = obj.protectUserMessages;
     }
     // #2228: the decision side-call budget must be positive — 0/negative would
     // starve the call, so validate stricter than takeNumber.
@@ -3486,6 +3556,10 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
         const v = obj.maxEstimateHoldRounds;
         if (typeof v !== "number" || !Number.isFinite(v) || v < 0 || !Number.isInteger(v)) ok = false;
         else out.maxEstimateHoldRounds = Math.floor(v);
+    }
+    if ("nudgeAdaptive" in obj) {
+        if (typeof obj.nudgeAdaptive !== "boolean") ok = false;
+        else out.nudgeAdaptive = obj.nudgeAdaptive;
     }
     for (const key of ["protectedLatestTools", "protectedTools"] as const) {
         if (!(key in obj) || obj[key] === undefined) continue;

@@ -7,7 +7,8 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { defaultPrompts, type CompressionCore, type Config, type PackSurface, type Prompts } from "acp-kernel";
 import { conversationSignalAnthropic, conversationSignalGoogle, conversationSignalOpenai, conversationIdentityResponses, conversationSignalResponses, googleSystemText, responsesToCore, type AnthropicRequestBody, type GoogleRequestBody, type OpenAIRequestBody, type ResponsesRequestBody } from "acp-kernel/wire";
-import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig, type CompressSettings } from "../compress-settings.js";
+import { applyAdaptiveNudgeStep, resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig, type CompressSettings } from "../compress-settings.js";
+import { ADAPTIVE_WINDOW } from "../nudge-adaptive.js";
 import { storeUnpromptedGate } from "../unprompted-gate.js";
 import { FALLBACK_EFFECTIVE_WINDOW_FLOOR, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveDeclaredProtocol, resolveModelEntry, type ProxyOptions } from "../config.js";
 import { resolveProxyDecision } from "../upstream-proxy.js";
@@ -20,7 +21,7 @@ import { hostIdForLog, maskHeadersForLog, maskUrlForLog, maskUrlsInText } from "
 import { bodyMightCarryImages, buildIncomingImageIndex, pruneRetrieveImgExports, refreshIncomingImageIndex, type IndexedImage } from "../image-restore.js";
 import { durableMessageToolPaths, withBiliDurableProtection, withDurableProtection } from "../durable-message-guards.js";
 import { biliToolsDeclaredOnWire, countBiliToolUses, declaresMcpBiliToolsOnWire, evaluateSelfHealRound, pluginLaneDegraded, pluginLaneRestore } from "../session-self-heal.js";
-import { acquireInFlight, getSessionAsync, hasProcessedState, markDirty, peekSession, releaseInFlight, storeEffectiveConfig, tickPostRebuildAnchor, withSessionLock, type Session } from "../session.js";
+import { acquireInFlight, getSessionAsync, hasProcessedState, markDirty, peekSession, releaseInFlight, retireCrossModelBaselines, storeEffectiveConfig, tickPostRebuildAnchor, withSessionLock, type Session } from "../session.js";
 import { witnessForkedGeneration } from "../generation-boundary.js";
 import { buildCompressSystemPrompt } from "../compress-tool.js";
 import { storeEffectiveSearchPlanAware } from "../decompress-shared.js";
@@ -28,7 +29,7 @@ import { externalSummaryEnabled, messageTimestampSections } from "../external-su
 import { estimateRawBodyTokens } from "../preflight.js";
 import { gcDumpDirIfConfigured } from "../state-gc.js";
 import { countImagesInRawBody, imageTokensInParsedBody } from "../image-tokens.js";
-import { APIG_RESIGN_CREDENTIAL_HEADER, APIG_RESIGN_HEADER, APIG_RESIGN_SCHEME, clearSignedRefusal, decodeApigCredential, inboundSignedScheme, recordSignedRefusal, signedRefusal } from "../apig-resign.js";
+import { APIG_RESIGN_CREDENTIAL_HEADER, APIG_RESIGN_HEADER, APIG_RESIGN_SCHEME, KNOWN_SIGNATURE_SCHEMES, clearSignedRefusal, decodeApigCredential, inboundSignedScheme, recordSignedRefusal, signedRefusal } from "../apig-resign.js";
 import { conflictScanEnabled, isDesignBenign, scanClientPlugins, sniffScanClient } from "../thirdparty-scan.js";
 import { recordConflict } from "../conflict-watch.js";
 import { getStore } from "../persist.js";
@@ -69,7 +70,7 @@ import { buildForgeResponse, classifierForgeVariant, estimateCjkTokens, isAutoMo
 import { extractConversationId, isV1BackgroundSideRequest, isV1InternalRequest, unwrapV1Internal } from "../v1internal.js";
 import { anthropicBetaContextWindow, anthropicBetaMessageThreads, BILI_HOP_HEADER, capRegistryWindowByStandard, expandedContextSuffixWindow, launcherContextWindow, launcherMaxOutput, noteUnresolvedModelSession, noteWindowSource, UNRESOLVED_MODEL_SESSION_THRESHOLD } from "./context-window.js";
 import { NO_IDENTITY_MESSAGE, safeSessionId } from "./headers.js";
-import { demoteGate, hasLeakedBiliToolsOnly, hasSingleShotBudget, isAudioOutputCall, isClaudeCodeTitleRequest, isDshAutoReviewRequest, isDshSingleShotSidecar, isDshTitleRequest, isMcodeOneShotAuxRequest, isMcodeTitleRequest, isOpencodeTitleRequest, isResponsesServerToolSingleShot, isServerToolUtilityCall, isSideRequest, isStructuredOutputCall, resolveSideLane, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools } from "./side-request.js";
+import { demoteGate, hasLeakedBiliToolsOnly, hasSingleShotBudget, isAudioOutputCall, isClaudeCodeTitleRequest, isClaudeNotificationRequest, isDshAutoReviewRequest, isDshSingleShotSidecar, isDshTitleRequest, isMcodeOneShotAuxRequest, isMcodeTitleRequest, isOpencodeTitleRequest, isResponsesServerToolSingleShot, isServerToolUtilityCall, isSideRequest, isStructuredOutputCall, resolveSideLane, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools } from "./side-request.js";
 import { DSH_COMPACTION_SHAPE_MSGS, DSH_REFUSAL_STORM_LOG_EVERY, detectPassthroughDshCompactionCall, dshCompactionRefusal, dshPassthroughGuardStats, isDshCompactionCall } from "./dsh-compaction-guard.js";
 import { buildDshCompactionForgeBody, renderDshAuthoredCheckpoint } from "./dsh-authored-compaction.js";
 import { artifactSeedHit, detectAcpArtifacts } from "./chain-artifacts.js";
@@ -314,7 +315,7 @@ export async function handle(
                     return;
                 }
                 await handleIncrementalTurn(req, res, log, (syntheticReq, synRes) =>
-                    handleRequest(syntheticReq, synRes, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx, new DecodedRequestAdmission(), new AbortController().signal), (req.url ?? "/v1/messages").split("?", 2)[0], raw);
+                    handleRequest(syntheticReq, synRes, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx, new DecodedRequestAdmission(), new AbortController().signal), req.url ?? "/v1/messages", raw);
                 return;
             }
             // Marker'd but full-resend: replay through the normal pipeline with
@@ -408,6 +409,11 @@ async function handleRequest(
      *  body-classified). Undefined for built-in families; drives the envelope
      *  unwrap/rewrap + JSONL codec selection further down the pipeline. */
     let wireFamily: "commandcode" | "zed" | null = null;
+    /** #5763: snapshot of "does this destination name a known protocol" captured
+     *  BEFORE the decode step below can null `protocol`. The unrecognized-path gate
+     *  (near the forward fallback) keys off this, not off `protocol`, so a decode
+     *  failure on a KNOWN path is not misreported as an unknown destination. */
+    let destinationNamesProtocol = false;
     /** Gemini's model, resolved from the request path (its body never carries
      *  one). Undefined for every other protocol. */
     let googleModel: string | undefined;
@@ -571,6 +577,7 @@ async function handleRequest(
         // body holds none, so this is the only source for every model-keyed
         // decision on that wire.
         vertexModel = protocol === "anthropic" ? vertexAnthropicModelFromPath(urlPath) : undefined;
+        destinationNamesProtocol = protocol !== null;
         // Issue #99: decode body only for known protocols — passthrough requests
         // (e.g. GET /models) must forward raw bytes without content-encoding decode.
         if (!passthroughMark && protocol !== null && bodyBuffer.length > 0) {
@@ -1057,6 +1064,7 @@ async function handleRequest(
     // absolute number, a "70%" string of the native window, or unset → native)
     // overrides the table.
     let reqConfig = config;
+    let adaptiveMerged: CompressSettings | undefined;
     // #736: the resolved NATIVE window (before the compress.modelContextLimit
     // override and the codex align) plus what shrank the effective window below
     // it — threaded into preflightCompressIfNeeded so a fail-fast can tell the
@@ -1203,6 +1211,7 @@ async function handleRequest(
             // #2336: agent-registry recipes are the FALLBACK layer — bili's
             // own named providers (file) win per provider name.
             reqConfig = resolveRequestConfig(config, opts.routes, embeddedUrl, model, native, opts.compress, { ...agentProviderRecipes(), ...opts.namedProviders ?? {} });
+            adaptiveMerged = resolveCompress(opts.routes, embeddedUrl, model, opts.compress);
         // C4 (PR #7684): remember that THIS request judged the model on the
         // anonymous default window (no declaration of any kind, and an
         // operator-tuned window never counts as the default). The session-local
@@ -1453,6 +1462,12 @@ async function handleRequest(
         // proxy-mode traffic never reaches it because the plugin header gate
         // fails first).
         const sideAgent = pluginRequestAgentHeader(req.headers);
+        // #4840: Claude Desktop's Code-tab notification classifier — see
+        // isClaudeNotificationRequest. Computed once here so all four consumers
+        // (persona keying below, restoreOutputBudget and the lane decisions further
+        // down) share one verdict; explicit main intent vetoes it, like the
+        // dsh-title/review clauses do.
+        const claudeNotificationSidecar = sideAgent !== "main" && isClaudeNotificationRequest(parsed);
         // #5135: claude code session-title sidecar (proxy mode, header-less):
         // fires ~1ms ahead of the first main turn under the SAME
         // x-claude-code-session-id. Recognize it by shape so it neither claims
@@ -1583,7 +1598,10 @@ async function handleRequest(
                  || (pluginAgentHeader(req.headers) !== undefined && sideAgent !== "main"
                      && req.headers["x-bili-ws-lane"] === undefined
                      && hasLeakedBiliToolsOnly(parsed)
-                     && detectAcpArtifacts(bodyBuffer, parsed) === null));
+                     && detectAcpArtifacts(bodyBuffer, parsed) === null)
+                 // #4840: the notification classifier resolves verbatim too — a request
+                 // taking the #388 passthrough never participates in persona keying.
+                 || claudeNotificationSidecar);
         // #1916/#1307/#1314: the dsh persona fingerprint — dsh stamps ONE
         // conversation id on every model request of a session, INCLUDING the
         // auto-review classifyRisk() calls (fixed REVIEW_POLICY system + a
@@ -2122,6 +2140,20 @@ async function handleRequest(
         // re-send really gets cheaper.
         if (parsed !== null && typeof parsed === "object") {
             session.metadata.rawInputTokens = estimateRawBodyTokens(parsed) + imageTokensInParsedBody(protocol, parsed, imageBillingFor(opts, upstreamOrigin), imageTokenCapFor(opts, upstreamOrigin));
+        }
+        // #1997 throughput-adaptive nudge cadence: fold this request's raw
+        // payload size into a bounded per-session ring, then overlay the
+        // adaptive nudge band onto the resolved config (a no-op unless the
+        // operator opted in via compress.nudgeAdaptive).
+        if (parsed !== null && typeof parsed === "object") {
+            const sample = session.metadata.rawInputTokens;
+            if (typeof sample === "number" && Number.isFinite(sample) && sample > 0) {
+                const prev = Array.isArray(session.metadata.nudgeInputHistory) ? (session.metadata.nudgeInputHistory as number[]) : [];
+                const ring = prev.slice();
+                if (ring[ring.length - 1] !== sample) ring.push(sample);
+                while (ring.length > ADAPTIVE_WINDOW) ring.shift();
+                session.metadata.nudgeInputHistory = ring;
+            }
         }
         if (anonAffinity) {
             prefixAffinity.note(sessionId, anonAffinity.incomingDepth, anonAffinity.tailHash, anonAffinity.itemHashes, false, anonAffinity.sketches, anonAffinity.userFlags, undefined, anonAffinity.tailFragments);
@@ -2744,7 +2776,10 @@ async function handleRequest(
         // outputBudgetHighWater from it would poison the first starved restore
         // (title requests arrive FIRST, at session start). Starved all-bili requests
         // never reach here demoted: stripLeakedBiliTools vetoes them per #546.
-        if (!demotedSide && !serverToolUtility && !structuredOutputUtility && !audioOutputUtility) {
+        // #4840: the Claude Desktop notification classifier is skipped too — its 3072
+        // max_tokens sizes a one-shot side call, not a main turn, so seeding the
+        // high-water from it would poison the first starved restore of the main lane.
+        if (!demotedSide && !serverToolUtility && !structuredOutputUtility && !audioOutputUtility && !claudeNotificationSidecar) {
             // #3438: the dsh host contract (pi-ai buildBaseOptions) stamps the model-declared
             // maxTokens on every main turn, so on this lane a below-ceiling tool-carrying
             // budget is a raw-history collapse, not intent — arm the mid-band rescue.
@@ -2822,22 +2857,20 @@ async function handleRequest(
                 const shapeDrift = inboundMsgs !== null && inboundMsgs > DSH_COMPACTION_SHAPE_MSGS ? `, shape drifted from the ≤${DSH_COMPACTION_SHAPE_MSGS}-msg rc.1 envelope — rc.2 replays the full shadowed region (#2193)` : "";
                 log("warn", `[${session.id}] dsh native compaction call identified (${identifiedAs}, ${inboundMsgs} msgs${shapeDrift}) — REFUSED, not forwarded: bili owns compression on this lane; a landed dsh checkpoint would durably shadow the raw history (#1729, cf. #1206/#1772)`);
             }
-            // #2490: remember the replayed envelope SIZE. The host's raw ledger is
-            // invisible to bili's folded view (folds never shrink what dsh itself
-            // counts), so the next turn's output clamp must plan against the raw
-            // scale or a monster output rides a small folded input out the door
-            // (the 384K-token/7.5MB turn-37 single-message kill chain). High-water
-            // mark, not a sum: the replay is the whole ledger every time, so the
-            // max already bounds every future re-send; a sum would compound on each
-            // retry. Write-only by design: nothing decays or clears this value —
-            // dshLedgerFloorTokens() in budget.ts documents why the mark stays
-            // sticky and consumes it.
+            // #2490/#5596: remember the replayed envelope SIZE as a DIAGNOSTIC
+            // watermark of the host's raw-ledger scale (acp_status, storm logs).
+            // High-water mark, not a sum: the replay is the whole ledger every
+            // time, so the max already bounds every future re-send; a sum would
+            // compound on each retry. Write-only by design: nothing decays or
+            // clears this value while the session lives. #5596: no longer consumed
+            // by the output clamp — the refused bytes never leave bili's door, so
+            // they are not a future forwarded input (the #2490 planning floor built
+            // on them pinned healthy lanes onto the 4096 budget floor; budget.ts).
             const prevBytes = typeof session.metadata["dshCompactionRefusedBytes"] === "number" ? session.metadata["dshCompactionRefusedBytes"] as number : 0;
             session.metadata["dshCompactionRefusedBytes"] = Math.max(prevBytes, inboundBytes);
             if (authored !== null) {
-                // #3733 counters + the same raw-ledger high-water as a refusal
-                // (the envelope still proves the raw scale the output clamp must
-                // plan against); NOT counted in dshCompactionRefusals.
+                // #3733 counters + the same diagnostic raw-scale watermark as a
+                // refusal; NOT counted in dshCompactionRefusals.
                 session.metadata["dshAuthoredCompactions"] = (typeof session.metadata["dshAuthoredCompactions"] === "number" ? session.metadata["dshAuthoredCompactions"] as number : 0) + 1;
                 markDirty(session);
                 if (!res.headersSent && !res.writableEnded && !res.destroyed) {
@@ -2940,7 +2973,8 @@ async function handleRequest(
         // the #388 passthrough (kernel state untouched) like every other
         // recognized side request.
         const sideIntent = isSideRequest(parsed, declaredPiMainTurn ? "main" : requestAgent, declaredPurpose) || dshTitleSidecar || dshReviewSidecar || dshSingleShotSidecar || ccTitleSidecar
-            || grokAuxSidecar || mcodeTitleSidecar || mcodeOneShotSidecar || gooseSingleShotSidecar || codebuddyCompactionSidecar || opencodeTitleSidecar;
+            || grokAuxSidecar || mcodeTitleSidecar || mcodeOneShotSidecar || gooseSingleShotSidecar || codebuddyCompactionSidecar || opencodeTitleSidecar
+            || claudeNotificationSidecar;
         // #388/#2157 follow-up: side requests must not touch kernel state under
         // a public-fork receipt either. The receipt's first-request check above
         // has already accepted this request (inherited prefix matched, or live
@@ -2964,7 +2998,7 @@ async function handleRequest(
         // #2500 server-tool utility shape) diverts under a receipt.
         // #2170 measure 1: the decision itself is resolveSideLane() (pure,
         // truth-table-tested); demotedSide ⊆ lane==="side" by construction.
-        const sideLane = resolveSideLane({ countTokens, responsesCompact, protocol, stripApplied: demotedSide, sideIntent, requestAgent, sideLabel: declaredPurpose !== undefined ? `declared purpose=${declaredPurpose} (#6880)` : serverToolUtility ? "server-tool utility call (#2500)" : structuredOutputUtility ? "structured-output utility call (#5073)" : audioOutputUtility ? "audio-output utility call (#6636)" : dshTitleSidecar ? "dsh title-gen sidecar (#2503)" : dshReviewSidecar ? "dsh auto-review sidecar (#4438)" : dshSingleShotSidecar ? "dsh single-shot sidecar (#5656)" : ccTitleSidecar ? "claude-code title-gen sidecar (#5135)" : grokAuxSidecar ? "grok auxiliary sidecar (#6884)" : mcodeTitleSidecar ? "mcode title sidecar (#6884)" : mcodeOneShotSidecar ? "mcode one-shot aux sidecar (#6884)" : gooseSingleShotSidecar ? "goose single-shot sidecar (#6884)" : codebuddyCompactionSidecar ? "codebuddy compaction sidecar (#6884)" : opencodeTitleSidecar ? "opencode title-gen sidecar (#6884)" : undefined });
+        const sideLane = resolveSideLane({ countTokens, responsesCompact, protocol, stripApplied: demotedSide, sideIntent, requestAgent, sideLabel: declaredPurpose !== undefined ? `declared purpose=${declaredPurpose} (#6880)` : serverToolUtility ? "server-tool utility call (#2500)" : structuredOutputUtility ? "structured-output utility call (#5073)" : audioOutputUtility ? "audio-output utility call (#6636)" : dshTitleSidecar ? "dsh title-gen sidecar (#2503)" : dshReviewSidecar ? "dsh auto-review sidecar (#4438)" : dshSingleShotSidecar ? "dsh single-shot sidecar (#5656)" : ccTitleSidecar ? "claude-code title-gen sidecar (#5135)" : grokAuxSidecar ? "grok auxiliary sidecar (#6884)" : mcodeTitleSidecar ? "mcode title sidecar (#6884)" : mcodeOneShotSidecar ? "mcode one-shot aux sidecar (#6884)" : gooseSingleShotSidecar ? "goose single-shot sidecar (#6884)" : codebuddyCompactionSidecar ? "codebuddy compaction sidecar (#6884)" : opencodeTitleSidecar ? "opencode title-gen sidecar (#6884)" : claudeNotificationSidecar ? "claude notification classifier sidecar (#4840)" : undefined });
         if (sideLane.lane === "side") {
             // #554: the passthrough below skips EVERY input-side guard by design
             // (#388) — a full-history side request over the window is a
@@ -3318,6 +3352,18 @@ async function handleRequest(
         // plugin sessions, so wire-mode panels fell back to a hardcoded 200K.
         session.metadata.effectiveContextLimit = nativeWindow;
         session.metadata.reservedContextLimit = reqConfig.modelContextLimit;
+        // #2683: a real model change between consecutive requests invalidates
+        // the billing-grade baseline measured under the previous model — retire
+        // it here, before prepare sizes the nudge and before forward() runs the
+        // preflight trigger. lastModel is only ever stamped with a known id, so
+        // an absent prev is "unknown", not a switch; same-model window moves
+        // keep the bill valid and never fire this.
+        if (reqModelId !== undefined && session.metadata.lastModel !== undefined && session.metadata.lastModel !== reqModelId) {
+            const retired = retireCrossModelBaselines(session);
+            if (retired > 0) {
+                log("warn", `[${session.id}] model switched ${session.metadata.lastModel} -> ${reqModelId} — retired cross-model input baseline (${retired} tokens billed under ${session.metadata.lastModel}); next usage report re-anchors (#2683)`);
+            }
+        }
         // #955 runtime-info: record the model id + window source for this
         // session so /__bili/plugin/status can show them pre-first-request and
         // post-hoc forensics can tell which source sized the window.
@@ -3335,7 +3381,14 @@ async function handleRequest(
         // turn's reqConfig so processTurn protects the carriers now.
         // effectiveConfig() re-resolves both from the lane id at read time, so
         // /__bili/plugin/tool sees them too.
-        storeEffectiveConfig(session, reqConfig);
+        // #1997: apply after every window/config recomputation so the adaptive
+        // band survives session-window ratcheting and headroom reservation.
+        reqConfig = applyAdaptiveNudgeStep(
+            reqConfig,
+            Array.isArray(session.metadata.nudgeInputHistory) ? (session.metadata.nudgeInputHistory as number[]) : [],
+            adaptiveMerged ?? {},
+        );
+        storeEffectiveConfig(session, reqConfig, opts.configSourceEpoch);
         const durableClassifier = pluginAgent ? durableMessageToolPaths[pluginAgent] : undefined;
         if (durableClassifier !== undefined) reqConfig = withDurableProtection(reqConfig, durableClassifier);
         // #2555: explicit first-line declarations protect on every lane while
@@ -3561,7 +3614,7 @@ async function handleRequest(
                         }
                     }
                     const preparedOut = protocol === "anthropic"
-                        ? await prepareAnthropic(work as AnthropicRequestBody, req, opts, core, prepareConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, reasoningCfg, visibilityMarkers, requestModel, decide)
+                        ? await prepareAnthropic(work as AnthropicRequestBody, req, opts, core, prepareConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, requestModel, decide)
                         : protocol === "openai"
                           ? await prepareOpenai(work as OpenAIRequestBody, req, opts, core, prepareConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, bodyText, bodyParseDeferred)
                           : pureChainContinuation
@@ -3919,7 +3972,7 @@ async function handleRequest(
                     return;
                 }
                 recordSignedRefusal(guardScheme, upstreamOrigin);
-                log("warn", `[signed-refused] request carries a ${guardScheme} body-covering signature without a working re-sign arm${resignMarker === APIG_RESIGN_SCHEME ? " (arm marker present but credential does not decode)" : ""} — refusing per the compress-or-refuse contract (${guardScheme === APIG_RESIGN_SCHEME ? "provide a signing credential to make bili re-sign, #1884" : "no re-signer exists for this scheme yet — it stays refused until bili ships one; passthrough settings do not apply"}). Remembered — bili will keep reminding at startup.`);
+                log("warn", `[signed-refused] request carries a ${guardScheme} body-covering signature without a working re-sign arm${resignMarker === APIG_RESIGN_SCHEME ? " (arm marker present but credential does not decode)" : ""} — refusing per the compress-or-refuse contract (${guardScheme === APIG_RESIGN_SCHEME ? "provide a signing credential to make bili re-sign, #1884" : KNOWN_SIGNATURE_SCHEMES[guardScheme]?.note !== undefined ? "service side blocks bili on this channel — refused permanently by policy (#4632), no re-signer will ship for it; passthrough settings do not apply" : "no re-signer exists for this scheme yet — it stays refused until bili ships one; passthrough settings do not apply"}). Remembered — bili will keep reminding at startup.`);
                 const refusal = signedRefusal(guardScheme, (req.url ?? "").endsWith("/messages") ? "anthropic" : "openai");
                 forwarded = true;
                 res.writeHead(refusal.status, { "content-type": refusal.contentType, "x-bili-resign": "unavailable" });
@@ -4016,12 +4069,23 @@ async function handleRequest(
         }
     }
     if (!prepared && !forwarded) {
-        if (protocol === null && !opts.passthrough && !routePassthrough && !isModelDiscoveryPath(urlPath) && !isV1InternalControlPlanePath(urlPath)) {
+        // #5763: an "unrecognized path" is a MODEL-CALL-shaped request (POST with a
+        // body) that reached a destination naming no known protocol — NOT any request
+        // that happened not to be compressed. The old `protocol === null` gate conflated
+        // three unrelated states into one counter: (1) non-POST probes/scans/enumeration
+        // (HEAD /responses, GET /models, a GET path-brute-force) carry no body to compress
+        // and were never going to be compressed, yet were flagged "not a known protocol";
+        // (2) a decode failure on a KNOWN path (the decode step above nulled `protocol`);
+        // (3) a genuinely unknown path. Only (3) belongs in this counter — the non-POST
+        // noise is what left 4 stale probes resident on the acp_status panel for 6 days.
+        const modelCallCandidate = req.method === "POST" && bodyBuffer.length > 0;
+        if (modelCallCandidate && protocol === null && !destinationNamesProtocol
+            && !opts.passthrough && !routePassthrough
+            && !isModelDiscoveryPath(urlPath) && !isV1InternalControlPlanePath(urlPath)) {
             // A declared model endpoint (src/model-endpoints.ts) is by definition
-            // a recognized URL — GET/HEAD probes or empty-body POSTs against it
-            // are health checks, not misrouted model traffic; "unrecognized
-            // path" warnings here would be pure noise (#1295 review F6). This
-            // mirrors buildForwardTarget's URL derivation exactly.
+            // a recognized URL — requests against it are not misrouted model traffic;
+            // "unrecognized path" warnings here would be pure noise (#1295 review F6).
+            // This mirrors buildForwardTarget's URL derivation exactly.
             const rawUrl = req.url ?? "";
             const probeTarget = (route ? route.rewrittenUrl : /^https?:\/\//i.test(rawUrl) ? rawUrl : `${opts.upstream}${urlPath}`)
                 .replace(/^mitm:\/\//, "https://");

@@ -16,7 +16,9 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 import { createCore, defaultConfig, type Config, type CoreMessage } from "acp-kernel";
 import { type PluginToolDeps, _resetPluginStateForTest, handlePluginTool } from "../src/plugin.ts";
 import { getSession } from "../src/session.ts";
+import { getStore } from "../src/persist.ts";
 import { applyRanges } from "../src/stream.ts";
+import type { ResolvedKernelConfig } from "../src/compress-settings.ts";
 import { parseCompressInput } from "../src/compress-tool.ts";
 import { forwardTool } from "../src/mcp.ts";
 
@@ -55,6 +57,23 @@ describe("#1875: plugin tool endpoint reports business outcome, not just ok:true
         assert.ok(String(r.json.result).startsWith("[Compression FAILED"), `receipt: ${r.json.result}`);
     });
 
+    it("known ambiguity refusal leaves plugin ownership, revision and storage untouched", async () => {
+        const session = getSession(sessionId);
+        session.refLedgerConflict = [{ ref: "m00001", refNum: 1, oldRawId: "old", currentRawId: "current" }];
+        const before = JSON.stringify({ metadata: session.metadata, revision: session.revisionEpoch, state: session.state, stats: session.stats });
+        const store = getStore();
+        const scheduleSave = store.scheduleSave;
+        let saves = 0;
+        store.scheduleSave = function (value) { saves++; return scheduleSave.call(this, value); };
+        try {
+            const result = await call("compress", { content: [{ startId: "m00001", endId: "m00001", summary: "Historical source." }] });
+            assert.equal(result.status, 200);
+            assert.equal(result.json.outcome, "refused");
+            assert.equal(JSON.stringify({ metadata: session.metadata, revision: session.revisionEpoch, state: session.state, stats: session.stats }), before);
+            assert.equal(saves, 0);
+        } finally { store.scheduleSave = scheduleSave; }
+    });
+
     it("decompress of unknown block → 200 ok:true + outcome:failure, no blocksCreated", async () => {
         const r = await call("decompress", { blockId: "b999" });
         assert.equal(r.status, 200);
@@ -90,7 +109,7 @@ describe("#1875: plugin tool endpoint reports business outcome, not just ok:true
 describe("#1875: applyRanges outcome mapping (applied / partial / refused)", () => {
     function makeCtx() {
         const core = createCore();
-        const config = defaultConfig(200000) as Config;
+        const config = { ...defaultConfig(200000), minFoldBenefitTokens: 0 } as ResolvedKernelConfig;
         const session = getSession(`t-1875-ar-${Math.random().toString(36).slice(2)}`);
         const msgs: CoreMessage[] = [];
         for (let i = 0; i < 12; i++) {

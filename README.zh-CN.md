@@ -249,6 +249,8 @@ bili
 客户端 baseURL 之后:  http://localhost:8787/bili/https://api.openai.com/v1
 ```
 
+**适用范围:** `/bili/` 是给**客户端的 API/模型流量**用的隧道——把客户端 baseURL 指过来即可。它逐字节透明转发,**不是面向浏览器的 web 代理**:用浏览器经它打开任意网页(`…/bili/https://example.com/`)只能看到服务端渲染出的 HTML,交互功能不可用——页面自己对其他主机的请求由浏览器直连(根本不经过 bili),会被 CORS 拦下,也带不上那些站点的 cookie(#5241)。把它当数据抓取用(例如让模型读页面文本)则完全正常。
+
 更多客户端配置参考网页引导: [http://localhost:8787](http://localhost:8787) .
 
 **验证。** 代理跑着、配置保存了之后,确认它能应答,并且第一个真实请求在日志里显示压缩活动:
@@ -294,11 +296,13 @@ bili --version
 
 **能用网页查会话和配置吗?** 能 —— 打开 [http://localhost:8787](http://localhost:8787):总览仪表盘、会话列表(含逐会话详情)、实时日志、配置编辑器、上游连通性测试。「博客」页还在面板内直接渲染发布笔记与长文——随装内置,在线时后台自动从 GitHub master 拉取新文章(约 1 小时节流,离线时回退到内置旧内容),完整文库也在 GitHub Pages。其余功能同样以纯 JSON 提供(`/__bili/stats`、`/__bili/sessions`、`/__bili/config`、…),方便脚本化。
 
-**压缩什么时候发生?** 由模型驱动:注入的上下文工具由模型在上下文增长时自行调用,温和的增长 nudge(按设计固定约 50K token 步长,可用 `compress.nudgeGrowthTokens` 调整)沿途提醒它,仅输入就超窗时预检作为硬兜底触发(#470)。用 `/acp` 或网页界面实时观察。
+**压缩什么时候发生?** 由模型驱动:注入的上下文工具由模型在上下文增长时自行调用,温和的增长 nudge(按设计固定约 50K token 步长,可用 `compress.nudgeGrowthTokens` 调整,或用 `compress.nudgeAdaptive` 做成完全吞吐自适应——批量读文件/日志时步长自动放宽、安静交互轮次自动收窄)沿途提醒它,仅输入就超窗时预检作为硬兜底触发(#470)。用 `/acp` 或网页界面实时观察。
 
 **压缩会缩小客户端自己的对话文件吗?** 不会 —— 这是超长会话里最常见的意外(#5796)。压缩缩的是**发给模型的内容**:每个出站请求都由存活块加摘要重建,所以对话再长、线上体积也保持小。客户端自己存的对话历史是用户数据 —— bili 从不改写它。dsh 上宿主自带的自动压缩在 bili 激活时还会被一并关闭(两个压缩器不能抢同一份历史,#1772/#2474/#3354),因此宿主侧文件随每一轮增长:文件越大每轮越慢(实测约 3 万条消息时每轮几十秒,#5796),实际可行的收敛路径就是**重开一个新会话**。网页会话列表会对请求数达到 5000+ 的会话打上「长会话/slow」徽标作为提醒。
 
 **为什么第一次压缩要到 ~200k 才触发?** 压缩触发不是按绝对窗口位置、而是按增长区间:默认在开机内容之上增长 50k token 才触发第一次软压缩(`compress.nudgeGrowthTokens` 恒定步长、与窗口无关)。开机 100k 左右、或把 `compress.nudgeGrowthTokens` 设到 100k 左右时,可能都要到 ~200k 才发生第一次压缩。想更早压缩省 token:1.删减系统提示词、关闭不需要的工具、精简 skill;2.把 nudge 调小到 50k 左右;3.开启 lean 功能。完整算例见 [docs/configuration.zh-CN.md](docs/configuration.zh-CN.md#为什么第一次压缩要到-200k-才触发)。
+
+**我的 omp 对话不压缩、又开着闲置 recap —— 为什么?** 原生插件模式(`bili plugin install omp`)下,omp 的闲置 **recap**(`recap.enabled` 默认开;闲置满 `recap.idleSeconds`,默认 240 秒后触发)以及其它临时旁路回合(`/btw`、IRC 自动回复)到达代理时都绑定在**主会话**上:OpenAI 线上它们携带的是父会话的 `prompt_cache_key`,而宿主侧的 `:side:` 子 id 不会序列化出线。由于这类回合带着完整工具表,bili 把它当主回合处理——于是若此刻恰好该发压缩提示(nudge),提示就落进这个一次性请求:它的回复永不进入历史、其中的工具调用永远不会被执行,这个提示名额被白白消耗且注定无果;反复的闲置回合还可能触发 nudge 自愈压制,把软压缩一直拖到硬限预检兜底(#4897/#4903)。这是已知限制,不是数据丢失。当前绕行:在 omp 配置里设 `"recap": { "enabled": false }`(或调小 `recap.idleSeconds`)以消除触发源;根治方案(宿主侧打标让旁路回合路由到自己的子会话)见 #4903。
 
 **bili 是透明的吗?怎么关掉?** 未识别端点原样转发([docs/clients.zh-CN.md](docs/clients.zh-CN.md)),且每种模式都能干净退出:原生安装用 `bili plugin remove <client>`,另两种模式停掉启动器命令 / 环境变量 / `/bili/` 前缀即可 —— 流量立刻恢复直连。
 
@@ -436,7 +440,7 @@ bili --no-auto-update        # 本次启动禁用自动更新
 
 - **上游代理(防火墙/GFW)**—— 让代理自身出站流量走 v2rayA/clash:完整解析顺序、空字符串 = 显式直连、SOCKS5 拒绝、两条出站路径都覆盖,以及 `mitm://` vs `https://` 键 scheme 区分,都在 [docs/configuration.zh-CN.md](docs/configuration.zh-CN.md)(服务端设置 → `proxy`;Providers → key schemes)。
 - **线上兼容角色改写(`compat.roles`)**—— 上游拒绝 `developer` 角色?[docs/configuration.zh-CN.md](docs/configuration.zh-CN.md)(服务端设置 → `compat`)已覆盖 —— 包括零配置即用的失败自学习修复。
-- **签名上游(body 级签名)**—— 请求携带 body 级签名的网关(CodeArts APIG 的 `SDK-HMAC-SHA256`,或 `x-ofm-signature` 一类网关自造头):内置方案在 dsh 上透明重签;其他被形状检测识别出的方案**一律本地拒收** —— 签名请求要么重签+压缩、要么拒绝,绝不无签名放行 —— bili 在补上对应重签器前每次启动与 web UI 持续提醒(#1884/#2090)。检测规则、按方案覆盖、`BILI_RESIGN` / `BILI_RESIGN_PASSTHROUGH` / `BILI_CODEARTS_REF` 见 [docs/configuration.zh-CN.md](docs/configuration.zh-CN.md)(服务端设置 → `resign`)。
+- **签名上游(body 级签名)**—— 请求携带 body 级签名的网关(CodeArts APIG 的 `SDK-HMAC-SHA256`,或 `x-ofm-signature` 一类网关自造头):内置方案在 dsh 上透明重签;其他被形状检测识别出的方案**一律本地拒收** —— 签名请求要么重签+压缩、要么拒绝,绝不无签名放行 —— bili 在补上对应重签器前每次启动与 web UI 持续提醒(#1884/#2090)—— 唯一永久例外:`x-ofm-signature`(dsh 免费模型插件的 EAC 渠道)是**按策略拒收**而非等待中 —— 其服务方屏蔽经 bili 路由的流量且条款禁止第三方拦截/重签,bili 不会为其提供重签器;那里的提醒携带的是说明与你的选项(留 bili / 移除插件后只把其余模型经 `/bili/` base URL 前缀路由、让该渠道保持直连且签名有效 / 等官方兼容模式)而非承诺(#4632)。检测规则、按方案覆盖、`BILI_RESIGN` / `BILI_RESIGN_PASSTHROUGH` / `BILI_CODEARTS_REF` 见 [docs/configuration.zh-CN.md](docs/configuration.zh-CN.md)(服务端设置 → `resign`)。
 
 ### Pi 内置子代理
 

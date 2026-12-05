@@ -301,6 +301,8 @@ This index is generated from `website/config-reference/*.yaml` — edit the seed
 | `compress.streamSummary` | boolean | false (unset) | — | Force preflight summarization to run as a streaming (SSE) call from the first attempt. The error-driven self-learn handles stream-mandating upstreams on its own (any 400 on a non-streaming summary triggers a one-shot SSE probe, #2494) but NEVER arms on gateway timeouts (e.g. Cloudflare HTTP 524): set this where such a gateway sits between bili and the origin, or simply to skip the one probe round-trip. |
 | `compress.preserveRecentMessages` | number | 3 | — | The most recent messages stay soft-protected from folds. |
 | `compress.preserveRecentTokens` | number | kernel ≈5000 | — | The most recent tokens stay soft-protected from folds. |
+| `compress.preserveRecentTurns` | number | off | — | All messages of the last N turns (turn = user message → next user message) join the soft-protected zone (#4593). |
+| `compress.protectUserMessages` | boolean | off | — | Every user text message is hard-protected, never compressible (#4593). |
 | `compress.minCompressRangeChars` | number (deprecated alias: minCompressRange) | kernel ≈5000 | — | Smallest foldable range, in characters; shorter ranges never fold. |
 | `compress.maxSummaryLength` | number | kernel 20000 | — | Hard character cap on ONE generated summary; longer replies are rejected whole (no truncation, no retry). External summarizers are told this exact cap up front (#3635). 0 = unbounded. |
 | `compress.minSummaryLength` | number | kernel 50 | — | Character floor for generated summaries: a single range must meet it alone; a multi-range batch passes when its combined summaries reach it (#5894). 0 = disabled. External summarizers remain held to the per-summary floor (#3635). |
@@ -658,18 +660,20 @@ Top-level keys that control how the proxy listens and behaves globally.
 ### `resign`
 
 - **Type:** `object` — scheme-keyed: `Record<scheme, { enabled?, passthrough?, credentialRef? }>` where each key is a lowercase signature scheme token as detected on the wire (built-in: `"sdk-hmac-sha256"`; custom: an HMAC `Authorization` token like `"aws4-hmac-sha256"`, or a body-signature header name like `"x-ofm-signature"`)
-- **Default:** the built-in `"sdk-hmac-sha256"` key resolves out of the box — `enabled: true`, `passthrough: false`, `credentialRef` *(unset — account-pool discovery)*; any scheme the file does not mention keeps those defaults — which for NON-built-in schemes means a local 403 refusal that stays until bili ships the scheme's re-signer (binary contract, #2090); see Description
+- **Default:** the built-in `"sdk-hmac-sha256"` key resolves out of the box — `enabled: true`, `passthrough: false`, `credentialRef` *(unset — account-pool discovery)*; any scheme the file does not mention keeps those defaults — which for NON-built-in schemes means a local 403 refusal that stays until bili ships the scheme's re-signer (binary contract, #2090), EXCEPT schemes whose service side blocks bili-routed traffic and whose terms forbid third-party interception/re-signing — those are refused permanently by policy (today: `x-ofm-signature`, #4632); see Description
 - **Status:** ACTIVE
 - **Description:** The config-file surface of the #1884 re-sign arm (body-covering signatures; today Huawei CodeArts APIG's `SDK-HMAC-SHA256`). Detection is SHAPE-based, not a name whitelist (#2090): any `Authorization` scheme token naming an HMAC construction, or any request header ending in `-signature` / `-content-sha256`, marks the request as body-signed — every gateway invents its own header set (the dsh free-model plugin ships `x-ofm-signature`), and a closed list kept missing new shapes into silent upstream 401s that surfaced as "invalid credentials" in other plugins' UIs. What happens next depends on whether bili CAN re-sign the scheme:
   - **Built-in scheme with a resolvable credential** (dsh codearts account pool): the zero-config re-sign arm — on dsh it discovers enabled `codearts` accounts from `$DSH_HOME/jet-hub/state.json` through the credentials service and re-signs every egress body it produces, so compression works on signed upstreams out of the box. The built-in key's defaults ARE that behavior, which is why keying by scheme does not make this a Huawei-shaped field.
-  - **Every other detected scheme** (SigV4, gateway-invented headers): there is NO credential source anywhere in bili and NO re-signer implementation, so bili **refuses it — always** (owner binary-contract ruling, #2090: signed requests are either RE-SIGNED+COMPRESSED or REFUSED, never passed through unsigned). The 403 names the scheme and says plainly that no configuration can make the link work yet; each refusal is remembered in `resign-pending.json` under the state dir (`~/.local/state/billion-context/`) and replayed as a `[resign] … UNRESOLVED` banner at every later start (the dsh agent lane warns at plugin load too) until bili ships the scheme's re-signer. `passthrough` settings are INERT for these schemes — the reminder clears itself only when the branch is un-deployed (`enabled: false` / `BILI_RESIGN=0`, restoring pre-resign rewrite handling where the upstream will likely 401 again). Since v0.1.186 (#2260) such dead keys are additionally named once per dead-key set by an `[acp-config]` warning at config load, so the 403 body is no longer the only signal.
+  - **Every other detected scheme** (SigV4, gateway-invented headers): there is NO credential source anywhere in bili and NO re-signer implementation, so bili **refuses it — always** (owner binary-contract ruling, #2090: signed requests are either RE-SIGNED+COMPRESSED or REFUSED, never passed through unsigned). The 403 names the scheme and says plainly that no configuration can make the link work yet; each refusal is remembered in `resign-pending.json` under the state dir (`~/.local/state/billion-context/`) and replayed as a `[resign] … UNRESOLVED` banner at every later start (the dsh agent lane warns at plugin load too) until bili ships the scheme's re-signer — or becomes permanent-policy (a service side that blocks bili cannot be waited out; see `x-ofm-signature` below). `passthrough` settings are INERT for these schemes — the reminder clears itself only when the branch is un-deployed (`enabled: false` / `BILI_RESIGN=0`, restoring pre-resign rewrite handling where the upstream will likely 401 again). Since v0.1.186 (#2260) such dead keys are additionally named once per dead-key set by an `[acp-config]` warning at config load, so the 403 body is no longer the only signal.
 
   This block is for the failure/override paths — env vars win over the file for every field:
   - `enabled: boolean` — kill switch for that scheme; `false` unloads the arm end to end (pre-fix behavior: signed bodies ride the normal rewrite path and fail upstream with 401). Env `BILI_RESIGN=0` wins.
   - `passthrough: boolean` — verbatim forwarding for THAT scheme's requests when they cannot be re-signed. Applies to the BUILT-IN scheme ONLY (its refusal has a user-side fix — provide the credential — so opting into uncompressed forwarding there is a real decision; #1884). For every OTHER scheme this field is INERT: per the #2090 binary-contract ruling a signed request is re-signed+compressed or refused, so no value can turn a refusal into a pass-through. Pinning the key pins the signature: configuring one scheme never opens another. Env `BILI_RESIGN_PASSTHROUGH=1` wins (built-in effect only).
   - `credentialRef: string` — pin the dsh credentials-service ref used for re-signing instead of account-pool discovery. Env `BILI_CODEARTS_REF` wins.
 
-  Known-scheme registry & observability: bili ships labels + provenance for `sdk-hmac-sha256` (built-in, #1884), `aws4-hmac-sha256`, `hmac-sha256`, and `x-ofm-signature` (#2090). Registration is a COMMITMENT, not a capability: under the binary contract every registered scheme must eventually get a re-signer in bili — until then the scheme is loudly refused (the web UI marks it "awaiting re-signer support"), and a scheme nobody registered yet is caught by shape detection and refused the same way instead of being silently rewritten. Pending refusals, live per-scheme state, and the unresolved set are browsable in the web UI (`/__bili/` → Configuration → Signed upstreams (resign)) or read from the loopback-only `GET /__bili/resign`.
+  Known-scheme registry & observability: bili ships labels + provenance for `sdk-hmac-sha256` (built-in, #1884), `aws4-hmac-sha256`, `hmac-sha256`, and `x-ofm-signature` (#2090). Registration is a COMMITMENT, not a capability: under the binary contract every registered scheme must eventually get a re-signer in bili — until then the scheme is loudly refused (the web UI marks it "awaiting re-signer support"), and a scheme nobody registered yet is caught by shape detection and refused the same way instead of being silently rewritten. One class is exempt from the commitment: a scheme whose service side blocks bili-routed traffic and whose terms forbid third-party interception/re-signing is refused PERMANENTLY by policy — its reminders carry the explanation plus user options instead of a re-signer promise (today: `x-ofm-signature`, #4632; see below). Pending refusals, live per-scheme state, and the unresolved set are browsable in the web UI (`/__bili/` → Configuration → Signed upstreams (resign)) or read from the loopback-only `GET /__bili/resign`.
+
+  **`x-ofm-signature` (dsh free-model plugin, EAC channel) — refused permanently by policy (#4632):** the service side blocks bili-routed traffic on this channel, and its terms do not allow third-party proxies to intercept or re-sign its requests. bili therefore ships NO re-signer for it on purpose — registration here means "permanently refused AND loudly explained", not "pending". Every refusal message, the startup banner, the dsh plugin log, and the web UI card carry the explanation plus your options: keep bili (this channel stays loudly refused, all other models in the profile compress normally); remove the billion-context plugin from the dsh profile (`bili plugin remove dsh`) and route only the models you want compressed through the `/bili/` prefix instead (their base URL becomes `http://localhost:8787/bili/<upstream>`, the free-model endpoint stays direct, `bili start` running) — that gets the channel back with valid signatures while everything else still compresses; remove the plugin and re-route nothing (whole profile direct, uncompressed); or wait for an official bili-compatible mode from the service. Do NOT set `resign["x-ofm-signature"].enabled: false` / `BILI_RESIGN=0` to "fix" it — that restores pre-resign rewrite handling, which ships signature-invalid requests to a service side that already blocks you (account risk, zero benefit). Position statement: this project does not support software that violates others' terms of service; the compatibility handling for this scheme exists only so the rest of your setup keeps working with bili.
 
   Built-in (CodeArts) prerequisites & temporary mitigation: the `sdk-hmac-sha256` re-sign arm is injected by bili's own dsh native lane — it walks `$DSH_HOME/jet-hub/state.json` (default `%USERPROFILE%\.dsh\jet-hub\state.json` on Windows) for accounts with `provider: "codearts"` that are not `enabled: false`, resolves each account's `credentialRef` through the host's credentials service (which must be exposed to native plugins), and uses the first one yielding `{access_key_id, secret_access_key}`. If any of those is missing in your host version (e.g. a DSH build that no longer injects the credentials service, or a changed state-file layout), every signed request is refused with `bili_resign_unavailable` even though the credentials themselves are valid — that is a host-side gap, not a bili misconfiguration; the exact minimum DSH version is tracked with the host, not pinned here. Until you upgrade the host, `BILI_RESIGN_PASSTHROUGH=1` restores the codearts link byte-untouched (built-in scheme only, no compression). Note the refusal message prints the exact resolved config path computed by the same function the config loader reads, so editing the file named in the error is always correct.
 
@@ -679,7 +683,8 @@ Top-level keys that control how the proxy listens and behaves globally.
   {
     "resign": {
       "sdk-hmac-sha256": { "passthrough": true },
-      "aws4-hmac-sha256": { "passthrough": true } // inert until bili ships its re-signer (#2090) — named once at config load
+      "aws4-hmac-sha256": { "passthrough": true }, // inert until bili ships its re-signer (#2090) — named once at config load
+      "x-ofm-signature": { "passthrough": true } // inert AND futile — the service side blocks bili on this channel; permanently refused by policy (#4632)
     }
   }
   ```
@@ -1519,6 +1524,27 @@ For each request, the proxy resolves the settings by longest-URL-prefix match (t
   - `requireRecommendation` (scope gate): every submitted range must stay within what bili currently RECOMMENDS folding — the same live compressible set the nudge text and `acp_status` show (this request's prepare-time offer when present, else a live recompute, with the usual viable + dead-ref + `minCompressRangeChars` filters). Judgment is by COVERAGE, not equality: subdividing a recommended span into smaller chunks passes (bili's own first-sight guidance encourages splitting), and messages already folded into active blocks are exempt so refolds updating an existing block's summary stay legal. A range carrying any other still-live message is refused whole, naming the offending span(s) and pointing at `acp_status`.
   - Exemptions & interactions: bili's OWN overflow backstop folds (preflight / auto-fold — no model call involved) are exempt from both gates, so a gated session never dies of context overflow; availability is unaffected even while the nudge channel itself is suppressed (self-heal D1). Hosts that drive compression through their own mechanisms (e.g. codex's compaction trigger, which is not a bili nudge) fall outside the timing gate's notion of "prompted" — scope these settings to the affected provider/model rather than globally if such lanes share the route. No new environment variables; no behavior change unless a level explicitly enables a flag.
 
+#### `nudgeAdaptive`
+
+- **Type:** `boolean`
+- **Default:** *(unset — static behavior)*
+- **Status:** ACTIVE (opt-in)
+- **Description:** Throughput-adaptive nudge cadence (#1997). When `true`, the fixed `nudgeGrowthTokens` step is replaced by an adaptive step derived from the session's recent per-call input throughput: large per-call arrivals (bulk file/log reads) widen the step so folding does not interrupt the work, while small arrivals (quiet interactive turns) narrow it so context stays lean. The step is clamped to [`nudgeGrowthMin`, `nudgeGrowthMax`] and falls back to the clamped `nudgeGrowthTokens` seed until three samples exist. It deliberately references both growth magnitude *and* call count (a bounded window of recent requests), not wall-clock time or cache occupancy. Default unset/`false` → the static `nudgeGrowthTokens` behavior is byte-for-byte unchanged.
+
+#### `nudgeGrowthMin`
+
+- **Type:** `number`
+- **Default:** `10000`
+- **Status:** ACTIVE (only when `nudgeAdaptive` is enabled)
+- **Description:** Lower clamp (tokens) for the adaptive nudge step. Consulted only when `nudgeAdaptive` is enabled.
+
+#### `nudgeGrowthMax`
+
+- **Type:** `number`
+- **Default:** `200000`
+- **Status:** ACTIVE (only when `nudgeAdaptive` is enabled)
+- **Description:** Upper clamp (tokens) for the adaptive nudge step. Consulted only when `nudgeAdaptive` is enabled.
+
 #### `preserveRecentMessages`
 
 - **Type:** `number`
@@ -1532,6 +1558,26 @@ For each request, the proxy resolves the settings by longest-URL-prefix match (t
 - **Default:** *(kernel default, typically `5000`)*
 - **Status:** ACTIVE
 - **Description:** Token budget reserved for recent-message protection. Maps to the kernel field `preserveRecentTokens`.
+
+#### `preserveRecentTurns`
+
+- **Type:** `number`
+- **Default:** off (`0` or unset)
+- **Status:** ACTIVE (#4593, requires `acp-kernel` ≥ 0.0.197)
+- **Description:** Per-turn retention. A "turn" is one user message plus everything up to the next user message. All messages of the last N turns join the soft-protected zone alongside `preserveRecentMessages`/`preserveRecentTokens`/the latest-user pin — one union set, no internal priority. Message counts don't bound a turn (a single turn spans dozens of tool calls/results), which is why count-based retention alone either cuts mid-turn or over-retains. Deterministic behavior for a submitted compress range:
+  - **Range entirely inside the protected zone** → no-op success (#4521, landed on master after this PR branched): nothing folds, the receipt warns `folded nothing — it lies entirely inside the protected zone … do not resend this range` (a rejection would send retry loops back into the same zone).
+  - **Range partially overlapping** → the protected part is filtered out (truncated at the first interior protected message so no summary lands above the question it answers, #3953); the rest compresses normally, and the receipt carries an auditable warning listing exactly which refs were skipped and their cause (`…of which N in last-turns retention`). If the remainder falls below `minCompressRange`, the existing too-small rejection applies.
+  - Recommended ranges (`acp_status`) never cross the boundary — only hand-picked ranges hit the carve.
+  - Overflow relaxation (#330) zeroes `preserveRecentMessages`/`preserveRecentTokens` but deliberately NOT this knob: folding user instructions under pressure defeats the feature, so an unresolvable overflow fails loudly instead.
+- **Example:** `{ "compress": { "preserveRecentTurns": 3 } }`
+
+#### `protectUserMessages`
+
+- **Type:** `boolean`
+- **Default:** off (unset = `false`)
+- **Status:** ACTIVE (#4593, requires `acp-kernel` ≥ 0.0.197)
+- **Description:** Hard-protect every user text message — the only non-regenerable input in a session: tool results can be re-run, summaries rewritten, but once a user instruction is folded into a model-written summary it can no longer be checked verbatim. Protection is a HARD exclusion like `protectedTools`: matching refs render as `BLOCKED`, are never advertised as compressible, and a submitted range containing them has them carved out with an auditable receipt warning (`Excluded N user message(s) … (protectUserMessages)`); a range consisting solely of such messages is a no-op success (#4521, landed on master after this PR branched) — nothing folds, the receipt warns `folded nothing … do not resend this range`. Conservative by design: host-injected runtime-context user messages are covered too (over-protection costs compression ratio; under-protection loses instructions). Summary carriers — user-role messages whose text starts with the kernel's SUMMARY_HEADER — and tool results (role `tool`) do NOT match. Deepest level wins across global → provider → model like the other compress fields.
+- **Example:** `{ "compress": { "protectUserMessages": true } }`
 
 #### `minCompressRangeChars`
 

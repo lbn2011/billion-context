@@ -4,7 +4,7 @@ import { buildCompressSystemPrompt, parseCompressInput, type ParsedRange } from 
 import { messageTimestampSections } from "./external-summary-surface.js";
 import { configuredSummaryPlan } from "./external-summary-runtime.js";
 import type { ResolvedKernelConfig } from "./compress-settings.js";
-import { applyRanges, externalSummaryBreakerRefusal, recordExternalSummaryFailure, noVisibleContextRefusal, normalizeRangeOrder, recoverEvictedView, supersededRefRejection, type RewriteCtx } from "./stream.js";
+import { applyRanges, refLedgerConflictRefusal, externalSummaryBreakerRefusal, recordExternalSummaryFailure, noVisibleContextRefusal, normalizeRangeOrder, recoverEvictedView, supersededRefRejection, type RewriteCtx } from "./stream.js";
 import { compressResult, type ProxyToolResult } from "./proxy-tool-result.js";
 import { imagePlaceholders } from "./image-note.js";
 import { describeExternalSummaryFailure, externalSummaryFailureAdvice, summaryLengthBudgetClause, type SummaryWork } from "./external-summary.js";
@@ -36,6 +36,8 @@ function withOptionalSummaries(input: unknown): unknown {
 
 /** Called under the host session lock; generation is separate from kernel commit. */
 export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx, callId?: string, signal?: AbortSignal): Promise<ProxyToolResult> {
+    const conflict = refLedgerConflictRefusal(ctx);
+    if (conflict) return conflict;
     if (signal?.aborted) return compressResult("[Compression FAILED: cancelled. Nothing compressed.]", "refused", 0);
     // The plan rides the request Config rail (#833: ctx.config is the
     // session's effective Config — same cascade that produced the wire).
@@ -114,7 +116,11 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
             instructions: `${ctx.session.meta.summaryInstructions ?? buildCompressSystemPrompt(undefined, messageTimestampSections(undefined))}\nWrite a faithful summary of the selected range ${range.startRef}-${range.endRef}. Preserve task status, constraints, decisions, exact code identifiers, paths and errors, and unfinished objectives with their source message refs. Submitted summary hints are non-authoritative. Never summarize or change the read-only reference.`
                 + summaryLengthBudgetClause(maxSummaryChars, ctx.config.compress.minSummaryLength) });
     }
+    // #5541: when the whole batch was rejected atomically (overlapping ranges),
+    // surface the kernel's named conflict instead of the generic protection text.
+    const overlapError = preview.result.errors.find((error) => /overlap another range/i.test(error));
     if (work.length === 0) {
+        if (overlapError) return compressResult(`[Compression FAILED: ${overlapError} Nothing compressed.]`, "refused", 0);
         // #5558: an unchanged preview can be an already-covered/protected no-op
         // or a kernel refusal; the normal path supplies that truthful receipt.
         // If a probe changed state but yielded no content, never fold a hint

@@ -308,6 +308,8 @@ client baseURL before:  https://api.openai.com/v1
 client baseURL after:   http://localhost:8787/bili/https://api.openai.com/v1
 ```
 
+**Scope:** `/bili/` tunnels **client API/model traffic** — point clients' baseURLs at it. It relays bytes verbatim and is NOT a browser-facing web proxy: opening an arbitrary web page in a browser through it (`…/bili/https://example.com/`) shows only the server-rendered HTML — interactive features fail, because the page's own requests to other hosts leave the browser directly (they never pass through bili) and hit CORS walls with no cookies for those sites (#5241). Fetching such a page as data (e.g. for a model to read its text) works fine.
+
 For more per-client configuration examples, see the web UI guide at [http://localhost:8787](http://localhost:8787).
 
 **Verify.** With the proxy running and your config saved, check it answers
@@ -398,9 +400,11 @@ for scripting (`/__bili/stats`, `/__bili/sessions`, `/__bili/config`, …).
 
 **When does compression happen?** It is model-driven: the injected context
 tools are called by the model as context grows, gentle growth nudges
-(~50K-token steps by design, adjustable via `compress.nudgeGrowthTokens`)
-prompt it along the way, and preflight fires as a hard backstop when the input
-alone exceeds the window (#470). Watch it live with `/acp` or the web UI.
+(~50K-token steps by design, adjustable via `compress.nudgeGrowthTokens`, or
+fully throughput-adaptive via `compress.nudgeAdaptive` so the step widens on
+bulk file/log reads and narrows on quiet interactive turns) prompt it along the
+way, and preflight fires as a hard backstop when the input alone exceeds the
+window (#470). Watch it live with `/acp` or the web UI.
 
 **Does compression shrink my client's own conversation file?** No — the most
 common surprise in very long sessions (#5796). Compression shrinks **what is
@@ -424,6 +428,22 @@ until ~200k. To make it fire earlier: 1) trim the system prompt, disable
 unneeded tools, prune skills; 2) lower `compress.nudgeGrowthTokens` to ~50k;
 3) enable lean mode. Worked example in
 [docs/configuration.md](docs/configuration.md#why-the-first-compaction-waits-until-200k).
+
+**My omp conversation isn't compressing and I use the idle recap — why?** In
+native plugin mode (`bili plugin install omp`), omp's idle **recap**
+(`recap.enabled`, on by default; fires after `recap.idleSeconds`, default 240 s)
+and other ephemeral side turns (`/btw`, IRC auto-replies) reach the proxy bound
+to your **main session**: on the OpenAI wire they carry the parent session's
+`prompt_cache_key` while the host's `:side:` sub-id never serializes. Because such
+a turn ships the full tool table, bili treats it as a main turn — so if a
+compression nudge happens to be due at that moment, it lands in this throwaway
+request whose reply never enters history and whose tool calls are never executed:
+the nudge slot is consumed with no possible result, and repeated idle turns can
+trip the nudge self-heal suppression and delay soft compression until the
+preflight hard backstop fires (#4897/#4903). This is a known limitation, not data
+loss. Workaround today: set `"recap": { "enabled": false }` in omp's config (or
+lower `recap.idleSeconds`) to remove the trigger source; the root fix — host-side
+marking so these route to their own sub-session — is scoped in the decision request #4903.
 
 **Is bili transparent? How do I turn it off?** Unrecognized endpoints forward
 unchanged ([docs/clients.md](docs/clients.md)), and every mode reverses cleanly:
@@ -597,7 +617,7 @@ Knobs people look for first:
 
 - **Upstream proxy (firewall/GFW)** — routing the proxy's own outbound traffic through v2rayA/clash: full resolution order, empty-string = explicit direct, SOCKS5 rejection, both egress paths, and the `mitm://` vs `https://` key schemes live in [docs/configuration.md](docs/configuration.md) (Server Settings → `proxy`; Providers → key schemes).
 - **Wire-compat role rewrite (`compat.roles`)** — an upstream that rejects the `developer` role? Covered by [docs/configuration.md](docs/configuration.md) (Server Settings → `compat`) — including the learn-on-failure auto-fix that needs no configuration at all.
-- **Signed upstreams (body-covering signatures)** — a gateway whose requests carry a body-covering signature (CodeArts APIG's `SDK-HMAC-SHA256`, or gateway-invented headers like `x-ofm-signature`): the built-in scheme re-signs transparently on dsh; every other detected scheme is ALWAYS refused locally — signed requests are either re-signed+compressed or refused, never passed through unsigned — and bili keeps reminding at startup and in the web UI until it ships the scheme's re-signer (#1884/#2090). Detection rules, per-scheme overrides, and `BILI_RESIGN` / `BILI_RESIGN_PASSTHROUGH` / `BILI_CODEARTS_REF` live in [docs/configuration.md](docs/configuration.md) (Server Settings → `resign`).
+- **Signed upstreams (body-covering signatures)** — a gateway whose requests carry a body-covering signature (CodeArts APIG's `SDK-HMAC-SHA256`, or gateway-invented headers like `x-ofm-signature`): the built-in scheme re-signs transparently on dsh; every other detected scheme is ALWAYS refused locally — signed requests are either re-signed+compressed or refused, never passed through unsigned — and bili keeps reminding at startup and in the web UI until it ships the scheme's re-signer (#1884/#2090) — with one permanent exception: `x-ofm-signature` (the dsh free-model plugin's EAC channel) is refused by POLICY rather than pending — its service side blocks bili-routed traffic and its terms forbid third-party interception/re-signing, so bili will never ship a re-signer for it; the reminders there carry the explanation plus your options (keep bili / after removing the plugin, route only the other models through the `/bili/` base-URL prefix so this channel stays direct with valid signatures / wait for an official mode) instead of a promise (#4632). Detection rules, per-scheme overrides, and `BILI_RESIGN` / `BILI_RESIGN_PASSTHROUGH` / `BILI_CODEARTS_REF` live in [docs/configuration.md](docs/configuration.md) (Server Settings → `resign`).
 
 ### Pi built-in subagents
 

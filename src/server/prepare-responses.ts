@@ -7,7 +7,7 @@ import type { CompressReasoningConfig } from "../reasoning-drop.js";
 import { resolveAbsorbSettings } from "../compress-settings.js";
 import { effectivePromptCacheRouting, resolveCompressProtocol, type CompressSettings, type ProxyOptions } from "../config.js";
 import { currentCalibrationFactor, strippedResponseIdWarning } from "../util.js";
-import { applyReasoningDrop, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, planReasoningDrop, reapOrphansLogged, resolveKnownOutputCeiling, runNudgeDecision, stripKernelSummaries, usageGradeInputBaseline, warnResponsesReasoningPairs, type Prepared } from "../server.js";
+import { applyReasoningDrop, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, nudgeDiagLogLevel, planReasoningDrop, reapOrphansLogged, resolveKnownOutputCeiling, runNudgeDecision, stripKernelSummaries, usageGradeInputBaseline, warnResponsesReasoningPairs, type Prepared } from "../server.js";
 import { isSubagentPrompt } from "../session-title.js";
 import { collectSeparatorManifest, repairResponsesAssistantOrdering, type SeparatorSlot } from "./responses-ordering.js";
 import { recordNudgeObservation } from "../context-analysis.js";
@@ -25,7 +25,8 @@ import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER, applyMsgSeq
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { nudgeSuppressed, pluginLaneDegraded } from "../session-self-heal.js";
 import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../stream.js";
-import { absorbAbortedTurnGrowth, applyCompactionArchive, coveredRealHistoryIds, foldCoverage, markDirty, markNativeCompactionBoundary, nudgeStampsOf, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, restoreNudgeStamps, snapshotMessages, type Session } from "../session.js";
+import { absorbAbortedTurnGrowth, applyCompactionArchive, coveredRealHistoryIds, foldCoverage, historyGenerationsOf, markDirty, markNativeCompactionBoundary, nudgeStampsOf, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, restoreNudgeStamps, snapshotMessages, type Session } from "../session.js";
+import { historyIndex } from "../history-generations.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
 import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
 import { recordConflict } from "../conflict-watch.js";
@@ -37,6 +38,8 @@ import { rulesEnabled, storeEffectiveRules } from "../rules-feature.js";
 import { autoFoldEngaged, autoFoldFloor, conversationPromptSections, externalSummaryEnabled, growthFoldingArmed, messageTimestampSections } from "../external-summary-surface.js";
 import { filterDeadRanges } from "../dead-ranges.js";
 import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
+import { CODEX_CHECKPOINT_METADATA_KEY, codexCheckpointLane, codexCheckpointRecord, codexCompactionItems, codexCompactionRequested, isNewCodexBoundary, parseCodexCheckpointSignal, readCodexCheckpoint } from "../codex-checkpoint.js";
+import { historyNavNote } from "../history-generations.js";
 import { joinResponsesSystemSections } from "../responses-system-sections.js";
 import { attachSubagentSessions } from "../subagent-sessions.js";
 import { estimateCoreMessages, estimateCoreMessagesUpper } from "../preflight.js";
@@ -51,7 +54,7 @@ import { logRawStripCounts, markerArtifactCount, stripRawStage } from "../marker
 import { egressPlaneGateOn, imageRescaleMaxDim, keepResponseId as knobKeepResponseId, noCompressPrompt as knobNoCompressPrompt, noInjectTool as knobNoInjectTool, renderNone as knobRenderNone } from "../knobs.js";
 import { SessionStore, getStore } from "../persist.js";
 import { applyImageRescaleItems } from "../image-rescale.js";
-import { clampOutgoingOutput, countLoadedToolTokens, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig, modelVisibleTools } from "./budget.js";
+import { clampOutgoingOutput, countLoadedToolTokens, countSystemAndToolsTokens, emergencyNudgeArmed, emergencyNudgeForConfig, modelVisibleTools } from "./budget.js";
 import { FORCE_TEXT_PROTOCOL, injectResponsesTool, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
 import { pluginAgentHeader } from "../plugin.js";
@@ -79,6 +82,14 @@ export async function prepareResponses(
     decide?: DecideConfig,
 ): Promise<Prepared> {
     const sessionId = session.id;
+    // Announced back to a cooperating client so its own cloud-compaction
+    // threshold can account for what the proxy currently folds out of the wire
+    // (#cloud-double). Sum of active blocks' covered tokens: prepare-time
+    // known, stable across retries, and zero once the history is rebased.
+    const foldedOnWire = session.state.blocks.reduce(
+        (sum, block) => (block.active && Number.isFinite(block.compressedTokens) ? sum + block.compressedTokens : sum),
+        0,
+    );
     const inboundMessageCount = Array.isArray(parsed.input) ? parsed.input.length : 1;
     const stream = parsed.stream === true;
     // Plugin envelope (discussions/7978, 4-lane): strip both bili keys
@@ -92,6 +103,74 @@ export async function prepareResponses(
     // #3222: #651's reasoning-drop plan, computed on the INBOUND history before
     // core.processTurn — see planReasoningDrop for why the post-turn view is too late.
     let reasoningPlan = new Set<string>();
+    // Codex cloud compaction: the DSH codex adapter names the checkpoint it
+    // installed, so the boundary is wire truth instead of a text guess. A
+    // `reuse` signal (or a repeated fresh id/seq after a crash) never rebases
+    // twice; a new id or a higher seq is a real consecutive compaction.
+    const checkpointSignal = parseCodexCheckpointSignal(req.headers);
+    const checkpointRecord = readCodexCheckpoint(session);
+    const checkpointHost = isCodexHost(req.headers) || codexCheckpointLane(req.headers);
+    const triggerTurn = hasCompactionTrigger(parsed.input);
+    // Two independent wire-truth channels name the same boundary:
+    //  - the header, when dsh-codex-subscription announces the checkpoint;
+    //  - the replayed compaction items, which any codex client sends once the
+    //    server compacted (real Codex CLI included).
+    // Both are keyed on a monotonic ordinal (the announcement seq / the number
+    // of replayed items), so a retry, a restart, or the response-side close
+    // repeating the same event never rebases twice.
+    const inputCompactions = codexCompactionItems(parsed.input);
+    // The replayed-item channel names an event, but only a REPLACED history is
+    // a boundary: a client that still resends every covered message (an older
+    // checkpoint observed for the first time after an upgrade) keeps its folds.
+    const inputCovered = coveredRealHistoryIds(session.state.blocks);
+    const inputGap = foldCoverage(inputCovered, responsesToCore(parsed).msgs.map((message) => message.id));
+    const inputReplaced = inputCovered.size === 0 || inputGap !== null;
+    const headerBoundary = checkpointSignal !== null
+        && checkpointHost
+        && !triggerTurn
+        && isNewCodexBoundary(checkpointRecord, checkpointSignal);
+    const inputBoundary = checkpointHost
+        && !triggerTurn
+        && inputCompactions.count > (checkpointRecord?.seq ?? 0)
+        && inputReplaced;
+    const codexCheckpointBoundary = headerBoundary || inputBoundary;
+    // The generation covers the history the checkpoint REPLACED, not the
+    // truncated tail the client resends: keep the previous full turn view so
+    // every ref in it stays restorable. Also hand it to the relay so a
+    // compaction item in THIS response can close on the same view.
+    const codexBoundaryMessages = session.lastMessages && session.lastMessages.length > 0
+        ? [...session.lastMessages]
+        : Array.isArray(parsed.input) ? [...parsed.input] as unknown as CoreMessage[] : [];
+    const codexBoundaryRequested = checkpointHost && codexCompactionRequested(parsed);
+    if (checkpointHost && codexCheckpointBoundary) {
+        const seq = Math.max(inputCompactions.count, checkpointSignal?.seq ?? 0);
+        const checkpointId = (inputBoundary ? inputCompactions.ids.at(-1) : undefined)
+            ?? checkpointSignal?.checkpointId
+            ?? `compaction-${seq}`;
+        const source = headerBoundary ? "dsh-codex-subscription" : "codex-input-item";
+        recordConflict(session, "native-compaction", `codex cloud checkpoint ${checkpointId} seq ${seq} via ${source}`);
+        markNativeCompactionBoundary(session);
+        const rebased = reconcileNativeCompactionBoundary(session, {
+            messages: codexBoundaryMessages,
+            cause: "codex-cloud-compaction",
+            source,
+            checkpointId,
+        });
+        if (rebased) {
+            session.metadata[CODEX_CHECKPOINT_METADATA_KEY] = {
+                id: checkpointId,
+                seq,
+                at: checkpointRecord?.at ?? Date.now(),
+                covered: checkpointSignal?.covered ?? inputCompactions.count,
+                digest: checkpointSignal?.digest,
+            };
+            markDirty(session);
+        }
+        log("info", `[${sessionId}] codex cloud checkpoint ${checkpointId} seq ${seq} (${source}): rebased=${rebased}`);
+    } else if (checkpointSignal !== null && checkpointHost && (!checkpointRecord || checkpointSignal.seq >= checkpointRecord.seq)) {
+        session.metadata[CODEX_CHECKPOINT_METADATA_KEY] = codexCheckpointRecord(checkpointSignal, checkpointRecord?.at ?? Date.now());
+        markDirty(session);
+    }
     if (reconcileNativeCompactionBoundary(session)) {
         log("info", `[${sessionId}] reconciled ACP state after native Responses compact boundary`);
     }
@@ -288,21 +367,28 @@ export async function prepareResponses(
         }
         const projection = responsesToCore(parsed);
         if (checkpoint && checkpoint !== (session.metadata.codexNativeCompactionKey ?? session.metadata.codexCheckpointFp)) {
-            const covered = coveredRealHistoryIds(session.state.blocks);
-            const gap = foldCoverage(covered, projection.msgs.map(message => message.id));
-            // A checkpoint may predate this process's first observation (for
-            // example after an upgrade). Keep folds whose entire source still
-            // exists; only missing coverage or an empty substrate needs rebasing.
-            const rebase = covered.size === 0 || gap !== null;
-            if (rebase) {
-                recordConflict(session, "native-compaction", `codex native opaque checkpoint landed (${gap ? `${gap.matched}/${gap.expected}` : "0/0"} covered id(s) retained); rebasing ACP state (#4929)`);
-                markNativeCompactionBoundary(session);
-                reconcileNativeCompactionBoundary(session);
+            if (codexCheckpointBoundary) {
+                session.metadata.codexNativeCompactionKey = checkpoint;
+                session.metadata.codexCheckpointFp = checkpoint;
+                markDirty(session);
+                log("info", `[${sessionId}] native opaque Responses checkpoint observed; already rebased by the codex checkpoint channel`);
+            } else {
+                const covered = coveredRealHistoryIds(session.state.blocks);
+                const gap = foldCoverage(covered, projection.msgs.map(message => message.id));
+                // A checkpoint may predate this process's first observation (for
+                // example after an upgrade). Keep folds whose entire source still
+                // exists; only missing coverage or an empty substrate needs rebasing.
+                const rebase = covered.size === 0 || gap !== null;
+                if (rebase) {
+                    recordConflict(session, "native-compaction", `codex native opaque checkpoint landed (${gap ? `${gap.matched}/${gap.expected}` : "0/0"} covered id(s) retained); rebasing ACP state (#4929)`);
+                    markNativeCompactionBoundary(session);
+                    reconcileNativeCompactionBoundary(session);
+                }
+                session.metadata.codexNativeCompactionKey = checkpoint;
+                session.metadata.codexCheckpointFp = checkpoint;
+                markDirty(session);
+                log("info", `[${sessionId}] native opaque Responses checkpoint observed; ACP state ${rebase ? "rebased" : "retained (coverage intact)"}`);
             }
-            session.metadata.codexNativeCompactionKey = checkpoint;
-            session.metadata.codexCheckpointFp = checkpoint;
-            markDirty(session);
-            log("info", `[${sessionId}] native opaque Responses checkpoint observed; ACP state ${rebase ? "rebased" : "retained (coverage intact)"}`);
         }
         responsesProjection = projection;
         // Client's own system text captured BEFORE the anchor reconciliation
@@ -613,7 +699,7 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         });
         const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
         if (caLine) log("info", caLine);
-        log("info", diagNudge(turn, sessionId, tokenCount, config.modelContextLimit, parsed.model, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool)));
+        log(nudgeDiagLogLevel(tokenCount, turn.nudge), diagNudge(turn, sessionId, tokenCount, config.modelContextLimit, parsed.model, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool)));
         const ordered = repairResponsesAssistantOrdering(applyReasoningDrop(stripKernelSummaries(turn.messages, turn.state), reasoningPlan, log, sessionId), originalMessages);
         processedMessages = ordered.messages;
         separatorSlots = ordered.slots;
@@ -627,6 +713,11 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
             applyCompactionArchive(session, activeBefore, new Set(msgs.map((m) => m.id)), log);
         }
         reapOrphansLogged(session, msgs, log, sessionId);
+        // Standing navigation index for closed generations: byte-stable
+        // between boundaries, names refs/blocks without carrying payload.
+        const historyNav = isCompactionTrigger
+            ? null
+            : historyNavNote(session, historyIndex(session).length > 1 ? historyGenerationsOf(session) : []);
         // #7398 all-lanes (ruling 7439-4): serve this turn's outbound core
         // from the egress op-log before the item rebuild — the recorded bytes
         // are this session's server truth. Compaction-generation turns
@@ -731,11 +822,15 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
             if (forgedSummaries.length > 0) log("debug", `[${sessionId}] [inject] ${forgedSummaries.length} captured summary block(s) re-injected into developer message`);
             rebuiltInput = injectResponsesDeveloperMessage(rebuiltInput, devContent, projection.headRole ?? "developer");
         }
-        if (sysNotes.length > 0) {
+        // The closed-history navigation index is an EPHEMERAL tail note, not
+        // part of the developer layer: the developer/system prefix must stay
+        // byte-identical across turns so the provider cache survives (#2596).
+        const notes = historyNav === null ? sysNotes : [...sysNotes, historyNav];
+        if (notes.length > 0) {
             const inputItems: ResponseInputItem[] = typeof rebuiltInput === "string"
                 ? [{ type: "message", role: "user", content: rebuiltInput }]
                 : rebuiltInput;
-            for (const text of sysNotes) {
+            for (const text of notes) {
                 inputItems.push({ type: "message", role: "user", content: text });
             }
             rebuiltInput = inputItems;
@@ -891,7 +986,7 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
     const rebuilt: ResponsesRequestBody = { ...parsed, input: rebuiltInput, tools: toolsOut };
     warnResponsesReasoningPairs(Array.isArray(rebuiltInput) ? rebuiltInput : [], log, sessionId);
     if (!isCompactionTrigger) {
-        clampOutgoingOutput(rebuilt as Record<string, unknown>, "max_output_tokens", { systemText: (responsesProjection?.systemParts ?? []).join("\n"), tools: toolsOut, processedMessages, lastInputTokens: session.stats.lastInputTokens, lastInputTokensSource: session.stats.lastInputTokensSource, nativeWindow, headroomWindow: config.modelContextLimit, imageTokens: imageReserveFor(session, "responses", rebuilt, opts, billingUpstream ?? upstreamOrigin), kFactor: currentCalibrationFactor(session.stats, session.metadata?.lastModel), kOrigin: session.stats.calibratedEstimateOrigin, origin: billingUpstream ?? upstreamOrigin, ledgerFloorTokens: dshLedgerFloorTokens(session.metadata), knownOutputCeiling: resolveKnownOutputCeiling(req.headers, parsed as Record<string, unknown>, opts.routes, billingUpstream ?? upstreamOrigin, opts.sessionHeader, modelIdOf(parsed)) }, sessionId, log, (c) => { session.stats.lastOutputClamp = { ...c, at: Date.now() }; });
+        clampOutgoingOutput(rebuilt as Record<string, unknown>, "max_output_tokens", { systemText: (responsesProjection?.systemParts ?? []).join("\n"), tools: toolsOut, processedMessages, lastInputTokens: session.stats.lastInputTokens, lastInputTokensSource: session.stats.lastInputTokensSource, nativeWindow, headroomWindow: config.modelContextLimit, imageTokens: imageReserveFor(session, "responses", rebuilt, opts, billingUpstream ?? upstreamOrigin), kFactor: currentCalibrationFactor(session.stats, session.metadata?.lastModel), kOrigin: session.stats.calibratedEstimateOrigin, origin: billingUpstream ?? upstreamOrigin, knownOutputCeiling: resolveKnownOutputCeiling(req.headers, parsed as Record<string, unknown>, opts.routes, billingUpstream ?? upstreamOrigin, opts.sessionHeader, modelIdOf(parsed)) }, sessionId, log, (c) => { session.stats.lastOutputClamp = { ...c, at: Date.now() }; });
     }
     // Route with the upstream THIS request goes to — session.meta.upstreamOrigin
     // is first-wins and would keep injecting pck toward a relay we switched
@@ -1023,6 +1118,8 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         surface,
         renderTags,
         resetAfterSuccess: isCompactionTrigger,
+        ...(codexBoundaryRequested ? { codexBoundary: { requested: true, messages: codexBoundaryMessages } } : {}),
+        ...(foldedOnWire > 0 ? { responseExtraHeaders: { "x-bili-plugin-compressed": String(foldedOnWire) } } : {}),
         codexForge,
         dropReasoning: (msgs: BiliMessage[]) => applyReasoningDrop(msgs, reasoningPlan, log, sessionId),
     };

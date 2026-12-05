@@ -44,7 +44,7 @@ import { resolveDshHome, resolveHermesHome, resolveKimiHome, resolvePiHome, read
 import { stripBiliWrappers, vertexBaseUrlForLocation } from "./vertex.js";
 import { resolveClaudeNativePort } from "./config.js";
 import { isPidAlive, isProxyInstanceFile, lanePreferredPort, readProxyInstanceFile } from "./instance.js";
-import { DSH_PACKAGE, dshBundleInstalled, dshCopyDeclaresBundle, dshHasLegacyManagedBlock, dshProfileDependsOnBili, dshProfileDepSpec, dshProfileDirs, isRegistryDepSpec, planDshSpawn, refreshDshProfileBundles, runDshPlugin, stripLegacyManagedBlock } from "./dsh-channel.js";
+import { DSH_DESKTOP_PROFILE, DSH_PACKAGE, dshBundleInstalled, dshCopyDeclaresBundle, dshHasLegacyManagedBlock, dshProfileDependsOnBili, dshProfileDepSpec, dshProfileDirs, isRegistryDepSpec, planDshSpawn, refreshDshProfileBundles, runDshPlugin, stripLegacyManagedBlock } from "./dsh-channel.js";
 import { piNpmCopyRoot } from "./pi-channel.js";
 import { clearOwnerLaneBackoff, fetchRegistryVersion } from "./update.js";
 import { restoreKimiBackup, unrouteKimi } from "./kimi/native.js";
@@ -1834,6 +1834,21 @@ function opencodeStatus(): string {
 // bili was installed (#925 rule): npm form → bare package name (registry),
 // checkout/dev → absolute path (pnpm link:, tracks the live source).
 
+const DSH_DESKTOP_LEGACY_NOTE = "desktop: legacy managed block left in place — owned by the dsh desktop app";
+
+function isDshDesktopDir(dir: string): boolean {
+    return path.basename(dir) === DSH_DESKTOP_PROFILE;
+}
+
+function dshDesktopOwnershipNote(dir: string | undefined): string | undefined {
+    if (dir === undefined) return undefined;
+    if (dshHasLegacyManagedBlock(dir)) return DSH_DESKTOP_LEGACY_NOTE;
+    if (dshProfileDependsOnBili(dir) || dshBundleInstalled(dir)) {
+        return "desktop: left in place — owned by the dsh desktop app (its copy is kept in place by bili's auto-update, #1575)";
+    }
+    return undefined;
+}
+
 function dshInstall(spec?: LaneInstallSpec): string {
     const root = selfPackageRoot();
     requireDistFile(path.join(root, "dist", "agent", "dsh-native.js"));
@@ -1856,14 +1871,21 @@ function dshInstall(spec?: LaneInstallSpec): string {
         depSpec = isNpmInstallForm(root) ? DSH_PACKAGE : path.resolve(root);
     }
     const dirs = dshProfileDirs();
+    // #1575 owner decision: the desktop profile is owned by the dsh desktop
+    // app — the dsh CLI refuses `--profile desktop` by design, so the CLI
+    // install lane must skip it (its copy is kept in place by bili's
+    // auto-update, #1872). Spawning it here would throw and abort the whole
+    // loop, leaving the remaining profiles uninstalled (#7901).
+    const desktop = dirs.find(isDshDesktopDir);
+    const targets = dirs.filter((dir) => dir !== desktop);
     const notes: string[] = [];
-    for (const dir of dirs) {
+    for (const dir of targets) {
         if (stripLegacyManagedBlock(dir)) notes.push(`${path.basename(dir)}: legacy managed block stripped`);
     }
     // A spec change must REPLACE the previous dep (dsh has no in-place dep
     // update): remove the exact spec the profile currently declares first.
     const replacing = spec !== undefined;
-    for (const dir of dirs) {
+    for (const dir of targets) {
         const name = path.basename(dir);
         if (replacing) {
             const cur = dshProfileDepSpec(dir);
@@ -1874,13 +1896,29 @@ function dshInstall(spec?: LaneInstallSpec): string {
         }
         runDshPlugin(["plugin", "--profile", name, "add", depSpec]);
     }
-    return `installed ${DSH_PACKAGE} into ${dirs.length} dsh profile(s) under ${path.join(resolveDshHome(process.env), "profiles")} via 'dsh plugin --profile <name> add ${depSpec}'${specNote}${notes.length > 0 ? ` (${notes.join("; ")})` : ""} — restart dsh to load it`;
+    if (desktop !== undefined) {
+        notes.push(dshHasLegacyManagedBlock(desktop)
+            ? DSH_DESKTOP_LEGACY_NOTE
+            : "desktop: skipped — owned by the dsh desktop app (its copy is kept in place by bili's auto-update, #1575)");
+    }
+    if (targets.length === 0) {
+        return `no CLI-managed dsh profiles found — nothing to install${notes.length > 0 ? ` (${notes.join("; ")})` : ""}`;
+    }
+    return `installed ${DSH_PACKAGE} into ${targets.length} dsh profile(s) under ${path.join(resolveDshHome(process.env), "profiles")} via 'dsh plugin --profile <name> add ${depSpec}'${specNote}${notes.length > 0 ? ` (${notes.join("; ")})` : ""} — restart dsh to load it`;
 }
 
 function dshRemove(): string {
+    const dirs = dshProfileDirs();
+    // #1575 owner decision: the desktop profile is owned by the dsh desktop
+    // app — the dsh CLI refuses `--profile desktop` by design, so the CLI
+    // remove lane must skip it (its copy is kept in place by bili's
+    // auto-update, #1872). Spawning it here would throw and abort the whole
+    // loop, leaving the remaining profiles unremoved (#7901).
+    const desktop = dirs.find(isDshDesktopDir);
+    const targets = dirs.filter((dir) => dir !== desktop);
     const notes: string[] = [];
     const touched = new Set<string>();
-    for (const dir of dshProfileDirs()) {
+    for (const dir of targets) {
         const name = path.basename(dir);
         if (dshProfileDependsOnBili(dir)) {
             runDshPlugin(["plugin", "--profile", name, "remove", DSH_PACKAGE]);
@@ -1892,19 +1930,36 @@ function dshRemove(): string {
             notes.push(`${name}: legacy managed block stripped`);
         }
     }
-    if (touched.size === 0) return "nothing to remove — no dsh profile carries billion-context";
+    const desktopNote = dshDesktopOwnershipNote(desktop);
+    if (desktopNote !== undefined) notes.push(desktopNote);
+    if (touched.size === 0) {
+        if (notes.length > 0) {
+            return `nothing removed from CLI-managed dsh profiles (${notes.join("; ")})`;
+        }
+        return "nothing to remove — no dsh profile carries billion-context";
+    }
     return `removed bili from ${touched.size} dsh profile(s) under ${path.join(resolveDshHome(process.env), "profiles")} (${notes.join("; ")}) — restart dsh to finish`;
 }
 
 function dshStatus(): string {
     const dirs = dshProfileDirs();
-    const bundle = dirs.filter((dir) => dshBundleInstalled(dir));
-    const withBlock = dirs.filter((dir) => dshHasLegacyManagedBlock(dir));
-    if (bundle.length === dirs.length && dirs.length > 0) return `installed (dsh bundle in all ${dirs.length} profiles)`;
-    if (bundle.length > 0) return `installed as a dsh bundle in ${bundle.length}/${dirs.length} profiles`;
-    if (withBlock.length === dirs.length && dirs.length > 0) return "installed (legacy managed block — rerun 'bili plugin install dsh' to migrate to the dsh bundle channel)";
-    if (withBlock.length > 0) return `legacy managed block in ${withBlock.length}/${dirs.length} profiles — rerun 'bili plugin install dsh' to migrate`;
-    return "not installed";
+    const bundles = dirs.filter(dshBundleInstalled);
+    const blocks = dirs.filter(dshHasLegacyManagedBlock);
+    const migratable = blocks.filter((dir) => !isDshDesktopDir(dir));
+    const notes: string[] = [];
+    if (bundles.length > 0) {
+        notes.push(bundles.length === dirs.length
+            ? `installed (dsh bundle in all ${dirs.length} profiles)`
+            : `installed as a dsh bundle in ${bundles.length}/${dirs.length} profiles`);
+    }
+    if (migratable.length === dirs.length && dirs.length > 0) {
+        notes.push("installed (legacy managed block — rerun 'bili plugin install dsh' to migrate to the dsh bundle channel)");
+    } else if (migratable.length > 0) {
+        const names = migratable.map((dir) => path.basename(dir)).join(", ");
+        notes.push(`legacy managed block in ${migratable.length}/${dirs.length} profiles — rerun 'bili plugin install dsh' to migrate ${names}`);
+    }
+    if (blocks.some(isDshDesktopDir)) notes.push(DSH_DESKTOP_LEGACY_NOTE);
+    return notes.join("; ") || "not installed";
 }
 
 /** True when the given profile (or, with no profile, ANY profile) carries the
@@ -2029,24 +2084,74 @@ function selfVersion(): string {
     }
 }
 
-function kimiPluginManifest(root: string): Record<string, unknown> {
+// #8126: Kimi Code >= 2.8 refuses any plugin node entry that resolves outside
+// KIMI_PLUGIN_ROOT (the managed copy) — an absolute path into the global
+// package's dist is exactly that escape, so the stdio MCP server died at spawn
+// on every session (a silent dead lane: the install "succeeds", the lane never
+// loads). The manifest therefore names root-local SHIMS; each shim imports THIS
+// install's dist entry, so the "one authoritative copy" contract (#963) holds —
+// a global self-update moves the dist the shims point at. The shims keep the
+// dist entries' basenames ON PURPOSE: the dist entries run their main logic only
+// when process.argv[1] matches their own basename (native-mcp.ts /
+// bootstrap-hook.ts), and argv[1] is the shim's path — a differently-named shim
+// would import the entry but never start it.
+const KIMI_MCP_SHIM = "native-mcp.js";
+const KIMI_HOOK_SHIM = "bootstrap-hook.js";
+
+/** Source of a root-local shim that imports one installed dist entry.
+ *  Dual-format on purpose (no require, no exports, no top-level await): the
+ *  managed plugin dir normally has no package.json (→ CJS), but an ancestor
+ *  package.json with "type":"module" would load the shim as ESM and a CJS
+ *  `require` would crash it — the async-IIFE + dynamic-import form is valid in
+ *  both. Silent on stdout (the MCP stdio protocol is the child's), loud on
+ *  stderr + exit(1) on failure. */
+export function kimiShimSource(distEntry: string): string {
+    return `"use strict";
+(async () => {
+    const { pathToFileURL } = await import("node:url");
+    await import(pathToFileURL(${JSON.stringify(distEntry)}).href);
+})().catch((err) => {
+    console.error(err);
+    process.exit(1);
+});
+`;
+}
+
+export interface KimiManifest {
+    name: string;
+    version: string;
+    description: string;
+    mcpServers: { bili: { command: string; args: string[]; cwd?: string } };
+    hooks: Array<{ event: string; command: string; timeout: number }>;
+}
+
+export function kimiPluginManifest(): KimiManifest {
     return {
         name: KIMI_PLUGIN_ID,
         version: selfVersion(),
         description: "billion-context: ACP context-compression proxy (native mode)",
-        mcpServers: { bili: { command: "node", args: [path.join(root, "dist", "kimi", "native-mcp.js")], cwd: "./" } },
-        hooks: [{ event: "SessionStart", command: portableHookCommand("node", [path.join(root, "dist", "kimi", "bootstrap-hook.js")]), timeout: 30 }],
+        // cwd omitted on purpose: Kimi's withPluginMcpRuntime then defaults the
+        // child's cwd to the plugin root (config.cwd ?? pluginRoot), so the
+        // relative shim arg resolves inside KIMI_PLUGIN_ROOT. An explicit
+        // cwd: "./" is truthy, survives that fallback, and is resolved against
+        // the SESSION cwd — the entry would ENOENT in the user's project dir.
+        mcpServers: { bili: { command: "node", args: [`./${KIMI_MCP_SHIM}`] } },
+        hooks: [{ event: "SessionStart", command: portableHookCommand("node", [`./${KIMI_HOOK_SHIM}`]), timeout: 30 }],
     };
 }
 
 function kimiInstall(): string {
     const root = selfPackageRoot();
-    requireDistFile(path.join(root, "dist", "kimi", "native-mcp.js"));
-    requireDistFile(path.join(root, "dist", "kimi", "bootstrap-hook.js"));
+    const mcpEntry = path.join(root, "dist", "kimi", KIMI_MCP_SHIM);
+    const hookEntry = path.join(root, "dist", "kimi", KIMI_HOOK_SHIM);
+    requireDistFile(mcpEntry);
+    requireDistFile(hookEntry);
     const version = detectKimiVersion();
     const dir = kimiManagedDir();
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, "kimi.plugin.json"), `${JSON.stringify(kimiPluginManifest(root), null, 2)}\n`);
+    fs.writeFileSync(path.join(dir, KIMI_MCP_SHIM), kimiShimSource(mcpEntry));
+    fs.writeFileSync(path.join(dir, KIMI_HOOK_SHIM), kimiShimSource(hookEntry));
+    fs.writeFileSync(path.join(dir, "kimi.plugin.json"), `${JSON.stringify(kimiPluginManifest(), null, 2)}\n`);
     const file = kimiRegistryFile();
     backupBeforeWrite(file);
     const reg = readKimiInstalledRegistry(file);
@@ -2077,13 +2182,63 @@ function kimiRemove(): string {
     return removed ? `removed the billion-context plugin${notes.length > 0 ? ` (${notes.join("; ")})` : ""} — start a new Kimi Code session to finish` : "not installed";
 }
 
+/** #8133: true when the on-disk manifest no longer matches the shape the
+ *  CURRENT installer writes — an older bili left the pre-#8126 absolute dist/
+ *  entry (dead on Kimi >= 2.8, #8128) or the root-local shims are missing.
+ *  Comparing against kimiPluginManifest() (not a hardcoded entry string) keeps
+ *  the check correct if the manifest shape ever changes again; the
+ *  version/description fields are deliberately NOT compared (they move every
+ *  release and are not shape). */
+export function kimiManifestStale(manifestFile: string): boolean {
+    let existing: Record<string, unknown>;
+    try {
+        existing = JSON.parse(fs.readFileSync(manifestFile, "utf8")) as Record<string, unknown>;
+    } catch {
+        return true; // unparseable manifest = broken lane
+    }
+    const expected = kimiPluginManifest();
+    const gotMcp = (existing.mcpServers as Record<string, unknown> | undefined)?.bili as Record<string, unknown> | undefined;
+    if (!gotMcp) return true;
+    if (gotMcp.command !== expected.mcpServers.bili.command) return true;
+    const gotArgs = Array.isArray(gotMcp.args) ? (gotMcp.args as unknown[]) : null;
+    if (!gotArgs || gotArgs.length !== expected.mcpServers.bili.args.length) return true;
+    for (let i = 0; i < expected.mcpServers.bili.args.length; i++) {
+        if (gotArgs[i] !== expected.mcpServers.bili.args[i]) return true;
+    }
+    if (gotMcp.cwd !== expected.mcpServers.bili.cwd) return true;
+    const gotHooks = Array.isArray(existing.hooks) ? (existing.hooks as Array<Record<string, unknown>>) : null;
+    if (!gotHooks || gotHooks.length !== expected.hooks.length) return true;
+    for (let i = 0; i < expected.hooks.length; i++) {
+        if (gotHooks[i]?.command !== expected.hooks[i].command) return true;
+        if (gotHooks[i]?.timeout !== expected.hooks[i].timeout) return true;
+    }
+    // The relative shim args only resolve if the shim files exist in the
+    // managed dir — a manifest with the new shape but missing shims is still a
+    // dead lane (deleted by hand, or a half-finished install).
+    const dir = kimiManagedDir();
+    if (!fs.existsSync(path.join(dir, KIMI_MCP_SHIM))) return true;
+    if (!fs.existsSync(path.join(dir, KIMI_HOOK_SHIM))) return true;
+    return false;
+}
+
 function kimiStatus(): string {
-    const manifestOk = fs.existsSync(path.join(kimiManagedDir(), "kimi.plugin.json"));
+    const manifestFile = path.join(kimiManagedDir(), "kimi.plugin.json");
+    const manifestOk = fs.existsSync(manifestFile);
     let registered = false;
     try {
         registered = readKimiInstalledRegistry(kimiRegistryFile()).plugins.some((p) => p.id === KIMI_PLUGIN_ID);
     } catch {}
-    if (manifestOk && registered) return "installed";
+    if (manifestOk && registered) {
+        // #8133: manifest + registry both present, but the manifest SHAPE may
+        // be stale — an older bili wrote the pre-#8126 absolute dist/ entry
+        // (dead on Kimi >= 2.8) or the root-local shims were removed. The
+        // exists+registered check above can't see that, so the user would get
+        // "installed" with a dead lane and no hint to re-run install.
+        if (kimiManifestStale(manifestFile)) {
+            return "installed (stale manifest — rerun 'bili plugin install kimi')";
+        }
+        return "installed";
+    }
     if (manifestOk || registered) return "partially installed — rerun 'bili plugin install kimi' to fix";
     return "not installed";
 }
@@ -3138,11 +3293,17 @@ async function updateLane(agent: PluginAgent, opts: PluginUpdateOpts, log: (leve
         } catch {
             return ["dsh: never initialized on this machine — nothing to update"];
         }
-        const targets = dirs.filter((dir) => dshProfileDependsOnBili(dir));
-        if (targets.length === 0) return ["dsh: no profile depends on billion-context — nothing to update"];
+        const desktop = dirs.find(isDshDesktopDir);
+        const desktopNote = dshDesktopOwnershipNote(desktop);
+        const targets = dirs.filter((dir) => dir !== desktop && dshProfileDependsOnBili(dir));
+        if (targets.length === 0) {
+            return [desktopNote === undefined
+                ? "dsh: no profile depends on billion-context — nothing to update"
+                : `dsh: nothing to update in CLI-managed profiles (${desktopNote})`];
+        }
+        const suffix = desktopNote === undefined ? "" : ` (${desktopNote})`;
         const latest = await fetchRegistryVersion(opts, opts.packageName);
-        if (!latest) return ["dsh: could not resolve the latest version from npm — leaving profile bundles alone"];
-        const before = targets.length;
+        if (!latest) return [`dsh: could not resolve the latest version from npm — leaving profile bundles alone${suffix}`];
         const { refreshed, failed } = await refreshDshProfileBundles(latest, log);
         if (failed === 0) {
             // #2192: a clean manual run is evidence the lane works — disarm
@@ -3150,7 +3311,7 @@ async function updateLane(agent: PluginAgent, opts: PluginUpdateOpts, log: (leve
             // wait out the window (up to 6 h).
             await clearOwnerLaneBackoff("dsh-profile", latest);
         }
-        return [`dsh: ${refreshed}/${before} profile bundle(s) refreshed to ${latest} through dsh's plugin channel${failed > 0 ? ` (${failed} failed)` : ""} (see log for per-profile results)`];
+        return [`dsh: ${refreshed}/${targets.length} profile bundle(s) refreshed to ${latest} through dsh's plugin channel${failed > 0 ? ` (${failed} failed)` : ""} (see log for per-profile results)${suffix}`];
     }
     if (agent === "hermes") {
         if (hermesStatus() !== "installed") return ["hermes: not installed — nothing to update"];

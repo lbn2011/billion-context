@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import { CORRUPT_SIBLING_CAP, getStore, kvStore, peekStoredTailView, pruneCorruptSiblings, storageStatusLabel } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
 import { stampEgressSeqs } from "./server/egress-lane-io.js";
-import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, withSessionLock, type Session } from "./session.js";
+import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, hasRefLedgerConflict, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, withSessionLock, type Session } from "./session.js";
 import { clientConversationHeader } from "./session-id.js";
 import { buildContextView } from "./context-view.js";
 import { ABSORB_TOOL_NAME, BILI_ACP_TOOLS_ANTHROPIC_NO_RANGE, BILI_ACP_TOOLS_OPENAI_NO_RANGE, BILI_ACP_TOOLS_RESPONSES_NO_RANGE, PROXY_TOOL_NAMES, READ_ORIGINAL_IMAGE_TOOL, READ_ORIGINAL_IMAGE_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_OPENAI, READ_ORIGINAL_IMAGE_TOOL_RESPONSES, RULE_TOOL, RULE_TOOL_NAME, RULE_TOOL_OPENAI, RULE_TOOL_RESPONSES, SEARCH_CONTEXT_TOOL_NAME, absorbToolsFor, blockOpsTools, withAcpNotes, withAcpNotesOpenAI } from "./compress-tool.js";
@@ -1130,7 +1130,7 @@ export function handlePluginCompact(payload: string, res: import("node:http").Se
         }));
         return;
     }
-    markCompactionBoundary(session);
+    markCompactionBoundary(session, { cause: "client-announced-compaction", source: "plugin-compact-endpoint" });
     if (entry) entry.lastSeen = Date.now();
     res.end(JSON.stringify({ ok: true, conversationId }));
 }
@@ -2008,6 +2008,7 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
                 )) ?? []);
             child.lastMessages = structuredClone(child.pluginSnapshot);
             child.lastMessagesFolded = false;
+            if (hasRefLedgerConflict(parent)) child.metadata.refLedgerConflict = true;
             child.metadata.publicSnapshotTextComparable = true;
             for (const key of ["pluginAgent", "lastModel", "effectiveConfig", "effectiveConfigEpoch", "effectiveContextLimit", "reservedContextLimit", "lastWindowSource", "systemPromptTokens", "egressAuthority"]) if (parent.metadata[key] !== undefined) child.metadata[key] = structuredClone(parent.metadata[key]);
             child.metadata.parentConversationId = request.parentConversationId;
@@ -2161,7 +2162,29 @@ export async function handlePluginStatus(conversationId: string, res: import("no
     let session = await resolveForkConversation(conversationId);
     const entry = conversations.get(conversationId);
     let viaFallback = false;
+    let followedLiveFork = false;
     let resolvedConversationId = conversationId;
+    // #4686: the host stamps its RAW conversation id on every status read even
+    // after the conversation's traffic moved to a `|sub:` fork — the same
+    // shape #2601 cured for tool calls, which this READ path never got: an
+    // exact hit on the stale parent beats fallback=latest (that only fires
+    // when the id has NO record), so the dsh Context tab pins its embedded
+    // frame on the frozen row forever while the live lane keeps folding.
+    // Follow the live fork under the exact #2601/#2948/#3397 criteria: while
+    // the parent is still the live session there is no candidate and the read
+    // stays bound to it, a ref-less aux lane can never be picked, and the
+    // binding returns home automatically when traffic does. The response
+    // keeps the requested conversationId (the client's ownership gate trusts
+    // exact hits) and adds personaFork so consumers can see the served row
+    // is the lineage's live lane rather than the asked-for id.
+    if (session !== undefined) {
+        const live = livePersonaDescendant(session);
+        if (live !== undefined) {
+            deps.log("info", `[plugin] plugin/status "${conversationId}" resolves to a stale persona parent — following live fork "${live.id}" (#4686)`);
+            session = live;
+            followedLiveFork = true;
+        }
+    }
     if (!session && fallbackLatest) {
         // #404: only sessions with real activity in THIS process qualify.
         // Before the fix every boot-restored session carried lastSeen =
@@ -2416,6 +2439,10 @@ export async function handlePluginStatus(conversationId: string, res: import("no
         sessionId: session.id,
         sessionRevision,
         fallback: viaFallback || undefined,
+        // #4686: true when the served row is the requested conversation's live
+        // |sub: fork (stale parent) instead of the asked-for id. Additive;
+        // absent on every pre-existing resolution shape.
+        personaFork: followedLiveFork || undefined,
         label: session.meta.label ?? null,
         pluginAgent: session.metadata.pluginAgent ?? null,
         model: session.metadata.lastModel ?? null,
@@ -2768,10 +2795,12 @@ export async function handlePluginTool(
     // (sticky) — the next model request stops injecting the duplicate ephemeral wire
     // tools. Guarded: only flips a session with NO existing agent binding, never
     // overriding a pi/omp/opencode plugin or a launcher-registered agent.
-    if (typeof session.metadata.pluginAgent !== "string") {
-        session.metadata.pluginAgent = "mcp";
+    if (result.reason !== "ref-ledger-conflict") {
+        if (typeof session.metadata.pluginAgent !== "string") {
+            session.metadata.pluginAgent = "mcp";
+        }
+        markDirty(session);
     }
-    markDirty(session);
     deps.log("info", `[${session.id}] [plugin] tool ${tool} executed via plugin (routed by ${routedBy}, #1685) (${result.text.length} chars, outcome=${result.outcome ?? "n/a"}${result.reason ? `, reason=${result.reason}` : ""})`);
     // Same deep link on the /acp-cache display surfaces: clients wrap this text in
     // [acp-cache]/[/acp-cache] markers and strip it from model context by marker
@@ -3509,6 +3538,7 @@ export async function pipePluginChatWithStrip(
         eofBufferBytes: buf.length,
         ...(buf.length > 0 ? { eofBufferHead: buf.slice(0, 80).replace(/[\r\n]+/g, "\\n") } : {}),
         ...(finalFinishReason !== undefined ? { finishReason: finalFinishReason } : {}),
+        ...(session && typeof session.stats.lastLocalTextEstimate === "number" ? { outboundEstimateTokens: session.stats.lastLocalTextEstimate } : {}),
         visibleChars: visibleTextChars,
         sawStrippedEcho,
         // #5951: the read error itself, so a cut that was not replayed names its
@@ -5002,6 +5032,7 @@ export async function pipePluginResponsesWithStrip(
         eofBufferBytes: buf.length,
         ...(buf.length > 0 ? { eofBufferHead: buf.slice(0, 80).replace(/[\r\n]+/g, "\\n") } : {}),
         ...(responseStatus !== undefined ? { responseStatus } : {}),
+        ...(session && typeof session.stats.lastLocalTextEstimate === "number" ? { outboundEstimateTokens: session.stats.lastLocalTextEstimate } : {}),
         visibleChars: visibleTextChars,
         sawStrippedEcho,
         // #5951: the read error itself, so a cut that was not replayed names its

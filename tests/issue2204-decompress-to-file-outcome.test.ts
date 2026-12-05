@@ -43,7 +43,7 @@ const pad = (n: number): string => String(n).padStart(5, "0");
 function foldBlock(tag: string, endRef: number, msgChars: number = 2000, log?: (msg: string) => void) {
     const count = endRef + 8;
     const core = createCore();
-    const config = defaultConfig(200_000) as Config;
+    const config = { ...defaultConfig(200_000), minFoldBenefitTokens: 0 } as ResolvedKernelConfig;
     const session = getSession(`tf2204-${tag}-${Math.random().toString(36).slice(2)}`);
     const msgs: CoreMessage[] = [];
     for (let i = 0; i < count; i++) {
@@ -172,7 +172,7 @@ test("#2204 default unchanged: an over-length restore without toFile still spill
 test("#2204 endpoint: a failed export answers ok:true + outcome:failure (and success stays outcome:success)", async () => {
     _resetPluginStateForTest();
     const core = createCore();
-    const config = defaultConfig(200_000) as Config;
+    const config = { ...defaultConfig(200_000), minFoldBenefitTokens: 0 } as ResolvedKernelConfig;
     const session = getSession(`t2204-ep-${Math.random().toString(36).slice(2)}`);
     const msgs: CoreMessage[] = [];
     // The kernel's recent-zone trims the span tail and its min-compress

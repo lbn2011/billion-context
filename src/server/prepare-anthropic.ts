@@ -8,7 +8,7 @@ import { captureThreadsTurn, estimateThreadsTokens, isThreadsBody, threadsReforg
 import type { CompressReasoningConfig } from "../reasoning-drop.js";
 import type { ProxyOptions } from "../config.js";
 import { pluginAgentHeader, reconcilePluginFoldCallIds } from "../plugin.js";
-import { applyReasoningDrop, dedupeAdjacentOutputConfig, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, planReasoningDrop, reapOrphansLogged, runNudgeDecision, stripKernelSummaries, warnAnthropicThinkingPairs, type Prepared } from "../server.js";
+import { applyReasoningDrop, dedupeAdjacentOutputConfig, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, nudgeDiagLogLevel, planReasoningDrop, reapOrphansLogged, resolveKnownOutputCeiling, runNudgeDecision, stripKernelSummaries, warnAnthropicThinkingPairs, type Prepared } from "../server.js";
 import { isSubagentPrompt } from "../session-title.js";
 import { recordNudgeObservation } from "../context-analysis.js";
 import { buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange, stripDecisionReasoningFields, type DecideConfig } from "../nudge-decide.js";
@@ -21,6 +21,7 @@ import { nudgeSuppressed } from "../session-self-heal.js";
 import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../stream.js";
 import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, coveredRealHistoryIds, detectUnannouncedHistoryRewrite, foldCoverage, markCompactionBoundary, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type Session } from "../session.js";
 import { getStore } from "../persist.js";
+import { carriesClaudeNativeCompactionSummary } from "./claude-compaction-guard.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
 import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
 import { ABSORB_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL, RULE_TOOL, absorbToolsFor, blockOpsTools, withFirstSightDrain, withMarkerIntegrityNote, withSummaryBudgetNote } from "../compress-tool.js";
@@ -33,7 +34,7 @@ import { filterDeadRanges } from "../dead-ranges.js";
 import { detectGenerationBoundary } from "../generation-boundary.js";
 import { attachSubagentSessions } from "../subagent-sessions.js";
 import { estimateCoreMessages, estimateCoreMessagesUpper, extractBillingAttributionBlock } from "../preflight.js";
-import { dshNativeCompactionWitness, recordConflict } from "../conflict-watch.js";
+import { conflictClientOf, dshNativeCompactionWitness, recordConflict } from "../conflict-watch.js";
 import {
     anthropicSystemCacheControlCount,
     anthropicToolsCacheControlCount,
@@ -50,7 +51,7 @@ import { egressPlaneGateOn, imageRescaleMaxDim, renderNone as knobRenderNone } f
 import { SessionStore } from "../persist.js";
 import { applyImageRescalePass } from "../image-rescale.js";
 import { isAutoModeClassifier } from "../auto-mode-forge.js";
-import { countSystemAndToolsTokens, emergencyNudgeArmed, emergencyNudgeForConfig, projectThinkingMass } from "./budget.js";
+import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig, projectThinkingMass } from "./budget.js";
 import { effectiveAbsorbBlock } from "./prepare-responses.js";
 import { effectiveBlockOpsEnabled } from "./prepare-responses.js";
 import { injectSystem, injectTool } from "./inject.js";
@@ -78,6 +79,7 @@ export async function prepareAnthropic(
     session: Session,
     pluginMode: boolean,
     upstreamOrigin: string,
+    nativeWindow: number,
     reasoning: CompressReasoningConfig | undefined,
     visibilityMarkers: boolean,
     /** The route's resolved model, when the caller already has one. On the
@@ -457,28 +459,46 @@ export async function prepareAnthropic(
         // skipped like on the openai lane (same tiny-budget heuristic).
         // #6061: honour a boundary armed on an earlier request. The detector in
         // generation-boundary.ts arms it when stale above-frontier citations prove
-        // the persisted ledger is from a previous generation; the dsh branch below
-        // only fires on a client-side compaction signature, which a plain
+        // the persisted ledger is from a previous generation; the dsh/claude branch
+        // below only fires on a client-side compaction signature, which a plain
         // model/upstream switch does not produce — that left the two surfaces (nudge
         // vs compress) permanently disagreeing about "highest allocated ref".
         if (reconcileNativeCompactionBoundary(session)) {
             log("info", `[${sessionId}] [acp-gen-boundary] ref ledger belongs to a previous generation — ACP compression state rebased onto the current one`);
         }
-        let dshRebased = false;
+        // #5767: Claude Code's auto-compact (CLAUDE_CODE_AUTO_COMPACT_WINDOW)
+        // lands the SAME shape — [continuation summary, retained tail…]
+        // against the same session id — but its framing is the CC continuation
+        // sentence, which the dsh detector does not know, so the landing fell
+        // through to detectUnannouncedHistoryRewrite below and lit the alarm
+        // banner for the client's own auto-compact. Same marker+rebase
+        // treatment as the dsh lane; the framing check is lane-scoped (a dsh
+        // session never matches the claude sentence and vice versa).
+        let nativeRebased = false;
         const anthropicTitleGen = typeof parsed.max_tokens === "number" && parsed.max_tokens <= 200;
-        if (!anthropicTitleGen && laneDecisions.profile.compactsClientSide && session.state.blocks.some((b) => b.active)) {
-            const coveredBeforeDshCompact = coveredRealHistoryIds(session.state.blocks); // #2627: same real-history caliber
-            const dshGap = foldCoverage(coveredBeforeDshCompact, msgs.map((m) => m.id));
-            if (dshGap && (carriesDshLocalCompactionSummary(msgs) || carriesBiliSnapshotCheckpoint(msgs))) {
-                const missing = dshGap.expected - dshGap.matched;
-                if (missing >= DSH_LOCAL_COMPACTION_MIN_MISSING && missing * 2 >= dshGap.expected) {
+        const dshLane = laneDecisions.profile.compactsClientSide;
+        const claudeLane = laneDecisions.profile.identity === "claude-responses" || conflictClientOf(session) === "claude";
+        if (!anthropicTitleGen && (dshLane || claudeLane) && session.state.blocks.some((b) => b.active)) {
+            const coveredBeforeNativeCompact = coveredRealHistoryIds(session.state.blocks); // #2627: same real-history caliber
+            const nativeGap = foldCoverage(coveredBeforeNativeCompact, msgs.map((m) => m.id));
+            // #2621 novelty gate enforced here (knownRefsBefore = pre-turn ref map).
+            const dshFramed = dshLane && (carriesDshLocalCompactionSummary(msgs) || carriesBiliSnapshotCheckpoint(msgs));
+            const claudeFramed = claudeLane && carriesClaudeNativeCompactionSummary(msgs, knownRefsBefore);
+            if (nativeGap && (dshFramed || claudeFramed)) {
+                const missing = nativeGap.expected - nativeGap.matched;
+                if (missing >= DSH_LOCAL_COMPACTION_MIN_MISSING && missing * 2 >= nativeGap.expected) {
                     // #3733: our own <bili-snapshot v1 …/> tag = authored checkpoint.
-                    const authored = carriesBiliSnapshotCheckpoint(msgs);
+                    const authored = dshFramed && carriesBiliSnapshotCheckpoint(msgs);
                     if (authored) session.metadata.dshAuthoredCheckpointLanded = true;
-                    recordConflict(session, "native-compaction", `dsh native compaction: ${missing}/${dshGap.expected} covered id(s) replaced by the compacted history; ACP state rebased (#2432)`);
-                    log(authored ? "info" : "warn", `[${sessionId}] dsh ${authored ? "AUTHORED checkpoint landed" : "native compaction detected"} (${dshGap.matched}/${dshGap.expected} covered id(s) retained, checkpoint framing in resent history) — ${authored ? "rebasing ACP state onto the authored bili-snapshot checkpoint (#3733)" : "rebasing ACP state onto the compacted history (#2432)"}`);
+                    if (claudeFramed) {
+                        recordConflict(session, "native-compaction", `claude native compaction: ${missing}/${nativeGap.expected} covered id(s) replaced by the compacted history; ACP state rebased (#5767)`);
+                        log("warn", `[${sessionId}] claude native compaction detected (${nativeGap.matched}/${nativeGap.expected} covered id(s) retained, continuation framing in resent history) — rebasing ACP state onto the compacted history (#5767)`);
+                    } else {
+                        recordConflict(session, "native-compaction", `dsh native compaction: ${missing}/${nativeGap.expected} covered id(s) replaced by the compacted history; ACP state rebased (#2432)`);
+                        log(authored ? "info" : "warn", `[${sessionId}] dsh ${authored ? "AUTHORED checkpoint landed" : "native compaction detected"} (${nativeGap.matched}/${nativeGap.expected} covered id(s) retained, checkpoint framing in resent history) — ${authored ? "rebasing ACP state onto the authored bili-snapshot checkpoint (#3733)" : "rebasing ACP state onto the compacted history (#2432)"}`);
+                    }
                     markNativeCompactionBoundary(session);
-                    dshRebased = reconcileNativeCompactionBoundary(session);
+                    nativeRebased = reconcileNativeCompactionBoundary(session);
                 }
             }
         }
@@ -600,16 +620,17 @@ export async function prepareAnthropic(
         });
         const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
         if (caLine) log("info", caLine);
-        log("info", diagNudge(turn, sessionId, tokenCount, config.modelContextLimit, resolvedModel ?? parsed.model, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool)));
+        log(nudgeDiagLogLevel(tokenCount, turn.nudge), diagNudge(turn, sessionId, tokenCount, config.modelContextLimit, resolvedModel ?? parsed.model, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool)));
         processedMessages = applyReasoningDrop(stripKernelSummaries(turn.messages, turn.state), reasoningPlan, log, sessionId);
         // #1001: a silent client history rewrite takes the same archive+prune path
         // as an announced /compact boundary — syncBlocks above has already
         // deactivated the blocks whose sources left the context. Skipped when
-        // the rewrite was just classified as dsh native compaction above
-        // (#2432/#2658): it is already recorded as "native-compaction" and
-        // rebased — a second "unannounced-rewrite" entry beside it would present
-        // the substrate destruction as "another compressor fighting you".
-        if (!dshRebased) {
+        // the rewrite was just classified as a marker-detected native
+        // compaction above (#2432/#2658 dsh, #5767 claude): it is already
+        // recorded as "native-compaction" and rebased — a second
+        // "unannounced-rewrite" entry beside it would present the substrate
+        // destruction as "another compressor fighting you".
+        if (!nativeRebased) {
             const rewrite = detectUnannouncedHistoryRewrite(session, knownRefsBefore, msgs.map((m) => m.id), reconcileOutcome);
             if (rewrite.churnExplained) {
                 // #4131: cross-build id re-mint (#3642) — fold-reconcile found every
@@ -898,6 +919,14 @@ export async function prepareAnthropic(
     // main-scale tiebreak sees this request's own upper bound.
     probeRequestMembership(session, collectRequestIds(incomingMsgIds, originalMessages), session.stats.localInputEstimate ?? 0);
     if (upstreamOrigin) session.stats.lastLocalTextEstimateOrigin = upstreamOrigin;
+    // #5880: egress output-budget clamp, same call-site family as the openai/
+    // responses/google lanes (prepare-openai.ts). Wrapper providers on this
+    // wire bill completion against the SAME stated window as input (DeepSeek's
+    // 400: "N in the messages, M in the completion" against one wall), so an
+    // input-only fit judgment must be backed by an output clamp here too; for
+    // canonical Anthropic (separate input/output limits) the requested
+    // max_tokens already rides under the window and the clamp is a no-op.
+    clampOutgoingOutput(rebuilt as Record<string, unknown>, "max_tokens", { systemText: extractSystem(systemOut), tools: toolsOut, processedMessages, lastInputTokens: session.stats.lastInputTokens, lastInputTokensSource: session.stats.lastInputTokensSource, nativeWindow, headroomWindow: config.modelContextLimit, imageTokens: imageReserve, kFactor: currentCalibrationFactor(session.stats, session.metadata?.lastModel), kOrigin: session.stats.calibratedEstimateOrigin, origin: upstreamOrigin, ledgerFloorTokens: dshLedgerFloorTokens(session.metadata), knownOutputCeiling: resolveKnownOutputCeiling(req.headers, parsed as Record<string, unknown>, opts.routes, upstreamOrigin, opts.sessionHeader, modelIdOf(parsed)) }, sessionId, log, (c) => { session.stats.lastOutputClamp = { ...c, at: Date.now() }; });
     if (nudgeOutcome === "injected") recordNudgeInject(session, nudge);
     // Plugin envelope ack (4-lane): the client anchors its NEXT turn on this
     // ack (op_seq + element count) — unparseable/absent → it re-creates.

@@ -16,7 +16,8 @@ import { onNudgeInjected, type NudgeDebugEvent } from "../nudge-debug.js";
 import { createEnvelopeAttach, zipWireEntries, type EnvelopeEntry } from "./envelope-attach.js";
 import { awaitNativeProxyOrigin } from "./native-bootstrap.js";
 import { disposeSubagentSelfReg, selfRegisterForSession, type SubagentSelfRegState } from "./pi-subagent-registry.js";
-import { isModelApiUrl, nativeInterceptInstalled } from "./native-intercept.js";
+import { isModelApiUrl, nativeInterceptInstalled, outgoingHeadersOf } from "./native-intercept.js";
+import { bodyContentEncodingOf, encodeBodyBytes, restoredBodyText } from "./body-encoding.js";
 import { wirePiSubagents, piCommandsEnabled } from "./pi-subagents.js";
 import { wireToolGuardrails } from "./tool-guardrails.js";
 import { clearIncrementalProbe, createPrepareDirectSend, noteHostMsgIdHint, INCREMENTAL_TURN_MARKER_HEADER, incrementalEnvelopeConversationId, incrementalWireHash, noteIncrementalRejection, noteIncrementalAck, planIncrementalTurn, probeIncrementalTurns, pullIncrementalReceipt, sweepStale, wireMessagesLookAnthropic, type HostMsgIdHintEntry, type IncrementalWireMessage } from "./incremental-client.js";
@@ -25,7 +26,7 @@ import { detectWireFormat } from "acp-kernel/wire";
 import * as pfChannel from "./pf-channel.js";
 import { validateMsgIds } from "../msgid-pin.js";
 import type { DirectSendPrep } from "./native-intercept.js";
-import { asciiHeaderValue, detectProxyBase, destinationRoutedThroughProxy, fetchManifest, forwardTool, fetchStatus, fetchProxyVersion, postIdentityRegister, reportRuntimeInfoOnChange, armedIdleNotice, noSessionWarning, nonHttpProvidersFromEnv, type ForwardedToolResult, type ManifestTool } from "./shared.js";
+import { asciiHeaderValue, detectProxyBase, destinationRoutedThroughProxy, fetchManifest, forwardTool, fetchStatus, fetchProxyVersion, postIdentityRegister, reportRuntimeInfoOnChange, armedIdleNotice, noSessionWarning, nonHttpProvidersFromEnv, PI_CLAUDE_CODE_PROVIDER, piClaudeCodeRoutedTo, isTransientConnectionError, PROXY_TRANSIENT_UNREACHABLE_TEXT, withConnectionRetry, type ForwardedToolResult, type ManifestTool } from "./shared.js";
 import { createForkAdopter } from "./fork-adopt.js";
 import { logHostEvent } from "./host-log.js";
 import { plainHttpTrusted } from "../private-host.js";
@@ -36,8 +37,14 @@ export type Ctx = {
     sessionManager?: { getSessionId?: () => string; getHeader?: () => unknown; getBranch?: () => unknown } | undefined;
     model?: { contextWindow?: number; baseUrl?: string; provider?: string; id?: string; api?: string; [key: string]: unknown } | undefined;
     // #2186: acp_delegate surface notifies stand-downs through the host toast
-    // when present (same channel CommandCtx already declares).
-    ui?: { notify?: (message: string, type?: string) => void } | undefined;
+    // when present (same channel CommandCtx already declares). #3912: the
+    // keyed footer status slot (pi 0.83+ ExtensionUIContext.setStatus, verified
+    // against pi-coding-agent dist types.d.ts) — optional because older hosts
+    // lack it; only the pi lane uses it here.
+    ui?: { notify?: (message: string, type?: string) => void; setStatus?: (key: string, text: string | undefined) => void } | undefined;
+    // #3912: pi's own projection estimate (ExtensionContext.getContextUsage — a
+    // pure read of the local session view). Optional because older hosts lack it.
+    getContextUsage?: () => { tokens?: number | null; contextWindow?: number; percent?: number | null } | undefined;
     // #1961: pi 0.99+ exposes the live model catalog on the extension ctx;
     // optional because older hosts lack it. The real ModelRegistry surface is
     // find(provider, modelId) — there is no getModel (verified against pi
@@ -864,6 +871,55 @@ function renderAcpStatus(s: Record<string, unknown>): string {
     return lines.join("\n");
 }
 
+// #3912: pi's native footer percent comes from PI'S OWN projection estimator:
+// once any recovery omission (a failed attempt re-sent without the failed
+// turn) lands after the last provider-usage anchor, pi distrusts that anchor
+// and falls back to a chars/4 count over its FULL local history. bili keeps
+// that history unfolded on purpose (the wire carries the folded view; pi's
+// disk copy stays raw for decompress fidelity), so a healthy folded session
+// can read 500%+ in the native footer while the effective request is ~20% of
+// the window. This line shows the PROXY's effective-request observation with
+// an honest grade label ("usage" = provider-measured input of the last
+// settled request; "est" = bili's calibrated estimate of the current payload,
+// which is what a failed request leaves behind — stamped fresh at prepare
+// time), a staleness marker once no newer observation lands, and an explicit
+// reconciliation note when pi's own estimate diverges far enough that the two
+// numbers need explaining side by side. Rendered into pi's keyed status slot
+// only (additive — never replaces the native footer); wiring in
+// createBiliPlugin.
+const CONTEXT_LINE_REFRESH_THROTTLE_MS = 2000;
+const CONTEXT_LINE_STALE_SOFT_MS = 5 * 60 * 1000;
+const CONTEXT_LINE_STALE_HARD_MS = 60 * 60 * 1000;
+const CONTEXT_LINE_DIVERGE_POINTS = 25;
+export const BILI_CONTEXT_STATUS_KEY = "billion-context";
+
+export function renderBiliContextLine(
+    status: Record<string, unknown> | undefined,
+    hostPercent: number | null | undefined,
+    now: number,
+): string | undefined {
+    if (status === undefined) return undefined;
+    const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
+    const tokens = num(status.contextTokens);
+    if (tokens === null || tokens <= 0) return undefined;
+    const source = typeof status.contextTokensSource === "string" ? status.contextTokensSource : "unavailable";
+    if (source !== "usage" && source !== "estimate") return undefined;
+    const limit = num(status.contextLimit);
+    const pct = limit !== null && limit > 0 ? (tokens / limit) * 100 : null;
+    let line = `bili ${pct !== null ? `${pct.toFixed(1)}% ` : ""}${fmtTok(tokens)}${limit !== null && limit > 0 ? `/${fmtTok(limit)}` : ""}`;
+    line += source === "usage" ? " · usage" : " · est";
+    const at = num(status.contextTokensAt);
+    if (at !== null) {
+        const ageMs = now - at;
+        if (ageMs >= CONTEXT_LINE_STALE_HARD_MS) line += " · stale";
+        else if (ageMs >= CONTEXT_LINE_STALE_SOFT_MS) line += ` · ${Math.floor(ageMs / 60_000)}m`;
+    }
+    if (pct !== null && hostPercent !== undefined && hostPercent !== null && Number.isFinite(hostPercent) && Math.abs(hostPercent - pct) >= CONTEXT_LINE_DIVERGE_POINTS) {
+        line += ` · host est ${hostPercent.toFixed(1)}%`;
+    }
+    return line;
+}
+
 function outcomeDetailsOf(output: ForwardedToolResult): Record<string, unknown> | undefined {
     if (output.outcome === undefined && output.blocksCreated === undefined) return undefined;
     const details: Record<string, unknown> = {};
@@ -872,13 +928,73 @@ function outcomeDetailsOf(output: ForwardedToolResult): Record<string, unknown> 
     return details;
 }
 
+const PARALLEL_COMPRESS_GUARD_PREFIX = "[Compression refused";
+const COMPRESS_SOLO_TURN_NOTE =
+    " NEVER call compress in parallel with any other tool call in the same assistant turn — always invoke compress alone in its own dedicated turn.";
+
+function withPiCompressSoloTurnNote(description: string | undefined): string {
+    const base = description ?? "";
+    if (base.includes("NEVER call compress in parallel")) return base;
+    if (base.length === 0) return COMPRESS_SOLO_TURN_NOTE.trimStart();
+    const attributionAnchor = " Context management is provided by billion-context";
+    const idx = base.indexOf(attributionAnchor);
+    if (idx >= 0) {
+        return base.slice(0, idx) + COMPRESS_SOLO_TURN_NOTE + base.slice(idx);
+    }
+    return base + COMPRESS_SOLO_TURN_NOTE;
+}
+
+function findSiblingToolCallsInTurn(branchEntries: unknown, toolCallId: string): string[] {
+    if (!Array.isArray(branchEntries) || toolCallId.length === 0) return [];
+    for (let i = branchEntries.length - 1; i >= 0; i--) {
+        const entry = branchEntries[i];
+        if (!entry || typeof entry !== "object") continue;
+        const rec = entry as Record<string, unknown>;
+        if (rec["type"] !== "message") continue;
+        const msg = rec["message"];
+        if (!msg || typeof msg !== "object") continue;
+        const msgRec = msg as Record<string, unknown>;
+        if (msgRec["role"] !== "assistant" || !Array.isArray(msgRec["content"])) continue;
+        const calls = (msgRec["content"] as unknown[]).filter((part): part is Record<string, unknown> => {
+            if (!part || typeof part !== "object") return false;
+            return (part as Record<string, unknown>)["type"] === "toolCall";
+        });
+        if (!calls.some((c) => c["id"] === toolCallId)) return [];
+        return calls
+            .filter((c) => c["id"] !== toolCallId)
+            .map((c) => (typeof c["name"] === "string" && c["name"].length > 0 ? c["name"] : "tool"));
+    }
+    return [];
+}
+
 function manifestToTool(proxyBase: string, tool: ManifestTool, agent: string): ToolDefinition {
     return {
         name: tool.name,
-        description: tool.description,
+        description: tool.name === "compress" ? withPiCompressSoloTurnNote(tool.description) : tool.description,
         parameters: tool.inputSchema,
         loadMode: "essential",
         execute: async (toolCallId, params, signal, _onUpdate, ctx) => {
+            if (tool.name === "compress") {
+                // A throwing getBranch cannot vouch siblings — degrade to no
+                // refusal (fail toward capability), matching the other
+                // getBranch readers in this file.
+                let siblings: string[] = [];
+                try {
+                    siblings = findSiblingToolCallsInTurn(ctx.sessionManager?.getBranch?.(), toolCallId);
+                } catch {
+                    siblings = [];
+                }
+                if (siblings.length > 0) {
+                    return {
+                        content: [{
+                            type: "text",
+                            text: `${PARALLEL_COMPRESS_GUARD_PREFIX}: compress cannot run in parallel with ${siblings.length} other tool call(s) (${siblings.join(", ")}) in the same assistant turn. Other tools ran normally and nothing was folded; retry compress alone in its own dedicated turn with no sibling tool calls.]`,
+                        }],
+                        isError: true,
+                        details: { outcome: "refused" },
+                    };
+                }
+            }
             const conversationId = sessionIdOf(ctx) ?? "unknown";
             try {
                 // #2416: read the LIVE base — a native respawn after a proxy
@@ -1217,17 +1333,47 @@ export function createOmpDirectSendGuard(): (url: string, input: string | URL | 
     return async (url, input, init) => {
         const prep = await shared(url, input, init);
         if (prep.outcome === "unrestorable") return prep;
-        let text: string | undefined = prep.outcome === "restored" ? prep.body : undefined;
-        if (text === undefined) {
+        // #7698: the wire body may be content-encoded (omp's Anthropic client
+        // sends the model body as a gzip Uint8Array). Decode it BEFORE stripping
+        // the stamped prompt_cache_key — a TextDecoder over the compressed bytes
+        // is garbage, so JSON.parse failed and the key survived into a strict
+        // upstream (400 "prompt_cache_key: Extra inputs are not permitted").
+        // `encodedWire` is set only when the body actually rode a content
+        // encoding, so the stripped body is re-encoded to the SAME coding (the
+        // content-encoding header stays valid — no request-shape change).
+        const encoding = bodyContentEncodingOf(outgoingHeadersOf(input, init));
+        let text: string | undefined;
+        let encodedWire: Uint8Array | undefined;
+        if (prep.outcome === "restored") {
+            if (typeof prep.body === "string") {
+                text = prep.body;
+            } else {
+                encodedWire = prep.body;
+                text = restoredBodyText(prep.body, encoding);
+            }
+        } else {
             try {
                 if (typeof init?.body === "string") text = init.body;
-                else if (input instanceof Request) text = await input.clone().text();
+                else if (init?.body instanceof Uint8Array) encodedWire = init.body;
+                else if (init?.body instanceof ArrayBuffer) encodedWire = new Uint8Array(init.body);
+                else if (input instanceof Request) encodedWire = new Uint8Array(await input.clone().arrayBuffer());
             } catch {
-                text = undefined; // unreadable body — send as the shared guard decided
+                encodedWire = undefined; // unreadable body — send as the shared guard decided
             }
+            if (encodedWire !== undefined) text = restoredBodyText(encodedWire, encoding);
         }
-        const cleaned = text === undefined ? undefined : withoutStampedPromptCacheKey(text);
-        return cleaned === undefined ? prep : { outcome: "restored", body: cleaned };
+        if (text === undefined) return prep;
+        const cleaned = withoutStampedPromptCacheKey(text);
+        if (cleaned === undefined) return prep;
+        if (encodedWire !== undefined && encoding !== undefined) {
+            const reencoded = encodeBodyBytes(new TextEncoder().encode(cleaned), encoding);
+            if (reencoded !== undefined) return { outcome: "restored", body: reencoded };
+            // Re-encode unsupported on this runtime — sending the decoded body
+            // under the declared content-encoding would be garbage upstream, so
+            // fail open: send the original encoded body unchanged (#4912/#2496).
+            return prep;
+        }
+        return { outcome: "restored", body: cleaned };
     };
 }
 
@@ -1358,8 +1504,12 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
                 // BILI_NON_HTTP_PROVIDERS. Opt-in only widens the candidate set — the carriage
                 // evidence below (carriedSids / status probe) still decides, so unrouted traffic
                 // never cancels and #1382 cannot recur for a newly-opted-in provider class.
+                // pi-claude-code (`process://claude-code`) counts as opted in when its turn
+                // relay's upstream override points at this proxy (piClaudeCodeRoutedTo).
                 const provider = ctx?.model?.provider;
-                if (!(typeof provider === "string" && provider.length > 0 && nonHttpProvidersFromEnv().has(provider))) return false;
+                const optedIn = typeof provider === "string" && provider.length > 0
+                    && (nonHttpProvidersFromEnv().has(provider) || (provider === PI_CLAUDE_CODE_PROVIDER && piClaudeCodeRoutedTo(proxyBase)));
+                if (!optedIn) return false;
             }
             const sid = ctx === undefined ? undefined : sessionIdOf(ctx);
             if (sid === undefined || sid.length === 0) return true;
@@ -1509,8 +1659,15 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
                     const conversationId = sessionIdOf(ctx) ?? "unknown";
                     let status: Record<string, unknown> | undefined;
                     try {
-                        status = await fetchStatus(proxyBase, conversationId);
+                        // #7758: a fast proxy respawn opens a ~1.4s window where the port is
+                        // momentarily dead — retry briefly, then a friendly "temporarily
+                        // unreachable" notice instead of a bare `fetch failed`.
+                        status = await withConnectionRetry(() => fetchStatus(proxyBase, conversationId));
                     } catch (err) {
+                        if (isTransientConnectionError(err)) {
+                            notify(PROXY_TRANSIENT_UNREACHABLE_TEXT, "warning");
+                            return;
+                        }
                         notify(`bili: status fetch failed: ${err instanceof Error ? err.message : String(err)}`, "error");
                         return;
                     }
@@ -1575,13 +1732,19 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
                     const toolArgs = /(^|\s)(--)?full(\s|$)/.test(args ?? "") ? { detail: "full" as const } : {};
                     let text: string;
                     try {
-                        const out = await forwardTool(proxyBase, conversationId, "acp_cache", toolArgs, undefined, conversationId !== "unknown");
+                        // #7758: same fast-respawn retry as /acp — a momentarily-dead port
+                        // should not surface as a bare `fetch failed`.
+                        const out = await withConnectionRetry(() => forwardTool(proxyBase, conversationId, "acp_cache", toolArgs, undefined, conversationId !== "unknown"));
                         if (out.failed) {
                             notify(`bili: cache report failed: ${out.text}`, "error");
                             return;
                         }
                         text = out.text;
                     } catch (err) {
+                        if (isTransientConnectionError(err)) {
+                            notify(PROXY_TRANSIENT_UNREACHABLE_TEXT, "warning");
+                            return;
+                        }
                         notify(`bili: cache report failed: ${err instanceof Error ? err.message : String(err)}`, "error");
                         return;
                     }
@@ -2224,6 +2387,59 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
             const name = (event as { name?: unknown }).name;
             reportSessionName(ctx, typeof name === "string" ? name : "");
         });
+        // #3912: persistent effective-context line (semantics in
+        // renderBiliContextLine above). Additive keyed status slot only —
+        // the native footer and other extensions' setFooter claims are
+        // untouched. Refreshed by the events that can change the proxy's
+        // observation: turn_end / agent_settled (settled turns) and
+        // after_provider_response (also fires for error-status responses,
+        // where no turn completes). session_start (any reason: startup /
+        // resume / new / fork / reload) force-refreshes so the incoming
+        // session repopulates or honestly clears; session_tree clears
+        // because a local rewind invalidates the last observed payload
+        // until the next request re-establishes it. Throttled; a failed
+        // refresh keeps the previous line rather than guessing. Pi lane
+        // only (issue scope); omp shares none of this wiring.
+        if (agent === "pi") {
+            let contextLineRefreshAt = 0;
+            let contextLineRefreshGen = 0;
+            const clearContextLine = (ctx: Ctx | undefined): void => {
+                const setStatus = ctx?.ui?.setStatus;
+                if (typeof setStatus !== "function") return;
+                try { setStatus(BILI_CONTEXT_STATUS_KEY, undefined); } catch { /* best-effort UI clear */ }
+            };
+            const refreshContextLine = async (ctx: Ctx | undefined, force: boolean): Promise<void> => {
+                const setStatus = ctx?.ui?.setStatus;
+                if (typeof setStatus !== "function" || ctx === undefined) return;
+                const now = Date.now();
+                if (!force && now - contextLineRefreshAt < CONTEXT_LINE_REFRESH_THROTTLE_MS) return;
+                const gen = ++contextLineRefreshGen;
+                contextLineRefreshAt = now;
+                try {
+                    const proxyBase = proxyBaseForCtx(ctx);
+                    const sid = sessionIdOf(ctx);
+                    if (proxyBase === undefined || sid === undefined || sid.length === 0) return;
+                    const status = await fetchStatus(proxyBase, sid);
+                    let hostPercent: number | null | undefined;
+                    try {
+                        const usage = ctx.getContextUsage?.();
+                        hostPercent = usage !== undefined && typeof usage.percent === "number" && Number.isFinite(usage.percent) ? usage.percent : null;
+                    } catch {
+                        hostPercent = null;
+                    }
+                    if (gen !== contextLineRefreshGen) return; // superseded — a newer refresh owns the slot
+                    setStatus(BILI_CONTEXT_STATUS_KEY, renderBiliContextLine(status, hostPercent, Date.now()));
+                } catch (err) {
+                    logHostEvent("error", "[native-client]", `bili-plugin(pi): context line refresh failed (${err instanceof Error ? err.message : String(err)})`);
+                }
+            };
+            pi.on("turn_end", (_event, ctx) => { void refreshContextLine(ctx, false); });
+            pi.on("agent_settled", (_event, ctx) => { void refreshContextLine(ctx, false); });
+            pi.on("after_provider_response", (_event, ctx) => { void refreshContextLine(ctx, false); });
+            pi.on("session_start", (_event, ctx) => { void refreshContextLine(ctx, true); });
+            pi.on("session_shutdown", (_event, ctx) => clearContextLine(ctx));
+            pi.on("session_tree", (_event, ctx) => clearContextLine(ctx));
+        }
         // #2186: acp_delegate surface for the pi lane, inlined from
         // billion-context-pi-subagents. omp never reaches the wiring (the
         // gate repeats inside) and a previously claimed surface stands down.

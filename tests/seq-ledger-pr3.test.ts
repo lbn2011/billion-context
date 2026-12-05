@@ -13,8 +13,8 @@ import { join } from "node:path";
  *      child appends from the parent's max seq + 1.
  * S14: a compress call citing a ref superseded by the one-time ledger re-stamp
  *      is refused with renumber guidance instead of folding the wrong range.
- * S15: cold load re-stamps legacy counter refs onto seq+1 exactly once and
- *      records the superseded map on the session.
+ * S15: cold load leaves issued refs untouched (no re-stamp) and a second
+ *      load sees the exact same refs and no superseded map.
  */
 process.env.NODE_ENV = "test";
 process.env.BILI_STORAGE_UNIFIED = "full";
@@ -25,7 +25,7 @@ for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CON
 import { UnifiedStore } from "../src/storage/store.ts";
 import { planIngest, type LegacySessionLike } from "../src/storage/ingest.ts";
 import type { CoreMessage } from "acp-kernel";
-import { supersededRefRejection } from "../src/stream.ts";
+import { applyRanges, supersededRefRejection } from "../src/stream.ts";
 import type { Session } from "../src/session.ts";
 
 function msg(id: string, role: "user" | "assistant" = "user", text = `content for ${id} ${"x".repeat(120)}`): CoreMessage {
@@ -245,3 +245,279 @@ test("S15: citation-space alignment defers from cold load to the next fold save 
     }
     rmSync(dir, { recursive: true, force: true });
 });
+
+test("S16: retained old-vs-current ref collision fails closed without changing bytes", async () => {
+    const dir = join(testRoot, `s16-${Math.random().toString(36).slice(2)}`);
+    const dbPath = join(dir, "index.db");
+    // First ingest issues m00001/m00002 to a/b. A second ingest keeps those
+    // first-seen message-row refs (INSERT OR IGNORE) while the refs table
+    // moves m00001 to c — the exact residue a retired cold-load re-stamp
+    // leaves behind.
+    const st = UnifiedStore.open(dbPath, undefined as never) as unknown as UnifiedStore;
+    const first = legacyLike("pr3-collision", [msg("a"), msg("b")]);
+    first.state.messageRefs = { byRaw: { a: "m00001", b: "m00002" }, byRef: { m00001: "a", m00002: "b" } };
+    assert.equal(st.ingestSession(planIngest(first)), true);
+    const second = legacyLike("pr3-collision", [msg("a"), msg("b"), msg("c")]);
+    second.state.messageRefs = {
+        byRaw: { a: "m00002", b: "m00003", c: "m00001" },
+        byRef: { m00001: "c", m00002: "a", m00003: "b" },
+    };
+    assert.equal(st.ingestSession(planIngest(second)), true);
+    const refsBefore = st.getRefs("pr3-collision");
+    const rowsBefore = st.getMessages("pr3-collision", { includeRetired: true });
+    const blocksBefore = st.getBlocks("pr3-collision");
+    const countsBefore = st.counts();
+    assert.ok(st.findRefHistoryCollisions("pr3-collision").length > 0, "fixture must leave a detectable collision");
+    st.close();
+
+    const { SessionStore, _setStoreForTest } = await import("../src/persist.ts");
+    const store = new SessionStore({ enabled: true, dir, debounceMs: 0 });
+    _setStoreForTest(store);
+    try {
+        const session = store.loadSync("pr3-collision");
+        assert.ok(session, "collision fixture must still load");
+        assert.ok(session.refLedgerConflict && session.refLedgerConflict.length > 0, "cold load must flag the collision");
+        const refused = applyRanges(
+            { ranges: [{ startRef: "m00001", endRef: "m00001", summary: "fold" }], diagnostics: { kind: "ok", invalidItems: 0 } } as never,
+            { session, log: () => {} } as never,
+            { loopTracking: false },
+        );
+        assert.equal(refused.outcome, "refused");
+        assert.equal(refused.reason, "ref-ledger-conflict");
+        assert.match(refused.text, /ambiguous/);
+        assert.match(refused.text, /Raw messages, blocks, and the ref ledger are preserved/);
+        assert.equal(refused.blocksCreated, 0);
+        store.closeQuietly();
+
+        const after = UnifiedStore.open(dbPath, undefined as never) as unknown as UnifiedStore;
+        try {
+            assert.deepEqual(after.getRefs("pr3-collision"), refsBefore, "refs ledger unchanged");
+            assert.deepEqual(after.getMessages("pr3-collision", { includeRetired: true }), rowsBefore, "raw rows unchanged");
+            assert.deepEqual(after.getBlocks("pr3-collision"), blocksBefore, "blocks unchanged");
+            assert.deepEqual(after.counts(), countsBefore, "no rows added or removed");
+        } finally {
+            after.close();
+        }
+
+        const store2 = new SessionStore({ enabled: true, dir, debounceMs: 0 });
+        _setStoreForTest(store2);
+        const again = store2.loadSync("pr3-collision");
+        assert.ok(again);
+        assert.deepEqual(again.refLedgerConflict, session.refLedgerConflict, "detection is stable across cold loads");
+        store2.closeQuietly();
+    } finally {
+        _setStoreForTest({} as never);
+    }
+});
+
+
+test("S17: warm startup retains known ref-history collision refusal", async () => {
+    const dir = join(testRoot, `s17-${Math.random().toString(36).slice(2)}`);
+    const id = "pr3-warm-collision";
+    const st = UnifiedStore.open(join(dir, "index.db"), undefined as never) as unknown as UnifiedStore;
+    const first = legacyLike(id, [msg("a"), msg("b")]);
+    first.state.messageRefs = { byRaw: { a: "m00001", b: "m00002" }, byRef: { m00001: "a", m00002: "b" } };
+    assert.equal(st.ingestSession(planIngest(first)), true);
+    const second = legacyLike(id, [msg("a"), msg("b"), msg("c")]);
+    second.state.messageRefs = {
+        byRaw: { a: "m00002", b: "m00003", c: "m00001" },
+        byRef: { m00001: "c", m00002: "a", m00003: "b" },
+    };
+    assert.equal(st.ingestSession(planIngest(second)), true);
+    st.close();
+    const { SessionStore } = await import("../src/persist.ts");
+    const store = new SessionStore({ enabled: true, dir, debounceMs: 0 });
+    try {
+        const cold = store.loadSync(id);
+        assert.ok(cold?.refLedgerConflict?.length, "cold fixture must detect retained conflict");
+        assert.equal(store.flushSync(cold), true, "write the normal legacy startup envelope");
+        for (const method of ["loadAll", "boot"] as const) {
+            const warm = (await store[method]()).get(id);
+            assert.ok(warm?.refLedgerConflict?.length, `${method} must retain the same conflict`);
+            const before = structuredClone(warm.state);
+            const refused = applyRanges(
+                { ranges: [{ startRef: "m00001", endRef: "m00001", summary: "fold" }], diagnostics: { kind: "ok", invalidItems: 0 } } as never,
+                { session: warm, log: () => {} } as never,
+                { loopTracking: false },
+            );
+            assert.equal(refused.outcome, "refused");
+            assert.equal(refused.reason, "ref-ledger-conflict");
+            assert.deepEqual(warm.state, before, "refusal must not mutate loaded state");
+        }
+        const child: Session = { ...cold, id: `${id}-child`, state: structuredClone(cold.state), refLedgerConflict: undefined };
+        await store.persistForkSession(id, child);
+        assert.ok(child.refLedgerConflict?.length, "an in-memory fork must detect the cloned ref history");
+    } finally {
+        store.closeQuietly();
+    }
+    const mode = process.env.BILI_STORAGE_UNIFIED;
+    process.env.BILI_STORAGE_UNIFIED = "shadow";
+    const legacyStore = new SessionStore({ enabled: true, dir, debounceMs: 0 });
+    try {
+        const legacy = legacyStore.loadSync(id);
+        assert.ok(legacy?.refLedgerConflict?.length, "legacy fallback must retain a detectable collision");
+    } finally {
+        legacyStore.closeQuietly();
+        if (mode === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+        else process.env.BILI_STORAGE_UNIFIED = mode;
+    }
+});
+
+for (const mode of ["legacy", "full"] as const) {
+    test(`S18: ambiguous resume inheritance survives ${mode} restart and another adoption`, async () => {
+        const { createCore, defaultConfig, DEFAULT_ABSORB_CONFIG } = await import("acp-kernel");
+        const { SessionStore, _setStoreForTest } = await import("../src/persist.ts");
+        const { createSession } = await import("../src/session.ts");
+        const { incomingCoreMessages, maybeAdoptResume } = await import("../src/fork-adoption.ts");
+        const { executeProxyToolAsync } = await import("../src/loop/core.ts");
+        const { executeAbsorb } = await import("../src/absorb.ts");
+        const dir = mkdtempSync(join(testRoot, `resume-${mode}-`));
+        const previousMode = process.env.BILI_STORAGE_UNIFIED;
+        const previousWriter = process.env.BILI_STORAGE_JSON_WRITER;
+        process.env.BILI_STORAGE_UNIFIED = "full";
+        process.env.BILI_STORAGE_JSON_WRITER = "on";
+        _setStoreForTest(new SessionStore({ enabled: false }));
+        const parsed = { model: "synthetic", messages: [
+            { role: "user", content: "Original request. " + "Retained source context. ".repeat(200) },
+            { role: "assistant", content: "First reply. " + "Retained first answer. ".repeat(200) },
+            { role: "assistant", content: "Second reply. " + "Retained second answer. ".repeat(200) },
+            { role: "user", content: "Keep the original references." },
+        ] };
+        const messages = incomingCoreMessages("openai", parsed)!;
+        const [a, b, c, d] = messages.map((m) => m.id);
+        const fixture = legacyLike(`parent-${mode}`, messages);
+        fixture.meta = { protocol: "openai" };
+        fixture.state.messageRefs = { byRaw: { [a]: "m00001", [b]: "m00002", [c]: "m00003", [d]: "m00004" }, byRef: { m00001: a, m00002: b, m00003: c, m00004: d } };
+        const db = UnifiedStore.open(join(dir, "index.db"));
+        assert.equal(db.ingestSession(planIngest(fixture)), true);
+        fixture.state.messageRefs = { byRaw: { [a]: "m00002", [b]: "m00003", [c]: "m00001", [d]: "m00004" }, byRef: { m00001: c, m00002: a, m00003: b, m00004: d } };
+        assert.equal(db.ingestSession(planIngest(fixture)), true);
+        const parentRows = db.getMessages(fixture.id, { includeRetired: true });
+        db.close();
+        let store = new SessionStore({ enabled: true, dir, debounceMs: 0 });
+        try {
+            const parent = store.loadSync(fixture.id)!;
+            assert.ok(parent.refLedgerConflict?.length, "fixture hydration must find real retained ambiguity");
+            const core = createCore();
+            const config = defaultConfig(400_000);
+            config.preserveRecentMessages = 0;
+            config.preserveRecentTokens = 0;
+            config.compress.minCompressRange = 100;
+            const child = createSession(`child-${mode}`, { protocol: "openai" });
+            const resumed = { ...parsed, messages: [...parsed.messages, { role: "user", content: "Resume with the old m00001 citation." }] };
+            const childMessages = incomingCoreMessages("openai", resumed)!;
+            const adopt = (target: Session, source: Session) => maybeAdoptResume({
+                session: target, parent: source, sharedDepth: messages.length, protocol: "openai", parsed: resumed,
+                upstreamOrigin: "https://synthetic.invalid", blocksEnabled: true, log: () => {},
+            });
+            assert.equal(adopt(child, parent).seededRefs, 4);
+            child.state = core.processTurn({ messages: childMessages, state: child.state, config, tokenCount: 30000, renderTags: "text-only" }).state;
+            child.lastMessages = childMessages;
+            const refuse = async (session: Session) => {
+                const before = JSON.stringify({ state: session.state, stats: session.stats, metadata: session.metadata, revision: session.revisionEpoch });
+                const result = await executeProxyToolAsync("compress", { content: [{ startId: "m00001", endId: "m00001", summary: "Retain the original source context and exact reference ownership without changing any source message or stored block." }] }, {
+                    core, config, session, messages: childMessages, log: () => {},
+                });
+                assert.equal(result.outcome, "refused", "known inherited ambiguity must refuse, never fold the current wrong owner");
+                assert.equal(result.reason, "ref-ledger-conflict");
+                const absorbed = executeAbsorb({ ref: "m00001", summary: "must not hide ambiguous source" }, "test-call", DEFAULT_ABSORB_CONFIG, { config, session, messages: childMessages });
+                assert.equal(absorbed.reason, "ref-ledger-conflict");
+                assert.equal(JSON.stringify({ state: session.state, stats: session.stats, metadata: session.metadata, revision: session.revisionEpoch }), before);
+            };
+            await refuse(child);
+            assert.equal(child.refLedgerConflict, undefined, "adoption need not invent historical diagnostic rows");
+            assert.equal(child.metadata.refLedgerConflict, true);
+            store.closeQuietly();
+            process.env.BILI_STORAGE_UNIFIED = mode;
+            store = new SessionStore({ enabled: true, dir, debounceMs: 0 });
+            assert.equal(store.flushSync(child), true);
+            store.closeQuietly();
+            store = new SessionStore({ enabled: true, dir, debounceMs: 0 });
+            const loaded = store.loadSync(child.id, { protocol: "openai" })!;
+            assert.ok(loaded);
+            assert.equal(loaded.refLedgerConflict, undefined, "child has no retained old-owner rows to rediscover");
+            assert.equal(loaded.metadata.refLedgerConflict, true, "existing metadata must keep quarantine across restart");
+            await refuse(loaded);
+            const grandchild = createSession(`grandchild-${mode}`, { protocol: "openai" });
+            assert.ok(adopt(grandchild, loaded).seededRefs > 0);
+            await refuse(grandchild);
+            const healthy = createSession(`healthy-${mode}`, { protocol: "openai" });
+            healthy.state = structuredClone(loaded.state);
+            const healthyChild = createSession(`healthy-child-${mode}`, { protocol: "openai" });
+            adopt(healthyChild, healthy);
+            assert.equal(healthyChild.metadata.refLedgerConflict, undefined, "healthy adoption must not acquire quarantine");
+            const checker = UnifiedStore.open(join(dir, "index.db"));
+            try {
+                assert.deepEqual(checker.getMessages(fixture.id, { includeRetired: true }), parentRows);
+                assert.deepEqual(checker.findRefHistoryCollisions(child.id), [], "the marker, not a new SQL collision, must enforce refusal");
+            } finally { checker.close(); }
+        } finally {
+            store.closeQuietly();
+            _setStoreForTest(new SessionStore({ enabled: false }));
+            if (previousMode === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+            else process.env.BILI_STORAGE_UNIFIED = previousMode;
+            if (previousWriter === undefined) delete process.env.BILI_STORAGE_JSON_WRITER;
+            else process.env.BILI_STORAGE_JSON_WRITER = previousWriter;
+        }
+    });
+}
+
+
+for (const mode of ["legacy", "full"] as const) {
+    const scenarios = ["disk-newer", "local-newer", "local-known", "healthy", ...(mode === "full" ? ["index-only"] : [])];
+    for (const scenario of scenarios) {
+        test(`S19: ${mode} save keeps known quarantine when ${scenario}`, async () => {
+            const { SessionStore, _setStoreForTest } = await import("../src/persist.ts");
+            const { createSession, acquireInFlight, releaseInFlight, hasRefLedgerConflict } = await import("../src/session.ts");
+            const previousMode = process.env.BILI_STORAGE_UNIFIED;
+            const previousWriter = process.env.BILI_STORAGE_JSON_WRITER;
+            process.env.BILI_STORAGE_UNIFIED = mode;
+            process.env.BILI_STORAGE_JSON_WRITER = "on";
+            const dir = mkdtempSync(join(testRoot, `convergence-${mode}-`));
+            const localStore = new SessionStore({ enabled: true, dir, debounceMs: 0 });
+            if (scenario === "index-only") process.env.BILI_STORAGE_JSON_WRITER = "off";
+            const foreignStore = new SessionStore({ enabled: true, dir, debounceMs: 0 });
+            process.env.BILI_STORAGE_JSON_WRITER = "on";
+            _setStoreForTest(new SessionStore({ enabled: false }));
+            const local = createSession(`convergence-${scenario}`, { protocol: "openai" });
+            acquireInFlight(local);
+            let foreign: Session | undefined;
+            try {
+                local.metadata.localOnly = "keep resident metadata";
+                await localStore.writeNow(local);
+                foreign = foreignStore.loadSync(local.id, { protocol: "openai" })!;
+                assert.ok(foreign);
+                acquireInFlight(foreign);
+                foreign.stats.requests = 2;
+                foreign.metadata.foreignOnly = "do not copy unrelated metadata";
+                if (scenario === "disk-newer" || scenario === "local-newer" || scenario === "index-only") foreign.metadata.refLedgerConflict = true;
+                await foreignStore.writeNow(foreign);
+                if (scenario === "local-known") local.metadata.refLedgerConflict = true;
+                const localWins = scenario === "local-newer" || scenario === "index-only";
+                if (localWins) local.stats.requests = 3;
+                await localStore.writeNow(local);
+                const expected = scenario !== "healthy";
+                assert.equal(hasRefLedgerConflict(local), expected, "active resident must retain known quarantine whichever state wins");
+                assert.equal(local.stats.requests, localWins ? 3 : 2);
+                assert.equal(local.metadata.localOnly, "keep resident metadata");
+                assert.equal(local.metadata.foreignOnly, undefined, "do not replace unrelated resident metadata");
+                const reader = new SessionStore({ enabled: true, dir, debounceMs: 0 });
+                try {
+                    const loaded = reader.loadSync(local.id, { protocol: "openai" })!;
+                    assert.ok(loaded);
+                    assert.equal(hasRefLedgerConflict(loaded), expected, "the selected persisted payload must retain the same fact");
+                } finally { reader.closeQuietly(); }
+            } finally {
+                releaseInFlight(local);
+                if (foreign) releaseInFlight(foreign);
+                localStore.closeQuietly();
+                foreignStore.closeQuietly();
+                _setStoreForTest(new SessionStore({ enabled: false }));
+                if (previousMode === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+                else process.env.BILI_STORAGE_UNIFIED = previousMode;
+                if (previousWriter === undefined) delete process.env.BILI_STORAGE_JSON_WRITER;
+                else process.env.BILI_STORAGE_JSON_WRITER = previousWriter;
+            }
+        });
+    }
+}

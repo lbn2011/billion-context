@@ -50,32 +50,15 @@ const DSH_COMPACTION_BASIC_PACKAGE = "@deepseek-ai/dsh-compaction-basic";
 const DSH_COMMAND_COMPACT_PACKAGE = "@deepseek-ai/dsh-command-compact";
 /** The agent-preset entry whose resolved config carries the plugin rows. */
 const DSH_AGENT_PRESET_PACKAGE = "@deepseek-ai/dsh-agent-preset";
-/** Gate service name referenced by the preset `inject:` entries in
- *  dsh.bundle.patch.yml and the launcher overlay patch. A preset cannot
- *  register until this service is provided, so the middleware below is
- *  guaranteed registered before any protected preset resolves its config even
- *  when sibling imports finish out of order. #3662: the provider is the
- *  always-on gate entry (dsh-compaction-gate.ts), NOT bili-native — disabling
- *  or kill-switching bili-native must keep the latch satisfiable so the
- *  presets fall back to stock instead of pending forever; only disabling the
- *  gate entry itself leaves them pending (see the bundle patch header).
+/** Gate service name the bundle patch and the launcher overlay used to gate
+ *  the four Web presets on. #7111: that gate is gone — an entry-level inject is
+ *  fail-closed (no optional dependency, no timeout, no fallback), so a missing
+ *  service bricked session creation instead of degrading compression. The name
+ *  is still published as a presence marker (see `dsh-compaction-gate.ts`), so
+ *  older profiles keep activating and external diagnostics keep resolving it.
  *  Coexistence with the upstream plugin is safe: its service name differs and
  *  both overlays are idempotent (disabled:true twice = disabled:true). */
 export const BILI_COMPACTION_DISABLE_SERVICE = "biliBasicCompactionPolicy";
-/** The four Web agent presets the overlay must reach (dsh-web-app roster;
- *  preset-minimal ships no compaction group today — the row is a no-op there
- *  and future-proofs it if one lands). */
-const DSH_WEB_PRESET_IDS = ["preset-standard", "preset-ptc", "preset-minimal", "preset-cordis"] as const;
-
-/** The bundle-patch rows gating each Web preset on the overlay service — the
- *  single source of truth shared by the launcher overlay string and pinned
- *  against dsh.bundle.patch.yml by tests (the two layers must stay in sync,
- *  cf. #2605). Entry inject lists are REPLACED by patches, not concatenated —
- *  if a future dsh ships its own inject list on these entries, merge manually
- *  here AND in both patch layers. */
-export function compactionDisablePatchRows(): string {
-    return DSH_WEB_PRESET_IDS.map((id) => `- id: ${id}\n  inject: [${BILI_COMPACTION_DISABLE_SERVICE}]\n`).join("");
-}
 
 // #3662: process-level verdict between the two entries. They are SEPARATE
 // bundles in the dsh host (separate module instances — module state cannot
@@ -238,23 +221,38 @@ const PRESET_REGISTER_WRAP_MARK = Symbol.for("bili.dshPresetRegisterWrapped");
 type PresetRegistry = { register?: (definition: unknown) => Promise<unknown> } & Record<string, unknown>;
 
 function presetRegistryOf(ctx: CompactionDisableHost): PresetRegistry | undefined {
-    // A strict fiber host (cordis) THROWS on a property no service
-    // resolution can back — `cannot get property "agentPresets" without
-    // inject` (gate evidence, dsh 0.2.2-rc.5 / cordis 4.1.0) — instead of
-    // returning undefined. An uncaught throw here kills the WHOLE entry at
-    // apply time, so even the load-time overlay is lost. Catch it and fall
-    // back to the generic accessor (the documented non-throwing path); a
-    // host without the service then degrades to no runtime coverage, which
-    // is exactly the pre-#7190 behavior.
-    let direct: unknown;
-    try {
-        direct = ctx.agentPresets;
-    } catch {
-        direct = undefined;
+    // A cordis context is a proxy whose READ of an uninjected service property
+    // throws ("cannot get property ... without inject"). This gate entry
+    // declares `inject: []`, so a direct property read took the whole entry's
+    // apply() down on hosts that ship the registry, which aborted the preset
+    // rows and surfaced as "Unknown agent preset: standard". The generic
+    // accessor is the supported probe; the property read stays as a fallback
+    // for host stubs that expose the service without one. Every read below
+    // goes through readOrUndefined: on a real cordis context `ctx.get`
+    // resolves through the reflect service's mixin accessor, but a host stub
+    // (or a future cordis revision) may still refuse the read.
+    const accessor = readOrUndefined(() => ctx.get);
+    if (typeof accessor === "function") {
+        // strict=false: a provider whose fiber is still activating is exactly
+        // the case this wrap wants (it must be in place before plugins register).
+        const viaAccessor = asPresetRegistry(readOrUndefined(() => accessor.call(ctx, "agentPresets", false)));
+        if (viaAccessor !== undefined) return viaAccessor;
     }
-    if (direct !== undefined) return direct as PresetRegistry;
-    if (typeof ctx.get !== "function") return undefined;
-    const candidate = ctx.get("agentPresets");
+    return asPresetRegistry(readOrUndefined(() => ctx.agentPresets));
+}
+
+/** Read a host surface that may be a throwing proxy, treating any rejection as
+ *  absence. The gate entry's contract is best-effort coverage, so a refused
+ *  probe degrades to "no registry" instead of failing apply(). */
+function readOrUndefined(read: () => unknown): unknown {
+    try {
+        return read();
+    } catch {
+        return undefined;
+    }
+}
+
+function asPresetRegistry(candidate: unknown): PresetRegistry | undefined {
     return candidate === null || typeof candidate !== "object" ? undefined : candidate as PresetRegistry;
 }
 
@@ -287,9 +285,16 @@ export function installRuntimePresetCoverage(ctx: CompactionDisableHost): void {
     const registry = presetRegistryOf(ctx);
     if (registry === undefined || typeof registry.register !== "function") return;
     if ((registry as Record<PropertyKey, unknown>)[PRESET_REGISTER_WRAP_MARK] === true) return;
-    const original = registry.register;
-    registry.register = (definition: unknown) => original.call(registry, disableRuntimePresetCompaction(definition));
-    (registry as Record<PropertyKey, unknown>)[PRESET_REGISTER_WRAP_MARK] = true;
+    // A host-owned registry may be frozen or a proxy that rejects writes; the
+    // coverage is best-effort by contract, so a refused patch degrades to the
+    // load-time overlay instead of failing this entry's apply().
+    try {
+        const original = registry.register;
+        registry.register = (definition: unknown) => original.call(registry, disableRuntimePresetCompaction(definition));
+        (registry as Record<PropertyKey, unknown>)[PRESET_REGISTER_WRAP_MARK] = true;
+    } catch {
+        return;
+    }
     noteRuntimeWrapped();
 }
 
@@ -300,8 +305,10 @@ export type CompactionDisableHost = {
     // profiles that ship it; optional like every other host surface here.
     agentPresets?: PresetRegistry | undefined;
     // #7190: cordis' generic service accessor (returns undefined for a
-    // non-provided service, per dsh's own tool-subagent usage).
-    get?: (name: string) => unknown;
+    // non-provided service; cordis' ReflectService.get takes the optional
+    // strict flag). `strict=false` also reports a service whose provider
+    // fiber is still activating.
+    get?: (name: string, strict?: boolean) => unknown;
 };
 type MiddlewareSelf = { entry?: { options?: { name?: unknown } } | undefined };
 
@@ -403,4 +410,38 @@ export function hostPlaneRowsMissingAutoFalse(entries: Iterable<unknown>): strin
 export function hostPlaneOverrideLostWarning(entryIds: readonly string[]): string {
     const rows = entryIds.map((id) => JSON.stringify(id)).join(", ");
     return `bili: the host-plane compaction-basic override is GONE (entry ${rows}): a later patch layer replaced that row's whole config, so "auto" fell back to its default true and dsh native auto-compaction is ARMED again. Restate "auto: false" in the LAST patch row that touches id compaction-basic, or remove that override (a landed checkpoint destroys the fold base).`;
+}
+
+type ReconcileEntry = {
+    options?: { id?: unknown; name?: unknown; config?: unknown } | undefined;
+    update?: (options: { config: unknown }, create?: boolean, force?: boolean) => unknown;
+};
+
+/** #7111: fail-open replacement for the retired preset inject gate. The four
+ *  Web presets are mounted before this entry activates, so their resolved
+ *  config already carries live compaction rows; re-submitting that config
+ *  restarts each entry and the `internal/config` middleware above rewrites the
+ *  rows exactly as it does on a cold resolve. Entries that never nest a
+ *  compaction row, and hosts whose entries expose no `update`, are left alone.
+ *  Returns how many entries were re-submitted (0 = nothing to do, which is the
+ *  only outcome a missing gate service can now produce). */
+export function reconcileLoadedPresets(entries: Iterable<unknown>): number {
+    let touched = 0;
+    for (const raw of entries) {
+        if (raw === null || typeof raw !== "object") continue;
+        const entry = raw as ReconcileEntry;
+        const config = entry.options?.config;
+        if (config === null || typeof config !== "object" || Array.isArray(config)) continue;
+        const plugins = (config as { plugins?: unknown }).plugins;
+        if (!Array.isArray(plugins) || countCompactionRows(plugins) === 0) continue;
+        if (typeof entry.update !== "function") continue;
+        const next = { ...(config as Record<string, unknown>), plugins: disableBasicCompaction(plugins) };
+        try {
+            entry.update({ config: next });
+            touched += 1;
+        } catch {
+            // A failing reconcile must never take the gate entry down with it.
+        }
+    }
+    return touched;
 }

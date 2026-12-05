@@ -157,7 +157,7 @@ process.env.BILI_ATTACH_EVIDENCE_GRACE_MS = "30";
 delete process.env.BILLION_CONTEXT_ATTACH;
 delete process.env.BILLION_CONTEXT_PROXY;
 
-import { dshNativeInstalled, isNpmInstallForm, pluginInstall, pluginRemove, pluginStatusAll, selfPackageRoot } from "../src/plugin-install.ts";
+import { dshNativeInstalled, isNpmInstallForm, pluginInstall, pluginRemove, pluginStatusAll, pluginUpdate, selfPackageRoot } from "../src/plugin-install.ts";
 import { DSH_PATCH_BEGIN, DSH_PATCH_END, dshBundleInstalled, dshProfileDirs, planDshSpawn, stripDshManagedPatch, stripLegacyManagedBlock, _setDshRunnersForTest, type DshPlan } from "../src/dsh-channel.ts";
 
 test("planNativeDsh: kill-switches > attach > spawn precedence (#941)", () => {
@@ -266,6 +266,13 @@ function channelRunner(home: string, calls: string[][]): { sync: (p: DshPlan) =>
         const pi = tokens.indexOf("--profile");
         const name = tokens[pi + 1];
         const action = tokens[pi + 2];
+        // #7901: the real dsh CLI refuses the Electron-owned profile outright
+        // (rejectElectronProfile) — mirror that so any channel spawn against
+        // desktop fails the suite instead of silently "succeeding".
+        if (name === "desktop") {
+            calls.push(tokens);
+            throw Object.assign(new Error('profile "desktop" is managed exclusively by the Electron application'), { status: 1 });
+        }
         const dir = path.join(home, "profiles", name);
         if (action === "add") {
             fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: `dsh-profile-${name}`, dependencies: { "billion-context": "^0.1.120" }, dsh: { profile: { bundles: ["@deepseek-ai/dsh-base", "billion-context"] } } }));
@@ -374,6 +381,166 @@ test("dsh remove uninstalls through the same channel and migrates legacy blocks"
         });
     } finally {
         _setDshRunnersForTest(undefined);
+        rmrf(home);
+    }
+});
+
+// #7901: the dsh CLI refuses `--profile desktop` by design (Electron-owned);
+// the install/remove lane must skip it and continue with the remaining
+// profiles instead of aborting the whole loop at the first doomed spawn.
+
+test("dsh install skips the desktop profile and continues with the rest (#7901)", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-desktop-"));
+    const calls: string[][] = [];
+    _setDshRunnersForTest(channelRunner(home, calls));
+    try {
+        await withEnv({ DSH_HOME: home }, async () => {
+            // the issue's field state: desktop initialized by the Electron app
+            // (its manifest already declares billion-context, written by the
+            // in-app plugin manager), plus the CLI profiles the install must
+            // still reach.
+            const desktopDir = path.join(home, "profiles", "desktop");
+            fs.mkdirSync(desktopDir, { recursive: true });
+            fs.writeFileSync(path.join(desktopDir, "package.json"), JSON.stringify({ name: "dsh-profile-desktop", dependencies: { "billion-context": "^0.1.217" }, dsh: { profile: { bundles: ["billion-context"] } } }));
+            for (const name of ["dsh-tui", "headless", "web"]) {
+                fs.mkdirSync(path.join(home, "profiles", name), { recursive: true });
+            }
+
+            const msg = pluginInstall("dsh");
+            assert.match(msg, /3 dsh profile/);
+            assert.match(msg, /desktop: skipped/);
+            assert.deepEqual(calls.map((c) => c.join(" ")).sort(), [
+                `plugin --profile dsh-tui add ${expectedSpec()}`,
+                `plugin --profile headless add ${expectedSpec()}`,
+                `plugin --profile web add ${expectedSpec()}`,
+            ].sort());
+            // the desktop copy is left exactly as the app manager wrote it
+            const desktopManifest = JSON.parse(fs.readFileSync(path.join(desktopDir, "package.json"), "utf8")) as Record<string, unknown>;
+            assert.equal((desktopManifest.dependencies as Record<string, string>)["billion-context"], "^0.1.217");
+        });
+    } finally {
+        _setDshRunnersForTest(undefined);
+        rmrf(home);
+    }
+});
+
+test("dsh remove skips the desktop profile and continues with the rest (#7901)", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-desktop-rm-"));
+    const calls: string[][] = [];
+    _setDshRunnersForTest(channelRunner(home, calls));
+    try {
+        await withEnv({ DSH_HOME: home }, async () => {
+            const desktopDir = path.join(home, "profiles", "desktop");
+            fs.mkdirSync(desktopDir, { recursive: true });
+            fs.writeFileSync(path.join(desktopDir, "package.json"), JSON.stringify({ name: "dsh-profile-desktop", dependencies: { "billion-context": "^0.1.217" }, dsh: { profile: { bundles: ["billion-context"] } } }));
+            const webDir = path.join(home, "profiles", "web");
+            fs.mkdirSync(webDir, { recursive: true });
+            fs.writeFileSync(path.join(webDir, "package.json"), JSON.stringify({ name: "dsh-profile-web", dependencies: { "billion-context": "^0.1.120" }, dsh: { profile: { bundles: ["billion-context"] } } }));
+
+            const removed = pluginRemove("dsh");
+            assert.match(removed, /removed bili from 1 dsh profile/);
+            assert.match(removed, /web: uninstalled via the dsh plugin channel/);
+            assert.match(removed, /desktop: left in place/);
+            assert.deepEqual(calls.map((c) => c.join(" ")), [`plugin --profile web remove billion-context`]);
+            // the desktop copy survives the remove
+            const desktopManifest = JSON.parse(fs.readFileSync(path.join(desktopDir, "package.json"), "utf8")) as Record<string, unknown>;
+            assert.equal((desktopManifest.dependencies as Record<string, string>)["billion-context"], "^0.1.217");
+        });
+    } finally {
+        _setDshRunnersForTest(undefined);
+        rmrf(home);
+    }
+});
+
+test("dsh install/remove on a desktop-only home report honestly instead of aborting (#7901)", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-desktop-only-"));
+    const calls: string[][] = [];
+    _setDshRunnersForTest(channelRunner(home, calls));
+    try {
+        await withEnv({ DSH_HOME: home }, async () => {
+            const desktopDir = path.join(home, "profiles", "desktop");
+            fs.mkdirSync(desktopDir, { recursive: true });
+            fs.writeFileSync(path.join(desktopDir, "package.json"), JSON.stringify({ name: "dsh-profile-desktop", dependencies: { "billion-context": "^0.1.217" }, dsh: { profile: { bundles: ["billion-context"] } } }));
+
+            assert.match(pluginInstall("dsh"), /no CLI-managed dsh profiles found/);
+            assert.equal(calls.length, 0, "no doomed CLI spawn on a desktop-only home");
+            assert.match(pluginRemove("dsh"), /nothing removed from CLI-managed dsh profiles \(desktop: left in place/);
+            assert.equal(calls.length, 0, "no doomed CLI spawn on a desktop-only home");
+        });
+    } finally {
+        _setDshRunnersForTest(undefined);
+        rmrf(home);
+    }
+});
+
+test("dsh reports a desktop legacy block without offering to migrate or remove it (#7901)", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-desktop-legacy-"));
+    const calls: string[][] = [];
+    _setDshRunnersForTest(channelRunner(home, calls));
+    try {
+        await withEnv({ DSH_HOME: home }, () => {
+            const desktop = path.join(home, "profiles", "desktop");
+            fs.mkdirSync(desktop, { recursive: true });
+            const patch = path.join(desktop, "cordis.patch.yml");
+            const original = HEADER + USER_ENTRY + legacyBlockOf("/opt/bili");
+            fs.writeFileSync(patch, original);
+            fs.writeFileSync(path.join(desktop, "package.json"), JSON.stringify({ name: "dsh-profile-desktop" }));
+            const status = () => pluginStatusAll().find((row) => row.agent === "dsh")?.status ?? "";
+            const desktopNote = /desktop: .*legacy managed block.*desktop app/;
+
+            assert.equal(dshNativeInstalled(process.env, "desktop"), true);
+            assert.match(status(), desktopNote);
+            assert.doesNotMatch(status(), /rerun 'bili plugin install dsh'/);
+            assert.match(pluginInstall("dsh"), desktopNote);
+            assert.match(pluginRemove("dsh"), desktopNote);
+            assert.equal(calls.length, 0);
+            assert.equal(fs.readFileSync(patch, "utf8"), original);
+
+            const headless = path.join(home, "profiles", "headless");
+            fs.mkdirSync(headless);
+            fs.writeFileSync(path.join(headless, "cordis.patch.yml"), original);
+            assert.match(status(), /rerun 'bili plugin install dsh' to migrate/);
+            assert.match(pluginInstall("dsh"), /headless: legacy managed block stripped/);
+            assert.match(status(), /dsh bundle in 1\/2 profiles/);
+            assert.match(status(), desktopNote);
+            assert.doesNotMatch(status(), /rerun 'bili plugin install dsh'/);
+            assert.match(pluginRemove("dsh"), desktopNote);
+            assert.deepEqual(calls.map((argv) => argv.slice(1, 4)), [
+                ["--profile", "headless", "add"],
+                ["--profile", "headless", "remove"],
+            ]);
+            assert.equal(fs.readFileSync(patch, "utf8"), original);
+        });
+    } finally {
+        _setDshRunnersForTest(undefined);
+        rmrf(home);
+    }
+});
+
+test("manual dsh update excludes the Electron-owned bundle from its channel count (#7901)", async (t) => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-update-desktop-"));
+    const latest = "0.1.217";
+    const registry = t.mock.method(globalThis, "fetch", async () => Response.json({ version: latest }));
+    try {
+        await withEnv({ DSH_HOME: home, XDG_CACHE_HOME: path.join(home, "cache") }, async () => {
+            const addProfile = (name: string) => {
+                const dir = path.join(home, "profiles", name);
+                const pkg = path.join(dir, "node_modules", "billion-context");
+                fs.mkdirSync(pkg, { recursive: true });
+                fs.writeFileSync(path.join(pkg, "package.json"), JSON.stringify({ name: "billion-context", version: latest }));
+                fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ dependencies: { "billion-context": latest }, dsh: { profile: { bundles: ["billion-context"] } } }));
+            };
+            const update = () => pluginUpdate(["dsh"], { packageName: "billion-context" });
+            addProfile("desktop");
+            assert.match((await update()).join("\n"), /desktop.*owned by the dsh desktop app/);
+            assert.equal(registry.mock.callCount(), 0);
+            addProfile("headless");
+            const mixed = (await update()).join("\n");
+            assert.equal(registry.mock.callCount(), 1);
+            assert.match(mixed, /0\/1 profile bundle\(s\) refreshed/);
+            assert.match(mixed, /desktop.*owned by the dsh desktop app/);
+        });
+    } finally {
         rmrf(home);
     }
 });
@@ -1078,9 +1245,11 @@ test("apply() /acp-cache (#1146): unreachable proxy reports an error", async () 
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-cache-down-"));
     try {
         await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: undefined }, async () => {
-            // healthy attach first (so register.base is set), then kill the
+            // healthy attach first (so register.base is set + toolsReady), then kill the
             // proxy before the handler runs — a dead preset would instead
-            // trigger the #983 spawn fallback, which this test does not want
+            // trigger the #983 spawn fallback, which this test does not want.
+            // #7758: the proxy WAS serving (toolsReady), so a connection-refused now shows
+            // the friendly "temporarily unreachable … recovering" notice, not a bare error.
             const proxy = await startMockProxy([]);
             try {
                 _resetRegisterForTest(proxy.origin);
@@ -1093,7 +1262,8 @@ test("apply() /acp-cache (#1146): unreachable proxy reports an error", async () 
                 proxy.close();
                 const out = await cacheCmd.handler();
                 assert.equal(out.kind, "error");
-                assert.match(out.text, /proxy not reachable/);
+                assert.match(out.text, /temporarily unreachable/);
+                assert.doesNotMatch(out.text, /fetch failed/);
             } finally {
                 _resetRegisterForTest(undefined);
             }
@@ -1718,6 +1888,47 @@ test("apply() /acp pre-first-request (#955): renders the runtime-table entry bef
         });
     } finally {
         proxy.close();
+        rmrf(home);
+        _resetRegisterForTest(undefined);
+    }
+});
+
+// #7758: a fast proxy respawn (owner-gone → spawner re-listens the same port) opens a ~1.4s
+// window where the port is momentarily dead. register.base STAYS valid (same port) and
+// toolsReady stays true, so the #3393 `!base` branch never fires — the command fetch hits the
+// dead port and must retry briefly, then show the friendly "temporarily unreachable" notice
+// instead of a bare `fetch failed`.
+test("#7758 /acp + /acp-cache on a momentarily-dead port show the friendly notice, not a bare 'fetch failed'", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-7758-"));
+    try {
+        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: undefined }, async () => {
+            // healthy attach first (so register.base is set + toolsReady), then kill the proxy
+            // before the handler runs — a dead preset would instead trigger the #983 spawn
+            // fallback, which this test does not want. The base stays valid (same port) and
+            // toolsReady stays true, so the #3393 `!base` branch never fires; the command fetch
+            // hits the dead port and must retry + show the friendly notice (#7758).
+            const proxy = await startMockProxy([]);
+            try {
+                _resetRegisterForTest(proxy.origin);
+                process.env.BILLION_CONTEXT_PROXY = proxy.origin;
+                const ctx = mockCtx();
+                apply(ctx);
+                await _stateToolsReadyForTest();
+                const invocation = { agent: { session: { id: "dsh-7758" } } };
+                proxy.close();
+                const acp = await ctx.registeredCommands[0].handler(invocation);
+                assert.equal(acp.kind, "error", "/acp is an error (proxy down)");
+                assert.match(acp.text, /temporarily unreachable/, "/acp shows the friendly notice");
+                assert.doesNotMatch(acp.text, /fetch failed/, "/acp does NOT surface a bare 'fetch failed'");
+                const cache = await ctx.registeredCommands[1].handler(invocation);
+                assert.equal(cache.kind, "error", "/acp-cache is an error (proxy down)");
+                assert.match(cache.text, /temporarily unreachable/, "/acp-cache shows the friendly notice");
+                assert.doesNotMatch(cache.text, /fetch failed/, "/acp-cache does NOT surface a bare 'fetch failed'");
+            } finally {
+                _resetRegisterForTest(undefined);
+            }
+        });
+    } finally {
         rmrf(home);
         _resetRegisterForTest(undefined);
     }

@@ -19,6 +19,7 @@ import { _setForTest } from "../src/registry.ts";
 import { recordToolWitness, resetToolRingForTest } from "../src/tool-ring.ts";
 import { closeServers } from "./server-close-guard.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
+import type { ResolvedKernelConfig } from "../src/compress-settings.ts";
 
 process.env.NODE_ENV = "test";
 const testRoot = mkdtempSync(join(tmpdir(), "bili-fork-"));
@@ -70,7 +71,7 @@ interface StatusResponse {
 type PluginResponse<Path extends string> = Path extends "/__bili/plugin/manifest"
     ? { tools: { openai: { type: "function"; function: { name: string; parameters: Record<string, unknown> } }[] }; capabilities: { fork: { protocolVersion: number; endpoint: string; snapshotEndpoint: string } } }
     : Path extends "/__bili/plugin/fork" ? ForkResponse
-    : Path extends "/__bili/plugin/tool" ? { result: string; code?: string; conversationId?: string }
+    : Path extends "/__bili/plugin/tool" ? { result: string; code?: string; conversationId?: string; outcome?: string }
     : Path extends `/__bili/plugin/status${string}` ? StatusResponse
     : SnapshotResponse;
 
@@ -107,7 +108,7 @@ async function harness(persist = false, seedParent = true, compressExtra: Record
     const addr = upstream.address();
     assert(addr && typeof addr === "object");
     const upstreamUrl = `http://127.0.0.1:${addr.port}`;
-    const proxy = await startServer({ port: 0, host: "127.0.0.1", upstream: upstreamUrl, routes: { [upstreamUrl]: { models: { "claude-test": { context: 400000 } } } }, modelContextLimit: 400000, kernelConfig: defaultConfig(400000), compress: { injectTool: true, injectNudge: true, preserveRecentMessages: 1, preserveRecentTokens: 0, minCompressRangeChars: 100, ...compressExtra }, promptCache: { routing: "auto" }, sessionHeader: "x-acp-session", log: false, debug: false, passthrough: false, autoUpdate: false, mitm: { enabled: false, domains: [] } } as ProxyOptions);
+    const proxy = await startServer({ port: 0, host: "127.0.0.1", upstream: upstreamUrl, routes: { [upstreamUrl]: { models: { "claude-test": { context: 400000 } } } }, modelContextLimit: 400000, kernelConfig: { ...defaultConfig(400000), minFoldBenefitTokens: 0 }, compress: { injectTool: true, injectNudge: true, preserveRecentMessages: 1, preserveRecentTokens: 0, minCompressRangeChars: 100, ...compressExtra }, promptCache: { routing: "auto" }, sessionHeader: "x-acp-session", log: false, debug: false, passthrough: false, autoUpdate: false, mitm: { enabled: false, domains: [] } } as ProxyOptions);
     await once(proxy, "listening");
     const paddr = proxy.address();
     assert(paddr && typeof paddr === "object");
@@ -135,6 +136,36 @@ test("plain proxy panel snapshots do not change raw-history persistence", { time
         assert.equal((await h.request("/__bili/plugin/snapshot?conversationId=plain-panel")).status, 409);
     } finally { await h.close(); }
 });
+
+for (const inheritedConflict of ["marker", "diagnostics"] as const) {
+    test(`HTTP fork preserves known ref ambiguity through cold restore (${inheritedConflict})`, { timeout: 60_000 }, async () => {
+        const h = await harness(true);
+        try {
+            const parent = resolveConversation("parent").session!;
+            if (inheritedConflict === "marker") parent.metadata.refLedgerConflict = true;
+            else parent.refLedgerConflict = [{ ref: "m00001", refNum: 1, oldRawId: "retired-owner", currentRawId: parent.state.messageRefs.byRef.m00001 }];
+            const snapshot = (await h.request("/__bili/plugin/snapshot?conversationId=parent")).body;
+            assert.equal((await h.request("/__bili/plugin/fork", forkRequest(snapshot))).status, 201);
+            for (const cold of [false, true]) {
+                if (cold) {
+                    assert(h.store.flushSync(resolveConversation("child").session!));
+                    _resetPluginStateForTest();
+                    _resetSessionsForTest();
+                }
+                const childSnapshot = await h.request("/__bili/plugin/snapshot?conversationId=child");
+                assert.equal(childSnapshot.status, 200);
+                const child = resolveConversation("child").session!;
+                const before = JSON.stringify({ state: child.state, stats: child.stats, metadata: child.metadata, revision: child.revisionEpoch });
+                const ref = childSnapshot.body.orderedMessages[0]!.ref;
+                const result = await h.request("/__bili/plugin/tool", { conversationId: "child", tool: "compress", args: { content: [{ startId: ref, endId: ref, summary }] } });
+                assert.equal(result.status, 200);
+                assert.equal(result.body.outcome, "refused");
+                assert.equal(child.metadata.refLedgerConflict, true);
+                assert.equal(JSON.stringify({ state: child.state, stats: child.stats, metadata: child.metadata, revision: child.revisionEpoch }), before);
+            }
+        } finally { await h.close(); }
+    });
+}
 
 test("HTTP fork preserves sparse parent ledger before the child's first save", { timeout: 60_000 }, async () => {
     const oldMode = process.env.BILI_STORAGE_UNIFIED;
@@ -508,9 +539,12 @@ test("HTTP dsh-lane durable guards keep plain-text snapshots, forks and revision
         const refs = snapshot.body.orderedMessages.map((m) => m.ref);
         assert.equal(refs.length, history.length);
         assert.ok(/^m\d{5,}$/.test(refs[0]), JSON.stringify(refs));
-        // dsh durable-guard lane (#2447) pins this carrier; the kernel BLOCKED
-        // sentinel addresses it internally and the wire renders null (#2620 final contract).
-        assert.equal(refs[1], null);
+        // dsh durable-guard lane (#2447) keeps this carrier out of folds via the
+        // projection-time carve. Post-#3999 it is NUMBERED at birth (a live mNNNNN
+        // on the wire) instead of the unaddressable BLOCKED sentinel, so demoting
+        // it later inserts zero bytes; the literal "BLOCKED" string still never
+        // crosses the wire (#2620 final contract).
+        assert.ok(/^m\d{5,}$/.test(refs[1] ?? ""), JSON.stringify(refs));
         assert.ok(!refs.includes("BLOCKED"), JSON.stringify(refs));
         assert.ok(refs.slice(2).every((ref) => /^m\d{5,}$/.test(ref)), JSON.stringify(refs));
         const fork = await h.request("/__bili/plugin/fork", forkRequest(snapshot.body, "child", history.length));
@@ -519,7 +553,13 @@ test("HTTP dsh-lane durable guards keep plain-text snapshots, forks and revision
         assert.deepEqual(childSnap.orderedMessages, snapshot.body.orderedMessages);
         const childSession = resolveConversation("child").session!;
         assert.equal(childSession.state.messageRefs.byRef["BLOCKED"], undefined);
-        assert.ok(Object.values(childSession.state.messageRefs.byRaw).includes("BLOCKED"));
+        // #2620 copy-on-fork: the child reproduces the parent's ENTIRE raw→ref map
+        // exactly. Post-#3999 this all-text fixture carries no permanently-pinned
+        // message, so there is no BLOCKED entry to check — whole-map equality subsumes it.
+        const parentSession = resolveConversation("parent").session!;
+        for (const [raw, ref] of Object.entries(parentSession.state.messageRefs.byRaw)) {
+            assert.equal(childSession.state.messageRefs.byRaw[raw], ref, `child ref for ${raw} must equal parent's ${ref}`);
+        }
         await sendIntentModel(h, "child", [...history, { role: "assistant", content: "child continuation" }], [], "main", 256, true, "dsh");
         assert.ok((await h.request("/__bili/plugin/status?conversationId=parent")).body.sessionRevision);
     } finally { await h.close(); }
@@ -943,7 +983,7 @@ for (const storageMode of ["legacy", "full"] as const) {
             // side before the stand-in proxy boots, so exactly one writer holds
             // the index at a time (this IS the policy, pinned here for real).
             if (process.env.BILI_STORAGE_UNIFIED !== "legacy") h.store.closeQuietly();
-            const code = `import {startServer} from './src/server.ts'; import {SessionStore,_setStoreForTest} from './src/persist.ts'; import {defaultConfig} from 'acp-kernel'; import {_setForTest} from './src/registry.ts'; _setForTest({}); _setStoreForTest(new SessionStore({dir:${JSON.stringify(h.dir + "/sessions")},enabled:true})); const s=await startServer({port:0,host:'127.0.0.1',upstream:${JSON.stringify(h.upstreamUrl)},modelContextLimit:400000,routes:{},kernelConfig:defaultConfig(400000),compress:{injectTool:true,injectNudge:true},promptCache:{routing:'auto'},sessionHeader:'x-acp-session',log:false,debug:false,passthrough:false,autoUpdate:false,mitm:{enabled:false,domains:[]}}); const ready=()=>process.stdout.write(JSON.stringify({port:s.address().port})+'\\n'); if(s.listening)ready();else s.once('listening',ready);`;
+            const code = `import {startServer} from './src/server.ts'; import {SessionStore,_setStoreForTest} from './src/persist.ts'; import {defaultConfig} from 'acp-kernel'; import {_setForTest} from './src/registry.ts'; _setForTest({}); _setStoreForTest(new SessionStore({dir:${JSON.stringify(h.dir + "/sessions")},enabled:true})); const s=await startServer({port:0,host:'127.0.0.1',upstream:${JSON.stringify(h.upstreamUrl)},modelContextLimit:400000,routes:{},kernelConfig:{ ...defaultConfig(400000), minFoldBenefitTokens: 0 },compress:{injectTool:true,injectNudge:true},promptCache:{routing:'auto'},sessionHeader:'x-acp-session',log:false,debug:false,passthrough:false,autoUpdate:false,mitm:{enabled:false,domains:[]}}); const ready=()=>process.stdout.write(JSON.stringify({port:s.address().port})+'\\n'); if(s.listening)ready();else s.once('listening',ready);`;
             child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", code], { cwd: fileURLToPath(new URL("../", import.meta.url)), env: { ...process.env, NODE_ENV: "test" }, stdio: ["ignore", "pipe", "pipe"] });
             let stderr = "";
             child.stderr!.on("data", (b) => { stderr += b.toString(); });
@@ -1170,7 +1210,7 @@ test("HTTP fork before absorb summary preserves the original pair on the first c
         await sendModel(h, "parent", history);
         const parent = resolveConversation("parent").session!;
         const result = parent.pluginSnapshot!.find((m) => m.contentType === "tool-result" && m.toolCallId === "build_1")!;
-        const outcome = applyAbsorb({ ref: parent.state.messageRefs.byRaw[result.id], summary: "Build succeeded with all original checks.", absorbCallId: "absorb_1", messages: parent.pluginSnapshot!, state: parent.state, config: { ...defaultConfig(400000), absorb: { ...DEFAULT_ABSORB_CONFIG, enabled: true, toolName: "acp_absorb" } } });
+        const outcome = applyAbsorb({ ref: parent.state.messageRefs.byRaw[result.id], summary: "Build succeeded with all original checks.", absorbCallId: "absorb_1", messages: parent.pluginSnapshot!, state: parent.state, config: { ...defaultConfig(400000), minFoldBenefitTokens: 0, absorb: { ...DEFAULT_ABSORB_CONFIG, enabled: true, toolName: "acp_absorb" } } as ResolvedKernelConfig });
         assert.equal(outcome.ok, true, outcome.resultText);
         parent.state = outcome.state;
         const snapshot = (await h.request("/__bili/plugin/snapshot?conversationId=parent")).body;
@@ -1472,33 +1512,33 @@ test("HTTP a mid-history rewrite replaces the snapshot wholesale with an exact b
 });
 
 test("HTTP a cold-restored non-retained parent serves its intact raw tail immediately (#5140)", { timeout: 60_000 }, async () => {
-    // The reconstruction path reads the unified index, so this test must run
-    // under unified-full — the global test baseline pins BILI_STORAGE_UNIFIED=
-    // "legacy" for non-storage suites, under which the sidecar never opens and
-    // replicasAvailable() is structurally false (a bare sidecar-missing 409).
-    const oldMode = process.env.BILI_STORAGE_UNIFIED;
+    const prevMode = process.env.BILI_STORAGE_UNIFIED;
     process.env.BILI_STORAGE_UNIFIED = "full";
-    const h = await harness(true);
     try {
-        const parent = resolveConversation("parent").session!;
-        assert(h.store.flushSync(parent));
-        h.store.cancelAll();
-        _resetSessionsForTest();
-        _resetPluginStateForTest();
-        const restored = getSession("parent");
-        assert.equal(restored.pluginSnapshot, undefined, "a non-forked session restores without its raw snapshot");
-        // #5140: the intact raw tail is reconstructable from the unified index, so the cold
-        // parent is servable immediately — no model call needed to recover stored source.
-        // The 409 body names the exact forkSnapshot refusal branch — a bare status assert
-        // swallowed it and left the CI flake undiagnosable (#4599 sentinel 2026-10-30).
-        const coldSnap = await h.request("/__bili/plugin/snapshot?conversationId=parent");
-        assert.equal(coldSnap.status, 200, JSON.stringify(coldSnap.body));
-        await sendModel(h, "parent", h.messages);
-        assert.equal((await h.request("/__bili/plugin/snapshot?conversationId=parent")).status, 200);
-        assert.equal(resolveConversation("parent").session!.pluginSnapshot!.length, 3);
+        const h = await harness(true);
+        try {
+            const parent = resolveConversation("parent").session!;
+            assert(h.store.flushSync(parent));
+            h.store.cancelAll();
+            _resetSessionsForTest();
+            _resetPluginStateForTest();
+            const restored = getSession("parent");
+            assert.equal(restored.pluginSnapshot, undefined, "a non-forked session restores without its raw snapshot");
+            // #5140: the intact raw tail is reconstructable from the unified index, so the cold
+            // parent is servable immediately — no model call needed to recover stored source.
+            // The 409 body names the exact forkSnapshot refusal branch — a bare status assert
+            // swallowed it and left the CI flake undiagnosable (#4599 sentinel 2026-10-30).
+            const coldSnap = await h.request("/__bili/plugin/snapshot?conversationId=parent");
+            assert.equal(coldSnap.status, 200, JSON.stringify(coldSnap.body));
+            assert.deepEqual(coldSnap.body.messages.map((m) => m.text), h.messages.map((m) => m.content), "cold snapshot preserves the exact raw text and order");
+            assert.deepEqual(coldSnap.body.orderedMessages.map((m) => m.rawId), restored.state.lastPassIds, "cold snapshot preserves the exact raw message identities and order");
+            await sendModel(h, "parent", h.messages);
+            assert.equal((await h.request("/__bili/plugin/snapshot?conversationId=parent")).status, 200);
+            assert.equal(resolveConversation("parent").session!.pluginSnapshot!.length, 3);
+        } finally { await h.close(); }
     } finally {
-        await h.close();
-        if (oldMode === undefined) delete process.env.BILI_STORAGE_UNIFIED; else process.env.BILI_STORAGE_UNIFIED = oldMode;
+        if (prevMode === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+        else process.env.BILI_STORAGE_UNIFIED = prevMode;
     }
 });
 

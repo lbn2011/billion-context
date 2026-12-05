@@ -176,11 +176,31 @@ export const LIVE_FILES = [
     // mkdtemp-isolated per test, so the zone band is irrelevant; the entry is
     // for the tripwire, like #5046/#4612.
     "tests/storage-backup-repair.test.ts",
+    // #7176: the pinned-attach decision test. Every origin is a listen(0)
+    // pick (the dead arm binds :0, reads the port, closes it and requires
+    // ECONNREFUSED there), so no fixed port and no zone band is involved; no
+    // child process is spawned either — the entry is for the SPAWN_RE
+    // tripwire alone (its hit is the identifier "spawn-fallback" wording plus
+    // _setSpawnForTest). Both arms reset the module-level origin plane in
+    // `finally`, so rows cannot leak into each other.
+    "tests/issue7176-dead-attach-origin-release.test.ts",
     // #8167: two real `node --import tsx` store children on one mkdtemp
     // index.db (cross-process lock ownership); binds no ports, no servers,
     // children SIGKILL'd in t.after, so the zone band is irrelevant — the
     // entry is for the SPAWN_RE tripwire alone, like #5046/#4612.
     "tests/issue8167-lock-lifecycle.test.ts",
+    // #5241 phase-0 startup-contract stakes: both spawn children — verify-attach
+    // drives one child per lane (sequential await), latches drives the stderr
+    // flip child. No shared ports (mock bili server + spawn stubs are listen(0)
+    // or unbound), so no real zone band is needed — the entries exist for the
+    // spawn tripwire alone, like #3890's
+    "tests/contract-v2-stake-latches.test.ts",
+    "tests/contract-v2-stake-verify-attach.test.ts",
+    // #8126: the runtime row spawnSyncs ONE one-shot node child running the
+    // generated shim against a fake ESM entry in its own mkdtemp dir; no
+    // ports, no network, no servers, so the zone band is irrelevant — the
+    // entry is for the tripwire alone, like #3890/#5114
+    "tests/kimi-plugin-manifest.test.ts",
 ];
 
 /** Band width per live file: the zone ladder drifts +1 per EADDRINUSE retry;

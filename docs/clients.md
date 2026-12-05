@@ -130,9 +130,13 @@ Two lanes, same plugin (#941):
      registers a cordis `internal/config` overlay (vendored from
      deshark42/dsh-compaction-basic-disable, MIT) that marks the preset's
      `compaction-basic` and `command-compact` rows `disabled: true` while
-     bili owns the lane, and the preset gate rows in the bundle patch make
-     each Web preset wait for that overlay's service before it can register.
-     Native
+     bili owns the lane. The four Web presets used to WAIT for that overlay's
+     service through an entry-level `inject`, which is fail-closed (no
+     optional dependency, no timeout, no fallback): a missing gate service
+     left them pending forever and bricked session creation while the host
+     still booted. Since #7111 they no longer wait — a preset mounted before
+     the gate entry activates is re-submitted once it does, so losing the gate
+     service costs the overlay, never the session. Native
     auto-compaction is OFF in these profiles too (and `/compact` is
     unavailable there — that is EXPECTED, not a bug (#4002): bili owns
     compression on the lane, so the preset's compact command and its
@@ -141,10 +145,9 @@ Two lanes, same plugin (#941):
     ACP compression is unaffected. Since #4147 the overlay matches
     STRUCTURALLY — any entry whose resolved `config.plugins` nests
     `compaction-basic`/`command-compact` rows gets them disabled, custom
-    and profile-local presets exactly like the factory ones (the four
-    gate-row ids in `dsh.bundle.patch.yml` are ordering insurance for the
-    factory roster, not the coverage boundary — a profile shipping other
-    preset ids is covered by the structural walk). The one-time `[dsh-client]`
+    and profile-local presets exactly like the factory ones (a profile
+    shipping other preset ids is covered by the structural walk; there is no
+    id list to keep in sync since #7111). The one-time `[dsh-client]`
     boot note names the actual entries the overlay rewrote (#3962), so a
     patch-row miss on a renamed roster is visible without reading the host
     loader log. The overlay rides an
@@ -171,8 +174,12 @@ Two lanes, same plugin (#941):
      separate always-on `bili-compaction-gate` entry: disabling or
      kill-switching (`BILLION_CONTEXT_PLUGIN=0`) `bili-native` hands the
      lane back to STOCK dsh behavior — presets boot normally and native
-     auto-compaction returns; compression is simply off. Do NOT disable
-     `bili-compaction-gate` itself — that re-creates the brick. To fully
+      auto-compaction returns; compression is simply off. Do NOT disable
+      `bili-compaction-gate` itself: since #7111 that no longer bricks session
+      creation (the presets are fail-open), but it leaves native compaction
+      ARMED while bili owns the lane — a dsh checkpoint landing outside bili's
+      knowledge destroys the compression substrate (the #1729 wire-level
+      refusal is only the backstop). To fully
      uninstall, remove `billion-context` from the profile's
      `dsh.profile.bundles` (and its dependency) and restart: the whole
      patch layer disappears and `compaction-basic` returns to stock
@@ -230,6 +237,15 @@ the tab degrades to a restart notice plus an open-Web-UI button instead of
 guessing. Plain React from dsh's own runtime — no iframe, no added
 dependencies.
 
+**Free-model plugin (`x-ofm-signature`) — known conflict, refused permanently (#4632):** the dsh free-model plugin signs every request to its EAC channel with `x-ofm-signature` (HMAC-SHA256 over timestamp + method + path + body hash). The service side blocks bili-routed traffic on this channel, and its terms do not allow third-party proxies to intercept or re-sign those requests — so bili ships NO re-signer for this scheme on purpose. Every request on this channel is refused locally with a loud 403 (never silently rewritten upstream into a failed signature), and bili keeps telling you so at startup, in the dsh plugin log, and in the web UI — with your options spelled out:
+
+- keep both plugins: this channel stays loudly refused, every other model in the profile compresses normally — no uninstall needed;
+- **selective routing via the `/bili/` prefix (keeps both working):** remove the billion-context plugin from the profile (`bili plugin remove dsh`) — while it is installed it pulls the free-model channel's traffic into the proxy, which is what triggers the refusals — then set ONLY the providers you want compressed to `baseURL = http://localhost:8787/bili/<upstream>` and leave the free-model endpoint untouched (`bili start` must be running): those models go direct with valid signatures, everything else still compresses. If your profile runs dsh's own auto-compaction (web presets), it returns when the plugin is removed — leave at most one compactor on;
+- remove the plugin and re-route nothing: the whole profile goes direct, uncompressed;
+- wait for an official bili-compatible mode from the service side.
+
+Do NOT set `resign["x-ofm-signature"].enabled: false` / `BILI_RESIGN=0` to "fix" it: that restores pre-resign rewrite handling, which ships signature-invalid requests to a service side that already blocks you — account risk, zero benefit. Position statement: this project does not support software that violates others' terms of service; the compatibility handling for this scheme exists only so the rest of your setup keeps working with bili. Details: [configuration.md](configuration.md) (Server Settings → `resign`).
+
 **DSH Go host (third-party Android app):** the app
 (`ccch1mneyyy/dsh-Go`) ships its own dsh runtime — dsh `0.2.2-rc.1` on node
 24.22.1 / Ubuntu 24.04.5 inside a proot rootfs, ~135 patched dsh files per app
@@ -248,6 +264,25 @@ surfaces are opted into separately through `dshGo` slots (dsh-Go,
 `preset-dsh-go-companion` and `preset-dsh-go-companion-full`, whose nested
 `compaction-basic` rows the #4147 structural walk is expected to cover.
 
+**Coexistence with dsh Developer Tools / experimental inspector (#5148):** the
+native plugin routes model traffic through a guarded `globalThis.fetch`
+accessor — the #1158 self-heal that re-chains any third-party fetch install as
+downstream so routing never silently leaves the proxy. dsh's
+`@deepseek-ai/dsh-experimental-inspector` (enabled by Developer Tools) refuses
+to observe an accessor and throws
+`inspector: globalThis.fetch is an accessor and cannot be observed safely`, so
+that one entry fails to activate while the rest of `dsh web` runs fine. The
+profile loads bili before the inspector, so this is a load-order + mechanism
+clash, not a bili fault — and switching the accessor off
+(`BILI_RECLAIM_FETCH_PATCH=0`) would reintroduce the #1158 silent un-routing, so
+it stays on by default. Workarounds, least impact first: ① set the inspector
+entry's `captureFetch: false` in your profile's `cordis.patch.yml` (rest of the
+inspector stays active); ② disable dsh Developer Tools; ③
+`BILI_RECLAIM_FETCH_PATCH=0` (loses the #1158 self-heal). The clean fix belongs
+on the inspector side — degrade only fetch-capture instead of throwing the whole
+entry. See also the `BILI_RECLAIM_FETCH_PATCH` coexistence note (#3528) in
+configuration.md.
+
 ## Kimi Code (Moonshot)
 
 Three aligned modes: `bili kimi` (launcher, cert-MITM — README Quickstart
@@ -260,13 +295,17 @@ small node scripts that do the work around the client:
 
 - **Install:** `bili plugin install kimi` writes
   `$KIMI_CODE_HOME/plugins/managed/billion-context/kimi.plugin.json`
-  declaring a stdio MCP server (`node <root>/dist/kimi/native-mcp.js`) plus a
-  `SessionStart` hook (`node <root>/dist/kimi/bootstrap-hook.js`, 30 s
-  timeout), and registers the plugin in
-  `$KIMI_CODE_HOME/plugins/installed.json`. The installer requires
-  `kimi --version` ≥ 2.0.0 and refuses below that (the launcher still works
-  either way). Remove with `bili plugin remove kimi` (managed dir + registry
-  record + config restore).
+  declaring a stdio MCP server (`node ./native-mcp.js`) plus a `SessionStart`
+  hook (`node ./bootstrap-hook.js`, 30 s timeout), and registers the plugin in
+  `$KIMI_CODE_HOME/plugins/installed.json`. The entries are root-local SHIMS in
+  the managed dir, not the dist files themselves: Kimi Code ≥ 2.8 refuses any
+  plugin node entry that resolves outside `KIMI_PLUGIN_ROOT` (the managed
+  copy), so an absolute path into the global package's `dist/` dies at spawn
+  (#8126). Each shim imports THIS install's dist entry by file URL, so the
+  "one authoritative copy" contract holds — a global self-update moves the
+  dist the shims point at. The installer requires `kimi --version` ≥ 2.0.0 and
+  refuses below that (the launcher still works either way). Remove with
+  `bili plugin remove kimi` (managed dir + registry record + config restore).
 - **Per-session bootstrap:** kimi spawns the MCP server as a direct child for
   each session; at startup it attaches to a healthy proxy
   (`BILLION_CONTEXT_PROXY`) or spawns its own on an ephemeral port, then
@@ -473,8 +512,22 @@ two small node scripts that do the work around the client:
   exact port instead (strict-port: a squatter is refused loudly, no hop).
   `BILI_ZCODE_ROUTE`
   (`plans`/`none`) is a compat escape hatch, and `BILI_ZCODE_SIGNING_FIXED=1`
-  flips the #1621 skips off once a ZCode build ships the signing fix.
-- **Watchdog & lifecycle:** the MCP child probes the proxy every 30 s. In
+   flips the #1621 skips off once a ZCode build ships the signing fix.
+ - **Built-in account bypass (#4692):** the z.ai **built-in** account connects through
+   `ZAI_BUSINESS_BASE_URL`, an env var that lives in the ZCode MAIN process and never
+   lands in the provider store — so native routing (which rewrites only that store) has
+   no target for it, and its model traffic runs **direct / uncompressed**. A hook/MCP
+   child cannot rewrite the parent's env (the same wall that keeps codex's login provider
+   out of reach, #1660/#403), and there is no config-file seam for this surface, so it
+   cannot be routed natively. bili now logs a loud line at session start whenever it
+   detects a live `ZAI_BUSINESS_BASE_URL` past loopback / any `/bili/` wrapper, so going
+   blind on it is no longer silent. The only in-proxy path is cert-MITM (GUI Settings →
+   Network: HTTP proxy + root CA), which intercepts below the URL layer regardless of how
+   the base URL is derived — confirm on your build that the built-in account's traffic
+   actually rides that proxy setting. Second layer: even once in, zai-series coding-plan
+   model traffic still trips the #661 anti-fraud wall (working-but-uncompressed,
+   #4593/#4610), so this entry does not buy compression for that family.
+ - **Watchdog & lifecycle:** the MCP child probes the proxy every 30 s. In
   attach mode it waits forever (it never touches a user-owned proxy); in spawn
   mode a dead proxy is respawned and the routing rewritten to the new origin.
   If recovery fails, the managed rewrite is removed so traffic degrades back
@@ -759,6 +812,8 @@ is rewritten to `<proxy>/bili/<upstream-url>`, and the extension stamps the
 HTTP-based provider (Anthropic, OpenAI chat/completions/responses, Gemini,
 Mistral, OpenRouter, Azure, custom relays…) rides this path as a named
 plugin-mode session.
+
+**With pi-claude-code (`claude-code` provider, Claude Pro/Max through Claude Code).** Its models carry baseUrl `process://claude-code`: each turn runs Claude Code, whose loopback turn relay sends the Messages request with `node:https`, outside the fetch intercept, so by default bili never sees this traffic and leaves pi's own compaction in charge. Route it explicitly: run bili with a real HTTP listener (spawn or attach mode, `BILI_PI_INLINE=0`; the inline engine has no `/bili/` model lane) and set `PI_CLAUDE_CODE_UPSTREAM_URL=<proxy>/bili/https://api.anthropic.com` (needs a pi-claude-code build with that variable). The relay keeps Claude Code's own login and forwards pi's `x-bili-plugin*` headers, so the request binds to the pi session id and the model can call the ACP tools under their MCP names (`mcp__pi__compress`, …). When that variable names a `/bili/` lane on the plugin's own proxy, the plugin treats `claude-code` as opted in for compaction ownership — no `BILI_NON_HTTP_PROVIDERS` entry is needed; carriage evidence still decides.
 
 **With pi-claude-bridge: compression state does not survive reopen/resume (#3429).** pi-claude-bridge spawns a **fresh Claude Code subprocess per pi session start**, and that subprocess stamps its own `x-claude-code-session-id` on every model request — pi's stable conversation id never rides this HTTP. bili keys sessions verbatim on the id it sees (`x-claude-code-session-id` here), so after a reopen/resume/fork the bridge's new CC id maps onto an EMPTY conversation: folded history and the compression accounting do not carry over, and a launcher/native `compress` addressed to the pi id returns 404 (unknown plugin conversation) — one root mechanism, not two bugs. This is a bridge-side identity gap, not a bili defect: content is never lost or corrupted, only the *state* of compression resets. The proper fix belongs in pi-claude-bridge (derive the CC session id stably from the pi conversation id); until then, treat pi+claude-bridge as plain-proxy mode for context management.
 

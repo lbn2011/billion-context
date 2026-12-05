@@ -306,7 +306,11 @@ export const WEB_CLIENT = `(function () {
         // as an unexplained rewrite (warned-on-impact policy, #2912).
         const confirmedNativeN = kinds["native-compaction-inferred"] || 0;
         const handledNativeN = kinds["native-compaction"] || 0;
-        const signalN = Math.max(0, c.events - pluginN - confirmedNativeN - handledNativeN);
+        // #5786: cross-build id re-mint that fold-reconcile fully RE-ANCHORED (#4131/#3642) —
+        // bili's own recovery, no compaction boundary marked. Recovered stock like
+        // handledNativeN: not a landed-unrecovered signal, so it must not light the alarm.
+        const churnAdoptN = kinds["id-churn-adoption"] || 0;
+        const signalN = Math.max(0, c.events - pluginN - confirmedNativeN - handledNativeN - churnAdoptN);
         const whatParts = [];
         if (confirmedTpN > 0) whatParts.push(t("conflict.what_plugin"));
         if (suspectedN > 0) whatParts.push(t("conflict.what_suspected"));
@@ -340,7 +344,7 @@ export const WEB_CLIENT = `(function () {
         // #2430/#2545: a ledger naming ONLY bili's own siblings or verified read-only viewers
         // stands down completely — compatible family / non-compressors, not conflicts.
         const siblingOnly = !hasConfirmed && suspectedN === 0 && signalN === 0 && siblingN > 0;
-        const neutralOnly = !hasConfirmed && suspectedN === 0 && signalN === 0 && (siblingN + displayOnlyN + handledNativeN) > 0; // #2912: fully-handled (recovered-native-only) ledger also stands down
+        const neutralOnly = !hasConfirmed && suspectedN === 0 && signalN === 0 && (siblingN + displayOnlyN + handledNativeN + churnAdoptN) > 0; // #2912/#5786: fully-handled (recovered-native / adopted-id-churn-only) ledger also stands down
         // #3235 owner rule: the banner is an ALARM for interception FAILURE — evidence a
         // history rewrite actually LANDED unrecovered (confirmed third-party / inferred
         // native landing / unexplained rewrite signal). Co-residence alone (suspected
@@ -4648,7 +4652,9 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
     // signature scheme with its effective policy, remembered refusals, and —
     // for the BUILT-IN scheme only — a copy-ready passthrough snippet (other
     // schemes show an awaiting-re-signer hint: no config can pass them
-    // through, #2090 owner ruling).
+    // through, #2090 owner ruling). #4632: schemes whose registry entry
+    // carries a status note (deliberately blocked channels) render it under
+    // their row, localized by the panel locale.
     async function loadResign() {
         const box = $("resign-body");
         if (!box) return;
@@ -4698,7 +4704,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
                         sp.textContent = t("common.copy");
                         btn.appendChild(sp);
                         row.appendChild(btn);
-                    } else {
+                    } else if (!(s.known && s.known.note)) {
                         const hint = document.createElement("span");
                         hint.className = "dim small";
                         hint.textContent = t("cfg.resign_awaiting");
@@ -4707,6 +4713,15 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
                 }
             }
             box.appendChild(row);
+            // #4632: registry status note (deliberately blocked channel) under
+            // its row; zh panel gets noteZh when present.
+            const knownNote = s.known && typeof s.known === "object" ? (locale === "zh-CN" ? (s.known.noteZh || s.known.note) : s.known.note) : undefined;
+            if (knownNote) {
+                const noteEl = document.createElement("div");
+                noteEl.className = "dim small";
+                noteEl.textContent = knownNote;
+                box.appendChild(noteEl);
+            }
         }
         if (!anyPending && Object.keys(pending).length === 0) {
             const el = document.createElement("div");

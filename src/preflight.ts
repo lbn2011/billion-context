@@ -26,7 +26,7 @@ import { epochConfirmPending } from "./fold-reconcile.js";
 import { deadSkipKeys, filterDeadRanges, parseStructuralEmptyVerdict, recordDeadRange } from "./dead-ranges.js";
 import { peekRegistryOutputLimit } from "./registry.js";
 import { safePrefix } from "./text-safe.js";
-import { applyEstimateCalibration, currentCalibrationFactor } from "./util.js";
+import { applyEstimateCalibration, currentCalibrationFactor, type WireProtocol } from "./util.js";
 import { configuredSummaryPlan, type ConfiguredSummaryPlan } from "./external-summary-runtime.js";
 import { preflightEmergencyDigestEnabled } from "./knobs.js";
 import { messageTimestampSections } from "./external-summary-surface.js";
@@ -525,6 +525,23 @@ function isNonModelTopLevelKey(key: string): boolean {
     return NON_MODEL_TOP_LEVEL_KEYS.has(key) || key.startsWith("dsh_");
 }
 
+// #6828: a dual-shape body carries the conversation under TWO top-level keys —
+// the lane's native field (messages[] on openai/anthropic, input[] on
+// responses, contents[] on google) plus another protocol's field (a
+// Responses-native host such as dsh sends `input` alongside `messages`). The
+// upstream bills only the native field, so counting the foreign copy double-
+// counts the conversation and the egress fuse false-trips on the phantom total
+// (1,815,699 measured vs ~380K billed, 4.77x). Skip the foreign conversation
+// fields for the lane's protocol, TOP LEVEL ONLY — a nested key with the same
+// name (a message's own `input` content) is real content and stays counted.
+// Without a protocol the meter keeps its fail-closed count-everything behavior.
+const FOREIGN_CONVERSATION_FIELDS: Record<WireProtocol, ReadonlySet<string>> = {
+    responses: new Set(["messages", "system"]),
+    openai: new Set(["input", "instructions"]),
+    anthropic: new Set(["input", "instructions"]),
+    google: new Set(["input", "instructions", "messages", "system"]),
+};
+
 function formatBodySize(bytes: number): string {
     if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)}MB`;
     if (bytes >= 1024) return `${Math.round(bytes / 1024)}KB`;
@@ -549,12 +566,14 @@ export function formatForwardFieldSizes(parsed: unknown): string | undefined {
     }).join(", ");
 }
 
-export function estimateRawBodyTokens(parsed: unknown): number {
+export function estimateRawBodyTokens(parsed: unknown, protocol?: WireProtocol): number {
     let tokens = 0;
+    const foreign = protocol === undefined ? undefined : FOREIGN_CONVERSATION_FIELDS[protocol];
     const pending: [unknown, string | undefined][] = [];
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-            if (isNonModelTopLevelKey(k)) continue;
+            if (foreign?.has(k)) continue; // #6828: the other protocol's conversation field
+            if (isNonModelTopLevelKey(k)) continue; // #6844: DSH-internal fields the model never sees
             pending.push([v, k]);
         }
     } else {
@@ -583,39 +602,51 @@ export function estimateRawBodyTokens(parsed: unknown): number {
  *  oversized content" is actively misleading for a 55.2 MiB body whose
  *  messages[] is only 1.44 MiB. Same walk + same exclusions as
  *  estimateRawBodyTokens, split on the TOP-LEVEL field, so `total` always
- *  equals estimateRawBodyTokens(parsed) exactly. */
+ *  equals estimateRawBodyTokens(parsed, protocol) exactly for the same protocol. */
 export interface RawBodyBreakdown {
     total: number;
     messages: number;
     tools: number;
     system: number;
     other: number;
+    /** #6844: per-top-level-field token counts inside the `other` bucket,
+     *  descending by tokens — the field dominating `other` is the actionable
+     *  signal in a measured-doom 413 (which host-attached field is metered).
+     *  Empty when `other` is empty. */
+    otherTop: Array<{ field: string; tokens: number }>;
 }
 
-export function estimateRawBodyBreakdown(parsed: unknown): RawBodyBreakdown {
+export function estimateRawBodyBreakdown(parsed: unknown, protocol?: WireProtocol): RawBodyBreakdown {
     const buckets: [number, number, number, number] = [0, 0, 0, 0]; // messages, tools, system, other
-    const pending: [unknown, string | undefined, number][] = [];
+    const foreign = protocol === undefined ? undefined : FOREIGN_CONVERSATION_FIELDS[protocol];
+    const otherByField = new Map<string, number>();
+    const pending: [unknown, string | undefined, number, string | undefined][] = [];
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-            if (isNonModelTopLevelKey(k)) continue;
+            if (foreign?.has(k)) continue; // #6828: the other protocol's conversation field
+            if (isNonModelTopLevelKey(k)) continue; // #6844: DSH-internal fields the model never sees
             const bucket = k === "messages" ? 0 : k === "tools" ? 1 : k === "system" ? 2 : 3;
-            pending.push([v, k, bucket]);
+            pending.push([v, k, bucket, bucket === 3 ? k : undefined]);
         }
     } else {
-        pending.push([parsed, undefined, 3]);
+        pending.push([parsed, undefined, 3, undefined]);
     }
     while (pending.length > 0) {
-        const [value, key, bucket] = pending.pop()!;
+        const [value, key, bucket, field] = pending.pop()!;
         if (typeof value === "string") {
-            if (!key || !NON_TEXT_BODY_KEYS.has(key)) buckets[bucket] += defaultCountTokens(value);
+            if (!key || !NON_TEXT_BODY_KEYS.has(key)) {
+                const tokens = defaultCountTokens(value);
+                buckets[bucket] += tokens;
+                if (bucket === 3 && field !== undefined) otherByField.set(field, (otherByField.get(field) ?? 0) + tokens);
+            }
             continue;
         }
         if (Array.isArray(value)) {
-            for (const item of value) pending.push([item, key, bucket]);
+            for (const item of value) pending.push([item, key, bucket, field]);
             continue;
         }
         if (value && typeof value === "object") {
-            for (const [k, v] of Object.entries(value as Record<string, unknown>)) pending.push([v, k, bucket]);
+            for (const [k, v] of Object.entries(value as Record<string, unknown>)) pending.push([v, k, bucket, field]);
         }
     }
     return {
@@ -624,6 +655,7 @@ export function estimateRawBodyBreakdown(parsed: unknown): RawBodyBreakdown {
         tools: buckets[1],
         system: buckets[2],
         other: buckets[3],
+        otherTop: [...otherByField.entries()].map(([field, tokens]) => ({ field, tokens })).sort((a, b) => b.tokens - a.tokens),
     };
 }
 
@@ -827,11 +859,9 @@ function mergeSubMinimumFragments(
         }
         // Known corner (round-2 review F3, master parity): a sub-min fragment
         // blocked by coverage with nothing ahead and nothing behind to absorb
-        // it is still emitted — the kernel's apply gate rejects it at the cheap
-        // preview (no LLM call), the walk skips the span and retries next
-        // round; bounded churn, never poison beyond this span. Merging across
-        // the covered boundary would fold covered content into a new range —
-        // worse than the churn.
+        // it is still emitted — the caller's raw-char guard skips it before
+        // preview, without poisoning the rest of the range. Merging across
+        // the covered boundary would fold covered content into a new range.
         // A trailing fragment (nothing ahead to swallow it) folds backward.
         if (chars(run) < minChars && out.length > 0) out[out.length - 1]![1] = run[1];
         else out.push(run);
@@ -868,6 +898,22 @@ function splitChunks(
         cur = last + 1;
     }
     return chunks;
+}
+
+// #4740: the kernel's minCompressRange gate counts raw msg.text.length over
+// the submitted bounds BEFORE tool-pair widening runs (the gate sits in
+// applyCompression's pre-check; adjustBoundariesForToolPairs only runs inside
+// applySingleRange). A span whose own text mass is under the gate is
+// atomically rejected no matter what the widened fold would cover — e.g. a
+// tool-result over the chunk budget splits its small call fragment off into
+// its own span, and that span's preview always dies "too small". Summing the
+// same field host-side lets walk/batch discard such spans CPU-only (no
+// preview burn, no misleading warn), honoring the kernel invariant that
+// preflight never submits a range it cannot apply.
+function spanRawChars(messages: CoreMessage[], start: number, end: number): number {
+    let total = 0;
+    for (let i = start; i <= end; i++) total += messages[i]?.text?.length ?? 0;
+    return total;
 }
 
 // #853: the summary max_tokens for a model — the 32k default, clamped down to
@@ -1738,6 +1784,11 @@ function readDeterministicProbeState(metadata: Record<string, unknown>): Determi
 // the soft zone is a preference, not a constraint: relax it to zero so its
 // oldest content becomes foldable. The hard protectedTools exclusion is
 // computed independently of preserveRecent* and still applies.
+// #4593 exception: preserveRecentTurns is deliberately NOT relaxed here. It is
+// an explicit user decision that the last N turns (and their user
+// instructions) must survive verbatim — folding them under overflow defeats
+// the feature's purpose, so an unresolvable overflow fails loudly instead.
+// protectUserMessages is a hard protection and never relaxes either.
 function relaxedConfig(config: Config): Config {
     return { ...config, preserveRecentMessages: 0, preserveRecentTokens: 0 };
 }
@@ -2192,7 +2243,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
         const active = deps.session.state.blocks.filter((b) => b.active);
         return active.filter((b) => b.tier === 1).length >= 2 || active.filter((b) => b.tier === 2).length >= 2;
     };
-    type TierRecoveryResult = { recovered: boolean; callsUsed: number; netSaved: number; honestDetail: string };
+    type TierRecoveryResult = { recovered: boolean; callsUsed: number; netSaved: number; honestDetail: string; stopReason: "fit" | "exhausted" | "cap" | "unavailable" | "no-shrink" };
     const attemptTierRecovery = async (): Promise<TierRecoveryResult> => {
         let callsUsed = 0;
         let netSaved = 0;
@@ -2403,7 +2454,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             `futile round: folding compressible raw messages plus tier distillation (${callsUsed} summary call(s), net ~${netSaved} tokens saved) still leaves the payload ~${overBy} tokens over the window — ${why}. ` +
             `These figures are measured on the post-fold wire view; the separately displayed context total additionally floors on the upstream usage baseline, which also bills the system prompt and tool definitions. ` +
             `Raise the model context window or restart the session.`;
-        return { recovered, callsUsed, netSaved, honestDetail };
+        return { recovered, callsUsed, netSaved, honestDetail, stopReason };
     };
     for (let round = 0; round < effectiveRoundCap; round++) {
         if (deps.signal?.aborted) {
@@ -2862,16 +2913,24 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                         triedKeys.add(skipKey);
                         rangesTried += 1;
                     }
-                    // #4740: the min-chars floor applies in BOTH regimes. With
-                    // minUnits = 0 a pair range whose tool-result alone exceeds the
-                    // budget split into [call-only fragment][oversized result], and
-                    // the fragment's preview is atomically rejected by the kernel's
-                    // minCompressRange gate (a 64-char call vs min 5000) — in this
-                    // batch lane the range then never folds at all (one span per
-                    // range), and in the walk it burns a preview per round.
+                    // #4740: preserve coverage-aware fragment merging, then skip
+                    // any residual sub-minimum spans CPU-only (no preview burn or
+                    // skipSet poisoning) and nominate the first viable span.
                     const spans = mergeSubMinimumFragments(messages, splitChunks(messages, startIdx, endIdx, budget, baselineKnown ? 0 : minChars, countText), minChars, coveredIdx).slice().reverse();
-                    const span = spans.pop();
-                    if (!span) continue;
+                    let span: [number, number] | undefined;
+                    let skippedFragments = 0;
+                    while ((span = spans.pop()) !== undefined) {
+                        const fragmentChars = spanRawChars(messages, span[0], span[1]);
+                        if (activeConfig.compress.minCompressRange <= 0 || fragmentChars >= activeConfig.compress.minCompressRange) break;
+                        skippedFragments += 1;
+                    }
+                    if (!span) {
+                        if (skippedFragments > 0) {
+                            deps.log("debug", `[preflight] range ${skipKey}: all ${skippedFragments} span(s) below minCompressRange (${activeConfig.compress.minCompressRange} chars) — not nominated this round (#4740)`);
+                            noteSkip(`${skipKey}: all ${skippedFragments} span(s) below minCompressRange (#4740)`);
+                        }
+                        continue;
+                    }
                     const [cs, ce] = span;
                     const maps = refMaps(messages, deps.session.state);
                     let startRef = maps.idxToRef.get(cs);
@@ -3488,6 +3547,18 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                     deps.log("warn", `[preflight] normalized reversed range ${startRef}–${endRef} → ${endRef}–${startRef} (non-monotonic refs after client history rewrite, #1001)`);
                     [startRef, endRef] = [endRef, startRef];
                 }
+                // #4740: a span whose own raw char mass is below the kernel's
+                // minCompressRange gate is atomically rejected before pair-
+                // widening runs — skip it CPU-only instead of burning a preview
+                // and logging a misleading "too small" warn every round. The
+                // next span still carries the mass (and pair-widening pulls any
+                // orphaned fragment back in when it folds).
+                const spanChars = spanRawChars(messages, cs, ce);
+                if (activeConfig.compress.minCompressRange > 0 && spanChars < activeConfig.compress.minCompressRange) {
+                    deps.log("debug", `[preflight] skipping sub-minimum span ${startRef}:${endRef} (${spanChars} chars < min ${activeConfig.compress.minCompressRange}) of range ${skipKey} without preview (#4740)`);
+                    noteSkip(`${skipKey}: span ${startRef}:${endRef} below minCompressRange — skipped without preview (#4740)`);
+                    continue;
+                }
                 const preview = deps.core.applyCompression({
                     messages,
                     state: deps.session.state,
@@ -3820,7 +3891,16 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             const rec = await attemptTierRecovery();
             deps.log("info", `[preflight] tier-distillation recovery finished: ${rec.recovered ? "recovered" : "not recovered"}; ${rec.callsUsed} summary call(s), net ~${rec.netSaved} tok saved (#2952)`);
             if (!rec.recovered) {
-                failure = { kind: "exhausted", detail: rec.honestDetail };
+                // #5764/#3461: only the structurally-exhausted ending (span-math proved no legal
+                // two-block span / not enough positionable blocks — e.g. oversized inline media
+                // blowing every span past TIER_DISTILL_SOURCE_CHAR_BUDGET) is deterministic →
+                // 413 not-forwarded; cap/unavailable/no-shrink are relay/budget-dependent and MUST
+                // stay 502-retryable (server.ts fail-fast contract).
+                // #6451: an overflow-armed baseline is a relay-billing artifact, not a structural
+                // doom — the upstream proved a smaller window, so the client may still recover by
+                // switching models or the upstream recovering; keep it 502-retryable.
+                const overflowArmed = deps.session.stats.lastInputTokensSource === "overflow-arm";
+                failure = { kind: "exhausted", deterministic: rec.stopReason === "exhausted" && !overflowArmed, detail: rec.honestDetail };
             }
         }
         if (currentTokens >= limit && !failure) {

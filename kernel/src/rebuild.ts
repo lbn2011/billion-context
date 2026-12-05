@@ -36,6 +36,7 @@ export function rebuildCompressionState(
   const refResult = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: highestUsedIndex(state.messageRefs) + 1,
+    deadRefs: state.deadRefs,
   });
   let working: CompressionState = { ...state, messageRefs: refResult.map };
 

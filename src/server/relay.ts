@@ -52,9 +52,10 @@ import { extractWsOversizeError } from "../responses-ws.js";
 import { describeCoreTextDuplication, formatForwardFieldSizes, estimateCoreMessages, estimateCoreMessagesUpperBytes } from "../preflight.js";
 import { reasoningGuardEngages, runReasoningGuard } from "../reasoning-guard.js";
 import { wrapStreamWithRunawayGuard } from "../runaway-guard.js";
-import { diagnoseSuccessWithoutUsage, markDirty, releaseNudgeHold, rejectNudge, markNativeCompactionBoundary, withSessionLock, type Session } from "../session.js";
+import { closeCodexResponseCompaction, diagnoseSuccessWithoutUsage, lastCompressSuffix, markDirty, releaseNudgeHold, rejectNudge, markNativeCompactionBoundary, withSessionLock, type Session } from "../session.js";
 import { commitRetrievals, dropRetrievals } from "../store.js";
 import { emitStreamError } from "../stream-error.js";
+import { observeCodexCompactionItems } from "../codex-checkpoint.js";
 import { rewriteGoogleJsonResponseAsync } from "../stream-google.js";
 import { v1UnwrapStream, wrapV1Internal, wrapV1ResponseJson, wrapV1SseFrame } from "../v1internal.js";
 import { rewriteOpenaiJsonResponseAsync } from "../stream-openai.js";
@@ -171,25 +172,25 @@ function installV1ResponseFramer(res: http.ServerResponse): void {
     }) as typeof res.end;
 }
 
-/** #604/#1839: record an upstream failure that will never report usage
- *  (relay/gateway 5xx, network-level failure). #604 raises
- *  session.stats.lastInputTokens to a local estimate of the wire body so the
- *  next prepare() lands in the kernel's emergency band (truncate.threshold =
- *  0.95) and truncates large tool results server-side — the rescue that breaks
- *  the relay-5xx deadlock (#1493 refines the arm to the OUTBOUND payload size
- *  so fitting payloads don't over-trigger). The arm STAYS load-bearing:
- *  removing it re-deadlocks exactly those sessions.
- *  #1839: the arm stays ESTIMATE-grade and the ghost it once caused is killed
- *  at the reader, not by deleting the arm — while any usage-grade anchor
- *  exists, effectiveTokenCount's anchor branch prefers lastUsageGradeTokens
- *  over every estimate-grade value, so the arm can no longer reach the nudge
- *  denominator, the display or the preflight floors (pre-fix, one aborted turn
- *  armed 719521 against a real input of 143419 and the inflated denominator
- *  persisted ~23 min). Anchor-less sessions (fresh / silent backends) size on
- *  the per-turn min(localInputEstimate, raw) views, where the arm guarantees a
- *  near-window payload still crosses the emergency band on retry. The next
- *  real usage report overwrites it. */
-function armFailureShrink(prepared: Prepared, log: (level: string, msg: string) => void, reason: string, est: number): void {
+/** #604/#1839/#2683: record an upstream failure that will never report usage
+ *  (relay/gateway 5xx, network-level failure) by raising
+ *  session.stats.lastInputTokens to a local READING of the outbound payload —
+ *  the billing-caliber estimate outboundPayloadBreakdown publishes (#2683:
+ *  k̂-scaled chars/4 + wire overhead + image reserve, NOT the char-count upper
+ *  bound, which overstated the baseline 1.7–4× and forced phantom folds after
+ *  model/window changes). The arm STAYS ESTIMATE-grade: since the #1492/#1839
+ *  reader quarantine no decision floor trusts an estimate-grade value (the
+ *  preflight floors, effectiveTokenCount's fast path and statusInputBaseline
+ *  all gate on source ∈ {usage, overflow-arm}), so its live effects are
+ *  sizing/budget contexts only — preflight entry budget scaling, the
+ *  responses-lane output headroom, the codex-compact gate, persistence and
+ *  displays. (The #604 era's second consumer — feeding the kernel's
+ *  tool-result truncation loop as remaining depth — is gone: every processTurn
+ *  feed is quarantined and preflight runs noEmergencyTruncate.) The next real
+ *  usage report overwrites it. A mid-session model switch does NOT retire an
+ *  estimate-grade arm (byte-scale property of the payload) — it retires only
+ *  usage/overflow-arm-grade baselines measured under the previous model. */
+function armFailureShrink(prepared: Prepared, log: (level: string, msg: string) => void, reason: string, est: number, calibrated?: boolean): void {
     const s = prepared.session;
     if (!Number.isFinite(est) || est <= 0) return;
     // An upstream-proven ceiling (overflow-arm) plus its route-origin evidence
@@ -209,7 +210,7 @@ function armFailureShrink(prepared: Prepared, log: (level: string, msg: string) 
         // The error path returns before forward()'s trailing markDirty — the
         // arm must schedule its OWN save or it is lost on restart.
         markDirty(s);
-        log("warn", `[${s.id}] ${reason} with no usage report — armed emergency shrink with local estimate ${est} tokens`);
+        log("warn", `[${s.id}] ${reason} with no usage report — armed emergency shrink with local estimate ${est} tokens${calibrated ? " (k̂-calibrated outbound reading)" : " (raw outbound reading)"}`);
     }
 }
 
@@ -691,6 +692,13 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         // bytes. Protocol-neutral (any JSON-object body), unlike the role
         // rewrite above which is openai/responses-only.
         compatDropPaths = resolveCompatDropFields(opts.routes, upstreamUrl, opts.compat?.dropFields);
+        // #6752: when the drop overrides an earlier "output budget restored" log,
+        // say so explicitly so the log is honest (the restore fired, but the field
+        // is gone by the time the wire is built).
+        const OUTPUT_BUDGET_DROP_PATHS = ["max_tokens", "max_completion_tokens", "max_output_tokens", "generationConfig.maxOutputTokens"];
+        const budgetOverrideNote = compatDropPaths.some(p => OUTPUT_BUDGET_DROP_PATHS.includes(p))
+            ? " (overrides the earlier 'output budget restored' log — the field is absent from the forwarded body)"
+            : "";
         if (compatDropPaths.length > 0 && typeof wireBody === "string") {
             // #564/#2627: drops run on the SAME graph as every other transform, so
             // identity decides — not the drop path's shape. A drop that deletes or
@@ -702,14 +710,14 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 const dropped = dropCompatFieldsJson(graph, compatDropPaths);
                 if (dropped > 0) {
                     commitGraph();
-                    log("info", `[${prepared?.session.id ?? "passthrough"}] [compat] dropped ${dropped} field(s) per compat.dropFields (${compatDropPaths.join(", ")}) (#1757)`);
+                    log("info", `[${prepared?.session.id ?? "passthrough"}] [compat] dropped ${dropped} field(s) per compat.dropFields (${compatDropPaths.join(", ")})${budgetOverrideNote} (#1757)`);
                 }
             } else {
                 const applied = applyCompatDropFields(wireBody, compatDropPaths);
                 if (applied.dropped > 0) {
                     wireBody = applied.body;
                     invalidateSeparatorOwnership();
-                    log("info", `[${prepared?.session.id ?? "passthrough"}] [compat] dropped ${applied.dropped} field(s) per compat.dropFields (${compatDropPaths.join(", ")}) (#1757)`);
+                    log("info", `[${prepared?.session.id ?? "passthrough"}] [compat] dropped ${applied.dropped} field(s) per compat.dropFields (${compatDropPaths.join(", ")})${budgetOverrideNote} (#1757)`);
                 }
             }
         }
@@ -1307,7 +1315,10 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         if (noteCircuitFailFastLog(upstreamUrl)) {
             log("warn", `[${prepared?.session.id ?? "passthrough"}] [acp-proxy] upstream circuit open — failing fast without contacting ${upstreamUrl}: ${circuitBlock}`);
         }
-        if (prepared && req.method !== "GET" && req.method !== "HEAD") armFailureShrink(prepared, log, "upstream circuit open", outboundPayloadBreakdown(prepared, opts, route, req.url ?? "").armEstimate);
+        if (prepared && req.method !== "GET" && req.method !== "HEAD") {
+            const arm = outboundPayloadBreakdown(prepared, opts, route, req.url ?? "");
+            armFailureShrink(prepared, log, "upstream circuit open", arm.armEstimate, arm.armCalibrated);
+        }
         if (prepared && prepared.attachedRetrievals && prepared.attachedRetrievals.length > 0) dropRetrievals(prepared.session, prepared.attachedRetrievals.map((i) => i.ref), "upstream circuit open");
         const lastKind = upstreamCircuitLastFailureKind(upstreamUrl);
         const retryAfter = upstreamCircuitRetryAfterSeconds(upstreamUrl);
@@ -1364,13 +1375,19 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         const oversize = extractWsOversizeError(error);
         if (oversize === undefined) {
             releaseUpstreamThrottleProbe(throttleProbeToken);
-            recordUpstreamConnection(upstreamUrl, proxyUrl, error, skippedProxy);
+            // #5598: plumb the client-disconnect state into the classification —
+            // a user hitting stop must not surface as "check upstream health"
+            // on the status surface or in the egress line.
+            recordUpstreamConnection(upstreamUrl, proxyUrl, error, skippedProxy, clientAbort.signal.aborted);
             recordUpstreamAlert(upstreamUrl, error, proxyUrl !== undefined, skippedProxy);
-            const failure = describeUpstreamFailure(error, upstreamUrl, proxyUrl, skippedProxy);
+            const failure = describeUpstreamFailure(error, upstreamUrl, proxyUrl, skippedProxy, clientAbort.signal.aborted);
             recordUpstreamCircuitFailure(upstreamUrl, error, proxyUrl !== undefined, failure.message, skippedProxy);
             // #604: a network-level failure (socket reset, timeout abort) also never
             // reports usage — arm the emergency shrink like the 5xx branch below.
-            if (prepared && req.method !== "GET" && req.method !== "HEAD") armFailureShrink(prepared, log, "network failure", outboundPayloadBreakdown(prepared, opts, route, req.url ?? "").armEstimate);
+            if (prepared && req.method !== "GET" && req.method !== "HEAD") {
+                const arm = outboundPayloadBreakdown(prepared, opts, route, req.url ?? "");
+                armFailureShrink(prepared, log, "network failure", arm.armEstimate, arm.armCalibrated);
+            }
             // [#1343] no response means the attached full text never reached the model —
             // drop-and-log it (a corrective note surfaces on the next qualifying request).
             if (prepared && prepared.attachedRetrievals && prepared.attachedRetrievals.length > 0) dropRetrievals(prepared.session, prepared.attachedRetrievals.map((i) => i.ref), "upstream network failure");
@@ -1387,7 +1404,10 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         // visibility and answer with the size diagnosis.
         recordUpstreamConnection(upstreamUrl, proxyUrl, error, skippedProxy);
 
-        if (prepared && req.method !== "GET" && req.method !== "HEAD") armFailureShrink(prepared, log, "network failure", outboundPayloadBreakdown(prepared, opts, route, req.url ?? "").armEstimate);
+        if (prepared && req.method !== "GET" && req.method !== "HEAD") {
+            const arm = outboundPayloadBreakdown(prepared, opts, route, req.url ?? "");
+            armFailureShrink(prepared, log, "network failure", arm.armEstimate, arm.armCalibrated);
+        }
         if (prepared && prepared.attachedRetrievals && prepared.attachedRetrievals.length > 0) dropRetrievals(prepared.session, prepared.attachedRetrievals.map((i) => i.ref), "upstream network failure");
         // #4601: a non-string (verbatim passthrough) body was reported as 0.0 MiB — measure it.
         const sentBytes = typeof wireBody === "string" ? Buffer.byteLength(wireBody) : wireBody.byteLength;
@@ -2054,7 +2074,8 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         // already armed by the overflow path above, and armFailureShrink's
         // overflow-arm guard keeps this estimate from demoting that ceiling (#2484).
         if (prepared?.session && upstream.status >= 500) {
-            armFailureShrink(prepared, log, `upstream ${upstream.status}`, outboundPayloadBreakdown(prepared, opts, route, req.url ?? "").armEstimate);
+            const arm = outboundPayloadBreakdown(prepared, opts, route, req.url ?? "");
+            armFailureShrink(prepared, log, `upstream ${upstream.status}`, arm.armEstimate, arm.armCalibrated);
         }
         // #174: always log a non-2xx upstream response (status + request-id +
         // body snippet) — a 4xx/5xx with zero log trace is a diagnostic
@@ -2074,7 +2095,10 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         // this line byte-identical to before). Read-only: no recovery decision
         // here depends on it.
         const terminalCause = rejectionDiagnosticSuffix(bodyText);
-        loggerLog("warn", `[${errSid}] ← upstream ${upstream.status}${reqIdText}: ${snippet}${terminalCause}`);
+        // #4885: attribute the rejection to the session's last fold when one
+        // happened — a thinking-400 right after a compress is the split signature.
+        const lc = lastCompressSuffix(prepared?.session?.lastCompress);
+        loggerLog("warn", `[${errSid}] ← upstream ${upstream.status}${reqIdText}: ${snippet}${terminalCause}${lc}`);
         // #7537 (owner ruling 2026-11-22): local estimate-refusals are gone —
         // when the UPSTREAM itself rejects the body as too large, its verdict
         // is authoritative. bili logs its own measurement as evidence and marks
@@ -2307,6 +2331,18 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                         (msg) => log("info", `[${prepared.session.id}] ${msg}`),
                     );
                 } else if (prepared.protocol === "responses") {
+                    // Codex cloud compaction: the client asked the server to
+                    // compact this very request, so a compaction item in the
+                    // response is the boundary — close it now instead of one
+                    // turn late. The tee only exists on opted-in turns; the
+                    // observer never rejects and the close is deduped against
+                    // the ordinal the next request will replay.
+                    let compactionObserver: Promise<string[]> | null = null;
+                    if (prepared.codexBoundary?.requested) {
+                        const [toPipe, toObserve] = pluginBody.tee();
+                        pluginBody = toPipe;
+                        compactionObserver = observeCodexCompactionItems(toObserve);
+                    }
                     // #732/#821 applies to this pipe too (#871): the agent's own
                     // body, held here with its URL and headers, is re-issued once
                     // when the turn completes with nothing visible.
@@ -2336,6 +2372,24 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                         hostOwnsTruncationRecovery,
                         degenerateRetryCfg?.maxAttempts,
                     );
+                    if (compactionObserver) {
+                        const ids = await Promise.race([
+                            compactionObserver,
+                            new Promise<string[]>((resolve) => {
+                                const timer = setTimeout(() => resolve([]), 3000);
+                                timer.unref();
+                            }),
+                        ]);
+                        if (ids.length > 0) {
+                            await withSessionLock(prepared.session, () => {
+                                const closed = closeCodexResponseCompaction(prepared.session, {
+                                    itemIds: ids,
+                                    messages: prepared.codexBoundary?.messages,
+                                });
+                                log("info", `[${prepared.session.id}] codex cloud compaction item in response (${ids[0]}): ${closed ? "generation closed at response time" : "boundary kept for next request (nothing archived)"}`);
+                            });
+                        }
+                    }
                 } else {
                     // #732/#821: the plugin pipe re-issues the agent's own body
                     // once when a turn ends with nothing visible (the render-tag
@@ -2553,13 +2607,20 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             // the main conversation (see pipePluginChatWithStrip docs).
             const p = prepared;
             const tagLog = (msg: string) => log("info", `[${p.session.id}] ${msg}`);
+            // #6466: side-lane requests (title-gen / auto-review / single-shot)
+            // are best-effort utility calls. A degenerate or empty response must
+            // end the turn as-is — never re-issue (double-bill a utility call)
+            // and never emit an in-band #870 error that a host like DSH would
+            // write into the session title. Passing refetch=undefined disables
+            // the pipe's degenerate gate (retry + #870) and cut retries; the
+            // non-side-lane non-injected path below keeps the gate unchanged.
             if (p.protocol === "responses") {
                 await pipePluginResponsesWithStrip(
                     responseBody,
                     res,
                     undefined,
                     tagLog,
-                    makeContinuationRefetch({
+                    p.sidePassthrough ? undefined : makeContinuationRefetch({
                         protocol: "responses",
                         body,
                         model: throttleModel ?? p.google?.model,
@@ -2587,7 +2648,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                     p.protocol,
                     undefined,
                     tagLog,
-                    makeContinuationRefetch({
+                    p.sidePassthrough ? undefined : makeContinuationRefetch({
                         protocol: p.protocol,
                         body,
                         model: throttleModel ?? p.google?.model,

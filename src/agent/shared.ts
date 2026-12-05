@@ -105,6 +105,26 @@ export function nonHttpProvidersFromEnv(env: NodeJS.ProcessEnv = process.env): S
     return out;
 }
 
+/** pi-claude-code's provider id. Its models carry baseUrl `process://claude-code`:
+ *  each turn runs Claude Code, whose loopback turn relay forwards the Messages
+ *  request upstream with node:https — outside the fetch intercept. */
+export const PI_CLAUDE_CODE_PROVIDER = "claude-code";
+
+/** True iff pi-claude-code's turn relay is pointed at THIS proxy: its upstream
+ *  override (PI_CLAUDE_CODE_UPSTREAM_URL) is a /bili/ lane on `proxyBase`'s
+ *  origin. Then the bridge's traffic provably reaches bili, so the provider is
+ *  opted in without BILI_NON_HTTP_PROVIDERS. Like that opt-in, this only widens
+ *  the candidate set: carriage evidence still decides compaction ownership. */
+export function piClaudeCodeRoutedTo(proxyBase: string, env: NodeJS.ProcessEnv = process.env): boolean {
+    const upstream = proxyBaseFromUrl(env.PI_CLAUDE_CODE_UPSTREAM_URL?.trim());
+    if (upstream === undefined) return false;
+    try {
+        return new URL(upstream).origin === new URL(proxyBase).origin;
+    } catch {
+        return false;
+    }
+}
+
 /** True iff requests to baseUrl will be SEEN by the bili proxy (and thus its
  *  stamped prompt_cache_key consumed + stripped): a /bili/-wrapped URL, the
  *  BILLION_CONTEXT_PROXY origin itself, or a host on the exported MITM
@@ -424,9 +444,11 @@ export async function forwardTool(proxyBase: string, conversationId: string, too
 }
 
 /** Soft-fail by design: the status read is best-effort UI data; undefined
- *  means "no data" whether the proxy is down or the session is unknown. */
-export async function fetchStatus(proxyBase: string, conversationId: string): Promise<Record<string, unknown> | undefined> {
-    const { ok, json } = await fetchJson(`${proxyBase}/__bili/plugin/status?conversationId=${encodeURIComponent(conversationId)}`, undefined, STATUS_TIMEOUT_MS);
+ *  means "no data" whether the proxy is down or the session is unknown.
+ *  `init` lets a caller tighten the fetch (e.g. redirect: "manual" so a
+ *  sensitive id is never carried into a redirect target, #7582). */
+export async function fetchStatus(proxyBase: string, conversationId: string, init?: RequestInit): Promise<Record<string, unknown> | undefined> {
+    const { ok, json } = await fetchJson(`${proxyBase}/__bili/plugin/status?conversationId=${encodeURIComponent(conversationId)}`, init, STATUS_TIMEOUT_MS);
     if (!ok || !json || typeof json !== "object") return undefined;
     return json as Record<string, unknown>;
 }
@@ -478,6 +500,53 @@ export async function fetchProxyVersion(proxyBase: string, init?: RequestInit): 
     // on the clean `version` field.
     return manifest.commit !== undefined ? `${manifest.version} (${manifest.commit})` : manifest.version;
 }
+
+// Connection-level failure codes — the "the proxy socket is dead right now" class
+// (ECONNREFUSED on a fast respawn, ECONNRESET on a mid-flight drop). Distinct from timeouts
+// (which carry no code, or UND_ERR_HEADERS_TIMEOUT / ABORT_ERR) and from HTTP !ok (which
+// fetchJson turns into a normal undefined return, never a throw).
+const CONNECTION_ERROR_CODES = new Set([
+    "ECONNREFUSED", "ECONNRESET", "ECONNABORTED", "EPIPE",
+    "EHOSTUNREACH", "ENETUNREACH", "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT",
+]);
+
+function fetchErrCode(err: unknown): string | undefined {
+    const e = err as { cause?: { code?: unknown }; code?: unknown } | null;
+    const code = e?.cause?.code ?? e?.code;
+    return typeof code === "string" && code.length > 0 ? code : undefined;
+}
+
+/** True when `err` is a transient connection failure (socket refused/reset/etc.), i.e. the
+ *  proxy is momentarily unreachable and likely to recover on its own — NOT a timeout and NOT
+ *  an HTTP-level error. Used by the /acp & /acp-cache command paths to retry briefly and then
+ *  show a friendly "temporarily unreachable" notice instead of a bare `fetch failed` (#7758). */
+export function isTransientConnectionError(err: unknown): boolean {
+    const code = fetchErrCode(err);
+    if (code !== undefined) return CONNECTION_ERROR_CODES.has(code);
+    return err instanceof Error && err.message === "fetch failed";
+}
+
+// A fast proxy respawn (owner-gone → spawner re-listens the same port) opens a ~1.4s window
+// where a command-layer fetch hits a momentarily-dead port. Retry on connection errors only —
+// bounded so a genuinely-down proxy still returns promptly with the friendly notice (#7758).
+const CONN_RETRY_DELAY_MS = 400;
+const CONN_RETRY_MAX = 4; // retries after the initial attempt → 5 calls, ~1.6s of wait
+
+export async function withConnectionRetry<T>(fn: () => Promise<T>): Promise<T> {
+    for (let attempt = 0; ; attempt++) {
+        try {
+            return await fn();
+        } catch (err) {
+            if (attempt >= CONN_RETRY_MAX || !isTransientConnectionError(err)) throw err;
+            await new Promise((resolve) => setTimeout(resolve, CONN_RETRY_DELAY_MS));
+        }
+    }
+}
+
+/** Model-facing notice when the proxy port is momentarily dead (fast respawn window) — reuse
+ *  across the pi / dsh / opencode command lanes (#7758). dsh-native keeps its #3393 wording. */
+export const PROXY_TRANSIENT_UNREACHABLE_TEXT =
+    "bili: proxy temporarily unreachable — it was serving this session and the connection is likely to recover on its own. Try again in a moment, or check that the bili proxy is running.";
 
 /** #1603: one-line staleness warning for status UIs — the on-disk install is
  *  newer than the running process, so a host restart is needed to activate the

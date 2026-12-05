@@ -4,7 +4,7 @@ import { loadConfigFile, resolveMessageTimestamps } from "./config.js";
 import { excludeDeadRefRanges, handleAcpStatus, liveCompressionRanges } from "./acp-status.js";
 import { filterDeadRanges } from "./dead-ranges.js";
 import { handleAcpCache, prefixTokensBeforeRef, recordCacheFoldsFromBlocks } from "./cache-ledger.js";
-import { type Session, cacheBlockContent, markDirty, residentPressure, scrubTurnSeparatorIds, statusInputBaseline, truncatedUpstreamOf, withoutTurnSeparators } from "./session.js";
+import { type Session, hasRefLedgerConflict, cacheBlockContent, markDirty, residentPressure, scrubTurnSeparatorIds, statusInputBaseline, truncatedUpstreamOf, withoutTurnSeparators } from "./session.js";
 import { COMPRESS_TOOL_NAME, parseCompressInput, ABSORB_TOOL_NAME, type ParsedRange } from "./compress-tool.js";
 import { effectiveAbsorbConfig, executeAbsorb, isProxyToolFor } from "./absorb.js";
 import { recordCompressCommit } from "./context-analysis.js";
@@ -21,6 +21,8 @@ import { attachSubagentSessions, subagentSessionNote, subagentSessionsOf, syncSu
 import { METADATA_DRIFT_ESCALATED } from "./fold-reconcile.js";
 import { safePrefix, safeSuffix, scrubLoneSurrogates } from "./text-safe.js";
 import { applyConfiguredCompression } from "./external-summary-compress.js";
+import type { ResolvedKernelConfig } from "./compress-settings.js";
+import { AUTO_FOLD_MIN_BENEFIT_TOKENS } from "./external-summary-settings.js";
 import { NUDGE_CREDIT_ROUNDS, unpromptedGateOf } from "./unprompted-gate.js";
 import { describeUncoveredRuns, formatProtectedMassCompact, PROTECTED_MASS_RENDER_FLOOR, shortTokenCount, uncoveredAudit } from "./uncovered.js";
 
@@ -1171,18 +1173,26 @@ export function findVisibleStubResubmissions(ctx: RewriteCtx, ranges: ParsedRang
  *  Refusal only when an endpoint is a superseded key whose translation
  *  dead-ends (the message lost its mapping entirely — an honest stale cite).
  *
- *  Transitional honesty: sessions whose restamp predates kernel #5196's
- *  slot-retirement may still carry an ambiguity — a number restamped over a
- *  live occupant, so case 1 can in principle swallow a resent pre-restart
- *  call's intent. #4807 (#4797) traded that seconds-long replay window
- *  against a permanent deadlock; live-first keeps that trade. Kernels from
- *  #5196 onward retire every seat a mover vacates into its own seq+1, so no
- *  freshly stamped number ever names two messages and case 1 can never
- *  mis-engage on such data. */
+ *  Residual hazard (#5199): kernels from #5196 onward retire every seat a
+ *  mover vacates into its own seq+1 (slot retirement), so no FRESHLY stamped
+ *  number ever names two messages. Sessions whose restamp PREDATES #5196,
+ *  however, still carry the ambiguity in their persisted superseded map — a
+ *  number that is live for one message yet the recorded old label of another.
+ *  For those, case 1 applies a resent pre-restart call to the CURRENT owner
+ *  while the model meant the old one, returning success. Live-first stays the
+ *  accepted resolution (rejecting dead-loops like #4797; translating to the
+ *  old owner would mistranslate legitimate post-restamp cites). Until such
+ *  legacy sessions are re-aligned the application is no longer silent:
+ *  dualIdentity below names every such ref so callers log it. */
 interface SupersededResolution<T extends { startRef: string; endRef: string } = { startRef: string; endRef: string; summary: string }> {
     rejection: string | null;
     translatedRanges: T[];
     translated: number;
+    /** #5199: refs that are LIVE for one message while still the recorded old
+     *  label of ANOTHER (the restamp re-issued an already-issued number). The
+     *  live-first resolution applies to the current owner — callers log these
+     *  so a replayed pre-restart citation is diagnosable instead of silent. */
+    dualIdentity: string[];
 }
 
 export function supersededRefRejection<T extends { startRef: string; endRef: string }>(
@@ -1190,7 +1200,7 @@ export function supersededRefRejection<T extends { startRef: string; endRef: str
     session: Session,
 ): SupersededResolution<T> {
     const superseded = session.restampSuperseded;
-    const out: SupersededResolution<T> = { rejection: null, translatedRanges: [], translated: 0 };
+    const out: SupersededResolution<T> = { rejection: null, translatedRanges: [], translated: 0, dualIdentity: [] };
     if (!superseded || superseded.size === 0) {
         out.translatedRanges = ranges.map((r) => ({ ...r }));
         return out;
@@ -1198,8 +1208,17 @@ export function supersededRefRejection<T extends { startRef: string; endRef: str
     const byRef = session.state.messageRefs?.byRef ?? {};
     const byRaw = session.state.messageRefs?.byRaw ?? {};
     const dead: string[] = [];
+    const dualIdentity = new Set<string>();
     const resolveEndpoint = (ref: string): string => {
-        if (byRef[ref] !== undefined) return ref;
+        const liveOwner = byRef[ref];
+        if (liveOwner !== undefined) {
+            // #5199: live AND still the recorded old label of another message —
+            // the restamp issued this number twice. Live-first wins (the
+            // accepted trade); record it so the caller can log the application.
+            const oldOwner = superseded.get(ref);
+            if (oldOwner !== undefined && oldOwner !== liveOwner) dualIdentity.add(ref);
+            return ref;
+        }
         const rawId = superseded.get(ref);
         if (rawId === undefined) return ref;
         const next = byRaw[rawId];
@@ -1215,6 +1234,7 @@ export function supersededRefRejection<T extends { startRef: string; endRef: str
         startRef: resolveEndpoint(range.startRef),
         endRef: resolveEndpoint(range.endRef),
     }));
+    out.dualIdentity = [...dualIdentity];
     if (dead.length === 0) return out;
     const listed = dead.slice(0, 5).join(", ");
     const more = dead.length > 5 ? ` (+${dead.length - 5} more)` : "";
@@ -1364,11 +1384,53 @@ function outOfRecommendedRanges(ranges: ParsedRange[], ctx: RewriteCtx): { offen
     return { offending, exempt };
 }
 
+/** #7333: is this request in the pressure band (usage ≥ maxContextLimit) or
+ *  emergency (usage ≥ emergencyThreshold)? Mirrors the kernel's own check
+ *  (kernel/src/nudge-text.ts: `!!breakdown?.emergencyOverride ||
+ *  !!breakdown?.overLimit`). The min-benefit floor drops to 1 in-band so
+ *  survival folds are never blocked. Fails safe to "not in band" (apply the
+ *  floor) when the prepare-time nudge is absent — a band fold is typically
+ *  large, and `minFoldBenefitTokens = 0` is the escape hatch. */
+function inPressureBandOrEmergency(ctx: RewriteCtx): boolean {
+    const b = ctx.lastNudge?.breakdown;
+    return !!b?.emergencyOverride || !!b?.overLimit;
+}
+
+/** #7333: the minimum net-reclaim (tokens) a model-initiated compress must
+ *  achieve to commit, below the pressure band. Default
+ *  AUTO_FOLD_MIN_BENEFIT_TOKENS (4096) — the same bar bili's own auto-fold
+ *  producer applies (#3444), so both fold producers share one benefit floor.
+ *  0 restores the legacy any-positive-shrink gate (the caller clamps to ≥ 1). */
+function minFoldBenefitTokens(config: Config): number {
+    return (config as ResolvedKernelConfig).minFoldBenefitTokens ?? AUTO_FOLD_MIN_BENEFIT_TOKENS;
+}
+
+export function refLedgerConflictRefusal(ctx: RewriteCtx): ProxyToolResult | undefined {
+    const refLedgerConflict = ctx.session.refLedgerConflict ?? [];
+    if (hasRefLedgerConflict(ctx.session)) {
+        const refs = Array.from(new Set(refLedgerConflict.map((c) => c.ref)));
+        const listed = refs.length > 0 ? ` for ref(s) ${refs.slice(0, 5).join(", ")}` : " inherited from an ambiguous ref ledger";
+        const more = refs.length > 5 ? ` (+${refs.length - 5} more)` : "";
+        ctx.log(
+            `[acp-proxy: compress REFUSED for ${ctx.session.id} — known retained or inherited ref-history ambiguity; raw messages, blocks, and the ref ledger preserved]`,
+        );
+        return compressResult(
+            `[Compression REFUSED: this session's retained ref history is ambiguous${listed}${more}. Retained or inherited references have conflicting raw-message owners. Compressing could fold the wrong messages, so nothing was changed. Raw messages, blocks, and the ref ledger are preserved. Read-only status, decompress, and export still work; no refs were translated, renumbered, or deleted automatically. Re-read acp_status, or export and continue in a new session if the labels remain inconsistent.]`,
+            "refused",
+            0,
+            "ref-ledger-conflict",
+        );
+    }
+    return undefined;
+}
+
 export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: RewriteCtx, opts?: { loopTracking?: boolean }): ProxyToolResult {
     // #2146: preflight overflow-compress is bili's OWN internal lane — its
     // failures have separate reporting (noteSkip) and must not arm the
     // model-facing circuit breaker on attempts the model never made.
     const trackLoop = opts?.loopTracking !== false;
+    const conflict = refLedgerConflictRefusal(ctx);
+    if (conflict) return conflict;
     // #5683/#5943: unprompted-compression policy gate (timing). Model-initiated
     // calls only — bili's own overflow backstop folds ride loopTracking:false
     // above and never reach this check, so availability is unaffected even when
@@ -1605,6 +1667,21 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             return compressResult(`[Compression REFUSED: out-of-bounds compression is disabled on this route (compress.requireRecommendation) — span(s) ${listed} contain content bili does not currently recommend folding.${advice}]`, "refused", 0, "out-of-recommendation");
         }
     }
+    if (supersededRes.dualIdentity.length > 0) {
+        // #5199: cited number(s) that are live for their CURRENT owner while
+        // still the recorded pre-restamp label of a DIFFERENT message. A
+        // replayed pre-restart call may have meant the old owner — the fold
+        // proceeds against the current one (the live-first trade), but the
+        // application must be visible. Salted ids only (#1454 pattern).
+        const detail = supersededRes.dualIdentity.map((ref) => {
+            const owners = [ctx.session.state.messageRefs?.byRef?.[ref], ctx.session.restampSuperseded?.get(ref)]
+                .filter((o): o is string => typeof o === "string")
+                .map((o) => saltedMsgIdForLog(o))
+                .join("/");
+            return `${ref}=${owners}`;
+        }).join(", ");
+        ctx.log(`[acp-proxy: ⚠️ compress applied onto reused ref number(s): ${detail} — each is live for its current owner yet was issued to a different message before the ledger alignment; a replayed pre-restart citation may have intended the old owner (#5199; direction decision #5204)]`);
+    }
     if (ctx.messages.length > 0) {
         const ids = ctx.messages.slice(0, 10).map((m) => `${saltedMsgIdForLog(m.id)}(${(m.text ?? "").length}c)`).join(", ");
         ctx.log(`[acp-proxy: first msg ids: ${ids}]`);
@@ -1719,23 +1796,47 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                 netDelta += defaultCountTokens(prev) - defaultCountTokens(b.summary);
             }
         }
-        if (r.blocksCreated > 0 && touchedBlocks > 0 && netDelta <= 0) {
+        // #7333: minimum-benefit floor — generalizes the #2748 no-net-shrink
+        // gate. A committed fold rewrites the context prefix and re-bills the
+        // prompt-cache tail, so a burst of tiny model-initiated folds (one
+        // nudge → many small folds) re-bills the tail repeatedly for almost no
+        // reclaim. Below the pressure band, refuse sub-floor folds with a
+        // teaching receipt (batch the listed ranges into ONE call, or continue)
+        // instead of committing them. At/above maxContextLimit or in emergency
+        // the floor drops to 1 — survival folds are never blocked.
+        // minFoldBenefitTokens = 0 restores the legacy any-positive-shrink gate
+        // (floor clamps to 1). Refold-only calls (blocksCreated = 0) keep
+        // skipping this gate, exactly as today.
+        // The floor is a MODEL-FACING bar: it gates the model-initiated path
+        // (trackLoop) only. Bili's own overflow backstop folds ride
+        // loopTracking:false and must not be gated by a benefit floor — for
+        // them the floor stays at 1, i.e. the original no-net-shrink gate.
+        const minBenefitFloor = trackLoop
+            ? (inPressureBandOrEmergency(ctx) ? 1 : Math.max(1, minFoldBenefitTokens(ctx.config)))
+            : 1;
+        if (r.blocksCreated > 0 && touchedBlocks > 0 && netDelta < minBenefitFloor) {
+            const gateReason = netDelta <= 0 ? "gate:no-net-shrink" : "gate:below-min-benefit";
             const detail = ranges.map((rg) => `${rg.startRef}–${rg.endRef}`).join(", ");
             const revNote = revs.length > 0
                 ? ` Note: startId > endId in range(s) ${revs.map((rg) => `${rg.startRef}→${rg.endRef}`).join(", ")} — your refs were reversed and normalized to ascending order before evaluation.`
                 : "";
-            const netDesc = netDelta < 0
-                ? `committing it would grow the context by ${-netDelta} token(s)`
-                : `committing it leaves the context size unchanged`;
             // #847 repeat-guard: re-issuing the SAME bloated range escalates
             // advice; deliberately NOT fed into the #2146 circuit breaker — a
             // too-long summary is recoverable (write a shorter one), so arming
             // "stop calling compress entirely" would wrongly kill legit folds.
             const specKey = normalizedSpecKey(ranges);
             const repeatGuard = recordCompressFailure(ctx.session, specKey);
-            ctx.log(`[acp-proxy: compress REFUSED ${detail} — no net shrink (net delta=${netDelta} tok across ${touchedBlocks} touched block(s)); state left uncommitted, prefix cache untouched]`);
-            const receipt = `[Compression refused: no net shrink — the summary you supplied is not smaller than the range it replaces (${netDesc}). Nothing was folded: no block was created and the context prefix/cache were left untouched.${revNote} Do not re-issue this same range and summary; supply a much shorter summary for the range, target a larger span so the summary shrinks it, or continue your task without compressing.${repeatGuard !== "" ? " " + repeatGuard : ""}]`;
-            return compressResult(receipt, "refused", 0, "gate:no-net-shrink");
+            ctx.log(`[acp-proxy: compress REFUSED ${detail} — ${gateReason} (net delta=${netDelta} tok across ${touchedBlocks} touched block(s), floor=${minBenefitFloor}); state left uncommitted, prefix cache untouched]`);
+            let receipt: string;
+            if (gateReason === "gate:below-min-benefit") {
+                receipt = `[Compression refused: below minimum benefit — this call would reclaim only ${netDelta} token(s), below compress.minFoldBenefitTokens (${minBenefitFloor}). Every committed fold rewrites the context prefix and re-bills the prompt-cache tail, so a burst of tiny folds re-bills the tail for almost no reclaim.${revNote} Put the other listed ranges into ONE compress call so the summary covers them together, or continue your task without compressing. Nothing was folded and the cache is untouched.${repeatGuard !== "" ? " " + repeatGuard : ""}]`;
+            } else {
+                const netDesc = netDelta < 0
+                    ? `committing it would grow the context by ${-netDelta} token(s)`
+                    : `committing it leaves the context size unchanged`;
+                receipt = `[Compression refused: no net shrink — the summary you supplied is not smaller than the range it replaces (${netDesc}). Nothing was folded: no block was created and the context prefix/cache were left untouched.${revNote} Do not re-issue this same range and summary; supply a much shorter summary for the range, target a larger span so the summary shrinks it, or continue your task without compressing.${repeatGuard !== "" ? " " + repeatGuard : ""}]`;
+            }
+            return compressResult(receipt, "refused", 0, gateReason);
         }
         ctx.session.state = res.state;
         // #2627 backstop: no committed state may carry outbound-only turn-
@@ -1804,7 +1905,8 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             const errs = r.errors.join("; ") || "no blocks created";
             // #2362: machine-readable failure class for the [plugin] execution
             // line — outcome=refused alone never says why in the logs.
-            const gateReason = /cannot be anchored/.test(errs) ? "gate:cannot-anchor"
+            const gateReason = /overlap another range/i.test(errs) ? "gate:overlap"
+                : /cannot be anchored/.test(errs) ? "gate:cannot-anchor"
                 : /already compressed/.test(errs) ? "gate:already-compressed"
                 : /requested range\(s\) resolved/.test(errs) ? "gate:none-resolved"
                 : /too small/.test(errs) ? "gate:too-small"
@@ -2115,6 +2217,17 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // so the next nudge decision sees post-compress reality instead of
         // re-firing on the stale pre-compress number (#252 double-inject).
         ctx.session.stats.compressCreditTokens = (ctx.session.stats.compressCreditTokens ?? 0) + r.tokensCompressed;
+        // #4700: restore the writer of the cumulative savings counter. It died
+        // with the kernel import, and #2734's web derivation from ACTIVE blocks'
+        // compressedTokens is the only live source left — so whenever folded
+        // blocks deactivate (client-side /compact archive, orphan-GC, tier
+        // distillation, host expand) the SAVED column collapses to 0 even
+        // though real folds happened. Credit the gross at this single commit
+        // point shared by every lane (tool-driven proxy/plugin folds AND
+        // preflight): refused paths return earlier, partial folds'
+        // r.tokensCompressed counts only successful ranges, and in-place
+        // refolds report tokens 0, so nothing double-counts.
+        ctx.session.stats.tokensSaved += r.tokensCompressed;
         // #1911: deliberately NO estimate fallback here. Writing viewTokens − S
         // into lastInputTokens would leave an estimate-grade value in a
         // usage-grade field (source stays "usage") and arm kernel context-space

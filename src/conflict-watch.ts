@@ -13,7 +13,7 @@ import { markDirty, type Session } from "./session.js";
 import { isCodexClient } from "./codex-compact.js";
 import { isAntigravityClient, isDisplayOnlyConflictDetail, isSiblingConflictDetail } from "./thirdparty-scan.js";
 
-type ConflictKind = "third-party-plugin" | "unannounced-rewrite" | "orphan-reap" | "native-compaction" | "native-compaction-inferred" | "identity-orphan" | "id-churn-adoption";
+type ConflictKind = "third-party-plugin" | "unannounced-rewrite" | "orphan-reap" | "native-compaction" | "native-compaction-inferred" | "identity-orphan" | "id-churn-adoption" | "fold-vacuum" | "absent-retire" | "host-content-mutation";
 
 export interface ConflictEvent {
     at: number;
@@ -207,10 +207,27 @@ export function formatConflictSection(events: ConflictEvent[], now: number = Dat
     // landing was fully rebased onto (#2372/#2432) — handled, no ongoing risk. Gated to the
     // pure case so mixed ledgers keep their existing tier verbatim.
     const handledNativeOnly = meaningful.length > 0 && meaningful.every((e) => e.kind === "native-compaction");
+    // #2438 F1-a: a ledger whose every event is a fold-substrate vacuum report
+    // is bili's OWN terminal diagnostic, not external-rewrite evidence — gate
+    // the pure case like the #2802/#2912 tiers so mixed ledgers stay verbatim.
+    const vacuumOnly = meaningful.length > 0 && meaningful.every((e) => e.kind === "fold-vacuum");
+    // #5786: a ledger whose every meaningful event is a cross-build id re-mint that
+    // fold-reconcile fully RE-ANCHORED (#4131/#3642) is bili's own recovery — no second
+    // compressor, no compaction boundary, no data loss. Gated to the pure case so mixed
+    // ledgers keep their existing tier verbatim (same discipline as #2912/#2802-review).
+    const churnAdoptOnly = meaningful.length > 0 && meaningful.every((e) => e.kind === "id-churn-adoption");
+    // #5395: byte-verified host-side MUTATION (a host tool-result pruner spliced
+    // its sentinel into folded content; bili re-anchored onto the pruned bytes).
+    // Own tier: it IS confirmed second-compressor evidence (the header says so),
+    // but unlike a native-compaction landing bili already REPAIRED it — the
+    // advice must name the mechanism and the switch, not command a hunt.
+    const hostMutationPresent = meaningful.some((e) => e.kind === "host-content-mutation");
     const activeConfirmed = confirmed.some((e) => now - e.at <= CONFLICT_ACTIVE_WINDOW_MS);
-    lines.push(`COMPRESSION CONFLICTS — ${events.length} event(s) in this session (${active.length} active · ${historical.length} historical; active = within ${CONFLICT_ACTIVE_WINDOW_MS / 86_400_000} days). ${foreignConfirmed || nativePresent
+    lines.push(`COMPRESSION CONFLICTS — ${events.length} event(s) in this session (${active.length} active · ${historical.length} historical; active = within ${CONFLICT_ACTIVE_WINDOW_MS / 86_400_000} days). ${foreignConfirmed || nativePresent || hostMutationPresent
         ? "Two compressors on one conversation (bili + another compression plugin — third-party or bili's own sibling — or client native compaction) double-compress and corrupt message refs:"
-        : "Diagnostic evidence that something outside bili touched this conversation — how strong that evidence is is tiered below:"}`);
+        : churnAdoptOnly
+            ? "Recorded evidence that bili itself re-minted message ids across builds and fully re-anchored them (no second compressor, no data loss):"
+            : "Diagnostic evidence that something outside bili touched this conversation — how strong that evidence is is tiered below:"}`);
     for (const e of events.slice(-10)) {
         lines.push(`  [${fmtTime(e.at)}] ${e.kind} — ${e.detail}`);
     }
@@ -251,12 +268,39 @@ export function formatConflictSection(events: ConflictEvent[], now: number = Dat
         advice = active.length > 0
             ? "The events above are client-native compaction landings bili ALREADY rebased onto (#2372/#2432): each detected checkpoint rebuilt the fold base, so there is no ongoing double-compression risk and nothing to disable. If you did not expect these sessions to auto-compact, review the client's own auto-compaction setting; otherwise clear this ledger — Web UI conflict banner / session page, or POST /__bili/conflicts/clear?session=<id>."
             : "All events above are client-native compaction landings older than 7 days (historical stock) that bili already rebased onto (#2372/#2432): handled at the time, no ongoing risk. Clear this ledger — Web UI conflict banner / session page, or POST /__bili/conflicts/clear?session=<id>.";
+    } else if (churnAdoptOnly) {
+        // #5786: bili's own cross-build id re-mint, fully adopted by fold-reconcile (every
+        // covered id re-anchored, 0 unmatched) with NO compaction boundary marked — the fold
+        // state survived intact. Not a second compressor and not auto-compaction: nothing to
+        // hunt for or disable. Say so plainly instead of routing the user into the
+        // [suspected]-plugin verify-first errand below.
+        advice = active.length > 0
+            ? "The events above are cross-build id re-mints that bili itself adopted (#4131/#3642): fold-reconcile re-anchored every covered id (0 unmatched) and marked NO compaction boundary, so the fold state survived intact. There is NO second compressor and NO auto-compaction to disable — nothing to act on. Clear this ledger if you want it gone — Web UI conflict banner / session page, or POST /__bili/conflicts/clear?session=<id>."
+            : "All events above are cross-build id re-mints older than 7 days (historical stock) that bili already adopted (#4131/#3642): the fold state was re-anchored intact at the time, no ongoing risk. Clear this ledger — Web UI conflict banner / session page, or POST /__bili/conflicts/clear?session=<id>.";
+    } else if (hostMutationPresent) {
+        // #5395: already-repaired mutation — say so plainly (the conversation
+        // stayed coherent; bili re-anchored automatically) and name the switch
+        // that stops recurrence. Gated to ledgers carrying at least one such
+        // event; mixed ledgers keep their existing tier verbatim (first match
+        // wins, same as every branch above).
+        advice = active.length > 0
+            ? "The events above are byte-verified host-side mutations: a host compression plugin (tool-result pruner) rewrote content bili had folded, and bili re-anchored its fold state onto the rewritten bytes automatically — the conversation stays coherent, but two compressors ARE touching this session. To stop the recurrence disable the host's tool-result pruning/compaction plugins (keep exactly one compressor per conversation); otherwise clear this ledger."
+            : "All events above are byte-verified host-side mutations older than 7 days (historical stock) that bili already re-anchored onto automatically: no ongoing corruption, but the host's tool-result pruning/compaction plugins were active alongside bili. If you did not expect them, disable them; otherwise clear this ledger.";
     } else if (orphanOnly) {
         // A headerless replay does not prove that the original client moved.
         // Older ledgers may contain tail-only matches; neither proves state loss.
         advice = active.length > 0
             ? "The events above are possible identity-loss replays (#2791 family): an anonymous request shared history with an identified conversation. This does NOT prove that the original client stopped sending its id or that fold continuity was lost; older tail-only matches can also come from unrelated auxiliary requests. Original session state is retained. Verify whether subsequent main requests still use the original conversation id. There is NO second compressor to hunt for and no auto-compaction to disable."
             : "All events above are possible identity-loss replays older than 7 days (historical stock), not proof of continuity loss. Older tail-only matches may be unrelated auxiliary requests. Verify the client's main requests still use their conversation id, then clear this ledger — Web UI conflict banner / session page, or POST /__bili/conflicts/clear?session=<id>.";
+    } else if (vacuumOnly) {
+        // #2438 F1-a: fold-substrate vacuum — bili's OWN terminal diagnostic
+        // (stored folds lost every anchorable surface to a host representation
+        // rewrite). Commanding a plugin hunt or an auto-compaction toggle here
+        // would send the reader after a cause that does not exist; the recovery
+        // path is host-side (resend matching bytes) or a fresh conversation.
+        advice = active.length > 0
+            ? "The events above are fold-substrate vacuum reports (#2438 F1-a): this session's stored folds no longer expose any anchorable surface — the host resent history matching none of the folded originals, so coverage cannot re-establish by itself and every covered original stays unfolded on the wire. There is NO second compressor involved and nothing to disable: summaries are retained. Recovery happens when the host resends matching bytes again (e.g. switching back to the original route/model); otherwise start a fresh conversation."
+            : "All events above are fold-substrate vacuum reports older than 7 days (historical stock): the coverage loss named above already happened and the summaries were retained. If the sessions are gone, clear this ledger — Web UI conflict banner / session page, or POST /__bili/conflicts/clear?session=<id>.";
     } else if (signals.length === 0) {
         advice = active.length > 0
             ? "Every event above is [suspected]: confirm each named plugin really compresses before removing anything — do not drop a read-only tool on the strength of its name."

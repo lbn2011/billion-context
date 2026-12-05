@@ -57,7 +57,7 @@ import { DSH_BUILD_CHECK, emitNewerClientBuildNote, isDshGoHost, walkUpNodeModul
 import { ensureProxyRunning, LAUNCHER_DEFAULT_HOST, requestInstanceShutdown } from "../launcher.js";
 import { isVersionNewer } from "../update.js";
 import { VERSION } from "../version.js";
-import { APIG_RESIGN_SCHEME, unresolvedRefusals } from "../apig-resign.js";
+import { APIG_RESIGN_SCHEME, KNOWN_SIGNATURE_SCHEMES, unresolvedRefusals } from "../apig-resign.js";
 import { adminRelayEnabled, resolveResignSettings } from "../config.js";
 import { decodeRequestBody } from "../content-encoding.js";
 import { dshContextTabEnabled, dshContextTabLabel, limitsDecodedBytes } from "../knobs.js";
@@ -67,7 +67,7 @@ import { bodyOverWindowDetail as sharedBodyOverWindowDetail, getDeclaredModelEnd
 import { matchModelEndpoint, loadDeclaredModelEndpoints } from "../model-endpoints.js";
 import { runOutsideFetchChain } from "./fetch-chain/index.js";
 import { installNativeWebSocketIntercept } from "./native-ws-intercept.js";
-import { asciiHeaderValue, fetchManifest, fetchProxyManifestVersion, fetchProxyVersion, fetchStatus, fetchStatusLatest, forwardTool, reportAttributionHealth, reportRuntimeInfo, reportUnroutedEndpoints, waitForProxyVersion, type ManifestTool } from "./shared.js";
+import { asciiHeaderValue, fetchManifest, fetchProxyManifestVersion, fetchProxyVersion, fetchStatus, fetchStatusLatest, forwardTool, isTransientConnectionError, reportAttributionHealth, reportRuntimeInfo, reportUnroutedEndpoints, waitForProxyVersion, withConnectionRetry, type ManifestTool } from "./shared.js";
 import { createForkAdopter, sideShapedBody } from "./fork-adopt.js";
 import { detectWireFormat } from "acp-kernel/wire";
 import { coreAlignEnvelopeIds, laneMsgIdsForOpenAiWire, laneMsgIdsForResponsesWire, laneMsgIdsForWire } from "./pi-msgids.js";
@@ -532,12 +532,15 @@ function modelInfoRetryCooldownMs(): number {
     const parsed = raw === undefined ? Number.NaN : Number(raw);
     return Number.isFinite(parsed) && parsed >= 0 ? parsed : MODEL_INFO_RETRY_COOLDOWN_MS;
 }
+// How long after a resolve starts a dispatch may wait on it before its first
+// fetch; a slow or hung resolver must never stall the stream beyond this.
+const MODEL_INFO_DISPATCH_WAIT_MS = 2_000;
 const modelInfo: {
     byKey: Map<string, ModelInfoEntry>;
-    refreshingKeys: Set<string>;
+    refreshingKeys: Map<string, Promise<void>>;
     retryAtByKey: Map<string, number>;
     services?: { llm?: PluginContext["llm"]; agentDefaultModel?: PluginContext["agentDefaultModel"] };
-} = { byKey: new Map(), refreshingKeys: new Set(), retryAtByKey: new Map() };
+} = { byKey: new Map(), refreshingKeys: new Map(), retryAtByKey: new Map() };
 
 function modelInfoKey(provider: string, model: string): string {
     return `${provider}\u0000${model}`;
@@ -562,8 +565,12 @@ function normalizeModelTarget(provider: unknown, model: unknown): { provider: st
 // #2381: the model THIS request routes to — the session's own live header
 // first (exact at fetch time, correct across per-session model switches), the
 // host's global default selection only as fallback. Any miss degrades to
-// pre-#2381 behavior; it never yields a wrong model.
+// pre-#2381 behavior; it never yields a wrong model. Inside an llm/stream
+// dispatch the model that dispatch itself streams to wins (auxiliary calls
+// may run on a different model than the session's).
 function sessionModelTargetOf(ctx: PluginContext): { provider: string; model: string } | undefined {
+    const scoped = dispatchScope.getStore()?.modelTarget;
+    if (scoped !== undefined) return scoped;
     try {
         const init = ctx.agents?.currentInitiator?.();
         const header = init?.session?.requestHeader?.();
@@ -621,7 +628,10 @@ export function bodyOverWindowDetail(
     return sharedBodyOverWindowDetail(body?.bytes, rawBodyStringOf(init), declaredWindow);
 }
 
-function refreshModelInfo(origin: string | undefined, target?: { provider: string; model: string }): void {
+// Returns a wait handle for the target's in-flight resolve (settles when it
+// lands, or MODEL_INFO_DISPATCH_WAIT_MS after it started), undefined when
+// there is nothing to wait for.
+function refreshModelInfo(origin: string | undefined, target?: { provider: string; model: string }): Promise<void> | undefined {
     const svc = modelInfo.services;
     if (svc === undefined) return;
     const sel = target ?? globalModelTarget(svc);
@@ -636,7 +646,7 @@ function refreshModelInfo(origin: string | undefined, target?: { provider: strin
     if (cached !== undefined && cached.contextWindow !== undefined) return;
     const retryAt = modelInfo.retryAtByKey.get(key);
     if (cached !== undefined && retryAt !== undefined && Date.now() < retryAt) return;
-    if (modelInfo.refreshingKeys.has(key)) return;
+    if (modelInfo.refreshingKeys.has(key)) return modelInfo.refreshingKeys.get(key);
     // The host registers llm as a service object, so resolveModelInfo needs its
     // receiver; called detached below, this threw
     // "Cannot read properties of undefined (reading 'resolveModelInfoFor')"
@@ -648,9 +658,8 @@ function refreshModelInfo(origin: string | undefined, target?: { provider: strin
         evictModelInfoEntries();
         return;
     }
-    modelInfo.refreshingKeys.add(key);
     modelInfo.retryAtByKey.set(key, Date.now() + modelInfoRetryCooldownMs());
-    void Promise.resolve()
+    const flight = Promise.resolve()
         .then(() => resolve(provider, model))
         .then((info) => {
             // Per-key commit (#2381): the entry belongs to its OWN key, so a
@@ -690,6 +699,9 @@ function refreshModelInfo(origin: string | undefined, target?: { provider: strin
                 }).catch(() => {});
             }
         });
+    const waitable = Promise.race([flight, new Promise<void>((done) => { setTimeout(done, MODEL_INFO_DISPATCH_WAIT_MS).unref?.(); })]);
+    modelInfo.refreshingKeys.set(key, waitable);
+    return waitable;
 }
 
 function errMessage(err: unknown): string {
@@ -838,6 +850,24 @@ export async function verifyAttachAndRecover(attachOrigin: string): Promise<stri
         if (landingOwnsRegister(attachOrigin)) {
             register.base = undefined;
             register.retryAt = 0;
+        }
+        // #7176: the DEVICE the model channel rides must be released too.
+        // readyOrigin() short-circuits on state.origin (native-intercept
+        // :1137), so leaving a proven-dead target bound there kept every later
+        // model request rewritten onto it and failing — the documented
+        // "model requests go direct (uncompressed)" degradation could never
+        // run, and the only way out was the proxy returning. spawnFallback
+        // already drops it (with the preset unfreeze it needs, because it then
+        // spawns); this branch must NOT spawn (#1365: a second instance serves
+        // tools while the model channel stays pinned, and every bili tool call
+        // 404s), so only the origin plane is cleared: the preset env stays, the
+        // re-check loop keeps probing via maybeRetry, and traffic degrades to
+        // direct until the target answers again.
+        if (state.origin === pinned || state.origin === attachOrigin) {
+            state.origin = undefined;
+            persistClientEvent(
+                `attach target ${pinned} is down — model requests degrade to direct (uncompressed) until it answers again; bili tools stay unbound (the channel is pinned, so no second instance is spawned)`,
+            );
         }
         return undefined;
     }
@@ -988,6 +1018,15 @@ type ToolsOwner = {
     definitions: Map<string, ToolDefinition>;
 };
 let toolsOwner: ToolsOwner | undefined;
+// #7705: DSH's ToolsService.get(name) is an uncached full view() scan and the
+// host emits tools/change on EVERY MCP tool registration during cold boot, so
+// restoring synchronously on each event was an O(N_mcp × 2 × N_bili) CPU spike
+// (12.3s of a 30.9s portToWindow slice). Coalesce the burst on a fixed window:
+// the timer is armed once and never reset by later events, so a sustained
+// startup burst cannot starve restoration (restoreTools runs at most once per
+// window) while the explicit registerTools() path stays synchronous.
+const TOOLS_CHANGE_COALESCE_MS = 50;
+let restoreTimer: NodeJS.Timeout | undefined;
 
 function toolsAreReady(): boolean {
     const owner = toolsOwner;
@@ -1004,6 +1043,12 @@ function restoreTools(owner: ToolsOwner): void {
     register.toolsReady = false;
     try {
         let adopted = 0;
+        // #7705: true once a definition actually went through ctx.tools.register
+        // (was NOT already visible). When it stays false, every definition was
+        // confirmed present in this same synchronous pass, so the post-loop
+        // toolsAreReady() re-scan (a second full ctx.tools.get sweep) is
+        // redundant and skipped.
+        let registeredAny = false;
         for (const [name, definition] of owner.definitions) {
             if (owner.ctx.tools.get?.(name) !== undefined) {
                 adopted++;
@@ -1016,6 +1061,7 @@ function restoreTools(owner: ToolsOwner): void {
                 // activation restore (#6702). Proxy death runs no effect — the
                 // registration survives it (#3380).
                 owner.ctx.tools.register(definition);
+                registeredAny = true;
             } catch (err) {
                 if (!errMessage(err).includes("already registered")) throw err;
                 adopted++;
@@ -1026,15 +1072,51 @@ function restoreTools(owner: ToolsOwner): void {
             persistClientEvent(`tool registration adopted ${adopted} pre-existing registration(s) from this process — continuing`);
         }
         register.toolsReady = owner.definitions.size > 0;
-        if (!toolsAreReady()) throw new Error("bili: tool registrations did not become visible");
+        // #7705: skip the post-loop toolsAreReady() re-scan only when nothing
+        // was registered AND the manifest is non-empty — every definition was
+        // then confirmed visible in this same synchronous pass, so a second
+        // full ctx.tools.get sweep is redundant. When a registration actually
+        // happened the host may attach it to the fiber asynchronously (and an
+        // empty manifest keeps the pre-fix throw), so the re-scan stays intact.
+        if (registeredAny || owner.definitions.size === 0) {
+            if (!toolsAreReady()) throw new Error("bili: tool registrations did not become visible");
+        }
     } finally {
         owner.restoring = false;
+    }
+}
+
+// #7705: fixed-window coalescing for the tools/change burst. scheduleRestoreTools
+// arms the timer once (later events in the same window are no-ops); clearRestoreTimer
+// drops a pending window on teardown / owner replacement / test reset.
+function scheduleRestoreTools(owner: ToolsOwner): void {
+    if (restoreTimer !== undefined) return;
+    restoreTimer = setTimeout(() => {
+        restoreTimer = undefined;
+        try {
+            restoreTools(owner);
+        } catch (err) {
+            register.toolsReady = false;
+            register.lastRegistrationError = errMessage(err);
+            armRecoveryTimer();
+        }
+    }, TOOLS_CHANGE_COALESCE_MS);
+    restoreTimer.unref?.();
+}
+
+function clearRestoreTimer(): void {
+    if (restoreTimer !== undefined) {
+        clearTimeout(restoreTimer);
+        restoreTimer = undefined;
     }
 }
 
 function beginToolsOwner(ctx: PluginContext): ToolsOwner {
     if (ctx.effect === undefined && toolsOwner?.ctx === ctx && !toolsOwner.closed) return toolsOwner;
     if (toolsOwner !== undefined) toolsOwner.closed = true;
+    // #7705: a stale coalescing timer captured the previous owner — drop it so
+    // the new activation's first tools/change arms a fresh window.
+    clearRestoreTimer();
     const owner: ToolsOwner = { ctx, closed: false, restoring: false, definitions: new Map() };
     toolsOwner = owner;
     register.toolsReady = false;
@@ -1045,6 +1127,9 @@ function beginToolsOwner(ctx: PluginContext): ToolsOwner {
         if (toolsOwner === owner) {
             register.toolsReady = false;
             register.pending = undefined;
+            // #7705: the owner is gone — a pending coalescing restore would only
+            // early-return, so clear it to keep the event loop quiet.
+            clearRestoreTimer();
         }
     }, "bili: tool registration lifetime");
     ctx.on?.("tools/change", () => {
@@ -1056,13 +1141,9 @@ function beginToolsOwner(ctx: PluginContext): ToolsOwner {
         // releasing. Hosts without a fiber expose no state and keep restoring.
         const fiberState = (owner.ctx as { fiber?: { state?: number } }).fiber?.state;
         if (fiberState !== undefined && fiberState !== 1 && fiberState !== 2) return;
-        try {
-            restoreTools(owner);
-        } catch (err) {
-            register.toolsReady = false;
-            register.lastRegistrationError = errMessage(err);
-            armRecoveryTimer();
-        }
+        // #7705: coalesce the burst — a fixed-window timer (armed once, never
+        // reset) bounds the restore to one per window instead of one per event.
+        scheduleRestoreTools(owner);
     });
     return owner;
 }
@@ -1267,6 +1348,7 @@ interface LlmDispatchScope {
     // #6880: the dispatch's declared purpose (dsh auxiliary calls; absent
     // for conversation turns).
     purpose?: string;
+    modelTarget?: { provider: string; model: string };
 }
 const dispatchScope = new AsyncLocalStorage<LlmDispatchScope>();
 
@@ -1801,33 +1883,29 @@ function latestSessionNote(status: Record<string, unknown>, requestedSid: string
         : `⚠️ bili: could not identify the current session — showing ${resolved} instead.`;
 }
 
-async function statusOutcome(ctx: PluginContext, invocation?: CommandInvocation): Promise<CommandOutcome> {
-    const base = register.base;
-    if (!base) {
-        // #3380 P3: toolsReady implies a proxy WAS serving this session — a
-        // missing origin is then a transient outage with recovery running,
-        // not a missing install.
-        return {
-            kind: "error",
-            text: register.toolsReady
-                ? "bili: proxy temporarily unreachable — it was serving this session before and recovery is running in the background; compression resumes automatically when it answers."
-                : "bili: no proxy detected — install via `bili plugin install dsh` or launch through `bili dsh`.",
-        };
-    }
-    maybeRetry(ctx);
-    // #3380 P3: wire-mode exposure — the proxy answers but the local tools are
-    // down, so every model request rides bili WITHOUT identity headers
-    // (anonymous zero-fold sessions, no compression). Say so in the panel the
-    // user already looks at instead of letting it stay silent.
-    const wireNote = !register.toolsReady && !register.dead
-        ? `⚠️ bili tools NOT registered — model requests ride bili WITHOUT identity headers (wire mode: no compression, anonymous sessions). Last error: ${register.lastRegistrationError ?? "unknown"}. Restart dsh to restore; retries continue in the background.\n\n`
-        : "";
+// #3380 P3 / #7758: the "proxy was serving, now momentarily unreachable" notice. Two
+// distinct triggers share it: (a) register.base was cleared (respawn gave up / dead-attach /
+// failed spawn — recovery running in the background) and (b) base is still valid but the port
+// is momentarily dead during a FAST respawn window (connection refused). Both are transient.
+const DSH_TRANSIENT_UNREACHABLE_TEXT =
+    "bili: proxy temporarily unreachable — it was serving this session before and recovery is running in the background; compression resumes automatically when it answers.";
+
+// The host keeps its tool registrations when a previously serving proxy loses its origin (#3380).
+function missingProxyOutcome(): CommandOutcome {
+    return {
+        kind: "error",
+        text: register.toolsReady
+            ? DSH_TRANSIENT_UNREACHABLE_TEXT
+            : "bili: no proxy detected — install via `bili plugin install dsh` or launch through `bili dsh`.",
+    };
+}
+
+async function readStatusPanel(base: string, sid: string | undefined, wireNote: string): Promise<CommandOutcome> {
     // #1677: the command executor hands us the invoking session via the invocation —
     // DSH never establishes the AsyncLocalStorage boundary on the command path, so
     // currentInitiator() is always empty here and relying on it made /acp silently
     // show ANOTHER (most-recently-active) session's panel. Prefer the invocation's
     // agent session id; fall back to ALS attribution, then the latest-session fallback.
-    const sid = invocationSidOf(invocation) ?? sessionIdOf(ctx);
     let fellBackToLatest = false;
     let status: Record<string, unknown> | undefined = sid !== undefined ? await fetchStatus(base, sid) : undefined;
     if (status === undefined) {
@@ -1868,23 +1946,39 @@ async function statusOutcome(ctx: PluginContext, invocation?: CommandInvocation)
     };
 }
 
+async function statusOutcome(ctx: PluginContext, invocation?: CommandInvocation): Promise<CommandOutcome> {
+    const base = register.base;
+    if (!base) return missingProxyOutcome();
+    maybeRetry(ctx);
+    // #3380 P3: wire-mode exposure — the proxy answers but the local tools are
+    // down, so every model request rides bili WITHOUT identity headers
+    // (anonymous zero-fold sessions, no compression). Say so in the panel the
+    // user already looks at instead of letting it stay silent.
+    const wireNote = !register.toolsReady && !register.dead
+        ? `⚠️ bili tools NOT registered — model requests ride bili WITHOUT identity headers (wire mode: no compression, anonymous sessions). Last error: ${register.lastRegistrationError ?? "unknown"}. Restart dsh to restore; retries continue in the background.\n\n`
+        : "";
+    const sid = invocationSidOf(invocation) ?? sessionIdOf(ctx);
+    // #7758: a fast proxy respawn opens a ~1.4s window where the port is momentarily dead —
+    // retry the read briefly, then show the friendly "temporarily unreachable" notice instead
+    // of a bare `fetch failed`.
+    try {
+        return await withConnectionRetry(() => readStatusPanel(base, sid, wireNote));
+    } catch (err) {
+        if (isTransientConnectionError(err)) {
+            // #7758: the "was serving, now recovering" notice is only accurate when the proxy
+            // WAS serving (toolsReady). Otherwise fall back to the plain "not reachable".
+            return { kind: "error", text: register.toolsReady ? DSH_TRANSIENT_UNREACHABLE_TEXT : `bili: proxy not reachable at ${base} — is the bili proxy still running?` };
+        }
+        throw err;
+    }
+}
+
 /** One `/acp-cache` invocation (#1146): same report as the acp_cache tool.
  *  Session-bound when the host exposes the current session id, else resolved
  *  through the status endpoint's latest-active fallback. The host's command
  *  API passes no arguments, so this lane always shows the default
  *  (summary-ledger) report — no `full`. */
-async function cacheOutcome(ctx: PluginContext, invocation?: CommandInvocation): Promise<CommandOutcome> {
-    const base = register.base;
-    if (!base) {
-        return {
-            kind: "error",
-            text: "bili: no proxy detected — install via `bili plugin install dsh` or launch through `bili dsh`.",
-        };
-    }
-    maybeRetry(ctx);
-    // #1677: same session-resolution fix as /acp — the command path carries no ALS
-    // attribution, so prefer the invocation's agent session id over currentInitiator().
-    const sid = invocationSidOf(invocation) ?? sessionIdOf(ctx);
+async function readCacheReport(base: string, sid: string | undefined): Promise<CommandOutcome> {
     let target = sid;
     let fallbackNote: string | undefined;
     if (target === undefined) {
@@ -1895,7 +1989,11 @@ async function cacheOutcome(ctx: PluginContext, invocation?: CommandInvocation):
                 target = cid;
                 fallbackNote = latestSessionNote(status ?? {}, sid);
             }
-        } catch {
+        } catch (err) {
+            // #7758: a connection error means the port is momentarily dead (fast respawn) —
+            // re-throw so withConnectionRetry can retry; other errors (timeout) keep the
+            // historical swallow-to-undefined behavior.
+            if (isTransientConnectionError(err)) throw err;
             target = undefined;
         }
     }
@@ -1903,7 +2001,8 @@ async function cacheOutcome(ctx: PluginContext, invocation?: CommandInvocation):
         let version: string | undefined;
         try {
             version = await fetchProxyVersion(base);
-        } catch {
+        } catch (err) {
+            if (isTransientConnectionError(err)) throw err;
             version = undefined;
         }
         if (version) {
@@ -1919,11 +2018,34 @@ async function cacheOutcome(ctx: PluginContext, invocation?: CommandInvocation):
         if (report.failed) return { kind: "error", text: report.text };
         return { kind: "success", text: fallbackNote !== undefined ? `${fallbackNote}\n\n${report.text}` : report.text };
     } catch (err) {
+        if (isTransientConnectionError(err)) throw err;
         const msg = err instanceof Error ? err.message : String(err);
         if (msg.includes("no model request has arrived")) {
             return { kind: "success", text: "bili: no ACP session yet for this conversation (send a model request first, then run /acp-cache)" };
         }
         return { kind: "error", text: `bili: cache report failed: ${msg}` };
+    }
+}
+
+async function cacheOutcome(ctx: PluginContext, invocation?: CommandInvocation): Promise<CommandOutcome> {
+    const base = register.base;
+    if (!base) return missingProxyOutcome();
+    maybeRetry(ctx);
+    // #1677: same session-resolution fix as /acp — the command path carries no ALS
+    // attribution, so prefer the invocation's agent session id over currentInitiator().
+    const sid = invocationSidOf(invocation) ?? sessionIdOf(ctx);
+    // #7758: a fast proxy respawn opens a ~1.4s window where the port is momentarily dead —
+    // retry the read briefly, then show the friendly "temporarily unreachable" notice instead
+    // of a bare `fetch failed`.
+    try {
+        return await withConnectionRetry(() => readCacheReport(base, sid));
+    } catch (err) {
+        if (isTransientConnectionError(err)) {
+            // #7758: the "was serving, now recovering" notice is only accurate when the proxy
+            // WAS serving (toolsReady). Otherwise fall back to the plain "not reachable".
+            return { kind: "error", text: register.toolsReady ? DSH_TRANSIENT_UNREACHABLE_TEXT : `bili: proxy not reachable at ${base} — is the bili proxy still running?` };
+        }
+        throw err;
     }
 }
 
@@ -2202,7 +2324,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
     if (typeof ctx.inject === "function" && typeof ctx.on === "function") {
         const onEvent = ctx.on.bind(ctx);
         ctx.inject(["llm"], () => {
-            onEvent("llm/stream", (options: { sessionId?: unknown; messages?: unknown; purpose?: unknown }, next: () => AsyncIterable<unknown>) => {
+            onEvent("llm/stream", (options: { sessionId?: unknown; messages?: unknown; purpose?: unknown; provider?: unknown; model?: unknown }, next: () => AsyncIterable<unknown>) => {
                 const sid = typeof options?.sessionId === "string" && options.sessionId.length > 0 ? options.sessionId : undefined;
                 if (sid === undefined) return next();
                 // #4491: capture the host message ids riding the same options
@@ -2212,7 +2334,12 @@ export async function apply(ctx: PluginContext): Promise<void> {
                 // (dsh sets it on every auxiliary call; conversation leaves it
                 // unset). Absent/odd values simply stay off the turn.
                 const purpose = typeof options?.purpose === "string" && options.purpose.length > 0 && options.purpose.length <= 64 && /^[\x21-\x7e]+$/.test(options.purpose) ? options.purpose : undefined;
-                const scope: LlmDispatchScope = { sid, msgIds: hostMsgIdsOf(options?.messages), messages: options?.messages, purpose };
+                // Size the dispatch against the model IT streams to (auxiliary
+                // calls may use another model than the session header names).
+                // GenerateOptions declares provider + model at the top level.
+                const modelTarget = normalizeModelTarget(options?.provider, options?.model)
+                    ?? sessionModelTargetOf(ctx) ?? globalModelTarget(modelInfo.services);
+                const scope: LlmDispatchScope = { sid, msgIds: hostMsgIdsOf(options?.messages), messages: options?.messages, purpose, modelTarget };
                 // #5403/#5418 v3: feed the per-slot id sequence into the
                 // watermark channel (the fetch chokepoint emits count +
                 // tail-ids; core = pf-channel.ts) — "?" slots ride id-less
@@ -2226,7 +2353,14 @@ export async function apply(ctx: PluginContext): Promise<void> {
                 // latter; each also clears inherited fetch-chain re-entry
                 // state so a new operation never looks like mid-descent
                 // re-entry (#5614).
-                return runLlmDispatch(scope, () => wrapScopedIterable(next(), scope));
+                // A model's first dispatch would otherwise fetch before its
+                // window resolved and go out without it; wait (bounded) first.
+                const pending = refreshModelInfo(register.base ?? state.origin, modelTarget);
+                const stream: () => AsyncIterable<unknown> = pending === undefined ? next : async function* () {
+                    await pending;
+                    yield* next();
+                };
+                return runLlmDispatch(scope, () => wrapScopedIterable(stream(), scope));
             });
         });
     }
@@ -2718,9 +2852,12 @@ export async function apply(ctx: PluginContext): Promise<void> {
         if (signedUrlSeen.has(key)) return;
         if (signedUrlSeen.size >= 64) return;
         signedUrlSeen.add(key);
+        const note = KNOWN_SIGNATURE_SCHEMES[scheme]?.note;
         const line = scheme === APIG_RESIGN_SCHEME
             ? `bili-native-dsh: signed model request observed (${key}, ${scheme}) — #1884 re-sign arm engaged when a credential resolves; otherwise local refusal (or byte-untouched direct with passthrough configured)`
-            : `bili-native-dsh: signed model request observed (${key}, ${scheme}) — bili cannot re-sign this scheme: refusing per the compress-or-refuse contract (no unsigned pass-through — the link stays unavailable until bili ships a re-signer for it, #2090)`;
+            : note !== undefined
+                ? `bili-native-dsh: signed model request observed (${key}, ${scheme}) — bili cannot and will not re-sign this scheme (refusing per the compress-or-refuse contract): ${note}`
+                : `bili-native-dsh: signed model request observed (${key}, ${scheme}) — bili cannot re-sign this scheme: refusing per the compress-or-refuse contract (no unsigned pass-through — the link stays unavailable until bili ships a re-signer for it, #2090)`;
         persistClientEvent(line);
     };
 
@@ -2732,7 +2869,14 @@ export async function apply(ctx: PluginContext): Promise<void> {
         const entries = Object.entries(unresolved);
         if (entries.length > 0) {
             const list = entries.map(([scheme, e]) => `${scheme} (${e.origin}${e.count > 1 ? `, ${e.count}× since ${e.firstSeen.slice(0, 10)}` : ""})`).join("; ");
-            const line = `bili-native-dsh: ${entries.length} signed scheme(s) were refused earlier and remain UNRESOLVED: ${list}. Per the compress-or-refuse contract they stay refused until bili ships a re-signer for each of them (no configuration passes a signed body through unsigned); see the bili web UI (/__bili/, Configuration → Signed upstreams) for details.`;
+            // #4632: schemes with a registry note (deliberately blocked channels)
+            // carry their own status text — "wait for a re-signer" would be
+            // false advertising for those.
+            const notes = entries.map(([scheme]) => KNOWN_SIGNATURE_SCHEMES[scheme]?.note).filter((n): n is string => n !== undefined);
+            const contractText = notes.length > 0
+                ? `Per the compress-or-refuse contract they stay refused (no configuration passes a signed body through unsigned)${notes.length < entries.length ? "; schemes without a note below wait for a re-signer from bili" : ""}`
+                : "Per the compress-or-refuse contract they stay refused until bili ships a re-signer for each of them (no configuration passes a signed body through unsigned)";
+            const line = `bili-native-dsh: ${entries.length} signed scheme(s) were refused earlier and remain UNRESOLVED: ${list}. ${contractText}; see the bili web UI (/__bili/, Configuration → Signed upstreams) for details.` + (notes.length > 0 ? ` Scheme notes: ${[...new Set(notes)].join(" ")}` : "");
             console.warn(line);
             persistClientEvent(line);
         }
@@ -3282,6 +3426,9 @@ export function _resetRegisterForTest(base: string | undefined, toolsReady = fal
     activeCtx = undefined;
     if (toolsOwner !== undefined) toolsOwner.closed = true;
     toolsOwner = undefined;
+    // #7705: drop a pending coalescing restore so a stale window from an earlier
+    // scenario cannot fire into this one.
+    clearRestoreTimer();
     // #2187: apply() now reaches the respawn arming on every plan, so a stale
     // single-flight wrapper (capturing a previous test's spawn stub) must not
     // survive a reset.

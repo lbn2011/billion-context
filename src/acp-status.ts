@@ -115,6 +115,17 @@ function fmtBytes(n: number): string {
     return `${(n / (1024 * 1024)).toFixed(1)}MiB`;
 }
 
+// #5763: human "last seen" age for the windowed unrecognized-path counter, so a
+// stale probe reads as stale rather than as an active fault.
+function ageLabel(msAgo: number): string {
+    if (msAgo < 60_000) return "just now";
+    const m = Math.floor(msAgo / 60_000);
+    if (m < 60) return `${m}m ago`;
+    const h = Math.floor(msAgo / 3_600_000);
+    if (h < 24) return `${h}h ago`;
+    return `${Math.floor(msAgo / 86_400_000)}d ago`;
+}
+
 // #2366: usage fraction at which the PRESSURE NOTE becomes worth showing —
 // below it the window still has headroom and "stop folding" is noise.
 const PRESSURE_NOTE_USAGE_FRACTION = 0.6;
@@ -236,7 +247,7 @@ const PRE_COMPACT_ARCHIVE_DETAIL_CAP = 50;
 function formatPreCompactionArchive(archive: Record<string, { at: number; reason: string }>, detail: boolean): string[] {
     const ids = Object.keys(archive);
     const lines: string[] = [
-        `PRE-COMPACTION ARCHIVE — ${ids.length} block(s): content left the session history (client native compaction or an unannounced history rewrite) and decompress is unavailable.`,
+        `PRE-COMPACTION ARCHIVE — ${ids.length} block(s): content left the session history (client native compaction or an unannounced history rewrite). Blocks closed into a history generation stay restorable read-only through decompress / search_context / the retrieve tool; archives predating generations cannot be recovered.`,
     ];
     if (detail) {
         const shown = ids.slice(0, PRE_COMPACT_ARCHIVE_DETAIL_CAP);
@@ -628,9 +639,13 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
     }
     const ledgerFloor = dshLedgerFloorTokens(ctx.session.metadata);
     const lastClamp = ctx.session.stats.lastOutputClamp;
-    if (ledgerFloor > 0 || lastClamp !== undefined) {
+    if (lastClamp !== undefined) {
         extra.push("");
-        extra.push(`OUTPUT BUDGET CLAMP —${lastClamp !== undefined ? ` last: max_tokens ${lastClamp.raw} -> ${lastClamp.capped} (window ${lastClamp.window}, input~${Math.round(lastClamp.planningInput)}) @ ${new Date(lastClamp.at).toISOString()}` : ""} · planning floor ${ledgerFloor} tok from the refused dsh compaction replay (#2490, sticky for the session lifetime). Only compression can recover the input; this clamp guarantees native-window fit.`);
+        extra.push(`OUTPUT BUDGET CLAMP — last: max_tokens ${lastClamp.raw} -> ${lastClamp.capped} (window ${lastClamp.window}, input~${Math.round(lastClamp.planningInput)}) @ ${new Date(lastClamp.at).toISOString()}. Only compression can recover the input; this clamp guarantees native-window fit.`);
+    }
+    if (ledgerFloor > 0) {
+        extra.push("");
+        extra.push(`DSH COMPACTION REPLAYS REFUSED — raw-ledger high-water ${ledgerFloor} tok (recorded by the #1729 guard; diagnostic only — refusals never drive the output budget, #5596).`);
     }
     // #1336: whole-block restore count (advisory ledger).
     const wbRestores = ctx.session.stats.wholeBlockRestores ?? 0;
@@ -775,13 +790,21 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
         // #1290: requests whose path matched no known protocol were relayed
         // byte-for-byte and never entered a session — a second reason "no
         // compressed blocks" can mean misrouting rather than a short chat.
+        // #5763: windowed (last 24h) with a per-path last-seen age so a stale
+        // probe reads as stale, not as an active fault; only model-call-shaped
+        // (POST+body) requests reach this counter now, so non-POST probe/scan
+        // noise no longer lands here at all.
+        const nowMs = Date.now();
         const top = Object.entries(unrec.paths)
             .sort((a, b) => b[1] - a[1])
             .slice(0, 10)
-            .map(([p, n]) => `${p}×${n}`)
+            .map(([p, n]) => {
+                const seenAt = unrec.lastSeen?.[p];
+                return seenAt ? `${p}×${n} (last seen ${ageLabel(nowMs - new Date(seenAt).getTime())})` : `${p}×${n}`;
+            })
             .join(", ");
         extra.push("");
-        extra.push(`UNRECOGNIZED PATHS (instance-level): ${unrec.total} request(s) to ${Object.keys(unrec.paths).length} path(s) matched no known protocol (/chat/completions, /llm_raw_chat, /v1/messages, /responses, …) since instance start — they were relayed byte-for-byte and CANNOT be compressed (${top}). If you expected compression here, that endpoint's path is not in bili's protocol table. Exact per-path counts: the unrecognizedPaths field of GET /__bili/stats.`);
+        extra.push(`UNRECOGNIZED PATHS (instance-level): ${unrec.total} model-call request(s) to ${Object.keys(unrec.paths).length} path(s) matched no known protocol (/chat/completions, /llm_raw_chat, /v1/messages, /responses, …) in the last 24h — each carried a body bili could not compress (${top}). If you expected compression here, that endpoint's path is not in bili's protocol table. Exact per-path counts + first/last-seen: the unrecognizedPaths field of GET /__bili/stats.`);
     }
     return toolOk(extra.length > 0 ? `${base}\n${extra.join("\n")}` : base);
 }

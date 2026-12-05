@@ -154,6 +154,21 @@ test("steering output: top fetch targets listed with their spans", () => {
     assert.match(aware, new RegExp(`top fetch targets: ${b5.blockId} \\[m00021–m00025 · 5 msgs\\]`), "boosted block span listed first");
 });
 
+test("a pre-generation archive stays ranked but is not a plan-aware fetch target", () => {
+    const f = foldBlocks();
+    storeEffectiveSearchPlanAware(f.session, true);
+    const block = f.session.state.blocks.find((b) => b.topic === "token ratelimit")!;
+    const ctx = { ...ctxOf(f), messages: planMessages() };
+    const search = () => executeSearchContextTarget({ query: "token" }, f.core, f.session.id, f.session.state, ctx).text;
+    assert.ok(search().includes(`top fetch targets: ${block.blockId} `));
+    block.active = false;
+    f.session.metadata.preCompactionArchive = { [block.blockId]: { at: 1, reason: "client native compaction" } };
+    const out = search();
+    assert.match(out, /"token ratelimit".*decompress cannot restore/);
+    assert.ok(!out.includes(`top fetch targets: ${block.blockId} `));
+    assert.ok(!out.includes(`decompress({blockId:"${block.blockId}"`));
+});
+
 test("whole-block restore is counted in the session stats", () => {
     const f = foldBlocks();
     const b = blockByTopic(f, "token auth history");
@@ -180,11 +195,19 @@ test("foreign-session search stays read-only lexical (no plan state, no steering
     const fconfig = applyCompressSettings(defaultConfig(200_000), 200_000, {}) as Config;
     const fturn = fcore.processTurn({ messages: makeMsgs(40), state: foreign.state, config: fconfig, tokenCount: 9999, renderTags: "text-only" });
     foreign.state = fturn.state;
-    applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: "m00007", summary: "Foreign early history about tokens.", topic: "token foreign history" }] }), { core: fcore, config: fconfig, messages: fturn.messages, session: foreign, log: () => {} });
+    applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: "m00007", summary: "The foreign conversation recorded the token lifetime and the chosen refresh interval.", topic: "token foreign history" }] }), { core: fcore, config: fconfig, messages: fturn.messages, session: foreign, log: () => {} });
+    assert.equal(foreign.state.blocks.length, 1);
     const plain = executeSearchContext({ query: "token" }, fcore, foreign.state, foreign.id).text;
     const viaTarget = executeSearchContextTarget({ query: "token", conversation_id: foreign.id }, a.core, a.session.id, a.session.state, { messages: planMessages(), config: a.config, session: a.session, log: () => {} }).text;
     assert.equal(viaTarget, plain, "foreign result byte-identical to a direct foreign search");
     assert.ok(!viaTarget.includes("[plan-aware]"), "no steering on foreign lookups");
+    foreign.state.blocks[0]!.active = false;
+    for (const query of ["token", "Historical detail"]) {
+        const result = executeSearchContextTarget({ query, conversation_id: foreign.id }, a.core, a.session.id, a.session.state, ctxOf(a)).text;
+        assert.match(result, /^b1 \(/m);
+        assert.ok(result.includes(`bili export ${foreign.id}`));
+        assert.doesNotMatch(result, /decompress b1|decompress the block for the full record/);
+    }
 });
 
 function sseBlock(type: string, data: Record<string, unknown>): string {

@@ -432,6 +432,8 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             opts.auxProxyFallback = fresh.auxProxyFallback;
             opts.compress = fresh.compress;
             opts.compat = fresh.compat;
+            // #5930: the applied file generation travels with the options it was read from.
+            opts.configSourceEpoch = fresh.configSourceEpoch;
             // #5079: routing must hot-apply too — the web switch changes it live.
             opts.promptCache = fresh.promptCache;
             resetProxyCache();
@@ -1106,6 +1108,8 @@ function handleConfigReload(opts: ProxyOptions, res: http.ServerResponse, log: (
     const reloaded = loadOptions();
     opts.compress = reloaded.compress;
     opts.compat = reloaded.compat;
+    // #5930: the reloaded file generation travels with the options it was read from.
+    opts.configSourceEpoch = reloaded.configSourceEpoch;
     opts.imageBilling = reloaded.imageBilling;
     opts.imageTokenCap = reloaded.imageTokenCap;
     // #6003 phase 2: egress transforms are file-only, so pull them off the fresh
@@ -1432,6 +1436,11 @@ function sendStats(res: http.ServerResponse): void {
             requests: s.stats.requests,
             contextTokens: s.stats.contextTokens,
             contextTokensSource: s.stats.contextTokensSource,
+            // #5928: nudge meter has nothing to read on this key yet (no usage
+            // report, no prior-turn estimate) — decideNudge is structurally
+            // idle here until the next measured turn; pair with the warn-level
+            // nudge line in bili.log.
+            nudgeBaselineUnknown: s.stats.lastInputTokens <= 0 && (s.stats.localInputEstimate ?? 0) <= 0,
             inputTokens: s.stats.inputTokens,
             cachedTokens: s.stats.cachedTokens,
             outputTokens: s.stats.outputTokens,
@@ -1542,7 +1551,7 @@ async function sendStatus(res: http.ServerResponse, opts: ProxyOptions, laneHost
 // plus the remembered refusals and which of them are still unresolved.
 function sendResignStatus(res: http.ServerResponse): void {
     const names = new Set<string>([...Object.keys(KNOWN_SIGNATURE_SCHEMES), ...Object.keys(readPendingRefusals())]);
-    const schemes: Record<string, { known?: { label: string; source: string; builtIn?: boolean }; builtIn: boolean; enabled: boolean; passthrough: boolean; passthroughApplies: boolean }> = {};
+    const schemes: Record<string, { known?: { label: string; source: string; builtIn?: boolean; note?: string; noteZh?: string }; builtIn: boolean; enabled: boolean; passthrough: boolean; passthroughApplies: boolean }> = {};
     for (const name of [...names].sort()) {
         const st = resolveResignSettings(process.env, undefined, name);
         schemes[name] = { known: KNOWN_SIGNATURE_SCHEMES[name], builtIn: name === APIG_RESIGN_SCHEME, enabled: st.enabled, passthrough: st.passthrough, passthroughApplies: name === APIG_RESIGN_SCHEME };
