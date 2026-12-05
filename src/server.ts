@@ -99,6 +99,7 @@ import { reapOrphanBlocks } from "./orphan-gc.js";
 import { conflictScanEnabled, isDesignBenign, scanClientPlugins, sniffScanClient } from "./thirdparty-scan.js";
 import { clearConflictEvents, recordConflict, summarizeConflicts } from "./conflict-watch.js";
 import { getStore, setGlobalSessionCommitListener } from "./persist.js";
+import { sqliteOpenFailureHint } from "./storage/shadow.js";
 import { log as loggerLog, configureLogger, getLogPath, closeLogger, isStreamWriteError, isBenignSocketRaceError, enterSessionContext, muteStderrLeg, onFileLegLive, shouldMuteStderrLegAfterFileLive, logTimestamp } from "./logger.js";
 import { kernelWarnSink } from "./kernel-warn-channel.js";
 import { configureLogRetention } from "./log-retention.js";
@@ -200,7 +201,7 @@ export function warnDroppedOpenaiParts(parsed: unknown, sessionId: string, log: 
     if (warnedWireDropKeys.size > WARNED_WIREDROP_KEY_CAP) {
         warnedWireDropKeys.delete(warnedWireDropKeys.values().next().value as string);
     }
-    log("warn", `[${sessionId}] wire codec will drop ${report.count} non-user content part(s) with unrecognized type(s) [${report.types.join(", ")}] (first at message #${report.firstIndex}) — kernel 0.0.85+ preserves all user-message parts (DeepSeek Files API refs included, #1205/#1188) and mid-conversation system/developer messages ride verbatim (#4166), but parts riding assistant/tool messages and the leading system/developer run still reduce to text-only`);
+    log("warn", `[${sessionId}] wire codec will drop ${report.count} non-user content part(s) with unrecognized type(s) [${report.types.join(", ")}] (first at message #${report.firstIndex}) — kernel 0.0.85+ preserves all user-message parts (DeepSeek Files API refs included, #1205/#1188) and mid-conversation system/developer messages ride verbatim (#4166); image_url parts riding assistant/tool messages are now archived under their message ref — decompress({ imageRef }) recovers the pixels (#5489) — while every other dropped part type still reduces to text-only`);
 }
 
 // #1284: upstream targets already warned about a "not a model conversation →
@@ -601,7 +602,10 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
     try {
         await getStore().ready();
     } catch (e) {
-        log("error", `[storage] refusing to start: ${String(e)}`);
+        const msg = String(e);
+        // same one-line actionable hint as the shadow.ts refusal above — owner
+        // 2026-10-31: on a no-engine failure this line must say "Node.js 22+"
+        log("error", `[storage] refusing to start: ${msg}${sqliteOpenFailureHint(msg)}`);
         process.exit(1);
     }
     loadConversations();
@@ -3184,6 +3188,24 @@ export function effectiveTokenCount(session: Session, msgs: CoreMessage[], inbou
         const fallback = staleSmallAnchorFallback(session.stats, grade);
         if (fallback !== null) return { tokens: fallback, source: "estimate" };
         return { tokens: grade, source: "usage" };
+    }
+    // #5500 (round 3): a CYCLE-STALE demotion means a usage-grade anchor exists
+    // but the last send's report hasn't settled yet — one lost/absent report
+    // (stream abort, client cancel, flaky upstream) must not hand the meter
+    // the char-count bound: inflating the decision value ~2–4× crosses the
+    // kernel's DESTRUCTIVE emergency-truncate band (0.95×window) on sessions
+    // whose MEASURED size sits safely under it, and the clips LATCH until the
+    // next successful fold (#3939 ③), destroying delivered tool output. Ride
+    // the billing-caliber estimate of that send instead (contextEstimateTokens,
+    // k̂-scaled where provenance matches) — the same replacement reading
+    // staleSmallAnchorFallback returns for its own demotion class (#1595).
+    // Capped by the current payload's own upper bound so a mis-calibrated k̂
+    // can never exceed today's fail-closed worst case. Anchor-less sessions
+    // (no usage-grade source at all) skip this branch and keep #728's
+    // fail-closed bound below: there is nothing fresher to prefer.
+    if (anchorStale) {
+        const scaled = session.stats.contextEstimateTokens ?? 0;
+        if (scaled > 0) return { tokens: Math.min(scaled, raw), source: "estimate" };
     }
     // #553: zero-baseline ANCHOR-LESS anonymous sessions (prefix-affinity
     // mints/forks/reloads) fall back to the raw-history upper bound — see the

@@ -39,6 +39,7 @@ import type { BlockView } from "../session.js";
 import { effectiveJsonWriterOff, egressPlaneGateOn, resolveStorageMode, resolveStorageWalJournalSizeLimit, unifiedSelectionIsSqlite, type StorageMode } from "../knobs.js";
 import { dataDirName } from "../paths.js";
 import { UnifiedStore, StorageIntegrityError, type CheckpointRow, type SessionSummaryRow, type WebSummaryRow } from "./store.ts";
+import { StorageSchemaFloorError } from "./schema.ts";
 import path from "node:path";
 import { resolveBackendName, backendSelectionNotice, selectedBackendRaw, openBackend, type StorageBackend } from "./backend.ts";
 import { canonicalDigest, canonicalize, sha256 } from "./canonical.ts";
@@ -198,11 +199,18 @@ export const INGEST_FAILURE_ESCALATION_STEPS: readonly number[] = [100, 1000, 10
  *    unified-full mode it may hold the only copy of recent session state.
  * Empty elsewhere: every field instance of this failure domain is win32-x64
  * (#3338/#3385/#3788/#3823/#4614), and Linux/macOS causes (permissions, disk
- * full) are too varied to hint at usefully.
+ * full) are too varied to hint at usefully. The NO-ENGINE failure is the one
+ * platform-independent exception: one line — "requires Node.js 22+" (owner
+ * 2026-10-31: the error only needs to say Node.js 22 or newer).
  * #5103: also applied to INGEST-time failures (noteIngestFailure) — the same
  * OS-refusal class surfaces after a successful open, so those warnings carry
  * this hint too. */
 export function sqliteOpenFailureHint(err: string): string {
+    // #4343-era no-engine failure (any platform): one actionable line is all
+    // it needs — owner 2026-10-31: "报错只需要说 需要 nodejs 22 以上即可".
+    if (/no SQLite engine available/i.test(err)) {
+        return "requires Node.js 22 or newer";
+    }
     if (process.platform !== "win32") return "";
     if (/unable to open database file/i.test(err)) {
         return ` (win32: the OS refused to open the file — check the Node runtime's integrity label FIRST (icacls "<path-to-node.exe>"; a Low label is refused by Windows integrity control even with correct ACLs, #5154), then antivirus/Defender locking the sessions dir, OneDrive placeholder files under the profile dir, or a path over 260 chars; if the label is clean, exclude %USERPROFILE%\\.local\\share\\${dataDirName()}\\ from antivirus real-time scanning; deleting the file will not clear a lock)`;
@@ -547,6 +555,24 @@ export class UnifiedShadow {
                 integrityQuickCheckFailed = true; // proven-corrupt: operator hand-fix only — no in-process auto-retry
                 return null;
             }
+            // #5788: the store's reader floor is above this build — a newer
+            // build migrated it with a non-additive change this build cannot
+            // read. Refuse (same bucket as CANTOPEN/readonly — the file is
+            // NOT corrupt, it is newer). The generic tail below must NOT
+            // apply here: "move index.db aside to force a fresh rebuild"
+            // would DESTROY the newer build's data, so the floor error gets
+            // its own line naming the real remediation (upgrade bili, or
+            // restore a pre-upgrade backup). The explicit legacy opt-out is
+            // offered like the other environment-refusals — the JSON
+            // envelopes keep being written and stay the load path.
+            if (err instanceof StorageSchemaFloorError) {
+                loggerLog(
+                    "error",
+                    `[storage] unified sidecar refused to open ${dir}/index.db (${errStr}) — REFUSING TO START (owner policy 2026-10-30: NO degradation in any case — upgrade bili to a build that can read this store, or restore a pre-upgrade index.db{,-wal,-shm} backup, or set BILI_STORAGE_UNIFIED=legacy explicitly to serve JSON-only)`,
+                );
+                recordSidecarOpenFailure(errStr);
+                throw err;
+            }
             // Deleting the index cannot fix a no-engine failure (the engine is
             // missing from the process, not from the file), so the deletion
             // hint below must not be offered for those shapes.
@@ -557,9 +583,7 @@ export class UnifiedShadow {
             // two manual moves for the shapes that CAN be fixed by hand, and
             // the loud log line carries the file path + the exact reason.
             const hint = sqliteOpenFailureHint(errStr);
-            const tail = /no SQLite engine available/i.test(errStr)
-                ? ""
-                : hint !== "" ? `; ${hint}` : "; check file/OS state (CANTOPEN/readonly) or move index.db{,-wal,-shm} aside after backing up to force a fresh rebuild";
+            const tail = hint !== "" ? `; ${hint}` : "; check file/OS state (CANTOPEN/readonly) or move index.db{,-wal,-shm} aside after backing up to force a fresh rebuild";
             loggerLog(
                 "error",
                 `[storage] unified sidecar failed to open ${dir}/index.db (${errStr}) — REFUSING TO START (owner policy 2026-10-30: NO degradation in any case — fix the environment or set BILI_STORAGE_UNIFIED=legacy explicitly to serve JSON-only${tail})`,
@@ -632,6 +656,20 @@ export class UnifiedShadow {
             return shadow;
         } catch (err) {
             const errStr = String(err);
+            // #5788: the library's reader floor is above this build — a
+            // newer build migrated it with a non-additive change this build
+            // cannot read. Refuse with the real remediation (upgrade bili /
+            // restore a pre-upgrade backup) instead of the generic
+            // "fix the connection" line, which would mislead the operator
+            // into thinking the DSN is at fault.
+            if (err instanceof StorageSchemaFloorError) {
+                loggerLog(
+                    "error",
+                    `[storage] mysql backend refused to open (${errStr}) — REFUSING TO START (no degradation in any case, 2026-10-30 owner policy); upgrade bili to a build that can read this library, or restore a pre-upgrade backup`,
+                );
+                recordSidecarOpenFailure(errStr);
+                throw err;
+            }
             loggerLog("error", `[storage] mysql backend failed to open (${errStr}) — REFUSING TO START (no degradation in any case, 2026-10-30 owner policy); fix the connection or unset storage.backend`);
             recordSidecarOpenFailure(errStr);
             throw err;
@@ -681,7 +719,8 @@ export class UnifiedShadow {
             // #4216/#4242: the reap shape (blockContents without their
             // state.blocks entries) is now REPRESENTABLE — planIngest
             // journals the orphan contents into sessions.orphans_json and
-            // the store merges it in the same transaction, while the blocks
+            // the store records it authoritatively in the same transaction
+            // (#5589-C: replacement, not merge), while the blocks
             // stale-sweep drops the reaped rows. The old early-return here
             // froze every subsequent save for such sessions (rows stuck at
             // hours-old state, #4216). Normal ingest for everyone.
@@ -1923,7 +1962,7 @@ interface DriftDiagnostics {
      *  converges the tables it owns; the sub-key names the actual residue. */
     stateKeys?: string[];
     /** First divergent lastMessages slot (or the length-mismatch index). */
-    tailSlot?: { index: number; expect: DriftSlotFingerprint; got: DriftSlotFingerprint; /** #5677: top-level field names whose values disagree (names only). */ fields?: string[] };
+    tailSlot?: { index: number; expect: DriftSlotFingerprint; got: DriftSlotFingerprint; /** #5677: top-level field names whose values disagree (names only). */ fields?: string[]; /** #5589: for object-typed divergent fields, the inner keys that disagree (wire schema names only, capped). */ nestedFields?: Record<string, string[]> };
 }
 
 /** Compare the replay by component, retaining only message fingerprints across batches. */
@@ -2046,9 +2085,10 @@ class BatchedViewVerification {
                 this.changed(key);
                 if (key === "lastMessages" && expected && !this.tailSlot) {
                     const fields = diffFieldNames(expected[wantIndex], rec.raw);
+                    const nestedFields = diffNestedFieldKeys(expected[wantIndex], rec.raw, fields);
                     this.tailSlot = fields === undefined
                         ? { index, expect: want.slot, got: rec.sig.slot }
-                        : { index, expect: want.slot, got: rec.sig.slot, fields };
+                        : { index, expect: want.slot, got: rec.sig.slot, fields, ...(nestedFields ? { nestedFields } : {}) };
                 }
             }
             index++;
@@ -2140,6 +2180,39 @@ function diffFieldNames(a: unknown, b: unknown): string[] | undefined {
     return out.length > 0 ? out : undefined;
 }
 
+/** #5589: one level deeper than diffFieldNames — for each divergent top-level
+ *  field whose value is a PLAIN OBJECT on both legs, name the inner keys whose
+ *  canonicalized values disagree. Wire schema names only — values never leave
+ *  this function (same privacy contract as the #5677 field names). Bounded:
+ *  at most MAX_DRIFT_NESTED_KEYS inner keys per field, sorted. Fields absent on
+ *  one leg are NOT drilled (the top-level name already says "the sidecar
+ *  appeared/disappeared"); arrays are not drilled (index-level diffs are a
+ *  different shape). undefined when no field qualifies. */
+const MAX_DRIFT_NESTED_KEYS = 5;
+function diffNestedFieldKeys(a: unknown, b: unknown, fields: string[] | undefined): Record<string, string[]> | undefined {
+    if (!fields || !a || typeof a !== "object" || Array.isArray(a) || !b || typeof b !== "object" || Array.isArray(b)) return undefined;
+    const ao = a as Record<string, unknown>;
+    const bo = b as Record<string, unknown>;
+    const ser = (v: unknown): string | null => (v === undefined ? null : JSON.stringify(canonicalize(v)));
+    const out: Record<string, string[]> = {};
+    for (const f of fields) {
+        const av = ao[f];
+        const bv = bo[f];
+        if (av === null || typeof av !== "object" || Array.isArray(av) || bv === null || typeof bv !== "object" || Array.isArray(bv)) continue;
+        const aobj = av as Record<string, unknown>;
+        const bobj = bv as Record<string, unknown>;
+        const inner: string[] = [];
+        for (const k of [...new Set([...Object.keys(aobj), ...Object.keys(bobj)])].sort()) {
+            if (ser(aobj[k]) !== ser(bobj[k])) {
+                inner.push(k);
+                if (inner.length >= MAX_DRIFT_NESTED_KEYS) break;
+            }
+        }
+        if (inner.length > 0) out[f] = inner;
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+}
+
 // #3919: which dimensions disagree when the sampled verify detects drift —
 // the digest is a single hash and leaves classification to guesswork. Pure;
 // runs only on detected drift (rare). Fingerprints carry id/role/length/
@@ -2192,9 +2265,10 @@ export function describeViewDivergence(expectView: unknown, gotView: unknown): D
             const ea = index < et.length ? et[index] : null;
             const ga = index < gt.length ? gt[index] : null;
             const fields = diffFieldNames(ea, ga);
+            const nestedFields = diffNestedFieldKeys(ea, ga, fields);
             diagnostics.tailSlot = fields === undefined
                 ? { index, expect: fp(ea), got: fp(ga) }
-                : { index, expect: fp(ea), got: fp(ga), fields };
+                : { index, expect: fp(ea), got: fp(ga), fields, ...(nestedFields ? { nestedFields } : {}) };
         }
     }
     return diagnostics;
@@ -2205,8 +2279,10 @@ export function formatDriftDiagnostics(d: DriftDiagnostics): string {
     const parts = [`diverged: ${d.keys.length > 0 ? d.keys.join(",") : "<unknown>"}`];
     if (d.stateKeys) parts.push(`state: ${d.stateKeys.join(",")}`);
     if (d.tailSlot) {
-        const { index, expect: ex, got: go, fields } = d.tailSlot;
-        parts.push(`tail slot ${index}: expect ${ex.id}/${ex.role} len=${ex.length} sha=${ex.sha8}, got ${go.id}/${go.role} len=${go.length} sha=${go.sha8}${fields ? `; fields: ${fields.join(",")}` : ""}`);
+        const { index, expect: ex, got: go, fields, nestedFields } = d.tailSlot;
+        let suffix = fields ? `; fields: ${fields.join(",")}` : "";
+        if (nestedFields) suffix += `; ${Object.entries(nestedFields).map(([f, ks]) => `${f}: ${ks.join(",")}`).join("; ")}`;
+        parts.push(`tail slot ${index}: expect ${ex.id}/${ex.role} len=${ex.length} sha=${ex.sha8}, got ${go.id}/${go.role} len=${go.length} sha=${go.sha8}${suffix}`);
     }
     return " [" + parts.join("; ") + "]";
 }

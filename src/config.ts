@@ -803,6 +803,13 @@ const CONTEXT_LIMIT_TABLE: Array<{ match: RegExp; limit: number }> = [
     { match: /^minimax/i, limit: 204_800 },
     { match: /^qwen/i, limit: 200_000 },
     { match: /^kimi/i, limit: 200_000 },
+    // StepFun step-5 line serves a 1M window (field evidence #5500: an nvidia_nim
+    // deployment of stepfun-ai/step-5-preview enforces max_input_tokens=1048576
+    // and its models registry lists contextWindow=1048576). The miss used to fall
+    // to the 2e5 env default → 150K effective window, stranding step-family
+    // sessions in the preflight fail-fast loop (#852 doctrine: too-large guesses
+    // self-heal on first upstream overflow, too-small ones strand).
+    { match: /^step-/i, limit: 1_048_576 },
     { match: /^llama-/i, limit: 200_000 },
 ];
 
@@ -2346,9 +2353,10 @@ type FileConfig = {
      };
     /** Unified SQLite storage sidecar (#2671). `storage.unified` selects the
      *  whole-lane mode ("legacy" | "shadow" | "full"); env
-     *  BILI_STORAGE_UNIFIED wins over this file value, absent/invalid falls
-     *  back to "legacy". Resolved at store construction (lane boot) — hot
-     *  edits apply on the next restart, not mid-session. */
+     *  BILI_STORAGE_UNIFIED wins over this file value; an invalid spelling
+     *  degrades to "legacy", but absent everywhere defaults to "full" (#3818
+     *  flip). Resolved at store construction (lane boot) — hot edits apply
+     *  on the next restart, not mid-session. */
     storage?: {
         unified?: string;
         /** NOTE: `storage.snapBase` (enabled/cohorts/cutEveryKUserTurns, the
