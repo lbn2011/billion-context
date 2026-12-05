@@ -75,7 +75,7 @@ import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
 import { recordPckAblation } from "../pck-probe.js";
 import { detectThinkingSignatureRejection, rememberStrictThinkingPosture, stripUnsignedThinkingFromWire, thinkingPostureIsStrict } from "./thinking-posture.js";
 import { applyOutputSteering, applyOutputSteeringJson } from "../output-steering.js";
-import { estimateWireOverhead, outputBudgetField, readOutputBudget, writeOutputBudget } from "./budget.js";
+import { estimateWireOverhead, estimateWireOverheadBytes, outputBudgetField, readOutputBudget, writeOutputBudget } from "./budget.js";
 import { buildForwardHeaders, connectionNamedHeaders, RESPONSE_ONLY_STRIP_HEADERS, safeSessionId, UPSTREAM_HOP_HEADERS } from "./headers.js";
 import { bodyDumpEnabled, logDumpFailure } from "./observability.js";
 import { rejectionDiagnosticSuffix } from "./rejection-diagnostics.js";
@@ -1084,10 +1084,13 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // no preflight) reached this socket with ZERO window comparison. #4068: a
     // 6,165,048-token body hit a 1,048,580 window upstream; #3872: a 5.35×
     // re-send after a mid-session wire switch. Same bars as preflight's doom
-    // probe (#2490), same caliber (core text bytes, media excluded — image
-    // tokens are a separate learned channel): only bodies NO tokenizer at the
-    // densest observed density (~7.5 B/token, #2122) can fit are blocked, so a
-    // dense-but-fitting payload is never false-positived (#3617 both-ways).
+    // probe (#2490), same caliber as preflight's trigger (#5000): billable
+    // content bytes = core message text + system/tools wire overhead, both
+    // measured from what actually goes out; media excluded (image tokens are a
+    // separate learned channel), JSON envelope deliberately NOT counted (no
+    // tokenizer bills transport syntax — counting it false-positived dense-
+    // but-fitting payloads, #3617 both-ways). Per #7537, size profiles log
+    // evidence and forward; only the explicit message-count limit blocks.
     // No LocalRefusalRecord here: the doomed body itself re-trips this fuse on
     // every retry, so a record would only outlive the turn and lock the route
     // the way #3974 suffered.
@@ -1148,11 +1151,13 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 log("warn", `[${prepared.session.id}] egress window fuse profile: outbound body measures ~${fuseRawTokens.toLocaleString("en-US")} tokens (${measuredBreakdownClause(fuseMeasured.breakdown)}; the #554 meter) vs the effective model window ${declaredWindow.toLocaleString("en-US")} (model=${prepared.model ?? "unknown"}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative`);
                 log("info", `[${prepared.session.id}] egress window fuse profile (duplication): ${describeCoreTextDuplication(fuseMsgs)}`);
             }
-            const fuseBytes = estimateCoreMessagesUpperBytes(fuseMsgs);
+            const fuseTextBytes = estimateCoreMessagesUpperBytes(fuseMsgs);
+            const fuseOverheadBytes = estimateWireOverheadBytes(prepared.protocol, wireBody);
+            const fuseBytes = fuseTextBytes + fuseOverheadBytes;
             if (fuseBytes > Math.max(DOOMED_PROBE_ABSOLUTE_BYTES, fuseWindow * DOOMED_PROBE_BYTES_PER_TOKEN)) {
                 // #7537: byte-math profile over the local window bar — log and
                 // forward, same ruling as above.
-                log("warn", `[${prepared.session.id}] egress window fuse profile: outbound core text alone is ~${fuseBytes} bytes (≥ ~${Math.ceil(fuseBytes / DOOMED_PROBE_BYTES_PER_TOKEN)} tok at the densest observed density, #2122) vs the effective model window ${declaredWindow} (model=${prepared.model ?? "unknown"}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative`);
+                log("warn", `[${prepared.session.id}] egress window fuse profile: outbound billable content is ~${fuseBytes} bytes (${fuseTextBytes}B message text + ${fuseOverheadBytes}B system/tools overhead) (≥ ~${Math.ceil(fuseBytes / DOOMED_PROBE_BYTES_PER_TOKEN)} tok at the densest observed density, #2122) vs the effective model window ${declaredWindow} (model=${prepared.model ?? "unknown"}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative`);
             }
         }
     }

@@ -164,7 +164,7 @@ import { installWebSocketBridge } from "./ws-bridge.js";
 import { codexResponsesCodec, responsesCodec } from "./responses-ws.js";
 import { demoteGate, hasLeakedBiliToolsOnly, isSideRequest, outputBudgetField, resolveSideLane, restoreOutputBudget, SIDE_REQUEST_MAX_TOKENS, sideRequestGuard, stripLeakedBiliTools } from "./server/side-request.js";
 import { DSH_COMPACTION_SHAPE_MSGS, dshCompactionRefusal, isDshCompactionCall } from "./server/dsh-compaction-guard.js";
-import { clampOutgoingOutput, countSystemAndToolsTokens, emergencyNudge, estimateInputTokens, estimateWireOverhead, projectThinkingMass, readOutputBudget } from "./server/budget.js";
+import { clampOutgoingOutput, countSystemAndToolsTokens, emergencyNudge, estimateInputTokens, estimateWireOverhead, estimateWireOverheadBytes, projectThinkingMass, readOutputBudget } from "./server/budget.js";
 import { pipeThrough } from "./server/stream-io.js";
 import { artifactSeedHit, detectAcpArtifacts } from "./server/chain-artifacts.js";
 import { droppedOpenaiParts } from "./wire-drop-warn.js";
@@ -4544,7 +4544,9 @@ export async function preflightCompressIfNeeded(
         // would block cannot acquire upstream evidence: use the normal fold
         // path instead, without recording a persistent route refusal.
         const coreTextBytes = estimateCoreMessagesUpperBytes(prepared.processedMessages);
-        if (coreTextBytes > Math.max(DOOMED_PROBE_ABSOLUTE_BYTES, limit * DOOMED_PROBE_BYTES_PER_TOKEN)) {
+        const wireOverheadBytes = estimateWireOverheadBytes(prepared.protocol, prepared.body);
+        const doomedProbeBytes = coreTextBytes + wireOverheadBytes;
+        if (doomedProbeBytes > Math.max(DOOMED_PROBE_ABSOLUTE_BYTES, limit * DOOMED_PROBE_BYTES_PER_TOKEN)) {
             // #7537 (owner ruling 2026-11-22): NO estimate-based refusal. The
             // doom math is a local guess multiplied by a window value that is
             // itself often wrong (fallback windows, #7205) — refusing on their
@@ -4553,7 +4555,7 @@ export async function preflightCompressIfNeeded(
             // answer with its own real numbers; bili logs the local
             // measurement as evidence next to the passthrough (see the
             // upstream size-error annotation in relay.ts, same issue).
-            log("warn", `[${session.id}] preflight size profile: core text alone ~${coreTextBytes} bytes (≥ ~${Math.ceil(coreTextBytes / DOOMED_PROBE_BYTES_PER_TOKEN)} tok at the densest observed density, #2122) vs window ${limit} (model=${model}${trustedForward ? `; upstream reality ~${session.stats.lastInputTokens} tok, ${evidenceSource}` : ""}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative${shrinkNote}`);
+            log("warn", `[${session.id}] preflight size profile: billable content ~${doomedProbeBytes} bytes (${coreTextBytes}B message text + ${wireOverheadBytes}B system/tools overhead; ≥ ~${Math.ceil(doomedProbeBytes / DOOMED_PROBE_BYTES_PER_TOKEN)} tok at the densest observed density, #2122) vs window ${limit} (model=${model}${trustedForward ? `; upstream reality ~${session.stats.lastInputTokens} tok, ${evidenceSource}` : ""}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative${shrinkNote}`);
             log("info", `[${session.id}] preflight forward core-text profile: ${describeCoreTextDuplication(prepared.processedMessages)}`);
             return prepared;
         }
@@ -5178,10 +5180,12 @@ export async function preflightCompressIfNeeded(
             log("info", `[${session.id}] preflight forward core-text profile: ${describeCoreTextDuplication(outMsgs)}`);
             return outbound;
         }
-        const doomBytes = estimateCoreMessagesUpperBytes(outMsgs);
+        const doomTextBytes = estimateCoreMessagesUpperBytes(outMsgs);
+        const doomOverheadBytes = estimateWireOverheadBytes(outbound.protocol, outbound.body);
+        const doomBytes = doomTextBytes + doomOverheadBytes;
         if (doomBytes > Math.max(DOOMED_PROBE_ABSOLUTE_BYTES, limit * DOOMED_PROBE_BYTES_PER_TOKEN)) {
             // #7537: byte-math doom after maximum folding — forward anyway.
-            log("warn", `[${session.id}] core text alone is ~${doomBytes} bytes even after ${result.compressedRanges} fold(s) (≥ ~${Math.ceil(doomBytes / DOOMED_PROBE_BYTES_PER_TOKEN)} tok at the densest observed density vs window ${limit}, model=${model}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative${shrinkNote}`);
+            log("warn", `[${session.id}] billable content is ~${doomBytes} bytes (${doomTextBytes}B message text + ${doomOverheadBytes}B system/tools overhead) even after ${result.compressedRanges} fold(s) (≥ ~${Math.ceil(doomBytes / DOOMED_PROBE_BYTES_PER_TOKEN)} tok at the densest observed density vs window ${limit}, model=${model}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative${shrinkNote}`);
             log("info", `[${session.id}] preflight forward core-text profile: ${describeCoreTextDuplication(outMsgs)}`);
             return outbound;
         }
@@ -5455,4 +5459,4 @@ function logMsg(opts: ProxyOptions, level: string, msg: string): void {
 export { getRefusedForeignPathStats, getUnrecognizedPathStats, logDumpFailure, logRefusedForeignPath, logUnrecognizedPath } from "./server/observability.js";
 export { BILI_HOP_HEADER, parseLauncherModelWindows, anthropicBetaContextWindow, anthropicBetaMessageThreads, capRegistryWindowByStandard, expandedContextSuffixWindow } from "./server/context-window.js";
 export { BILI_TOOL_NAMES, isAudioOutputCall, isSideRequest, isStructuredOutputCall, outputBudgetField, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools, _resetNoOutputCeilingWarningsForTest, _resetDshMidBandWarningsForTest, OUTPUT_RESTORE_ABSOLUTE_FLOOR, type OutputBudgetField } from "./server/side-request.js";
-export { countSystemAndToolsTokens, estimateInputTokens, estimateWireOverhead, clampOutputBudget, emergencyNudge, projectThinkingMass, type ThinkingMassInput } from "./server/budget.js";
+export { countSystemAndToolsTokens, estimateInputTokens, estimateWireOverhead, estimateWireOverheadBytes, clampOutputBudget, emergencyNudge, projectThinkingMass, type ThinkingMassInput } from "./server/budget.js";
