@@ -4015,10 +4015,6 @@ interface MeasuredOutbound {
 // #6876: name the Responses `input` bucket and its `encrypted_content`
 // sub-mass. Chat bodies keep the four-bucket clause; sizes only, no contents.
 export function measuredBreakdownClause(b: RawBodyBreakdown): string {
-    const top = b.otherTop[0];
-    const other = b.other > 0 && top
-        ? `other ~${b.other.toLocaleString("en-US")} (top field: ${top.field} ~${top.tokens.toLocaleString("en-US")})`
-        : `other ~${b.other.toLocaleString("en-US")}`;
     const parts = [
         `messages ~${b.messages.toLocaleString("en-US")}`,
         `tools[] ~${b.tools.toLocaleString("en-US")}`,
@@ -4027,8 +4023,14 @@ export function measuredBreakdownClause(b: RawBodyBreakdown): string {
     if (b.input > 0) {
         parts.push(`input ~${b.input.toLocaleString("en-US")}` + (b.encryptedContent > 0 ? ` (enc ~${b.encryptedContent.toLocaleString("en-US")})` : ""));
     }
-    parts.push(other);
-    return parts.join(" · ");
+    parts.push(`other ~${b.other.toLocaleString("en-US")}`);
+    let s = parts.join(" · ");
+    // #6957: name up to three top-level fields carrying the other mass.
+    if (b.other > 0 && b.otherTop.length > 0) {
+        const top = b.otherTop.slice(0, 3).map((e) => `${e.field} ~${e.tokens.toLocaleString("en-US")}`).join(", ");
+        s += ` (other: ${top})`;
+    }
+    return s;
 }
 
 export function measuredOutbound(prepared: { body: string | Buffer; parsedBody?: unknown; protocol?: WireProtocol }): MeasuredOutbound | undefined {

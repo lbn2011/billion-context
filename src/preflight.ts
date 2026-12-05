@@ -630,7 +630,7 @@ export interface RawBodyBreakdown {
     system: number;
     input: number;
     other: number;
-    /** #6844: per-top-level-field token counts inside the `other` bucket,
+    /** #6844/#6957: per-top-level-field token counts inside the `other` bucket,
      *  descending by tokens — the field dominating `other` is the actionable
      *  signal in a measured-doom 413 (which host-attached field is metered).
      *  Empty when `other` is empty. */
@@ -674,6 +674,10 @@ export function estimateRawBodyBreakdown(parsed: unknown, protocol?: WireProtoco
             for (const [k, v] of Object.entries(value as Record<string, unknown>)) pending.push([v, k, bucket, field]);
         }
     }
+    const otherTopArr = [...otherByField.entries()]
+        .filter(([, t]) => t > 0)
+        .sort((a, b) => b[1] - a[1])
+        .map(([field, tokens]) => ({ field, tokens }));
     return {
         total: buckets[0] + buckets[1] + buckets[2] + buckets[3] + buckets[4],
         messages: buckets[0],
@@ -682,7 +686,7 @@ export function estimateRawBodyBreakdown(parsed: unknown, protocol?: WireProtoco
         input: buckets[3],
         other: buckets[4],
         encryptedContent,
-        otherTop: [...otherByField.entries()].map(([field, tokens]) => ({ field, tokens })).sort((a, b) => b.tokens - a.tokens),
+        otherTop: otherTopArr,
     };
 }
 
