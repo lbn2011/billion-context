@@ -288,6 +288,7 @@ test("#7296: a hosted web_search_call stays in the same run as its reasoning (no
         ["message:user", "reasoning", "web_search_call"],
         "reasoning + hosted call render as one intact assistant run",
     );
+    assert.equal(items[1]?.encrypted_content, "ENC_RS", "signed reasoning payload remains byte-identical");
     assertValidAssistantOrdering(items, "#7296 hosted-call");
 });
 

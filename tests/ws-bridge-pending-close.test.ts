@@ -21,7 +21,7 @@ function fixture(proxied: boolean) {
             return { onMessage() {}, onClose() {}, shutdown() {} };
         },
     };
-    const handler = installWebSocketBridge(server, async () => {}, () => {}, [codec], () => (proxied ? "http://127.0.0.1:3128" : undefined));
+    const handler = installWebSocketBridge(server, async () => {}, () => {}, [codec], () => (proxied ? "http://proxy.example:3128" : undefined));
     return { server, handler, created: () => created };
 }
 
