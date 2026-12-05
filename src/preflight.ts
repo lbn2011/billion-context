@@ -709,13 +709,14 @@ export function estimateRawBodyBreakdown(parsed: unknown, protocolOrKeys?: WireP
     let encryptedContent = 0;
     const pending: Array<[unknown, string | undefined, number, boolean, string | undefined, boolean]> = [];
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-            if (!promptKeys && (foreign?.has(key) || MODEL_HIDDEN_BODY_KEYS.has(key) || isNonModelTopLevelKey(key))) continue;
-            const isPrompt = promptKeys?.has(key) === true;
-            const bucket = promptKeys
-                ? (isPrompt ? (PROMPT_KEY_BUCKET[key] ?? 4) : 4)
-                : key === "messages" ? 0 : key === "tools" ? 1 : key === "system" ? 2 : key === "input" ? 3 : 4;
-            pending.push([value, key, bucket, isPrompt, bucket === 4 ? key : undefined, key === "input"]);
+        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+            if (isNonModelTopLevelKey(k)) continue;
+            // #7090: name the prompt dimensions on every wire lane, not just
+            // OpenAI/Anthropic; Responses input and Google contents are turns.
+            const bucket = k === "messages" || k === "contents" || k === "input" ? 0
+                : k === "tools" ? 1
+                    : k === "system" || k === "systemInstruction" || k === "instructions" ? 2 : 3;
+            pending.push([v, k, bucket]);
         }
     } else {
         pending.push([parsed, undefined, 4, false, undefined, false]);

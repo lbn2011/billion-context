@@ -81,6 +81,31 @@ test("shallow plumbing: exclusion set, key inheritance and bucket split stay int
     assert.equal(estimateRawBodyTokens(body), bd.total);
 });
 
+test("#7090: prompt fields use named buckets on every wire lane", () => {
+    const turns = [{ role: "user", content: "hello" }];
+    const promptCases: Array<{ lane: string; prompt: Record<string, unknown> }> = [
+        { lane: "openai", prompt: { messages: turns, system: "instructions" } },
+        { lane: "anthropic", prompt: { messages: turns, system: "instructions" } },
+        { lane: "responses", prompt: { input: turns, instructions: "instructions" } },
+        { lane: "google", prompt: { contents: [{ role: "user", parts: [{ text: "hello" }] }], systemInstruction: "instructions" } },
+    ];
+    for (const { lane, prompt } of promptCases) {
+        const body = {
+            ...prompt,
+            tools: [{ name: "tool", description: "schema" }],
+            metadata: { note: "structural note" },
+            dsh_session_log: "not model input".repeat(1000),
+        };
+        const bd = estimateRawBodyBreakdown(body);
+        assert.equal(bd.messages, t("user") + t("hello"), `${lane}: conversation mass`);
+        assert.equal(bd.system, t("instructions"), `${lane}: instruction mass`);
+        assert.equal(bd.tools, t("tool") + t("schema"), `${lane}: tool mass`);
+        assert.equal(bd.other, t("structural note"), `${lane}: only structural mass in other`);
+        assert.equal(bd.total, bd.messages + bd.system + bd.tools + bd.other, `${lane}: bucket sum`);
+        assert.equal(bd.total, estimateRawBodyTokens(body), `${lane}: total estimate unchanged`);
+    }
+});
+
 test("non-object top-level bodies land whole in the other bucket", () => {
     const bd = estimateRawBodyBreakdown("plain string body");
     assert.deepEqual(bd, { total: t("plain string body"), messages: 0, tools: 0, system: 0, input: 0, other: t("plain string body"), encryptedContent: 0, prompt: 0, otherTop: [] });
