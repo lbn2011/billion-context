@@ -5,8 +5,7 @@ import {
     type CoreMessage,
 } from "acp-kernel";
 import type { HandoffReply } from "../server/handoff-response.js";
-import { estimateCoreMessages } from "../preflight.js";
-import { estimateWireOverhead } from "../server/budget.js";
+import { calibratedImageTextSide } from "../server/budget.js";
 import { handleAcpStatus } from "../acp-status.js";
 import { STATUS_REPORT_CLOSE, STATUS_REPORT_OPEN } from "../acp-panel.js";
 import { credentialFingerprint, generationParamFp, handleAcpCache, lastForwardedBody, noteForwardedBody, noteForwardedImageFacts, settleUsageReport, toolsArrayFps } from "../cache-ledger.js";
@@ -36,8 +35,10 @@ import { executeSearchContextTarget, resolveDecompress } from "../decompress-sha
 import { toolFail, toolOk, type ProxyToolResult } from "../proxy-tool-result.js";
 import { fetchWithRetry, UpstreamHttpError } from "../fetch-util.js";
 import { noteUpstreamThrottle429, noteUpstreamThrottleResolved, throttle429ModelScope } from "../upstream-throttle.js";
-import { classifyUpstreamFailure, type SkippedProxyInfo, type UpstreamFailureKind } from "../upstream-fail.js";
+import { classifyUpstreamFailure, wantsCertProbe, type SkippedProxyInfo, type UpstreamFailureKind } from "../upstream-fail.js";
+import { recordUpstreamAlert, recordUpstreamCircuitFailure } from "../upstream-alerts.js";
 import { formatUpstreamError, proxyDispatcher } from "../upstream-proxy.js";
+import { scheduleCertProbe } from "../upstream-cert-probe.js";
 import { warnCacheCollapse } from "../cache-warn.js";
 import { dumpRejectedBody } from "../error-dump.js";
 import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
@@ -47,7 +48,7 @@ import { isStrictReasoningEcho, modelIdOf, normalizeStrictEchoBody } from "../st
 import { log as loggerLog } from "../logger.js";
 import { promptInputTotal, type WireProtocol } from "../util.js";
 import { DEGENERATE_RETRY_NUDGE, isBackgroundEventRequestFromParsed, lastUserMessageCategoryFromParsed, resolveExemptEnvelopes, DRAFT_TAIL_RETRY_NUDGE_COMPLETE, DRAFT_TAIL_RETRY_NUDGE_TRUNCATED } from "../degenerate-retry.js";
-import { endsWithAnnouncement, endsWithDraftClose, lastUserSummaryInstruction, requestExpectsProseSummary, draftTailKind, requestExpectsProseSummaryShape } from "../degenerate-turn.js";
+import { endsWithAnnouncement, isDraftDump, endsWithDraftClose, lastUserSummaryInstruction, requestExpectsProseSummary, draftTailKind, requestExpectsProseSummaryShape } from "../degenerate-turn.js";
 import { safePrefix, safeSuffix, scrubLoneSurrogateEscapesOnJson } from "../text-safe.js";
 import { FC_ADAPTIVE_WINDOW } from "../config.js";
 
@@ -803,7 +804,10 @@ export async function* runCompressLoop(
             if (nImages > 0) {
                 noteForwardedImageFacts(ctx.session, {
                     nImages,
-                    textSide: estimateCoreMessages(coreMessages) + estimateWireOverhead(ctx.protocol, wireBodyStr),
+                    // #7621: k̂-calibrated (billing caliber) so the settle's
+                    // observed = billedTotal - textSide does not mis-attribute the
+                    // tokenizer gap to the images on k̂>1 routes.
+                    textSide: calibratedImageTextSide(ctx.session, ctx.protocol, coreMessages, wireBodyStr, ctx.upstreamOrigin),
                     host: ctx.imageLearn.host,
                     fp: ctx.imageLearn.fp,
                 });
@@ -1524,14 +1528,15 @@ export async function* runCompressLoop(
                 const stalledTail: "draft" | "announce" | null =
                     assistantText.length === 0 || calls.length > 0
                         ? null
-                        : endsWithDraftClose(assistantText)
+                        : isDraftDump(assistantText)
                           ? "draft"
                           : endsWithAnnouncement(assistantText)
                             ? "announce"
                             : null;
-                // #2303: a terminal turn that DID deliver visible prose but ends with a
-                // compression-draft closing tag (summary/analysis close forms) and no
-                // tool call — the model wrote a handoff/compression draft in prose
+                // #2303: a terminal turn that DID deliver visible prose but carries a
+                // compression-draft dump (tail close form, or the analysis-to-summary
+                // envelope mid-text, #5175) and no tool call — the model wrote a
+                // handoff/compression draft in prose
                 // instead of issuing the action it described, most often after the
                 // upstream cut the final tool call out of the step (149 silent stops /
                 // 70 sessions, DSH native). Same non-convergence as the zero-visible
@@ -1554,7 +1559,7 @@ export async function* runCompressLoop(
                     !ctx.textProtocol &&
                     assistantText.length > 0 &&
                     calls.length === 0 &&
-                    (stalledTail === "draft" || stalledTail === "announce") &&
+                    stalledTail !== null &&
                     // #2612: the client's own compaction request instructs the
                     // model to answer with a plain-text summary block and no
                     // tool call — that compliant reply is a draft tail by
@@ -2145,7 +2150,14 @@ export async function* runCompressLoop(
                             : absorbed ? "context work committed; " : "";
                         const msg = `${note}the follow-up request to the model failed (${TRANSPORT_FAILURE_LABELS[kind]}) before any response — your context is intact, resend your last message to continue`;
                         ctx.log(`[acp-loop] round ${round}: re-request transport failure (${kind}); ending turn in-band instead of throwing (#1453)`);
-                        loggerLog("error", `[acp-loop] re-request transport failure after ${round} round(s): ${formatUpstreamError(e, requestOptions.url, ctx.proxyUrl, ctx.skippedProxy)}`);
+                        const transportDetail = formatUpstreamError(e, requestOptions.url, ctx.proxyUrl, ctx.skippedProxy);
+                        loggerLog("error", `[acp-loop] re-request transport failure after ${round} round(s): ${transportDetail}`);
+                        // #4403 P0-3: the re-request hits the same upstream host as the relay —
+                        // a final transport death here is reachability evidence too. (Success
+                        // clearing needs no twin: the enclosing relay fetch already resolved.)
+                        recordUpstreamAlert(requestOptions.url, e, ctx.proxyUrl !== undefined, ctx.skippedProxy);
+                        recordUpstreamCircuitFailure(requestOptions.url, e, ctx.proxyUrl !== undefined, transportDetail);
+                        if (wantsCertProbe(e, ctx.proxyUrl !== undefined)) scheduleCertProbe(requestOptions.url);
                         yield adapter.emitError(msg);
                         return;
                     }

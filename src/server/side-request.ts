@@ -1,5 +1,5 @@
 import type { WireProtocol } from "../util.js";
-import { estimateRawBodyTokens } from "../preflight.js";
+import { promptMassForProtocol } from "../preflight.js";
 import { imageTokensInParsedBody } from "../image-tokens.js";
 import { reserveOutputHeadroom, systemCarrierTexts } from "../util.js";
 import { type ResolvedImageBilling } from "../image-tokens.js";
@@ -207,6 +207,36 @@ export function isAudioOutputCall(parsed: unknown): boolean {
     return Object.keys(audio).length > 0;
 }
 
+// #7882: a body that resends real model-round-trip history — an `assistant`/
+// `model`/`tool` role, or a `function_call`/`function_call_output`/`reasoning`/
+// `item_reference`/`custom_tool_call`/`custom_tool_call_output` item — is a
+// main turn, not a one-shot side call. Title-gen/probe/one-shot side requests
+// never carry model-round-trip evidence: they are the FIRST model call of the
+// conversation (or a stateless utility), so no prior assistant/tool round-trip
+// can be in their body. The declared output budget is CLIENT-CONTROLLED — Pi's
+// clamp (pi-ai simple-options) decays it as the raw transcript nears the window
+// (7602 -> ... -> 16 in one session) — so it must not be the sole signal that
+// demotes a main turn to the side lane. Proto-safe: reads the entry arrays of
+// every wire shape (responses `input`, openai/anthropic `messages`, google
+// `contents`), no protocol argument.
+function hasResentHistory(parsed: unknown): boolean {
+    if (!parsed || typeof parsed !== "object") return false;
+    const p = parsed as Record<string, unknown>;
+    const entries = p.input ?? p.messages ?? p.contents;
+    if (!Array.isArray(entries)) return false;
+    for (const e of entries) {
+        if (!e || typeof e !== "object") continue;
+        const o = e as Record<string, unknown>;
+        const role = o.role;
+        if (role === "assistant" || role === "model" || role === "tool") return true;
+        const type = o.type;
+        if (type === "function_call" || type === "function_call_output"
+            || type === "reasoning" || type === "item_reference"
+            || type === "custom_tool_call" || type === "custom_tool_call_output") return true;
+    }
+    return false;
+}
+
 export function isSideRequest(parsed: unknown, requestAgent?: string, purpose?: string): boolean {
     if (!parsed || typeof parsed !== "object") return false;
     if (requestAgent !== undefined && SIDE_REQUEST_AGENTS.has(requestAgent)) return true;
@@ -238,6 +268,13 @@ export function isSideRequest(parsed: unknown, requestAgent?: string, purpose?: 
     // would corrupt the spoken text (per-message tags), so it rides the
     // #388 side passthrough verbatim like the utility shapes above.
     if (isAudioOutputCall(parsed)) return true;
+    // #7882: a body that resends real model-round-trip history is a main turn —
+    // the budget rung below must not demote it to the side lane on the strength
+    // of a client-shrunk budget (Pi's clamp decays max_output_tokens as the raw
+    // transcript nears the window, so a long no-tools main turn lands in the
+    // <=200 "title call" band and is refused by the side guard instead of being
+    // compressed). Explicit host intent (the rungs above) still outranks this.
+    if (hasResentHistory(parsed)) return false;
     const field = outputBudgetField(parsed);
     if (!field) return false;
     const raw = readOutputBudget(p, field);
@@ -531,6 +568,25 @@ export function isDshSingleShotSidecar(protocol: string | null, parsed: unknown)
         }
     }
     return users === 1 && userHasContent;
+}
+
+// Fork issue 11: Claude Code's one-shot helpers on a subagent lane (the
+// progress label, the WebFetch page summarizer). The caller gates on the
+// subagent agent-id split and the claude-code conversation source. A subagent
+// turn always carries its tool surface, so the dsh durable-state marker veto
+// of isDshSingleShotSidecar does not apply: a fetched page can contain them.
+export function isClaudeCodeSubagentHelper(protocol: string | null, parsed: unknown): boolean {
+    if (protocol !== "anthropic" || !parsed || typeof parsed !== "object") return false;
+    const p = parsed as Record<string, unknown>;
+    if (Array.isArray(p.tools) && p.tools.length > 0) return false;
+    if (!systemCarrierTexts(p).some((t) => t.trim().length > 0)) return false;
+    if (!Array.isArray(p.messages) || p.messages.length !== 1) return false;
+    const entry = p.messages[0];
+    if (entry === null || typeof entry !== "object") return false;
+    const rec = entry as Record<string, unknown>;
+    if (rec.role !== "user") return false;
+    const c = rec.content;
+    return (typeof c === "string" && c.length > 0) || (Array.isArray(c) && c.length > 0);
 }
 
 // #5135: Claude Code's session-title sidecar (terminal CLI, proxy mode — no
@@ -907,20 +963,21 @@ function noCeilingWarnText(sessionId: string, model: string, from: number, to: n
     return `[${sessionId}] output-budget restore has NO known output ceiling for model=${model} (raised ${from} -> ${to}) — the target was the client's own raw-history estimate, which decays unbounded; while it stays pathologically small every turn truncates at max-tokens. Declare the model's max output in the bili config (providers.<url>.models."${model}".output) or have the client report it to floor the restore higher (#1840/#3071)`;
 }
 
-// #3438: one-shot per SESSION+MODEL warn for the UNRESCUABLE dsh-lane mid-band —
-// a tool-carrying budget above the <=200 starve gate with NO known output ceiling
-// cannot be told apart from a deliberate cap, so it forwards verbatim; this warn
-// gives the previously silent high-water branch observability without spamming.
-const warnedDshMidBandNoCeiling = new Set<string>();
-function noteDshMidBandNoCeilingWarning(sessionId: string, model: string): boolean {
+// #3438/#6955: one-shot per SESSION+MODEL warn for the UNRESCUABLE mid-band on a
+// collapse-rescue lane — a tool-carrying budget above the <=200 starve gate with
+// NO known output ceiling cannot be told apart from a deliberate cap, so it
+// forwards verbatim; this warn gives the previously silent high-water branch
+// observability without spamming.
+const warnedMidBandNoCeiling = new Set<string>();
+function noteMidBandNoCeilingWarning(sessionId: string, model: string): boolean {
     const key = `${sessionId}|${model}`;
-    if (warnedDshMidBandNoCeiling.has(key)) return false;
-    if (warnedDshMidBandNoCeiling.size >= WARNED_NO_OUTPUT_CEILING_CAP) warnedDshMidBandNoCeiling.clear();
-    warnedDshMidBandNoCeiling.add(key);
+    if (warnedMidBandNoCeiling.has(key)) return false;
+    if (warnedMidBandNoCeiling.size >= WARNED_NO_OUTPUT_CEILING_CAP) warnedMidBandNoCeiling.clear();
+    warnedMidBandNoCeiling.add(key);
     return true;
 }
-export function _resetDshMidBandWarningsForTest(): void {
-    warnedDshMidBandNoCeiling.clear();
+export function _resetMidBandWarningsForTest(): void {
+    warnedMidBandNoCeiling.clear();
 }
 
 // #2904: the no-ceiling degraded state surfaced by the /acp panel, the
@@ -968,9 +1025,12 @@ function clearNoCeilingDegraded(session: { metadata: Record<string, unknown> }, 
  *  #3128). A non-starved value is always trusted and recorded verbatim as the
  *  high-water. The no-ceiling condition warns once per SESSION+model (the
  *  degradation is session-scoped).
- *  #3438: on lanes whose host stamps the model-declared maxTokens onto every
- *  main turn by contract (`dshLane` — the dsh host's pi-ai buildBaseOptions
- *  default), a tool-carrying budget BELOW the known ceiling is a raw-history
+ *  #3438/#6955: on collapse-rescue lanes (`collapseRescueLane` — hosts whose
+ *  pi-ai derives the main-turn budget from the model declaration rather than
+ *  user intent: the dsh host's buildBaseOptions default, and the pi plugin
+ *  host's clampMaxTokensToContext, which stamps the model's maxTokens in the
+ *  healthy state and only drops below it when the raw history nears the
+ *  window), a tool-carrying budget BELOW the known ceiling is a raw-history
  *  collapse, not intent: the client's estimator sees zero real usage on
  *  replayed history and falls back to chars/4 over the unfolded history, which
  *  shrinks toward zero as the raw history approaches the window. Such mid-band
@@ -979,15 +1039,17 @@ function clearNoCeilingDegraded(session: { metadata: Record<string, unknown> }, 
  *  (they are collapse evidence, not proven health). With NO known ceiling the
  *  lane cannot judge collapse from intent: the value forwards verbatim but
  *  warns once per SESSION+model so the operator can declare the model's output
- *  cap to arm the rescue. Non-dsh lanes keep the old behavior byte-exact — a
- *  deliberately small budget elsewhere is intent, not collapse. */
+ *  cap to arm the rescue. Non-rescue lanes keep the old behavior byte-exact —
+ *  a deliberately small budget elsewhere is intent, not collapse. */
 export function restoreOutputBudget(
     parsed: unknown,
     session: { id: string; metadata: Record<string, unknown> },
     log: (level: string, msg: string) => void,
     outputCeiling?: number,
-    /** #3438: true when this lane's host stamps the model-declared maxTokens onto every main turn by contract (dsh/pi-ai buildBaseOptions default) — see the doc above. */
-    dshLane?: boolean,
+    /** #3438/#6955: true when this lane's host derives the main-turn budget from the model declaration (dsh/pi plugin pi-ai) — a below-ceiling tool-carrying budget is a collapse. See the doc above. */
+    collapseRescueLane?: boolean,
+    /** #7572: true when this request carries a trusted declared-main purpose (pi/dsh "conversation" sentinel) — a main turn even with no tools, so the no-tools early return must not swallow the starved-budget rescue. */
+    declaredMain?: boolean,
 ): void {
     const field = outputBudgetField(parsed);
     if (!field) return;
@@ -998,26 +1060,30 @@ export function restoreOutputBudget(
     // A usable ceiling is known from some source (runtime-info / launcher /
     // configured route / registry); a value at/below the side threshold is not usable.
     const ceiling = typeof outputCeiling === "number" && outputCeiling > SIDE_REQUEST_MAX_TOKENS ? outputCeiling : undefined;
-    // #3438: on the dsh lane a below-ceiling tool-carrying budget IS the collapse
-    // signature (see the doc above) — it must not pass through as "healthy", and
-    // it must not seed the high-water as if it were proven health.
-    const collapsed = dshLane === true && ceiling !== undefined && value < ceiling;
+    // #3438/#6955: on a collapse-rescue lane a below-ceiling tool-carrying budget
+    // IS the collapse signature (see the doc above) — it must not pass through as
+    // "healthy", and it must not seed the high-water as if it were proven health.
+    const collapsed = collapseRescueLane === true && ceiling !== undefined && value < ceiling;
     if (value > SIDE_REQUEST_MAX_TOKENS && !collapsed) {
         session.metadata.outputBudgetHighWater = value;
         // #2904: a healthy (non-starved) budget means the client's own estimate
         // recovered — the active no-ceiling pin for THIS model is gone, so drop
         // its marker (other models' markers are untouched).
         clearNoCeilingDegraded(session, modelName);
-        // #3438: dsh-lane mid-band with NO known ceiling — bili cannot judge
-        // collapse from intent here, so forward verbatim but surface the gap once.
-        if (dshLane === true && ceiling === undefined && Array.isArray(p.tools) && p.tools.length > 0 && noteDshMidBandNoCeilingWarning(session.id, modelName)) {
-            log("warn", `[${session.id}] dsh-lane main request carries output budget ${value} with NO known output ceiling for model=${modelName} — cannot tell a raw-history collapse from deliberate intent, forwarding verbatim; declare the model's max output (providers.<url>.models."${modelName}".output) to arm the mid-band collapse rescue (#3438)`);
+        // #3438/#6955: collapse-rescue-lane mid-band with NO known ceiling — bili
+        // cannot judge collapse from intent here, so forward verbatim but surface
+        // the gap once.
+        if (collapseRescueLane === true && ceiling === undefined && Array.isArray(p.tools) && p.tools.length > 0 && noteMidBandNoCeilingWarning(session.id, modelName)) {
+            log("warn", `[${session.id}] main request carries output budget ${value} with NO known output ceiling for model=${modelName} — cannot tell a raw-history collapse from deliberate intent, forwarding verbatim; declare the model's max output (providers.<url>.models."${modelName}".output) to arm the mid-band collapse rescue (#3438/#6955)`);
         }
         return;
     }
     // Starved or #3438-collapsed main request (budget + tools present). A side
     // request (no tools) never reaches here — restoring it would break its side status.
-    if (!Array.isArray(p.tools) || p.tools.length === 0) return;
+    // #7572: trusted declared-main requests are main turns even without tools.
+    // #7882: resent model-round-trip histories are also main turns; only a
+    // genuine no-tools one-shot remains ineligible for budget restoration.
+    if ((!Array.isArray(p.tools) || p.tools.length === 0) && !declaredMain && !hasResentHistory(parsed)) return;
     const highWaterRaw = session.metadata.outputBudgetHighWater;
     const highWater = typeof highWaterRaw === "number" && highWaterRaw > SIDE_REQUEST_MAX_TOKENS ? highWaterRaw : undefined;
     let target = highWater;
@@ -1063,10 +1129,10 @@ export function restoreOutputBudget(
             : (target === highWater
                 ? "; no known output ceiling — restored to the session's own recorded budget, never raised above it (#3406)"
                 : "; no known output ceiling — floored to the absolute capability minimum (#3071)");
-        // #3438: the <=200 starve keeps its original wording; a mid-band
+        // #3438/#6955: the <=200 starve keeps its original wording; a mid-band
         // collapse names itself so the incident log distinguishes the two entries.
         const origin = collapsed && value > SIDE_REQUEST_MAX_TOKENS
-            ? "#3438: dsh-lane mid-band collapse above the <=200 starve gate"
+            ? "#3438/#6955: mid-band collapse above the <=200 starve gate"
             : "#546: client shrank it from its raw-history estimate";
         log("info", `[${session.id}] output budget restored ${value} -> ${target} (${origin}${note})`);
     }
@@ -1096,9 +1162,12 @@ const SIDE_REQUEST_GUARD_TOLERANCE = 1.15;
  *  reservation on routes that carry one (#4205: decided by the caller via
  *  shouldReserveOutputHeadroom with route+model evidence — the guard stays
  *  pure mechanics and self-reserves once from the UNRESERVED limit it is
- *  handed). blocked=false with limit<=0 means "window unknown — forward as
- *  before". blocked requires estimate >= limit x SIDE_REQUEST_GUARD_TOLERANCE
- *  (estimator bias). */
+ *  handed). #7013: the estimate prices only the wire-format's PROMPT mass
+ *  (PROMPT_BODY_KEYS[protocol]) — non-prompt fields (telemetry uploads like
+ *  DSH's dsh_session_log, config scalars) ride the wire but consume no window,
+ *  so they must not block a fitting prompt. blocked=false with limit<=0 means
+ *  "window unknown — forward as before". blocked requires estimate >= limit x
+ *  SIDE_REQUEST_GUARD_TOLERANCE (estimator bias). */
 export function sideRequestGuard(
     parsed: unknown,
     protocol: WireProtocol,
@@ -1116,7 +1185,7 @@ export function sideRequestGuard(
      *  model evidence the guard cannot); default false keeps non-reserving
      *  callers byte-identical. */
     reserveHeadroom: boolean = false,
-): { blocked: boolean; estimate: number; limit: number } {
+): { blocked: boolean; estimate: number; limit: number; window: number; maxOut: number } {
     let limit = modelContextLimit;
     // #987: no learned window exists, but a usage-grounded arm left by an
     // overflow 400 (the upstream STATED that size) is live evidence this
@@ -1124,14 +1193,16 @@ export function sideRequestGuard(
     // guaranteed 400 (#554 loop). The arm is one-shot memory (a successful
     // turn's usage overwrites it); it never re-centers the declared window.
     if (armedLimit > 0 && (limit <= 0 || armedLimit < limit)) limit = armedLimit;
+    // #7882: the pre-headroom ceiling, kept so the refusal can name the model
+    // window and the output reservation separately instead of printing the
+    // headroom-adjusted number as if it were the window itself.
+    const window = limit;
     const field = outputBudgetField(parsed);
     const maxOut = (field ? readOutputBudget(parsed as Record<string, unknown>, field) : undefined) ?? 0;
     if (reserveHeadroom && limit > 0) limit = reserveOutputHeadroom(limit, maxOut, headroomCap);
     const imageMass = imageReserve ?? imageTokensInParsedBody(protocol, parsed, imageBilling, configuredCap);
-    // #6828: the #554 meter must skip the lane's foreign conversation field —
-    // a dual-shape body (e.g. Responses `input` riding alongside OpenAI
-    // `messages`) double-counts the conversation and false-blocks the side
-    // request the upstream would bill only on the native field.
-    const estimate = estimateRawBodyTokens(parsed, protocol) + imageMass;
-    return { blocked: limit > 0 && estimate >= limit * SIDE_REQUEST_GUARD_TOLERANCE, estimate, limit };
+    // #7013: price the wire-format's prompt mass (PROMPT_BODY_KEYS[protocol]) —
+    // non-prompt fields (telemetry uploads, config scalars) consume no window.
+    const estimate = promptMassForProtocol(parsed, protocol).tokens + imageMass;
+    return { blocked: limit > 0 && estimate >= limit * SIDE_REQUEST_GUARD_TOLERANCE, estimate, limit, window, maxOut };
 }

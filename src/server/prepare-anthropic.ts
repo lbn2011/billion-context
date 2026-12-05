@@ -1,6 +1,6 @@
 import http from "node:http";
 import type { CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts } from "acp-kernel";
-import { renderNudgeText, viableRanges } from "acp-kernel";
+import { viableRanges } from "acp-kernel";
 import { recordNudgeInject } from "../cache-ledger.js";
 import { anthropicToCore, buildSystem, coreToAnthropic, extractSystem, healAnthropicSystemPositions, insertBeforeTrailingSystemRun, type AnthropicRequestBody, type AnthropicWireMessage, type BiliMessage } from "acp-kernel/wire";
 import { rewriteInboundThreadContinue } from "./thread-tracking.js";
@@ -11,20 +11,21 @@ import { pluginAgentHeader, reconcilePluginFoldCallIds } from "../plugin.js";
 import { applyReasoningDrop, dedupeAdjacentOutputConfig, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, noteRebasePricing, postRebaseTokenCount, nudgeDiagLogLevel, planReasoningDrop, reapOrphansLogged, resolveKnownOutputCeiling, runNudgeDecision, stripKernelSummaries, warnAnthropicThinkingPairs, type Prepared } from "../server.js";
 import { isSubagentPrompt } from "../session-title.js";
 import { recordNudgeObservation } from "../context-analysis.js";
-import { buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange, stripDecisionReasoningFields, type DecideConfig } from "../nudge-decide.js";
+import { applyDecisionReasoningPolicy, buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange, type DecideConfig } from "../nudge-decide.js";
 import { emitNudgeInjected, nudgeDebugMeta } from "../nudge-debug.js";
 import { excludeDeadRefRanges } from "../acp-status.js";
+import { applyFoldTaintToTurn } from "../fold-taint.js";
 import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
 import { maybeSnapshotView } from "./snapshot-render.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { nudgeSuppressed } from "../session-self-heal.js";
-import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../stream.js";
+import { breakerRescueGrant, compressBreakerArmed, gateRefusalDamperArmed, withBreakerRescueSuffix } from "../stream.js";
 import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, coveredRealHistoryIds, detectUnannouncedHistoryRewrite, foldCoverage, markCompactionBoundary, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type Session } from "../session.js";
 import { getStore } from "../persist.js";
 import { carriesClaudeNativeCompactionSummary } from "./claude-compaction-guard.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
 import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
-import { ABSORB_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL, RULE_TOOL, absorbToolsFor, blockOpsTools, withFirstSightDrain, withMarkerIntegrityNote, withSummaryBudgetNote } from "../compress-tool.js";
+import { ABSORB_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL, RULE_TOOL, absorbToolsFor, blockOpsTools, renderHostNudgeText, withNudgeNotes, withFirstSightDrain, withMarkerIntegrityNote, withSummaryBudgetNote } from "../compress-tool.js";
 import { applyAbsorbView, storeEffectiveAbsorb } from "../absorb.js";
 import { storeEffectiveBlockOps } from "../acp-block-ops.js";
 import { imageRescaleToolArmed } from "../store.js";
@@ -33,7 +34,7 @@ import { autoFoldEngaged, autoFoldFloor, externalSummaryEnabled, growthFoldingAr
 import { filterDeadRanges } from "../dead-ranges.js";
 import { detectGenerationBoundary } from "../generation-boundary.js";
 import { attachSubagentSessions } from "../subagent-sessions.js";
-import { estimateCoreMessages, estimateCoreMessagesUpper, extractBillingAttributionBlock } from "../preflight.js";
+import { estimateCoreMessages, estimateCoreMessagesUpper, extractBillingAttributionBlock, systemExcludingBilling } from "../preflight.js";
 import { conflictClientOf, dshNativeCompactionWitness, recordConflict } from "../conflict-watch.js";
 import {
     anthropicSystemCacheControlCount,
@@ -495,7 +496,9 @@ export async function prepareAnthropic(
                         recordConflict(session, "native-compaction", `claude native compaction: ${missing}/${nativeGap.expected} covered id(s) replaced by the compacted history; ACP state rebased (#5767)`);
                         log("warn", `[${sessionId}] claude native compaction detected (${nativeGap.matched}/${nativeGap.expected} covered id(s) retained, continuation framing in resent history) — rebasing ACP state onto the compacted history (#5767)`);
                     } else {
-                        recordConflict(session, "native-compaction", `dsh native compaction: ${missing}/${nativeGap.expected} covered id(s) replaced by the compacted history; ACP state rebased (#2432)`);
+                        recordConflict(session, "native-compaction", authored
+                            ? `bili authored checkpoint (intercepted, answered locally): ${missing}/${nativeGap.expected} covered id(s) replaced by the bili snapshot; ACP state rebased (#3733)`
+                            : `dsh native compaction: ${missing}/${nativeGap.expected} covered id(s) replaced by the compacted history; ACP state rebased (#2432)`);
                         log(authored ? "info" : "warn", `[${sessionId}] dsh ${authored ? "AUTHORED checkpoint landed" : "native compaction detected"} (${nativeGap.matched}/${nativeGap.expected} covered id(s) retained, checkpoint framing in resent history) — ${authored ? "rebasing ACP state onto the authored bili-snapshot checkpoint (#3733)" : "rebasing ACP state onto the compacted history (#2432)"}`);
                     }
                     markNativeCompactionBoundary(session);
@@ -520,7 +523,10 @@ export async function prepareAnthropic(
         if (pluginMode && !anthropicTitleGen) reconcilePluginFoldCallIds(session, msgs);
         const foldMode = resolveFoldReconcileMode(process.env, opts.compress.reconcile);
         const reconcileOutcome = reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount, storedMessages: foldMode === "off" ? undefined : storedMessagesFor(session, sessionId, msgs), storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId) });
-        noteSystemPromptFingerprint(session, clientSystem, { sessionId, log });
+        // #7726: fingerprint the client system MINUS the rotating billing block
+        // (#2189) — cch / cc_prev_msg flip every turn and would otherwise flip
+        // systemFp and mis-attribute genuine TTL drops to prompt switches.
+        noteSystemPromptFingerprint(session, systemExcludingBilling(clientSystem), { sessionId, log });
         // #1195: pre-turn snapshot of the fold's covered ids — syncBlocks inside
         // processTurn may deactivate fully-drifted blocks, erasing them.
         const foldCoveredBefore = session.stats.pendingFoldUsage === true
@@ -539,6 +545,8 @@ export async function prepareAnthropic(
         nudgeStampsBefore = nudgeStampsOf(session);
         const turn = core.processTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, tokenCountSource, renderTags: renderStrategy });
         session.state = turn.state;
+        // #7049: drop taint-covered ranges from the menu BEFORE any gate/render reads it.
+        applyFoldTaintToTurn(turn, session, log, sessionId);
         const nudgeHeldAfterReject = session.transient?.nudgeHeldAfterReject === true;
         if (nudgeHeldAfterReject) restoreNudgeStamps(session, nudgeStampsBefore);
         // In-request ledger flush: the transcript up to THIS user message is
@@ -610,13 +618,13 @@ export async function prepareAnthropic(
         // same first-seen arm).
         const nudgeEmergency = turn.nudge === undefined || turn.nudge.shouldInject
             ? false
-            : emergencyNudgeArmed(session, turn.nudge, loopConfig.compress.minCompressRange, tokenCount, loopConfig.nudge.growthFloor, loopConfig.nudge.maxContextLimitPct);
+            : emergencyNudgeArmed(session, turn.nudge, loopConfig.compress.minCompressRange, tokenCount, loopConfig.nudge.growthFloor, loopConfig);
         // #8205: hoist so the rescue grant and the modelWantsIt conjunct share
         // the SAME value — the grant must cover kernel-driven decisions
         // (shouldInject), not only the host emergency arm (see
         // breakerRescueGrant).
         const modelWantsIt = turn.nudge !== undefined && (turn.nudge.shouldInject || nudgeEmergency);
-        const willInjectNudge = !nudgeHeldAfterReject && nudgeOn({
+        const willInjectNudge = !nudgeHeldAfterReject && !gateRefusalDamperArmed(session) && nudgeOn({
             injectNudge: opts.compress.injectNudge,
             hasNudgePlan: !!turn.nudge,
             compressSurfaceOn: laneDecisions.compressSurfaceOn,
@@ -650,9 +658,15 @@ export async function prepareAnthropic(
             } else if (rewrite.detected) {
                 // #2709: attribute a framing-absent rewrite to client-native compaction when bili witnessed the client's own compaction being refused — stops the phantom-second-compressor errand.
                 const dshWitness = dshNativeCompactionWitness(session, { incomingTotal: rewrite.incomingTotal, knownBefore: rewrite.knownBefore });
-                log("warn", `[${sessionId}] ${dshWitness !== undefined ? "client-native compaction landing (framing absent; attributed from refusal ledger)" : "unannounced client history rewrite"} detected (${rewrite.knownIncoming}/${rewrite.incomingTotal} incoming message(s) carry pre-turn refs of ${rewrite.knownBefore} known) — marking compaction boundary (#1001${dshWitness !== undefined ? "/#2709" : ""})`);
+                // #6653: a rewrite with no active fold blocks to lose is a clean rebase — the
+                // client's own native compaction, not a second compressor. Classify as
+                // native-compaction (handled tier, quiet) instead of unannounced-rewrite (alarm).
+                const cleanRebase = activeBefore.size === 0;
+                log("warn", `[${sessionId}] ${dshWitness !== undefined ? "client-native compaction landing (framing absent; attributed from refusal ledger)" : cleanRebase ? "client-native compaction landing (clean rebase; no active fold blocks to lose)" : "unannounced client history rewrite"} detected (${rewrite.knownIncoming}/${rewrite.incomingTotal} incoming message(s) carry pre-turn refs of ${rewrite.knownBefore} known) — marking compaction boundary (#1001${dshWitness !== undefined ? "/#2709" : cleanRebase ? "/#6653" : ""})`);
                 if (dshWitness !== undefined) {
                     recordConflict(session, "native-compaction-inferred", `framing absent on replay; bili refused ${dshWitness} client-native compaction call(s) this session (#1729/#2028) — attributed to client-native compaction [inferred] (${rewrite.knownIncoming}/${rewrite.incomingTotal} incoming carry pre-turn refs of ${rewrite.knownBefore} known, #2709)`);
+                } else if (cleanRebase) {
+                    recordConflict(session, "native-compaction", `clean rebase: no active fold blocks before processTurn; ${rewrite.knownIncoming}/${rewrite.incomingTotal} incoming carry pre-turn refs of ${rewrite.knownBefore} known — client-native compaction, no fold base lost (#6653)`);
                 } else {
                     recordConflict(session, "unannounced-rewrite", `${rewrite.knownIncoming}/${rewrite.incomingTotal} incoming message(s) carry pre-turn refs of ${rewrite.knownBefore} known`);
                 }
@@ -708,7 +722,9 @@ export async function prepareAnthropic(
             rebuiltMessages = insertBeforeTrailingSystemRun(rebuiltMessages, sysNotes.map((text) => ({ role: "user" as const, content: text })));
         }
 
+        const clientSystemLength = extractSystem(parsed.system).length;
         systemOut = injectSystem(parsed, opts, prompts, loopConfig, surface, visibilityMarkers, laneDecisions.compressSurfaceOff, laneDecisions.mcpDialect, detectGenerationBoundary(session, processedMessages, log), renderSessionMemoryToc(session, loopConfig, log));
+        const acpStandingText = extractSystem(systemOut).slice(clientSystemLength);
         // #7398 all-lanes (ruling 7439-4/5): the single shared authority
         // seam (egress-lane-io). This lane sits POST-kernel: the swapped
         // core becomes the outbound rebuild and the recorded bytes. Turn 1
@@ -778,10 +794,10 @@ export async function prepareAnthropic(
             if (useDecide && ladderMode(session.metadata) === "fallback") {
                 consumeFallback(session.metadata);
                 try {
-                    const rendered = renderNudgeText(turn.nudge, prompts, surface?.nudgeSections, "anthropic");
+                    const rendered = renderHostNudgeText(turn.nudge, acpStandingText, prompts, surface?.nudgeSections, "anthropic");
                     const renderedWithPayload = rendered.text;
                     if (rendered.text) {
-                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers));
+                        const wireText = withBreakerRescueSuffix(session, withNudgeNotes(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), acpStandingText, externalSummaryEnabled(config), visibilityMarkers));
                         rebuiltMessages = insertBeforeTrailingSystemRun(rebuiltMessages, [{ role: "user", content: wireText }]);
                         nudgeOutcome = "injected";
                         emitNudgeInjected({ sessionId, protocol: "anthropic", kind: "fallback", text: wireText, ts: Date.now(), ...nudgeMeta });
@@ -801,12 +817,12 @@ export async function prepareAnthropic(
                 // backstop below stays a no-op for legal shapes.
                 const sideBody: Record<string, unknown> = { ...parsed, messages: healAnthropicSystemPositions(insertBeforeTrailingSystemRun(dedupeAdjacentOutputConfig(rebuiltMessages), [{ role: "user", content: buildDecisionPrompt(ranges) }])), system: systemOut, tools: toolsOut, stream: false, max_tokens: decide.maxTokens };
                 delete sideBody.prompt_cache_key;
-                stripDecisionReasoningFields("anthropic", sideBody);
-                const outcome = await runNudgeDecision({ req, opts, protocol: "anthropic", sideBody, session, log });
+                applyDecisionReasoningPolicy("anthropic", sideBody, decide.reasoning ?? "strip");
+                const outcome = await runNudgeDecision({ req, opts, protocol: "anthropic", sideBody, session, log, timeoutMs: decide.timeoutMs });
                 if (outcome.kind === "yes") {
                     const span = resolveDecisionRange(outcome, ranges);
                     if (span) {
-                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers));
+                        const wireText = withBreakerRescueSuffix(session, withNudgeNotes(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, externalSummaryEnabled(config)), acpStandingText, externalSummaryEnabled(config), visibilityMarkers));
                         rebuiltMessages = insertBeforeTrailingSystemRun(rebuiltMessages, [{ role: "user", content: wireText }]);
                         nudgeOutcome = "injected";
                         emitNudgeInjected({ sessionId, protocol: "anthropic", kind: "directive", text: wireText, ts: Date.now(), ...nudgeMeta });
@@ -821,10 +837,10 @@ export async function prepareAnthropic(
                 }
             } else {
                 try {
-                    const rendered = renderNudgeText(turn.nudge, prompts, surface?.nudgeSections, "anthropic");
+                    const rendered = renderHostNudgeText(turn.nudge, acpStandingText, prompts, surface?.nudgeSections, "anthropic");
                     const renderedWithPayload = rendered.text;
                     if (rendered.text) {
-                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers));
+                        const wireText = withBreakerRescueSuffix(session, withNudgeNotes(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), acpStandingText, externalSummaryEnabled(config), visibilityMarkers));
                         rebuiltMessages = insertBeforeTrailingSystemRun(rebuiltMessages, [{ role: "user", content: wireText }]);
                         nudgeOutcome = "injected";
                         emitNudgeInjected({ sessionId, protocol: "anthropic", kind: "advisory", text: wireText, ts: Date.now(), ...nudgeMeta });

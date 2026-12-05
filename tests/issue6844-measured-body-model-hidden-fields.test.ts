@@ -71,9 +71,9 @@ test("otherTop attributes the other bucket to its top-level fields, descending (
     const withOther = { ...body, custom_extension: extra, metadata: { note: "note x" } };
     const bd = estimateRawBodyBreakdown(withOther);
     assert.deepEqual(bd.otherTop, [
-        { field: "custom_extension", tokens: t(extra) },
-        { field: "model", tokens: t("deepseek-flash") },
-        { field: "metadata", tokens: t("note x") },
+        { field: "custom_extension", tokens: t(extra), bytes: Buffer.byteLength(extra) },
+        { field: "model", tokens: t("deepseek-flash"), bytes: Buffer.byteLength("deepseek-flash") },
+        { field: "metadata", tokens: t("note x"), bytes: Buffer.byteLength("note x") },
     ], "per-field attribution, largest first");
     assert.equal(bd.otherTop.reduce((sum, e) => sum + e.tokens, 0), bd.other, "otherTop sums to the other bucket");
     assert.equal(bd.total, visible + t(extra) + t("note x"));
@@ -92,7 +92,8 @@ test("measuredBreakdownClause names the field dominating other (#6844 item 3)", 
     const extra = "E".repeat(50_000);
     const bd = estimateRawBodyBreakdown({ ...body, custom_extension: extra });
     const clause = measuredBreakdownClause(bd);
-    assert.match(clause, /other ~[\d,]+ \(other: custom_extension ~[\d,]+/, `the 413 clause must name the dominating field, got: ${clause}`);
+    assert.match(clause, /other ~[\d,]+ \(non-prompt, excluded from the window budget; top field: custom_extension ~[\d,]+ tokens ≈[\d,]+ B\)/, `the diagnostic clause must name and size the dominating field, got: ${clause}`);
+    assert.match(clause, /\(other: custom_extension ~[\d,]+/, "the existing top-three attribution is retained");
     assert.match(clause, /^messages ~[\d,]+ · tools\[\] ~[\d,]+ · system ~[\d,]+ · other /, "the four-bucket shape is unchanged");
 });
 
@@ -100,7 +101,7 @@ test("measuredBreakdownClause stays bare when other is empty", () => {
     const bd = estimateRawBodyBreakdown({ messages: [{ role: "user", content: "hi" }] });
     assert.equal(
         measuredBreakdownClause(bd),
-        `messages ~${bd.messages.toLocaleString("en-US")} · tools[] ~0 · system ~0 · other ~0`,
+        `messages ~${bd.messages.toLocaleString("en-US")} · tools[] ~0 · system ~0 · other ~0 (non-prompt, excluded from the window budget)`,
         "no top-field suffix when other has nothing to attribute",
     );
 });

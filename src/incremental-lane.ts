@@ -64,7 +64,7 @@ import { Readable } from "node:stream";
 import { anthropicToCore, coreToAnthropic, type BiliMessage } from "acp-kernel/wire";
 import { getStore } from "./persist.js";
 import { peekSession } from "./session.js";
-import { pluginAgentHeader, pluginReportedModel } from "./plugin.js";
+import { hasRegisteredOmpChild, pluginAgentHeader, pluginReportedModel } from "./plugin.js";
 import { headerValue, readBody } from "./server.js";
 import { featureEnabled } from "./rollout.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, applyMsgIdPin, validateMsgIds } from "./msgid-pin.js";
@@ -928,6 +928,17 @@ export function incrementalTurnsEnabled(): boolean {
     }
 }
 
+/** #7689 M1: safe gate — is this session egress-on (the messages table is
+ *  frozen, so the lane's rebuild source is stale)? egress-on = the session
+ *  has latched egressAuthority AND the egress plane is live. When true, the
+ *  lane must refuse the incremental path (the host falls back to full
+ *  resend per the existing contract). */
+function isEgressFrozen(sessionId: string): boolean {
+    if (!featureEnabled("egressPlane")) return false;
+    const session = peekSession(sessionId) ?? getStore().loadSync(sessionId);
+    return session?.metadata?.["egressAuthority"] === true;
+}
+
 /** GET probe on the turn path: capabilities for native extensions. A 404 on
  *  older servers means "no incremental support" — clients fall back to full
  *  resend, which is the default everywhere. */
@@ -952,11 +963,14 @@ export function handleIncrementalProbe(res: http.ServerResponse, conversationId?
             boundary: entry !== undefined && entry.sessionId === laneSessionId(conversationId) ? entry.boundary : null,
         };
     }
+    // #7689 M1: safe gate — egress-on conversations have a frozen messages
+    // table. Report enabled: false so the host falls back to full resend.
+    const egressFrozen = conversationId !== undefined && conversationId.length > 0 && isEgressFrozen(conversationId);
     jsonReply(res, 200, {
         ok: true,
         protocol: 1,
         feature: "pluginIncrementalTurns",
-        enabled: featureEnabled("pluginIncrementalTurns") && sidecar,
+        enabled: featureEnabled("pluginIncrementalTurns") && sidecar && !egressFrozen,
         storage: sidecar ? "unified" : "legacy-only",
         // #4491: server-owned history for plugin lanes (msgid pinning + the
         // /__bili/plugin/render endpoint). Shims gate their splice on this.
@@ -990,6 +1004,12 @@ export async function handleIncrementalTurn(
     }
     const conversationId = typeof payload.conversationId === "string" ? payload.conversationId.trim() : "";
     if (!conversationId || conversationId.length > 512) return jsonReply(res, 400, { error: "conversationId must be a non-empty string (≤512 chars)" });
+    // Legacy native deltas copied the PCK into both ids. A shared parent
+    // cannot accept one of those deltas before the host identifies its owner.
+    if (agent === "omp" && originalPath !== undefined && (req.headers["x-bili-plugin-conversation"] !== conversationId
+        || (payload.biliOmpSessionId !== undefined ? payload.biliOmpSessionId !== conversationId : hasRegisteredOmpChild(conversationId)))) {
+        return jsonReply(res, 409, { error: "OMP incremental turn requires matching host session proof; resend full history" });
+    }
     const sinceSeq = typeof payload.sinceSeq === "number" && Number.isInteger(payload.sinceSeq) && payload.sinceSeq >= 0 ? payload.sinceSeq : -1;
     if (sinceSeq === -1) return jsonReply(res, 400, { error: "sinceSeq must be a non-negative integer" });
     const resync = payload.resync === true;
@@ -1076,6 +1096,12 @@ export async function handleIncrementalTurn(
     pendingPtrWork.set(conversationId, chain);
     try {
         const sessionId = laneSessionId(conversationId);
+        // #7689 M1: safe gate — egress-on sessions have a frozen messages
+        // table (the lane's rebuild source is stale). Refuse the incremental
+        // path; the host falls back to full resend per the existing contract.
+        if (isEgressFrozen(sessionId)) {
+            return jsonReply(res, 503, { error: "incremental lane unavailable for egress-on sessions (messages table frozen; use full resend)", conversationId });
+        }
         let entry = canonicalCache.get(conversationId);
         if (!entry || entry.sessionId !== sessionId) {
             // Warm cache is per-process; after a restart (or LRU eviction) the
@@ -1093,6 +1119,13 @@ export async function handleIncrementalTurn(
             entry = { sessionId, msgs: rebuilt.msgs, marks: loadMarks(sessionId), system: loadSystem(sessionId), systemSet: false, boundary: null, renderPrefix: null, marksVersion: 0, wireSpans: null };
         }
         const msgsBefore = entry.msgs.length;
+        // #4867: pre-turn snapshot for the rollback below. `msgs` keeps the old
+        // array reference (applyTurn assigns a NEW array); `marks` must be
+        // CLONED — applyTurn mutates the map in place. `renderPrefix`/
+        // `marksVersion` (#5155) ride along too: the turn refreshes the prefix
+        // cache over the NEW history, and a rollback that left it would let a
+        // later turn splice rejected-branch bytes into an accepted body.
+        const preTurn = { msgs: entry.msgs, marks: new Map(entry.marks), boundary: entry.boundary, system: entry.system, systemSet: entry.systemSet, renderPrefix: entry.renderPrefix, marksVersion: entry.marksVersion };
         const applied = applyTurn(entry, sinceSeq, resync, deltaWire as never, "system" in payload, deltaIds, retouch);
         if (!applied.ok) {
             touchCache(conversationId, entry);
@@ -1112,6 +1145,7 @@ export async function handleIncrementalTurn(
         persistLaneState(sessionId, entry.system, entry.systemSet, entry.marks, log);
 
         const body: Record<string, unknown> = { ...forwarded };
+        if (agent === "omp" && payload.biliOmpSessionId === conversationId) body.biliOmpSessionId = conversationId;
         // #5155: the messages array is spliced from the pre-serialized prefix
         // (#5155 laneItemsForTurn) — only the delta rides the renderer.
         const itemsStr = laneItemsForTurn(entry, resync ? 0 : msgsBefore);
@@ -1140,21 +1174,28 @@ export async function handleIncrementalTurn(
             // (parseCanonicalRows); this turn's delta tail has no rows yet,
             // but the wrap-up appends them at maxSeq+1 in order (#5155:
             // asynchronously — the stamps may not have landed yet when the
-            // next turn assembles). Stamps always form a prefix of
-            // entry.msgs, so projecting the unstamped suffix from the last
-            // stamped seq (+1 from 0 when nothing is stamped yet — the first
-            // resync's rows settle in message order) is exact.
+            // next turn assembles), so projecting the unstamped suffix from
+            // the last stamped seq is exact — but ONLY once real pointers
+            // exist. A from-1 projection (nothing stamped yet) is exact for a
+            // FRESH table only: a resync onto a non-empty append-only table
+            // lands the new branch ABOVE the old branch's rows, so 1..N
+            // collides live messages with existing folds' seq intervals and
+            // the seq-coverage channel prunes them from the wire (#5228).
+            // Abstain until the post-flush pointer recording lands real seqs;
+            // the kernel keeps its id-based behavior meanwhile.
             let maxSeq = -1; // 0-based store seq of the last stamped message
             for (const m of entry.msgs) if (typeof m.ledgerSeq === "number") maxSeq = Math.max(maxSeq, m.ledgerSeq - 1);
-            let next = maxSeq + 1;
-            for (const m of entry.msgs) {
-                if (typeof m.ledgerSeq !== "number") {
-                    m.ledgerSeq = next + 1;
-                    next++;
+            if (maxSeq >= 0) {
+                let next = maxSeq + 1;
+                for (const m of entry.msgs) {
+                    if (typeof m.ledgerSeq !== "number") {
+                        m.ledgerSeq = next + 1;
+                        next++;
+                    }
                 }
             }
             const seqs = entry.msgs.map((m) => m.ledgerSeq);
-            body[MSG_SEQS_BODY_FIELD] = seqs;
+            if (seqs.every((s) => typeof s === "number")) body[MSG_SEQS_BODY_FIELD] = seqs;
         }
         const bodyBuf = laneBodyBuffer(body, itemsStr);
 
@@ -1213,9 +1254,11 @@ export async function handleIncrementalTurn(
         // on 200 already, so this tightens the contract rather than changing
         // any live behavior.
         const appliedSeq = applied.appliedSeq;
+        let headStatus: number | undefined;
         const originalWriteHead = res.writeHead.bind(res) as (...args: never[]) => ReturnType<typeof res.writeHead>;
         (res as { writeHead?: unknown }).writeHead = (...args: unknown[]) => {
             const status = typeof args[0] === "number" ? args[0] : 200;
+            headStatus = status;
             if (status >= 200 && status < 300) {
                 try {
                     res.setHeader("x-bili-applied-seq", String(appliedSeq));
@@ -1228,12 +1271,45 @@ export async function handleIncrementalTurn(
         const releaseWriteHead = (): void => {
             (res as { writeHead?: unknown }).writeHead = originalWriteHead as unknown as never;
         };
+        // #4867: applyTurn moved the canonical ahead of the client's ack — if
+        // the forward does not land (throw, or a completed non-2xx: #3344
+        // stamps the ack on 2xx only), restore the pre-turn state so the
+        // client's plain retry of the SAME delta hits instead of a 409
+        // seq-mismatch forcing a full resync. Append turns truncate back;
+        // resync turns restore the replaced prefix whole. Rows of the rejected
+        // branch stay in the append-only table — the existing 409→resync path
+        // owns them.
+        const rollbackCanonical = (): void => {
+            entry.msgs = preTurn.msgs;
+            entry.marks = preTurn.marks;
+            entry.boundary = preTurn.boundary;
+            entry.system = preTurn.system;
+            entry.systemSet = preTurn.systemSet;
+            entry.renderPrefix = preTurn.renderPrefix;
+            entry.marksVersion = preTurn.marksVersion;
+            touchCache(conversationId, entry);
+            log("warn", `[incremental] ${conversationId}: forward did not land — canonical rolled back from ${String(appliedSeq)} to ${String(preTurn.msgs.length)}; the client can retry the same delta (#4867)`);
+        };
         log("info", `[incremental] turn ${conversationId} since=${String(sinceSeq)} applied=${String(appliedSeq)} agent=${agent} model=${String(model)} → forward ${path}`);
         // Best-effort durability close-out: flush the session once the
         // response has fully left so the canonical table catches up with the
         // ack before the client can act on the next turn.
-        await forward(synthetic, res);
+        try {
+            await forward(synthetic, res);
+        } catch (err) {
+            releaseWriteHead();
+            // Roll back only while the ack cannot have reached the client: a
+            // 2xx head already flushed means the client advanced on it, and
+            // rolling back would desync the OTHER way (its next sinceSeq would
+            // outrun the server again).
+            if (!(res.headersSent && headStatus !== undefined && headStatus >= 200 && headStatus < 300)) rollbackCanonical();
+            throw err;
+        }
         releaseWriteHead();
+        // The ack was stamped ⇔ the head was 2xx. Any other outcome (non-2xx
+        // head, or a response that ended without one) left the client
+        // unacknowledged — roll it back.
+        if (headStatus === undefined || !(headStatus >= 200 && headStatus < 300)) rollbackCanonical();
         // #3798: forward() completing means the response phase is over — the
         // holder leaves inFlight here, and the wrap-up chain (rows + pointer
         // durability) floats behind the ack; the next turn awaits it at

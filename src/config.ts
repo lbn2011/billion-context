@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { dirname } from "node:path";
 import { configFile } from "./paths.js";
 import { log as loggerLog } from "./logger.js";
-import { validateHttpProxy, type ProxyFallbackOptions } from "./upstream-proxy.js";
+import { resetProxyCache, validateHttpProxy, type ProxyFallbackOptions } from "./upstream-proxy.js";
 import { maskUrlForLog } from "./log-mask.js";
 import { resolveOutputHeadroomCap, type WireProtocol } from "./util.js";
 import { DEFAULT_MITM_DOMAINS, matchesAnyMitmDomain } from "./mitm-domains.js";
@@ -273,6 +273,15 @@ export type CompressSettings = {
      *  (bypasses growth-gate + cadence). Accepts a ratio (0.75) or percent
      *  string ("75%"). Maps to kernel `nudge.maxContextLimitPct`. */
     maxContextLimit?: number | string;
+    /** Host-side escalation-nudge line: force the tier-1 nudge every turn once
+     *  billed input reaches this fraction of the (output-headroom-adjusted)
+     *  window — filling the cadence-silent climb BELOW `maxContextLimit` seen
+     *  in #453/#14. Previously hardcoded at 0.7 (`EMERGENCY_NUDGE_ESCALATION_PCT`).
+     *  Accepts a ratio (0.7) or percent string ("70%"). Default: 0.7 (unchanged).
+     *  Host-only — never passed to the kernel. If set >= `maxContextLimit` the
+     *  kernel's own pressure branch fires first, so this line never arms. Deepest
+     *  level wins PER FIELD across global → provider → model (#5230). */
+    nudgeEscalationPct?: number | string;
     /** Context usage percentage that triggers emergency truncation of large
      *  tool outputs. Accepts a ratio (0.95) or percent string ("95%"). Must
      *  be >= maxContextLimit. Maps to kernel `nudge.emergencyThresholdPct` +
@@ -388,8 +397,10 @@ export type CompressSettings = {
      *  entirely. Host-only (not passed to the kernel); off unless explicitly
      *  enabled at some level. */
     nudgeModelDecided?: boolean;
-    /** #2228: output budget (tokens) of the decision side call. Default 200
-     *  (same ceiling class as SIDE_REQUEST_MAX_TOKENS). Must be > 0. */
+    /** #2228: output budget (tokens) of the decision side call. Default 1024
+     *  (#5030: raised from 200 — hybrid-thinking models spend hidden
+     *  reasoning inside the same budget and answer with an empty content at
+     *  200). Must be > 0. */
     nudgeDecisionMaxTokens?: number;
     /** #5683: forbid UNPROMPTED model-initiated compression. When true at some
      *  level, a compress call is refused unless a compression nudge actually
@@ -448,6 +459,18 @@ export type CompressSettings = {
     /** #1997: upper clamp (tokens) for the adaptive nudge step. Consulted only
      *  when {@link nudgeAdaptive} is enabled. Default 200000. */
     nudgeGrowthMax?: number;
+    /** #5030: idle timeout (ms) of the decision side call. Default 15000 —
+     *  raise it for providers whose full-context side calls prefill >15 s
+     *  even on a cache hit (measured 25–60 s at 200–450k tokens). Must be > 0. */
+    nudgeDecisionTimeoutMs?: number;
+    /** #5030: what the decision side call does with host-stamped reasoning
+     *  knobs. "strip" (default): delete them (#3004 behavior). "follow":
+     *  keep them — the side call obeys the thinking effort configured on
+     *  the host for this model. "off": delete, then explicitly disable
+     *  reasoning in the protocol-native way (reasoning_effort "none" etc.)
+     *  so default-thinking models cannot burn the budget on hidden
+     *  reasoning. */
+    nudgeDecisionReasoning?: "strip" | "follow" | "off";
     /** Trailing messages never offered for compression
      *  (kernel `preserveRecentMessages`). */
     preserveRecentMessages?: number;
@@ -883,6 +906,12 @@ const CONTEXT_LIMIT_TABLE: Array<{ match: RegExp; limit: number }> = [
     { match: /^gpt-4o/i, limit: 128_000 },
     { match: /^gpt-4-turbo/i, limit: 128_000 },
     { match: /^o[13]-/i, limit: 200_000 },
+    // Antigravity (CloudCode) model line: gemini-4-* plus the
+    // orchestrator/agent/worker/latest/lite ids served on cloudcode-pa.googleapis.com
+    // all carry the 1M window (#6963) — the 200K fallback clamped
+    // maxOutputTokens to the 4K floor at ~168K input and stranded turns at ~227K.
+    { match: /^gemini-4/i, limit: 1_048_576 },
+    { match: /^gemini-(?:pro|flash)-(?:orchestrator|worker|agent|latest|lite)/i, limit: 1_048_576 },
     { match: /^gemini-3/i, limit: 1_048_576 },
     { match: /^gemini-2\.5/i, limit: 1_000_000 },
     { match: /^gemini-1\.5/i, limit: 1_000_000 },
@@ -1759,6 +1788,72 @@ export function loadRoutes(env: NodeJS.ProcessEnv = process.env): ProviderRoutes
     return routes;
 }
 
+// #6644: the route/proxy table (opts.routes + opts.namedProviders) is a startup
+// snapshot; a direct edit to the config file's `providers.*` (incl. per-route
+// `proxy`) stays inert until an explicit POST /__bili/config/reload or web Apply,
+// while GET /__bili/config ALREADY reads the file — so "shown" and "applied"
+// silently disagree (the new lane is ignored, egress goes proxy=direct, and the
+// per-host circuit opens and reads like a network fault). Track the config file's
+// raw text and re-apply the route tables in place when it changes, so providers.*
+// take effect on the next request, matching what GET already echoes.
+//
+// Content-based (raw text), NOT mtime/size: back-to-back rewrites can land on the
+// same sub-ms mtime on common filesystems (#2078), so a stat-keyed check would
+// serve stale routes right after an edit. The per-request read is a page-cache
+// hit (~µs) — the file is already re-read 5-10×/request by the knob tier — and the
+// expensive re-parse + re-normalization runs only on an actual change.
+let lastAppliedRouteConfigRaw: string | null = null;
+
+/** Raw text of the main config file right now ("" when missing) — the same
+ *  bytes loadConfigFile() parses, BOM-stripped. */
+export function currentConfigRawText(): string {
+    try { return readFileSync(configFile(), "utf8").replace(/^\uFEFF/, ""); }
+    catch { return ""; }
+}
+
+/** Re-read the route/proxy tables from the config file and swap them into `opts`
+ *  in place (the SAME object references the in-flight handle() closures captured,
+ *  so resolveUpstream/resolveProxyDecision see the new entries without
+ *  reassignment), then refresh the change tracker. Returns the applied provider
+ *  names (for caller logging / responses). Does NOT reset the proxy dispatcher
+ *  cache — the caller does that (a changed proxy URL must not keep a stale
+ *  cached agent). */
+export function applyRouteTables(opts: ProxyOptions): string[] {
+    const fresh = loadRoutes();
+    for (const k of Object.keys(opts.routes)) delete opts.routes[k];
+    Object.assign(opts.routes, fresh);
+    opts.namedProviders ??= {};
+    for (const k of Object.keys(opts.namedProviders)) delete opts.namedProviders[k];
+    Object.assign(opts.namedProviders, loadNamedProviders());
+    lastAppliedRouteConfigRaw = currentConfigRawText();
+    return Object.keys(fresh);
+}
+
+/** Per-request hook: re-apply the route tables only when the config file's
+ *  content changed since the last apply. Returns true when it re-applied (the
+ *  caller then resets the proxy dispatcher cache). Cheap no-op on the common
+ *  unchanged path: one page-cache readFileSync + a string compare.
+ *
+ *  A null tracker means the tables were NOT loaded from the file (e.g. a caller
+ *  that builds ProxyOptions by hand, as the e2e suites do) — those opts are
+ *  authoritative as-is and must never be clobbered by a file re-read. */
+export function refreshRouteTablesIfFileChanged(opts: ProxyOptions, log: (level: string, msg: string) => void): boolean {
+    if (lastAppliedRouteConfigRaw === null) return false;
+    const raw = currentConfigRawText();
+    if (raw === lastAppliedRouteConfigRaw) return false;
+    const names = applyRouteTables(opts);
+    resetProxyCache();
+    log("info", `[acp-config] route tables applied from config file (${names.length} providers): ${names.join(", ") || "(none)"}`);
+    return true;
+}
+
+/** Test seam: stamp the tracker with a sentinel that matches no real file, so
+ *  the next refresh re-applies (a null tracker means "not file-loaded" and is
+ *  deliberately skipped). */
+export function _resetRouteRefreshTrackerForTest(): void {
+    lastAppliedRouteConfigRaw = "\u0000__bili_route_refresh_forced__\u0000";
+}
+
 /** Resolved passthrough state shared by loadOptions and the web config API
  *  (single source of truth — the GET handler must not re-derive it). */
 export function passthroughState(env: NodeJS.ProcessEnv): { enabled: boolean; source: "env" | "file" | null } {
@@ -1882,6 +1977,10 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
     parseDeadlineMs("network.firstContentTimeoutMs", fileConfig.network?.firstContentTimeoutMs);
     parseDeadlineMs("network.contentGapTimeoutMs", fileConfig.network?.contentGapTimeoutMs);
     const namedProviders = loadNamedProviders(env);
+    // #6644: stamp the change tracker with the file state these routes were
+    // resolved from, so the per-request refresh (refreshRouteTablesIfFileChanged)
+    // treats the just-loaded table as current and only re-applies on a real edit.
+    lastAppliedRouteConfigRaw = currentConfigRawText();
     warnAbsorbPluginDivergences(routes, fileConfig.compress?.absorb);
     const modelEndpoints = parseModelEndpointPatterns(fileConfig.modelEndpointPatterns);
     const passthrough = passthroughState(env);
@@ -2850,6 +2949,7 @@ const COMPRESS_SETTING_FIELDS = new Set([
     "nudgeGrowthTokens", "nudgeAdaptive", "nudgeGrowthMin", "nudgeGrowthMax", "minPressureBenefitTokens", "requireUsageSampleForPressure", "maxEstimateHoldRounds", "tierNudgeTokens", "nudgeModelDecided", "nudgeDecisionMaxTokens",
     "requireNudge", "requireRecommendation", "postComPressTail",
     "preserveRecentMessages", "preserveRecentTokens", "preserveRecentTurns", "protectUserMessages", "preserveFirstUser",
+    "nudgeEscalationPct", "nudgeDecisionTimeoutMs", "nudgeDecisionReasoning",
     "minCompressRange", "minCompressRangeChars",
     "cacheLedgerLinesMax", "foldMaxOrder", "foldFastResendDelta",
     "outputHeadroomMaxPct", "tiers", "protectedLatestTools", "protectedTools",
@@ -3757,7 +3857,7 @@ export function parseCompressSettings(v: unknown): (CompressSettings & CompressF
         if (typeof obj[key] !== "number" || !Number.isFinite(obj[key] as number)) ok = false;
         else (out as Record<string, unknown>)[key] = obj[key];
     };
-    for (const key of ["modelContextLimit", "maxContextLimit", "emergencyThresholdPercent"] as const) {
+    for (const key of ["modelContextLimit", "maxContextLimit", "nudgeEscalationPct", "emergencyThresholdPercent"] as const) {
         if (!(key in obj)) continue;
         if (!numberOrPercent(obj[key])) { ok = false; continue; }
         (out as Record<string, unknown>)[key] = typeof obj[key] === "string" ? (obj[key] as string).trim() : obj[key];
@@ -3854,6 +3954,21 @@ export function parseCompressSettings(v: unknown): (CompressSettings & CompressF
         if (!(key in obj)) continue;
         if (typeof obj[key] !== "boolean") ok = false;
         else out[key] = obj[key];
+    }
+    // #5030: decision side-call idle timeout — same strictness as the budget
+    // (0/negative would fire instantly and starve the call).
+    if ("nudgeDecisionTimeoutMs" in obj) {
+        const v = obj.nudgeDecisionTimeoutMs;
+        if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) {
+            ok = false;
+        } else {
+            out.nudgeDecisionTimeoutMs = Math.floor(v);
+        }
+    }
+    if ("nudgeDecisionReasoning" in obj) {
+        const v = obj.nudgeDecisionReasoning;
+        if (v !== "strip" && v !== "follow" && v !== "off") ok = false;
+        else out.nudgeDecisionReasoning = v;
     }
     // #3211: an explicit 0 is meaningful (legacy any-pending), so validate
     // >= 0 instead of takeNumber's plain finite check.

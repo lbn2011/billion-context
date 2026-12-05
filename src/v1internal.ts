@@ -16,7 +16,8 @@
 // int64 of the FNV-1a empty-string hash, "-3750763034362895579") — it must NOT
 // be used as conversation identity; extractConversationId does that instead.
 
-import { createSseFramer, finalizeSseLineEndings } from "./sse-util.js";
+import { defaultCountTokens } from "acp-kernel";
+import { createSseFramer, normalizeSseLineEndings, finalizeSseLineEndings } from "./sse-util.js";
 
 const V1_MODEL_ENDPOINTS = ["streamGenerateContent", "generateContent", "countTokens"] as const;
 
@@ -98,6 +99,151 @@ export function isV1BackgroundSideRequest(meta: Record<string, unknown>, inner: 
     if (Array.isArray(tools) && tools.length > 0) return false;
     const model = typeof meta.model === "string" ? meta.model : "";
     return model.includes("flash-lite");
+}
+
+// #6457: a CloudCode/Antigravity `requestType=checkpoint` background side
+// request packs the FULL uncompressed local history into inner.contents.
+// Forwarding it verbatim past the upstream window is a guaranteed 400 ("input
+// token count exceeds the maximum number of tokens") that Antigravity treats as
+// fatal — it terminates the whole agent loop. Shrink the contents to fit a token
+// budget: keep the first user instruction (the anchor — the original task) plus
+// the most recent contiguous tail that fits, role-alternation-safe at the join
+// (two consecutive same-role entries are rejected by Gemini). A pathological
+// single giant anchor that alone exceeds the budget is returned alone with
+// fits=false so the caller blocks it (413) instead of forwarding a guaranteed 400.
+interface V1TruncateResult {
+    contents: Array<Record<string, unknown>>;
+    truncated: boolean;
+    fits: boolean;
+}
+
+function v1ContentTokens(entry: Record<string, unknown>): number {
+    const parts = entry.parts;
+    if (typeof parts === "string") return defaultCountTokens(parts);
+    if (!Array.isArray(parts)) return 0;
+    let tokens = 0;
+    for (const p of parts) {
+        if (typeof p === "string") tokens += defaultCountTokens(p);
+        else if (p && typeof p === "object") {
+            const t = (p as { text?: unknown }).text;
+            if (typeof t === "string") tokens += defaultCountTokens(t);
+        }
+    }
+    return tokens;
+}
+
+export function truncateV1ContentsForBudget(
+    contents: unknown,
+    budget: number,
+): V1TruncateResult {
+    if (!Array.isArray(contents) || contents.length === 0) {
+        const empty = Array.isArray(contents) ? (contents as Array<Record<string, unknown>>) : [];
+        return { contents: empty, truncated: false, fits: true };
+    }
+    const all = contents as Array<Record<string, unknown>>;
+    const total = all.reduce((s, c) => s + v1ContentTokens(c), 0);
+    if (total <= budget) return { contents: all, truncated: false, fits: true };
+    // First user instruction = the anchor (the original task to preserve).
+    let anchorIdx = -1;
+    for (let i = 0; i < all.length; i++) {
+        if ((all[i] as { role?: unknown }).role === "user") { anchorIdx = i; break; }
+    }
+    const anchor = anchorIdx >= 0 ? all[anchorIdx] : undefined;
+    const anchorTokens = anchor ? v1ContentTokens(anchor) : 0;
+    if (anchor && anchorTokens > budget) {
+        // Pathological: the anchor alone exceeds the budget — nothing to shrink.
+        return { contents: [anchor], truncated: true, fits: false };
+    }
+    const tailBudget = budget - anchorTokens;
+    // Most recent contiguous tail that fits: walk backwards from the end, stop
+    // at the first entry that would push the running total over the budget.
+    const tail: Array<Record<string, unknown>> = [];
+    let tailTokens = 0;
+    const start = anchorIdx >= 0 ? anchorIdx + 1 : 0;
+    for (let i = all.length - 1; i >= start; i--) {
+        const t = v1ContentTokens(all[i]);
+        if (tailTokens + t > tailBudget) break;
+        tail.unshift(all[i]);
+        tailTokens += t;
+    }
+    // Role-alternation-safe at the join: the tail's first entry must not share
+    // the anchor's role (Gemini rejects two consecutive same-role entries).
+    if (anchor) {
+        while (tail.length > 0 && (tail[0] as { role?: unknown }).role === anchor.role) tail.shift();
+    }
+    const result = anchor ? [anchor, ...tail] : tail;
+    const resultTokens = result.reduce((s, c) => s + v1ContentTokens(c), 0);
+    return { contents: result, truncated: true, fits: resultTokens <= budget };
+}
+
+// #6963: a MAX_TOKENS-cut turn is continued by resending the SAME input plus a
+// `continuationToken` — upstream binds the token to the exact bytes it saw on
+// the minting leg and 400s any deviation ("pass the exact same input and
+// conversation history as the initial request"). The token may ride the
+// envelope meta, the inner request root, or inner.generationConfig, in
+// camelCase or snake_case.
+type V1Continuation = { location: "meta" | "inner" | "generationConfig"; key: string; value: string };
+
+const CONTINUATION_TOKEN_KEYS = ["continuationToken", "continuation_token"] as const;
+
+function readContinuationToken(obj: Record<string, unknown>): { key: string; value: string } | undefined {
+    for (const key of CONTINUATION_TOKEN_KEYS) {
+        const v = obj[key];
+        if (typeof v === "string" && v.length > 0) return { key, value: v };
+    }
+    return undefined;
+}
+
+export function findV1Continuation(meta: Record<string, unknown>, inner: Record<string, unknown>): V1Continuation | undefined {
+    const atMeta = readContinuationToken(meta);
+    if (atMeta !== undefined) return { location: "meta", ...atMeta };
+    const atInner = readContinuationToken(inner);
+    if (atInner !== undefined) return { location: "inner", ...atInner };
+    const gc = inner.generationConfig;
+    if (gc && typeof gc === "object" && !Array.isArray(gc)) {
+        const atGc = readContinuationToken(gc as Record<string, unknown>);
+        if (atGc !== undefined) return { location: "generationConfig", ...atGc };
+    }
+    return undefined;
+}
+
+// Rebuild the continuation leg's inner from the cached minting-leg egress inner:
+// contents / systemInstruction / tools / sessionId / the rest of
+// generationConfig stay byte-identical to what upstream minted the token for;
+// only the client's fresh maxOutputTokens (accumulated across legs — upstream
+// tells the client to pass a HIGHER value) and the token itself are spliced
+// back. A token located in the envelope meta is not spliced here: the relay
+// re-wraps with the incoming leg's own meta, which already carries it.
+export function spliceV1ContinuationInner(
+    cachedInner: Record<string, unknown>,
+    incomingInner: Record<string, unknown>,
+    cont: V1Continuation,
+): Record<string, unknown> {
+    const out: Record<string, unknown> = { ...cachedInner };
+    const incomingGc = incomingInner.generationConfig;
+    const incomingGen = incomingGc && typeof incomingGc === "object" && !Array.isArray(incomingGc)
+        ? (incomingGc as Record<string, unknown>)
+        : {};
+    const cachedGc = out.generationConfig;
+    const hasCachedGen = cachedGc !== undefined && typeof cachedGc === "object" && !Array.isArray(cachedGc);
+    const mergedGen: Record<string, unknown> = hasCachedGen ? { ...(cachedGc as Record<string, unknown>) } : {};
+    // A stale token from a previous leg may sit at ANY location in the cached
+    // inner — strip every spelling at both spots before splicing the fresh one
+    // back, so the replayed inner carries exactly one token (or none, when it
+    // rides the envelope meta). A leftover token at another location is itself
+    // a deviation upstream would 400.
+    for (const key of CONTINUATION_TOKEN_KEYS) {
+        delete out[key];
+        delete mergedGen[key];
+    }
+    for (const key of ["maxOutputTokens", "max_output_tokens"] as const) {
+        const v = incomingGen[key];
+        if (typeof v === "number" && Number.isFinite(v) && v > 0) mergedGen[key] = v;
+    }
+    if (cont.location === "generationConfig") mergedGen[cont.key] = cont.value;
+    if (hasCachedGen || Object.keys(mergedGen).length > 0) out.generationConfig = mergedGen;
+    if (cont.location === "inner") out[cont.key] = cont.value;
+    return out;
 }
 
 // Inbound unwrap: pull the GenerateContentResponse out of `response`. No-op when

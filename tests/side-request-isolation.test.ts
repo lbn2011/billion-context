@@ -3,14 +3,14 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
 import { defaultConfig, createInitialState, defaultCountTokens } from "acp-kernel";
-import { startServer, isSideRequest, isStructuredOutputCall, outputBudgetField, restoreOutputBudget, sideRequestGuard, resolveKnownOutputCeiling, _resetNoOutputCeilingWarningsForTest, _resetDshMidBandWarningsForTest, OUTPUT_RESTORE_ABSOLUTE_FLOOR, measuredBreakdownClause, measuredTopKeysClause } from "../src/server.ts";
+import { startServer, isSideRequest, isStructuredOutputCall, outputBudgetField, restoreOutputBudget, sideRequestGuard, resolveKnownOutputCeiling, _resetNoOutputCeilingWarningsForTest, _resetMidBandWarningsForTest, OUTPUT_RESTORE_ABSOLUTE_FLOOR, measuredBreakdownClause, measuredTopKeysClause } from "../src/server.ts";
 import { resolveSideLane, SIDE_REQUEST_MAX_TOKENS } from "../src/server/side-request.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { recordPluginRuntimeInfo, _resetPluginStateForTest } from "../src/plugin.ts";
-import { estimateRawBodyTokens, estimateRawBodyBreakdown, estimateRawBodyTopKeys } from "../src/preflight.ts";
+import { estimateRawBodyTokens, estimateRawBodyBreakdown, estimateRawBodyTopKeys, PROMPT_BODY_KEYS } from "../src/preflight.ts";
 import { inspectContextOverflow } from "../src/util.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
@@ -40,6 +40,37 @@ test("isSideRequest: tiny output budget across protocol field names", () => {
     assert.equal(isSideRequest({ max_tokens: 100, tools: [{ name: "compress" }] }), false, "#546: tool-carrying request is a MAIN turn even with a starved budget");
     assert.equal(isSideRequest({ max_tokens: 100, tools: [] }), true, "empty tools array does not rescue a tiny budget");
     assert.equal(isSideRequest({ max_output_tokens: 16, tools: [{ type: "function", function: { name: "f" } }] }), false, "#546: responses wire, starved budget + tools → main");
+});
+
+test("isSideRequest: a no-tools body that resends model-round-trip history is a MAIN turn (#7882)", () => {
+    // Pi's clamp (pi-ai simple-options) decays max_output_tokens as the raw
+    // transcript nears the window (7602 -> ... -> 16 in one session). A long
+    // no-tools main turn that resends its full history then lands in the <=200
+    // "title call" band and was refused by the side guard instead of being
+    // compressed. The replay veto keeps it on the main lane: model-round-trip
+    // evidence (assistant/tool/model roles, or function_call /
+    // function_call_output / reasoning / item_reference / custom_tool_call /
+    // custom_tool_call_output items) is a main turn regardless of the declared
+    // output budget — a one-shot side call never carries such evidence.
+    // responses wire: assistant message + function_call/function_call_output items
+    assert.equal(isSideRequest({ max_output_tokens: 16, input: [{ type: "message", role: "assistant", content: [] }, { type: "function_call", name: "f", arguments: "{}" }, { type: "function_call_output", call_id: "c1", output: "ok" }] }), false, "responses: assistant + tool round-trip → main even at budget 16");
+    // responses wire: a single function_call_output item is enough evidence
+    assert.equal(isSideRequest({ max_output_tokens: 100, input: [{ type: "function_call_output", call_id: "c1", output: "ok" }] }), false, "responses: a function_call_output item alone is main-round-trip evidence");
+    // openai wire: assistant + tool roles
+    assert.equal(isSideRequest({ max_tokens: 50, messages: [{ role: "assistant", content: "hi" }, { role: "tool", tool_call_id: "c1", content: "ok" }] }), false, "openai: assistant + tool roles → main");
+    // anthropic wire: assistant role
+    assert.equal(isSideRequest({ max_tokens: 100, messages: [{ role: "assistant", content: [{ type: "text", text: "hi" }] }] }), false, "anthropic: assistant role → main");
+    // google wire: model role
+    assert.equal(isSideRequest({ generationConfig: { maxOutputTokens: 100 }, contents: [{ role: "model", parts: [{ text: "hi" }] }] }), false, "google: model role → main");
+    // A one-shot (no history) with a tiny budget is STILL a side request
+    assert.equal(isSideRequest({ max_tokens: 100, messages: [{ role: "user", content: "title this" }] }), true, "one-shot user-only body stays a side request");
+    assert.equal(isSideRequest({ max_tokens: 200, input: [{ type: "message", role: "user", content: [] }] }), true, "responses: user-only one-shot stays a side request");
+    // A tool-carrying body is already main (the non-empty-tools rung) — the
+    // veto is a no-op there, but the history must not flip it back to side.
+    assert.equal(isSideRequest({ max_tokens: 100, tools: [{ name: "f" }], messages: [{ role: "assistant", content: "hi" }] }), false, "tools + history → main (unchanged)");
+    // Explicit host intent still outranks the veto: a declared side agent with
+    // history is still a side request (the host knows better than the shape).
+    assert.equal(isSideRequest({ max_tokens: 100, input: [{ type: "message", role: "assistant", content: [] }] }, "title"), true, "declared side agent outranks the replay veto");
 });
 
 test("isSideRequest: a toolless structured-output request is a side request", () => {
@@ -159,6 +190,30 @@ test("restoreOutputBudget: high-water learning + starved-budget restore (#546)",
     const responsesStarved = { max_output_tokens: 1, tools: [{ type: "function" }] } as { max_output_tokens: number };
     restoreOutputBudget(responsesStarved, s2, noopLog);
     assert.equal(responsesStarved.max_output_tokens, 49152, "responses field restored on the same field");
+});
+
+test("restoreOutputBudget: a no-tools body that resends history is a MAIN turn and gets restored (#7882)", () => {
+    // Pi's clamp decays max_output_tokens as the raw transcript nears the window.
+    // A long no-tools main turn that resends its full history then lands in the
+    // <=200 "title call" band. Before #7882 the no-tools gate in
+    // restoreOutputBudget returned early, so the budget was never restored and
+    // the turn forwarded with a tiny budget (the model could not produce useful
+    // output). Now the no-tools gate also lets through history-resend main
+    // turns, so the budget is restored like any other starved main turn.
+    const s = metaSession("hw7882");
+    // Healthy request → learns the high-water.
+    restoreOutputBudget({ max_tokens: 32768 }, s, noopLog);
+    assert.equal(s.metadata.outputBudgetHighWater, 32768);
+    // No-tools main turn with history (assistant + tool round-trip) + starved
+    // budget → restored to the high-water.
+    const noToolsHistory = { max_tokens: 16, messages: [{ role: "assistant", content: "hi" }, { role: "tool", tool_call_id: "c1", content: "ok" }] } as { max_tokens: number };
+    restoreOutputBudget(noToolsHistory, s, noopLog);
+    assert.equal(noToolsHistory.max_tokens, 32768, "no-tools history-resend main turn restored to high-water");
+    // A no-tools one-shot (NO history) with a starved budget is still a side
+    // request → NOT restored (the side gate is unchanged).
+    const noToolsOneShot = { max_tokens: 100, messages: [{ role: "user", content: "title this" }] } as { max_tokens: number };
+    restoreOutputBudget(noToolsOneShot, s, noopLog);
+    assert.equal(noToolsOneShot.max_tokens, 100, "no-tools one-shot side request NOT restored");
 });
 
 test("restoreOutputBudget: configured-output-limit floor for poisoned or missing high-water (#1665)", () => {
@@ -390,7 +445,7 @@ test("restoreOutputBudget: #3071 leaves the ceiling-known behavior unchanged (re
 });
 
 test("restoreOutputBudget: dsh-lane mid-band collapse is rescued when a ceiling is known (#3438)", () => {
-    _resetDshMidBandWarningsForTest();
+    _resetMidBandWarningsForTest();
     const lines: string[] = [];
     const log = (_lvl: string, msg: string): void => { lines.push(msg); };
     const tools = [{ type: "function", function: { name: "bash" } }];
@@ -413,7 +468,7 @@ test("restoreOutputBudget: dsh-lane mid-band collapse is rescued when a ceiling 
         assert.equal(s.metadata.outputBudgetHighWater, CEIL, "a collapsed value must NOT re-seed the high-water");
     }
     assert.ok(lines.some((l) => l.includes("output budget restored 2260 -> 393216")), "the restore is logged");
-    assert.ok(lines.some((l) => l.includes("#3438: dsh-lane mid-band collapse")), "the mid-band origin names itself in the log");
+    assert.ok(lines.some((l) => l.includes("#3438/#6955: mid-band collapse")), "the mid-band origin names itself in the log");
     // A mid-band value far above the starve gate is the same signature.
     const deep = { max_output_tokens: 25_484, tools, model: M };
     restoreOutputBudget(deep, s, log, CEIL, true);
@@ -436,6 +491,44 @@ test("restoreOutputBudget: dsh-lane mid-band collapse is rescued when a ceiling 
     assert.equal(starved.max_output_tokens, CEIL, "the <=200 entry point still rescues on the dsh lane");
 });
 
+test("restoreOutputBudget: pi-plugin-lane mid-band collapse is rescued when a ceiling is known (#6955)", () => {
+    _resetMidBandWarningsForTest();
+    const lines: string[] = [];
+    const log = (_lvl: string, msg: string): void => { lines.push(msg); };
+    const tools = [{ type: "function", function: { name: "bash" } }];
+    const M = "claude-opus-5-5";
+    const CEIL = 128_000;
+    // Incident replay (v0.1.215, pi plugin lane, anthropic wire): the session ran
+    // healthy at the model's declared maxTokens (128000), then pi-ai's
+    // clampMaxTokensToContext decayed the budget THROUGH the mid-band as the raw
+    // history approached the 1M window. Before #6955 every >200 value passed
+    // verbatim; the three observed collapses (441/435/271) all slipped past the
+    // <=200 starve gate, ending in thinking-only finish=max_tokens turns.
+    const s = metaSession("pi-incident");
+    const healthy = { max_tokens: CEIL, tools, model: M };
+    restoreOutputBudget(healthy, s, noopLog, CEIL, true);
+    assert.equal(healthy.max_tokens, CEIL, "at-ceiling value passes untouched");
+    assert.equal(s.metadata.outputBudgetHighWater, CEIL, "the healthy value seeds the high-water");
+    for (const v of [441, 435, 271]) {
+        const body = { max_tokens: v, tools, model: M };
+        restoreOutputBudget(body, s, log, CEIL, true);
+        assert.equal(body.max_tokens, CEIL, `${v} restored to the known ceiling (#6955)`);
+        assert.equal(s.metadata.outputBudgetHighWater, CEIL, "a collapsed value must NOT re-seed the high-water");
+    }
+    assert.ok(lines.some((l) => l.includes("output budget restored 441 -> 128000")), "the restore is logged");
+    assert.ok(lines.some((l) => l.includes("#3438/#6955: mid-band collapse")), "the mid-band origin names itself in the log");
+    // A side request (no tools) on the same lane is NEVER touched — restoring it
+    // would break its side status — and it must not seed the high-water either.
+    const side = { max_tokens: 1024, model: M };
+    restoreOutputBudget(side, s, log, CEIL, true);
+    assert.equal(side.max_tokens, 1024, "tool-less mid-band passes verbatim");
+    assert.equal(s.metadata.outputBudgetHighWater, CEIL, "the side request did not poison the high-water");
+    // Below the starve gate the pre-existing rescue entry point still applies.
+    const starved = { max_tokens: 150, tools, model: M };
+    restoreOutputBudget(starved, s, log, CEIL, true);
+    assert.equal(starved.max_tokens, CEIL, "the <=200 entry point still rescues on the pi lane");
+});
+
 test("restoreOutputBudget: non-dsh lanes keep trusting a below-ceiling budget (#3438 scope guard)", () => {
     const tools = [{ name: "t" }];
     const s = metaSession("non-dsh");
@@ -453,7 +546,7 @@ test("restoreOutputBudget: non-dsh lanes keep trusting a below-ceiling budget (#
 });
 
 test("restoreOutputBudget: dsh-lane mid-band WITHOUT a ceiling forwards verbatim and warns once per session+model (#3438)", () => {
-    _resetDshMidBandWarningsForTest();
+    _resetMidBandWarningsForTest();
     const warns: string[] = [];
     const log = (lvl: string, msg: string): void => { if (lvl === "warn") warns.push(msg); };
     const tools = [{ name: "t" }];
@@ -495,11 +588,11 @@ test("restoreOutputBudget: the <=200 starve log keeps its original wording, the 
     assert.ok(lines.some((l) => l.includes("#546: client shrank it from its raw-history estimate")), "the starve wording is byte-identical to before");
     const mid = { max_tokens: 872, tools, model: "m/x" };
     restoreOutputBudget(mid, s, log, 32_768, true);
-    assert.ok(lines.some((l) => l.includes("#3438: dsh-lane mid-band collapse")), "the mid-band restore names itself");
+    assert.ok(lines.some((l) => l.includes("#3438/#6955: mid-band collapse")), "the mid-band restore names itself");
 });
 
 test("restoreOutputBudget: a KNOWN ceiling with value >= ceiling is healthy — no spurious 'NO known output ceiling' warn (#4501)", () => {
-    _resetDshMidBandWarningsForTest();
+    _resetMidBandWarningsForTest();
     const warns: string[] = [];
     const log = (lvl: string, msg: string): void => { if (lvl === "warn") warns.push(msg); };
     const tools = [{ name: "t" }];
@@ -721,7 +814,10 @@ test("inspectContextOverflow: exceed_context_size_error pattern + (A / B > W) wi
 test("sideRequestGuard: raw-body fit against declared ∩ armed window minus output headroom (#554)", () => {
     const txt = "z".repeat(8000);
     const body = { model: MODEL, max_tokens: 100, stream: true, messages: [{ role: "user", content: txt }] };
-    const est = estimateRawBodyTokens(body);
+    // #7013: the guard prices the wire-format's prompt mass (PROMPT_BODY_KEYS) —
+    // model/max_tokens/stream are non-prompt config scalars, so the reference is
+    // the prompt mass, not the whole-body total.
+    const est = estimateRawBodyBreakdown(body, PROMPT_BODY_KEYS.anthropic).prompt;
     assert.ok(est > 0);
     assert.equal(sideRequestGuard(body, "anthropic", 0, undefined, undefined, 1).blocked, false, "unknown window → forward as before");
     assert.equal(sideRequestGuard(body, "anthropic", est + 1, undefined, undefined, 1).blocked, false, "fits");
@@ -736,7 +832,7 @@ test("sideRequestGuard: raw-body fit against declared ∩ armed window minus out
     // reserved. #4205: the reservation policy is passed from the call site —
     // these rows pin the reserving direction explicitly.
     const oa = { model: MODEL, max_completion_tokens: 2_000, stream: true, messages: [{ role: "user", content: txt }] };
-    const oaEst = estimateRawBodyTokens(oa);
+    const oaEst = estimateRawBodyBreakdown(oa, PROMPT_BODY_KEYS.openai).prompt;
     const oaLimit = Math.floor(oaEst / 1.15);
     const g = sideRequestGuard(oa, "openai", oaLimit + 2_000, undefined, undefined, 1, 0, undefined, true);
     assert.equal(g.limit, oaLimit, "limit reduced by max_completion_tokens");
@@ -755,13 +851,13 @@ test("sideRequestGuard: raw-body fit against declared ∩ armed window minus out
         { type: "text", text: "z".repeat(4000) },
         { type: "image", source: { type: "base64", media_type: "image/png", data: "A".repeat(8000) } },
     ] }] };
-    const imgEst = estimateRawBodyTokens(imgBody) + Math.ceil(8000 / 4);
+    const imgEst = estimateRawBodyBreakdown(imgBody, PROMPT_BODY_KEYS.anthropic).prompt + Math.ceil(8000 / 4);
     assert.equal(sideRequestGuard(imgBody, "anthropic", Math.floor(imgEst / 1.15), undefined, undefined, 1).blocked, true, "image cost included at boundary");
     // CJK estimator bias: defaultCountTokens counts CJK per-char (~1.6x real),
     // so a CJK-heavy payload estimated at ~110% of the window must forward —
     // the upstream's real overflow 400 arms the evidence that blocks re-sends.
     const cjkBody = { model: MODEL, max_tokens: 100, stream: true, messages: [{ role: "user", content: "汉".repeat(4000) }] };
-    const cjkEst = estimateRawBodyTokens(cjkBody);
+    const cjkEst = estimateRawBodyBreakdown(cjkBody, PROMPT_BODY_KEYS.anthropic).prompt;
     assert.ok(cjkEst >= 4000, "CJK counted per-char");
     assert.equal(sideRequestGuard(cjkBody, "anthropic", Math.floor(cjkEst / 1.10), undefined, undefined, 1).blocked, false, "CJK over-estimation absorbed by tolerance");
     assert.equal(sideRequestGuard(cjkBody, "anthropic", Math.floor(cjkEst / 1.20), undefined, undefined, 1).blocked, true, "genuinely oversized CJK still blocks");
@@ -783,6 +879,30 @@ test("sideRequestGuard: a dual-shape body's foreign field does not false-block (
     assert.equal(guard.blocked, false, "the dual-shape body's foreign field must not false-block the side request");
 });
 
+test("sideRequestGuard: the honest ceiling fields (window, maxOut) name the model window and output reservation separately (#7882)", () => {
+    // Before #7882 the refusal message printed the headroom-adjusted limit as
+    // "the effective context window", so 271984 (= 272000 - 16) read as if the
+    // model window were 271,984. Now the guard returns `window` (the pre-
+    // headroom ceiling) and `maxOut` (the output reservation) so the refusal
+    // can name them separately.
+    const txt = "z".repeat(8000);
+    const body = { model: MODEL, max_tokens: 100, stream: true, messages: [{ role: "user", content: txt }] };
+    // Non-reserving route: window == model window, maxOut == 0, limit == window.
+    const g1 = sideRequestGuard(body, "anthropic", 272_000, undefined, undefined, 1, 0, undefined, false);
+    assert.equal(g1.window, 272_000, "window is the model window (non-reserving)");
+    assert.equal(g1.maxOut, 100, "maxOut is the declared output budget");
+    assert.equal(g1.limit, 272_000, "limit == window when not reserving");
+    // Reserving route: window stays the model window, limit = window - maxOut.
+    const g2 = sideRequestGuard(body, "anthropic", 272_000, undefined, undefined, 1, 0, undefined, true);
+    assert.equal(g2.window, 272_000, "window stays the model window (reserving)");
+    assert.equal(g2.maxOut, 100, "maxOut is the declared output budget");
+    assert.equal(g2.limit, 272_000 - 100, "limit = window - maxOut (reserving)");
+    // Armed limit lower than the model window: window = armed limit.
+    const g3 = sideRequestGuard(body, "anthropic", 272_000, undefined, undefined, 1, 100_000, undefined, false);
+    assert.equal(g3.window, 100_000, "window = armed limit when armed < model window");
+    assert.equal(g3.limit, 100_000, "limit == window when not reserving");
+});
+
 function okSse(inputTokens: number): string {
     return (
         `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "m1", role: "assistant", usage: { input_tokens: inputTokens } } })}\n\n` +
@@ -798,6 +918,17 @@ function mainConversation(n: number): Array<{ role: string; content: string }> {
     const msgs: Array<{ role: string; content: string }> = [];
     for (let i = 0; i < n; i++) {
         msgs.push({ role: i % 2 === 0 ? "user" : "assistant", content: `Main message ${i} ${"z".repeat(500)}` });
+    }
+    return msgs;
+}
+
+/** A large one-shot body (user-only, no history) — a genuine side request shape
+ *  that the #7882 replay veto must NOT demote to main. Used by the side-guard
+ *  e2e tests so they keep testing the side lane after the replay veto landed. */
+function sideOnlyConversation(n: number): Array<{ role: string; content: string }> {
+    const msgs: Array<{ role: string; content: string }> = [];
+    for (let i = 0; i < n; i++) {
+        msgs.push({ role: "user", content: `Side message ${i} ${"z".repeat(500)}` });
     }
     return msgs;
 }
@@ -824,7 +955,7 @@ interface Rig {
 // sonnet-4-5 → 200k) unless the operator explicitly tunes
 // compress.modelContextLimit, which outranks everything (#344). The rig exposes
 // both so tests can pin the exact window the guard sees.
-async function startRig(opts?: { modelContextLimit?: number; compressModelContextLimit?: number; store?: SessionStore; routeModels?: Record<string, { context?: number; output?: number }> }): Promise<Rig> {
+async function startRig(opts?: { modelContextLimit?: number; compressModelContextLimit?: number; outputHeadroomMaxPct?: number; store?: SessionStore; routeModels?: Record<string, { context?: number; output?: number }> }): Promise<Rig> {
     const modelContextLimit = opts?.modelContextLimit ?? 200_000;
     const rig: Rig = { proxyPort: 0, upstreamPort: 0, proxy: null as unknown as http.Server, upstream: null as unknown as http.Server, sideScript: null, lastBody: null, upstreamHits: 0, sideErrorStatus: null, sideErrorBody: null };
     const upstream = http.createServer((req, res) => {
@@ -866,7 +997,7 @@ async function startRig(opts?: { modelContextLimit?: number; compressModelContex
         routes: { [`http://127.0.0.1:${upstreamPort}`]: opts?.routeModels ? { models: opts.routeModels } : {} },
         modelContextLimit,
         kernelConfig: defaultConfig(modelContextLimit),
-        compress: { injectTool: true, injectNudge: true, ...(opts?.compressModelContextLimit !== undefined ? { modelContextLimit: opts.compressModelContextLimit } : {}) },
+        compress: { injectTool: true, injectNudge: true, outputHeadroomMaxPct: opts?.outputHeadroomMaxPct, ...(opts?.compressModelContextLimit !== undefined ? { modelContextLimit: opts.compressModelContextLimit } : {}) },
         promptCache: { routing: "auto" },
         sessionHeader: "x-acp-session",
         log: false,
@@ -1241,7 +1372,8 @@ test("e2e: oversized side request is blocked locally (413), never reaches the up
         const headers: Record<string, string> = { "content-type": "application/json", "x-acp-session": SESSION };
 
         // ~40 × ~130 tokens ≈ 5k+ > 4_000 window → guaranteed upstream 400 if forwarded.
-        const r = await fetch(url, { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_tokens: 100, stream: true, messages: mainConversation(40) }) });
+        // #7882: user-only (no history) so the replay veto keeps it on the side lane.
+        const r = await fetch(url, { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_tokens: 100, stream: true, messages: sideOnlyConversation(40) }) });
         assert.equal(r.status, 413);
         const j = (await r.json()) as { error: { type: string; code: string; retryable: boolean; message: string } };
         assert.equal(j.error.type, "server_error");
@@ -1271,6 +1403,111 @@ test("e2e: oversized side request is blocked locally (413), never reaches the up
     }
 });
 
+test("e2e: Codex Guardian side guard uses matched model evidence in place of the anonymous default", async (t) => {
+    const model = "codex-auto-review";
+    const home = mkdtempSync(join(tmpdir(), "bili-guardian-window-"));
+    const previousHome = process.env.CODEX_HOME;
+    process.env.CODEX_HOME = home;
+    t.after(() => {
+        if (previousHome === undefined) delete process.env.CODEX_HOME;
+        else process.env.CODEX_HOME = previousHome;
+        rmrf(home);
+    });
+
+    const body = {
+        model,
+        input: mainConversation(1850),
+        tools: [],
+        text: { format: { type: "json_object" } },
+    };
+    const estimate = estimateRawBodyTokens(body);
+    assert.ok(estimate > 230_000 && estimate < 258_400, `incident-shaped estimate: ${estimate}`);
+    const oversized = { ...body, input: mainConversation(2600) };
+    assert.ok(estimateRawBodyTokens(oversized) > 272_000 * 1.15);
+    const headers = { "content-type": "application/json", "x-acp-session": SESSION, "user-agent": "codex_cli_rs/0.169.0" };
+    const post = (rig: Rig, request: typeof body, requestHeaders = headers) => fetch(
+        `http://127.0.0.1:${rig.proxyPort}/bili/http://127.0.0.1:${rig.upstreamPort}/v1/responses`,
+        { method: "POST", headers: requestHeaders, body: JSON.stringify(request) },
+    );
+
+    const assertBlocked = async (response: Response, limit: number) => {
+        assert.equal(response.status, 413);
+        const { error } = await response.json() as { error: { code: string; message: string } };
+        assert.equal(error.code, "side_request_payload_too_large");
+        assert.match(error.message, new RegExp(`effective context window ${limit}\\b`));
+    };
+
+    const assertGuard = async (window: number, request = body) => {
+        const rig = await startRig();
+        try {
+            const parent = getSession(SESSION);
+            parent.stats.lastInputTokens = 78_000;
+            parent.stats.requests = 10;
+            const mainBefore = JSON.stringify([parent.state, parent.stats, parent.lastMessages]);
+
+            const response = await post(rig, request);
+            assert.equal(response.status, 200, await response.text());
+            assert.equal(rig.upstreamHits, 1);
+            assert.deepEqual(rig.lastBody, request, "Guardian history and response format forwarded unchanged");
+
+            await assertBlocked(await post(rig, oversized), window);
+            assert.equal(rig.upstreamHits, 1, "oversized review never reaches the upstream");
+            assert.equal(JSON.stringify([parent.state, parent.stats, parent.lastMessages]), mainBefore);
+        } finally {
+            await closeRig(rig);
+        }
+    };
+
+    await t.test("matched bundled model", () => assertGuard(272_000));
+    writeFileSync(join(home, "models_cache.json"), JSON.stringify({ models: [{ slug: model, context_window: 272_000 }] }));
+    const withOutputBudget = { ...body, max_output_tokens: 50_000 };
+    await t.test("matched live model already reserves output", () => assertGuard(258_400, withOutputBudget));
+
+    await t.test("a lower overflow arm still reserves output", async () => {
+        const rig = await startRig();
+        try {
+            getSession(SESSION).stats.overflowArmTokens = 210_000;
+            await assertBlocked(await post(rig, withOutputBudget), 160_000);
+            assert.equal(rig.upstreamHits, 0);
+        } finally {
+            await closeRig(rig);
+        }
+    });
+
+    await t.test("anonymous model and foreign client keep the default", async () => {
+        const rig = await startRig();
+        try {
+            await assertBlocked(await post(rig, { ...body, model: "unknown-review-fixture" }), 200_000);
+            await assertBlocked(await post(rig, body, { ...headers, "user-agent": "other-client" }), 200_000);
+            assert.equal(rig.upstreamHits, 0);
+        } finally {
+            await closeRig(rig);
+        }
+    });
+
+    await t.test("explicit operator limits still govern", async () => {
+        for (const opts of [{ routeModels: { [model]: { context: 160_000 } } }, { compressModelContextLimit: 160_000 }]) {
+            const rig = await startRig(opts);
+            try {
+                await assertBlocked(await post(rig, body), 160_000);
+                assert.equal(rig.upstreamHits, 0);
+            } finally {
+                await closeRig(rig);
+            }
+        }
+    });
+
+    await t.test("explicit operator headroom still applies", async () => {
+        const rig = await startRig({ outputHeadroomMaxPct: 0.25 });
+        try {
+            await assertBlocked(await post(rig, withOutputBudget), 208_400);
+            assert.equal(rig.upstreamHits, 0);
+        } finally {
+            await closeRig(rig);
+        }
+    });
+});
+
 test("e2e: overflow 400 on a side request arms the stated window; next one is blocked locally (#554)", async () => {
     const rig = await startRig(); // 200_000 configured window
     try {
@@ -1282,7 +1519,8 @@ test("e2e: overflow 400 on a side request arms the stated window; next one is bl
         // reports in its overflow marker. #987: the marker's number is no longer
         // LEARNED, but it arms the one-shot evidence at 120k — enough for the
         // guard to block the second attempt locally.
-        const big = mainConversation(1200);
+        // #7882: user-only (no history) so the replay veto keeps it on the side lane.
+        const big = sideOnlyConversation(1200);
         rig.sideErrorStatus = 400;
         rig.sideErrorBody = JSON.stringify({ error: { message: "exceed_context_size_error (198,277 / 198,661 > 120,000)" } });
 
@@ -1363,7 +1601,8 @@ test("e2e: real usage report RETIRES the overflow arm — the blocked side reque
         // 1) ARM — same shape as the #554 arm test: ~155k payload fits the
         //    declared 200k window (first attempt forwards) but exceeds the real
         //    120,000 the upstream states in its overflow marker.
-        const big = mainConversation(1200);
+        //    #7882: user-only (no history) so the replay veto keeps it on the side lane.
+        const big = sideOnlyConversation(1200);
         rig.sideErrorStatus = 400;
         rig.sideErrorBody = JSON.stringify({ error: { message: "exceed_context_size_error (198,277 / 198,661 > 120,000)" } });
         const r1 = await fetch(url, { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_tokens: 100, stream: true, messages: big }) });
@@ -1415,7 +1654,8 @@ test("e2e: the overflow arm survives a restart round-trip; usage after reload re
         const headers: Record<string, string> = { "content-type": "application/json", "x-acp-session": SESSION };
 
         // ARM: overflow 400 → arm at the stated 120k.
-        const big = mainConversation(1200);
+        // #7882: user-only (no history) so the replay veto keeps it on the side lane.
+        const big = sideOnlyConversation(1200);
         rig.sideErrorStatus = 400;
         rig.sideErrorBody = JSON.stringify({ error: { message: "exceed_context_size_error (198,277 / 198,661 > 120,000)" } });
         const r1 = await fetch(url, { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_tokens: 100, stream: true, messages: big }) });

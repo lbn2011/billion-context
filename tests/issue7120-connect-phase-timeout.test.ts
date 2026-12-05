@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { classifyUpstreamFailure, isFailFastUpstreamKind } from "../src/upstream-fail.js";
+import { classifyUpstreamFailure, isTransparentReplayableKind } from "../src/upstream-fail.js";
 import { ALERT_KINDS } from "../src/upstream-alerts.js";
 import { _resetFetchUtilForTest, fetchWithRetry, fetchWithTransportRetry } from "../src/fetch-util.js";
 
@@ -25,7 +25,7 @@ for (const [name, error] of [
         for (const viaProxy of [false, true]) {
             const kind = classifyUpstreamFailure(error, { viaProxy });
             assert.equal(kind, "connect-timeout");
-            assert.equal(isFailFastUpstreamKind(kind), true);
+            assert.equal(isTransparentReplayableKind(kind), true);
             assert.equal(ALERT_KINDS.has(kind), true);
         }
     });
@@ -44,7 +44,7 @@ for (const [name, error] of [
     test(`${name} remains a non-replayed timeout`, () => {
         const kind = classifyUpstreamFailure(error);
         assert.equal(kind, "upstream-timeout");
-        assert.equal(isFailFastUpstreamKind(kind), false);
+        assert.equal(isTransparentReplayableKind(kind), false);
         assert.equal(ALERT_KINDS.has(kind), false);
     });
 }

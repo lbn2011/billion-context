@@ -89,9 +89,9 @@ import { auditStartupSummaryCredentials } from "./external-summary-credentials.j
 import { applyRanges } from "./stream.js";
 import { attachSubagentSessions } from "./subagent-sessions.js";
 import { buildSessionCacheReport, handleAcpCache, learnedImageReserve, noteClientAbort, readKeySwitchStats, readModelSwitchStats, setEgressUsageSink, setEgressUsageStatsSink, settleUsageReport } from "./cache-ledger.js";
-import { extractBillingAttributionBlock, extractSummaryFromSse, preflightCompress, estimateCoreMessages, estimateCoreMessagesUpper, estimateCoreMessagesUpperBytes, describeCoreTextDuplication, estimateRawBodyTokens, estimateRawBodyBreakdown, type PreflightDeps, type PreflightResult, type RawBodyBreakdown, type RawBodyTopKey } from "./preflight.js";
+import { extractBillingAttributionBlock, extractSummaryFromSse, preflightCompress, estimateCoreMessages, estimateCoreMessagesUpper, estimateCoreMessagesUpperBytes, describeCoreTextDuplication, estimateRawBodyTokens, promptMassForProtocol, estimateRawBodyBreakdown, type PreflightDeps, type PreflightResult, type RawBodyBreakdown, type RawBodyTopKey } from "./preflight.js";
 import { epochConfirmPending } from "./fold-reconcile.js";
-import { buildDecisionPrompt, buildDirectiveText, consumeFallback, DEFAULT_DECIDE_MAX_TOKENS, DECIDE_TIMEOUT_MS, extractDecisionText, ladderMode, parseDecision, recordDecision, resolveDecisionRange, type DecideConfig, type DecisionOutcome } from "./nudge-decide.js";
+import { buildDecisionPrompt, buildDirectiveText, consumeFallback, DEFAULT_DECIDE_MAX_TOKENS, DEFAULT_DECIDE_TIMEOUT_MS, extractDecisionText, ladderMode, parseDecision, recordDecision, resolveDecisionRange, type DecideConfig, type DecisionOutcome } from "./nudge-decide.js";
 import { gcConfigFromEnv, gcSessionFiles } from "./session-gc.js";
 import { activeDumpDirs, dumpRetentionState, formatUnboundedDumpWarning, measureDumpDir, type DumpDirStat } from "./state-gc.js";
 import { runAuditOfflineScan } from "./audit-offline.js";
@@ -120,6 +120,7 @@ import { isStrictReasoningEcho, modelIdOf, normalizeStrictEchoReasoning, normali
 export { isStrictReasoningEcho, normalizeStrictEchoReasoning, normalizeStrictEchoResponsesInput };
 import { sanitizeResponsesInputIds, dropWhitespaceResponsesMessages, normalizeResponsesMessageItems } from "./loop/adapter-responses.js";
 import type { CommandcodeEnvelopeMeta } from "./commandcode-wire.js";
+import type { TraeEnvelopeMeta } from "./trae-wire.js";
 import type { ZedEnvelopeMeta } from "./zed-wire.js";
 import { CODEX_COMPACT_HEALTH_RATIO, codexCompactMode, codexHealthBarApplies, hasCompactionTrigger, stripBiliCompactionItems, replaceBiliCompactionItems, codexCompactGate, codexCompactGatePre, buildTriggerForgeBody } from "./codex-compact.js";
 import { emitPreflightError, preflightFailFastBody } from "./stream-error.js";
@@ -2279,6 +2280,8 @@ export type Prepared = {
       *  Count only, no message payloads. */
      inboundBodyMsgIdsCount?: number;
      responsesTextProtocol?: boolean;
+     /** OMP supplied the provider cache key independently of its ledger owner. */
+     preserveProviderCacheKey?: boolean;
     resetAfterSuccess?: boolean;
     /** Codex cloud compaction: this request opted into server-side compaction,
      *  plus the pre-compaction view the generation must archive. The relay
@@ -2381,6 +2384,12 @@ export type Prepared = {
      *  via wireTransform) using this meta. Presence also gates the JSONL
      *  response codecs and disables #371 fake-completion retry. */
     commandcode?: { meta: CommandcodeEnvelopeMeta };
+    /** #1295: the request came from a declared `trae` endpoint — an
+     *  openai-completions conversation behind Trae's envelope and message
+     *  shapes (trae-wire.ts). forward() rewraps it at the final boundary and on
+     *  every compress-loop re-send via wireTransform; presence also disables the
+     *  #371 fake-completion retry (the SSE dialect has no [DONE] sentinel). */
+    traeWire?: { meta: TraeEnvelopeMeta };
     /** zed cloud wire: the request came as a cloud.zed.dev /completions
      *  envelope — the pipeline ran on the UNWRAPPED provider wire body;
      *  forward() rewraps it into the envelope at the final boundary (and every
@@ -3518,7 +3527,10 @@ export function scrubMsgIdFields(bodyBuffer: Buffer, log: (level: string, msg: s
         if (inner !== null && typeof inner === "object" && !Array.isArray(inner)) hostBodies.push(inner as Record<string, unknown>);
     }
     const hasHostIds = hostBodies.some(body => Object.prototype.hasOwnProperty.call(body, HOSTID_BODY_FIELD));
-    if (!hasIds && !hasSeqs && !hasHostIds) return bodyBuffer;
+    if (!hasIds && !hasSeqs && !hasHostIds && !("biliOmpSessionId" in p) && !("biliOmpSyntheticPck" in p)) return bodyBuffer;
+    if (p.biliOmpSyntheticPck === true && p.prompt_cache_key === p.biliOmpSessionId) delete p.prompt_cache_key;
+    delete p.biliOmpSessionId;
+    delete p.biliOmpSyntheticPck;
     if (hasHostIds) for (const body of hostBodies) delete body[HOSTID_BODY_FIELD];
     if (hasIds) delete p[MSG_IDS_BODY_FIELD];
     if (hasSeqs) delete p[MSG_SEQS_BODY_FIELD];
@@ -3722,6 +3734,17 @@ export function buildForwardTarget(
     return { upstreamUrl, headers, proxyUrl: decision.proxy, skippedProxy: decision.skippedProxy };
 }
 
+/** #5030: pull choices[0].finish_reason out of an OpenAI-wire completion for
+ *  diagnostics (used to distinguish budget-exhaustion empties from real
+ *  empty contents). Returns "" for other protocols / absent field. */
+function openaiFinishReason(json: Record<string, unknown> | null): string {
+    if (!json) return "";
+    const choices = json.choices;
+    const c0 = Array.isArray(choices) ? (choices[0] as Record<string, unknown> | undefined) : undefined;
+    const fr = c0 ? c0.finish_reason : undefined;
+    return typeof fr === "string" ? fr : "";
+}
+
 // #2228: model-decided nudge timing — the side-channel decision call. It
 // reuses the main request's forward target (same URL/headers/proxy/resign
 // arm) so the session's stable prefix lands on the SAME cache line as the
@@ -3738,8 +3761,13 @@ export async function runNudgeDecision(args: {
     sideBody: Record<string, unknown>;
     session: Session;
     log: (level: string, msg: string) => void;
+    /** #5030: per-deployment timeout via DecideConfig (three-level cascade,
+     *  default DEFAULT_DECIDE_TIMEOUT_MS = 15 s). Full-context side calls on
+     *  some providers prefill 25–60 s even on a 99.99 % cache hit; a 15 s
+     *  hard wall turns every arm into a timeout ladder climb. */
+    timeoutMs?: number;
 }): Promise<DecisionOutcome> {
-    const { req, opts, protocol, sideBody, session, log } = args;
+    const { req, opts, protocol, sideBody, session, log, timeoutMs } = args;
     let outcome: DecisionOutcome;
     try {
         const route = resolveUpstream(opts, req.url ?? "", req);
@@ -3758,7 +3786,7 @@ export async function runNudgeDecision(args: {
                 log("warn", `[acp-decide] session=${session.id} re-sign failed; sending the previous signature: ${String(err)}`);
             }
         }
-        const { response, clearTimer } = await fetchWithTimeout(url, { method: "POST", headers, body: bodyStr, dispatcher: proxyDispatcher(target.proxyUrl) }, DECIDE_TIMEOUT_MS);
+        const { response, clearTimer } = await fetchWithTimeout(url, { method: "POST", headers, body: bodyStr, dispatcher: proxyDispatcher(target.proxyUrl) }, timeoutMs ?? DEFAULT_DECIDE_TIMEOUT_MS);
         try {
             if (!response.ok) {
                 outcome = { kind: "failed", detail: `HTTP ${response.status}` };
@@ -3770,7 +3798,21 @@ export async function runNudgeDecision(args: {
                 } catch {
                     json = null;
                 }
-                outcome = parseDecision(json !== null ? extractDecisionText(protocol, json) : extractSummaryFromSse(protocol, text));
+                const answer = json !== null ? extractDecisionText(protocol, json) : extractSummaryFromSse(protocol, text);
+                // #5030: an empty answer with finish_reason "length" means the
+                // output budget was consumed before any visible text existed
+                // (typically hidden reasoning on hybrid-thinking models) — a
+                // budget problem, not a provider glitch. Surface it in the
+                // failure detail so operators can tell the two apart in logs.
+                if (!answer) {
+                    const finish = openaiFinishReason(json);
+                    outcome = parseDecision("");
+                    if (outcome.kind === "failed" && finish) {
+                        outcome = { kind: "failed", detail: `empty response (finish_reason "${finish}" — output budget exhausted before any visible text; raise nudgeDecisionMaxTokens or set nudgeDecisionReasoning "off")` };
+                    }
+                } else {
+                    outcome = parseDecision(answer);
+                }
             }
         } finally {
             clearTimer();
@@ -4337,7 +4379,15 @@ export function buildEffectiveWallClause(args: {
 // tokens are charged separately by the caller (they sit in binary-carrying
 // keys the walk excludes by design). Unparseable bodies return undefined —
 // callers keep the byte-floor fallback for them.
+// #7013: the meter prices only the wire-format's PROMPT mass (PROMPT_BODY_KEYS)
+// — what the upstream tokenizer counts against the model window. Non-prompt
+// fields (telemetry uploads like DSH's dsh_session_log, config scalars) ride the
+// wire but consume no window; pricing them made a ~100K-token prompt with an
+// 8 MiB upload field 413. The full-body `total` is still reported in the
+// breakdown for the 413 message, so the operator sees where the mass is.
 interface MeasuredOutbound {
+    /** #7013: the wire-format's prompt mass (PROMPT_BODY_KEYS) — the value the
+     *  window-fit gates compare against the model window. */
     tokens: number;
     breakdown: RawBodyBreakdown;
     /** The parsed body the breakdown was computed on — lets a caller derive
@@ -4361,9 +4411,11 @@ export function measuredBreakdownClause(b: RawBodyBreakdown): string {
     if (b.input > 0) {
         parts.push(`input ~${b.input.toLocaleString("en-US")}` + (b.encryptedContent > 0 ? ` (enc ~${b.encryptedContent.toLocaleString("en-US")})` : ""));
     }
-    parts.push(`other ~${b.other.toLocaleString("en-US")}`);
+    const dominant = b.other > 0 ? b.otherTop[0] : undefined;
+    const dominantClause = dominant ? `; top field: ${dominant.field} ~${dominant.tokens.toLocaleString("en-US")} tokens ≈${dominant.bytes.toLocaleString("en-US")} B` : "";
+    parts.push(`other ~${b.other.toLocaleString("en-US")} (non-prompt, excluded from the window budget${dominantClause})`);
     let s = parts.join(" · ");
-    // #6957: name up to three top-level fields carrying the other mass.
+    // #6957: retain attribution of up to three fields as well as the largest.
     if (b.other > 0 && b.otherTop.length > 0) {
         const top = b.otherTop.slice(0, 3).map((e) => `${e.field} ~${e.tokens.toLocaleString("en-US")}`).join(", ");
         s += ` (other: ${top})`;
@@ -4380,7 +4432,7 @@ export function measuredTopKeysClause(keys: RawBodyTopKey[]): string {
         .join(" · ");
 }
 
-export function measuredOutbound(prepared: { body: string | Buffer; parsedBody?: unknown; protocol?: WireProtocol }): MeasuredOutbound | undefined {
+export function measuredOutbound(prepared: { body: string | Buffer; parsedBody?: unknown; protocol: WireProtocol }): MeasuredOutbound | undefined {
     let parsed: unknown = prepared.parsedBody;
     if (parsed === undefined) {
         const raw = typeof prepared.body === "string" ? prepared.body : prepared.body.toString("utf8");
@@ -4390,11 +4442,8 @@ export function measuredOutbound(prepared: { body: string | Buffer; parsedBody?:
             return undefined;
         }
     }
-    // #6828: pass the lane's protocol so a dual-shape body's foreign conversation
-    // field (e.g. Responses `input` riding alongside OpenAI `messages`) is not
-    // metered — the upstream never bills it, and counting it false-trips the fuse.
-    const breakdown = estimateRawBodyBreakdown(parsed, prepared.protocol);
-    return { tokens: breakdown.total, breakdown, parsed };
+    const { tokens, breakdown } = promptMassForProtocol(parsed, prepared.protocol);
+    return { tokens, breakdown, parsed };
 }
 
 function responsesPreflightMeter(prepared: Prepared, limit: number) {
@@ -5300,17 +5349,19 @@ export async function preflightCompressIfNeeded(
     // the #554 side-request guard's own: it walks every string field of the
     // serialized body (system + tools + arguments + messages, CJK-aware), so
     // unlike the m.text byte floor it sees the mass that actually rides the
-    // wire. Parse failure leaves both readings undefined — the byte-floor
-    // fallbacks stay binding for those bodies.
+    // wire. #7013: it prices only the wire-format's PROMPT mass (PROMPT_BODY_KEYS
+    // for outbound.protocol) — non-prompt fields (telemetry uploads like DSH's
+    // dsh_session_log, config scalars) ride the wire but consume no window, so
+    // they must not doom a fitting prompt. Parse failure leaves both readings
+    // undefined — the byte-floor fallbacks stay binding for those bodies.
     let outboundBudgetTokens: number | undefined;
     let outboundRawTokens: number | undefined;
     let outboundBreakdown: RawBodyBreakdown | undefined;
     try {
         const outBody: unknown = JSON.parse(typeof outbound.body === "string" ? outbound.body : outbound.body.toString("utf8"));
-        // #6828: same protocol-scoped meter as the relay fuse — a dual-shape
-        // body's foreign conversation field must not doom-gate the rebuild.
-        outboundBreakdown = estimateRawBodyBreakdown(outBody, prepared.protocol);
-        outboundRawTokens = outboundBreakdown.total;
+        const pm = promptMassForProtocol(outBody, outbound.protocol);
+        outboundBreakdown = pm.breakdown;
+        outboundRawTokens = pm.tokens;
         const outField = outputBudgetField(outBody);
         const rawBudget = outField !== null ? readOutputBudget(outBody as Record<string, unknown>, outField) : undefined;
         if (typeof rawBudget === "number" && rawBudget > 0) outboundBudgetTokens = rawBudget;
@@ -5340,8 +5391,10 @@ export async function preflightCompressIfNeeded(
         // Images are NOT part of this comparison: an image-dominated overage is
         // the #496/#1800 billing-arbitration domain (forward, let upstream bill
         // or 400 for real evidence), not a doom — #857's screenshot turn pins
-        // that. The #554 meter excludes image payloads (image_url/data/url/...),
-        // so `outboundRawTokens` is text-only by construction.
+        // that. The #554 meter excludes image payloads (image_url/data/url/...)
+        // and, #7013, prices only the wire-format's prompt keys — so
+        // `outboundRawTokens` is prompt-text-only by construction (non-prompt
+        // telemetry uploads like DSH's dsh_session_log never doom here).
         const armMeasuredBar = typeof resolvedNativeWindow === "number" && resolvedNativeWindow > 0 ? resolvedNativeWindow : limit;
         if (outboundRawTokens !== undefined && outboundRawTokens > armMeasuredBar) {
             // #7537: the measured body exceeds the local window bar — forward
@@ -5459,8 +5512,10 @@ export async function preflightCompressIfNeeded(
         // false-refuse a natively-fitting body), the headroom limit as
         // fallback. Measured tier first, byte floor below stays as the
         // fallback for unparseable bodies.
-        // Same text-only rule as the #1839 arm above: image-dominated overage
-        // belongs to the #496/#1800 billing arbitration, never to a local doom.
+        // Same prompt-text-only rule as the #1839 arm above (#7013): image-
+        // dominated overage belongs to the #496/#1800 billing arbitration, and
+        // non-prompt telemetry uploads (DSH's dsh_session_log) never doom a
+        // fitting prompt, never to a local doom.
         const gateMeasuredBar = typeof resolvedNativeWindow === "number" && resolvedNativeWindow > 0 ? resolvedNativeWindow : limit;
         if (outboundRawTokens !== undefined && outboundRawTokens > gateMeasuredBar) {
             // #7537: measured over the local window bar after maximum folding —
@@ -5747,5 +5802,5 @@ function logMsg(opts: ProxyOptions, level: string, msg: string): void {
 
 export { getUnrecognizedPathStats, getUnroutedModelEndpointStats, logUnroutedModelEndpoint, logDumpFailure, logUnrecognizedPath, _resetUnrecognizedPathStatsForTest } from "./server/observability.js";
 export { BILI_HOP_HEADER, parseLauncherModelWindows, anthropicBetaContextWindow, anthropicBetaMessageThreads, capRegistryWindowByStandard, expandedContextSuffixWindow } from "./server/context-window.js";
-export { BILI_TOOL_NAMES, isAudioOutputCall, isSideRequest, isStructuredOutputCall, outputBudgetField, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools, _resetNoOutputCeilingWarningsForTest, _resetDshMidBandWarningsForTest, OUTPUT_RESTORE_ABSOLUTE_FLOOR, type OutputBudgetField } from "./server/side-request.js";
+export { BILI_TOOL_NAMES, isAudioOutputCall, isSideRequest, isStructuredOutputCall, outputBudgetField, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools, _resetNoOutputCeilingWarningsForTest, _resetMidBandWarningsForTest, OUTPUT_RESTORE_ABSOLUTE_FLOOR, type OutputBudgetField } from "./server/side-request.js";
 export { countSystemAndToolsTokens, estimateInputTokens, estimateWireOverhead, clampOutputBudget, emergencyNudge, projectThinkingMass, type ThinkingMassInput } from "./server/budget.js";

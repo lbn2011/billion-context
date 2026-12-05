@@ -22,7 +22,7 @@ import { effectiveRulesEnabled, rulesEnabled } from "./rules-feature.js";
 import { executeProxyToolAsync } from "./loop/core.js";
 import type { ProxyToolResult } from "./proxy-tool-result.js";
 import { normalizeSseLineEndings, finalizeSseLineEndings } from "./sse-util.js";
-import { composeStreamFilters, containsBiliInternalText, containsEchoResidue, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, containsToolCallXmlFragment, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter, isOrphanMarkupText, mayStartBiliInternal, mayStartDegenerateRenderTag, mayStartMarkerLine, mayStartRenderTag, mayStartToolCallEmission, stripAcpTags, stripAnthropicText, stripOpenaiChatText, stripResponsesText, type TagEchoFilter } from "./loop/tag-echo-filter.js";
+import { composeStreamFilters, containsBiliInternalText, stripDriftResidue, containsEchoResidue, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, containsToolCallXmlFragment, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter, isOrphanMarkupText, mayStartBiliInternal, mayStartDegenerateRenderTag, mayStartMarkerLine, mayStartRenderTag, mayStartToolCallEmission, stripAcpTags, stripAnthropicText, stripOpenaiChatText, stripResponsesText, type TagEchoFilter } from "./loop/tag-echo-filter.js";
 import { log as loggerLog } from "./logger.js";
 import { scanModelOutputForPhantomAttachments } from "./phantom-attachment.js";
 import { formatProtectedMass, uncoveredAudit, type ProtectedMassLedger } from "./uncovered.js";
@@ -67,7 +67,7 @@ function tailLooksTerminal(tail: string, protocol: WireProtocol | "responses"): 
     return /event: response\.(?:completed|failed|incomplete)/.test(tail.slice(0, 64)) ||
         /"type"\s*:\s*"response\.(?:completed|failed|incomplete)"/.test(tail);
 }
-import { degenerateTurnWarning, draftTailKind, endsWithAnnouncement, endsWithDraftClose, requestExpectsProseSummary } from "./degenerate-turn.js";
+import { degenerateTurnWarning, isDraftDump, draftTailKind, endsWithAnnouncement, endsWithDraftClose, requestExpectsProseSummary } from "./degenerate-turn.js";
 import type { ContinuationRefetch } from "./degenerate-retry.js";
 import { DRAFT_TAIL_RETRY_NUDGE_COMPLETE, DRAFT_TAIL_RETRY_NUDGE_TRUNCATED, type ContinuationRetryHint } from "./degenerate-retry.js";
 import { getChangelog, latestChangelog, warmChangelogOnce } from "./web/changelog.js";
@@ -1173,6 +1173,15 @@ export function takePendingPluginRegister(
 }
 const registeredIds = new Map<string, { agent: string; parentConversationId?: string; cwd?: string }>();
 
+/** A shared provider key naming an OMP parent cannot identify which fork sent a legacy turn. */
+export function hasRegisteredOmpChild(parent: unknown): boolean {
+    if (typeof parent !== "string" || !parent) return false;
+    for (const entry of registeredIds.values()) {
+        if (entry.agent === "omp" && entry.parentConversationId === parent) return true;
+    }
+    return false;
+}
+
 /** Identity-driven binding (#162): hosts whose model requests carry the SAME
  *  id the MCP shell registered (claude code: every request has
  *  x-claude-code-session-id === CLAUDE_CODE_SESSION_ID === the registered
@@ -1466,6 +1475,9 @@ function conversationIdForSession(sessionId: string): string | undefined {
  *  on lookup; unknown ids still create no session. */
 export function resolveConversation(conversationId: string): { session: Session | undefined; entry?: ConversationEntry } {
     let entry = conversations.get(conversationId);
+    if (registeredIds.get(conversationId)?.agent === "omp") {
+        return { session: peekSession(conversationId), entry: entry?.sessionId === conversationId ? entry : undefined };
+    }
     let session = peekSession(conversationId) ?? (entry ? peekSession(entry.sessionId) : undefined);
     if (!session) {
         session = findSessionByCanonicalId(conversationId);
@@ -1908,6 +1920,7 @@ function forkSnapshot(session: Session, source?: CoreMessage[] | null) {
 async function resolveForkConversation(id: string): Promise<Session | undefined> {
     if (peekSession(id)) return peekSession(id);
     if (await getStore().loadAsync(id)) return getSessionAsync(id);
+    if (registeredIds.get(id)?.agent === "omp") return undefined;
     const { session, entry } = resolveConversation(id);
     if (session) return session;
     const persistedId = entry?.sessionId ?? id;
@@ -3062,6 +3075,12 @@ export async function handlePluginTool(
         session = await resolveForkConversation(conversationId);
         entry = conversations.get(conversationId);
     }
+    // A tool-use witness from a legacy shared-key turn cannot authorize access
+    // to another OMP session, even when the host recognizes that call id.
+    if (nativeCaller && conversationId && session && session.id !== conversationId
+        && (registeredIds.get(conversationId)?.agent === "omp" || session.metadata.pluginAgent === "omp")) {
+        return forkReply(res, 409, { ok: false, code: "TOOL_CONVERSATION_CONFLICT", error: "OMP tool call resolves outside its host session", conversationId });
+    }
     // #760: the verbatim-id fallback above can resolve a session with NO map
     // entry (first call), so only the session itself gates execution.
     if (!session) {
@@ -3602,6 +3621,12 @@ export async function pipePluginChatWithStrip(
         index: number;
     }
     const streams = new Map<string, PipeStream>();
+    // #1960 / #2229 / #5175: fields whose bytes must ride BYTE-FOR-BYTE. Kept
+    // beside `filterFor` so the identity-filter decision and this one cannot
+    // drift apart — a field routed to the identity filter must never be
+    // post-processed either.
+    const isVerbatimField = (field: string): boolean =>
+        field === "thinking" || (protocol === "openai" && (field === "reasoning_content" || field === "reasoning"));
     const filterFor = (field: string, index: number) => {
         const key = `${field}:${index}`;
         let s = streams.get(key);
@@ -3669,6 +3694,20 @@ export async function pipePluginChatWithStrip(
      *  whole-dead unit (complete refs-only echo) or a content release keeps
      *  it false and the released text stays answer. */
     let droppedTagInFrame = false;
+    /** #5175: the counters above answer "did THIS attempt deliver an answer?" —
+     *  the question the #2303/#732 retry and the #673 warn both ask. A retry
+     *  that takes over must start from a clean adjudication slate: the first
+     *  attempt's prose is already on the wire (unretractable), so judging the
+     *  retry against it reads the abandoned draft as the retry's own output and
+     *  emits "#870 degenerated again" for a turn that answered correctly.
+     *  visibleTextChars is deliberately NOT reset: it is turn-level observation
+     *  (the #673 warn and the truncation diag report what the client received). */
+    const resetAttemptAdjudication = (): void => {
+        proseAcc = "";
+        answerProse = "";
+        releasedMarkupChars = 0;
+        sawStrippedEcho = false;
+    };
     let finalFinishReason: string | undefined;
     // #2328 Q2/Q4: termination diagnostics — every truncation emit below
     // carries these on the in-band error frame (meta) and the log line.
@@ -3737,7 +3776,7 @@ export async function pipePluginChatWithStrip(
      *  (#2171) no longer shares this budget — each retry kind keeps its own
      *  one-shot, so a turn may spend one of each. */
     const retryEmptyTurn = async (reason: string | undefined): Promise<boolean> => {
-        if (maxDegenerateRetries === 0) return false;
+        if (refetch === undefined || maxDegenerateRetries === 0) return false;
         // #2303: a terminal turn whose visible prose ends with a compression-draft
         // closing tag and no tool call is non-converged even though it has visible
         // text — the model wrote a handoff/compression draft in prose instead of
@@ -3750,7 +3789,7 @@ export async function pipePluginChatWithStrip(
         // #4764: lexical escape hatch only here (NOT the shape twin) — this
         // requestText is the WHOLE shipped body, which carries previously
         // injected nudges verbatim; see requestExpectsProseSummaryShape.
-        const draftTail = visibleTextChars > 0 && !sawToolUse && endsWithDraftClose(proseAcc) && !requestExpectsProseSummary(requestText);
+        const draftTail = visibleTextChars > 0 && !sawToolUse && isDraftDump(proseAcc) && !requestExpectsProseSummary(requestText);
         // #4764: steer the retry at the pending compress call instead of the
         // generic "take your next concrete action" (which on OpenAI-lane
         // compression turns read as permission to do anything else).
@@ -3915,6 +3954,9 @@ export async function pipePluginChatWithStrip(
         releasedMarkupChars = 0;
         retryIndexOffset = blocksForwarded;
         inRetry = true;
+        // The first attempt's adjudication counters describe bytes the client
+        // already holds; the retry is judged on its own output (#5175).
+        resetAttemptAdjudication();
         // The first attempt's held filter state belongs to text the client never
         // saw (an emptying tag echo): the retry's content is filtered from
         // scratch, so a partial tag there cannot swallow its opening characters.
@@ -4229,7 +4271,30 @@ export async function pipePluginChatWithStrip(
     };
     const pushField = (field: string, index: number, text: string): [string, boolean] => {
         const s = filterFor(field, index);
-        const clean = s.filter.push(text);
+        // #5175: the state machine is tag-STRUCTURE scoped, so a drifted name
+        // (`acpt`) never enters it and its text is released verbatim. The
+        // whole-text pass catches it after the fact, but the client has already
+        // rendered the frames by then — so adjudicate the released span here
+        // too. Pure and idempotent; a pair split across two pushes degrades to
+        // the historical residual exactly like #1720's.
+        //
+        // The signed-thinking channel is excluded: `filterFor` hands it an
+        // IDENTITY filter because any rewrite desyncs its signature and bricks
+        // replay (#1960 / #2229 unified invariant — "the thinking channel is
+        // NEVER rewritten, only the visible text channel is"). Adjudicating here
+        // would reintroduce exactly that rewrite through the back door.
+        const released = s.filter.push(text);
+        const clean = isVerbatimField(field) ? released : stripDriftResidue(released);
+        // #5175 x #2303: the drift adjudication can empty an entire delta the
+        // state machine released verbatim. That is stripped-EVIDENCE, exactly
+        // like onTagDrop — without recording it the empty-turn retry gate
+        // (#732/#821) judges the turn "bare: no thinking, no stripped echo, no
+        // released markup" and passes a SILENTLY EMPTY assistant message to the
+        // client, which is worse than the verbatim leak it replaced.
+        if (clean !== released) {
+            sawStrippedEcho = true;
+            releasedMarkupChars += released.length - clean.length;
+        }
         if (clean.length > 0) proseAcc += clean;
         return [clean, clean !== text];
     };
@@ -5088,6 +5153,272 @@ function describeReadError(error: unknown): string {
     return `${name}: ${error.message}`.replace(/[\r\n]+/g, " ").slice(0, 200);
 }
 
+/** #1295: plugin-mode passthrough for the Trae SOLO SSE dialect (WC-12c). The
+ *  frames are `event:<name>` + `data:<json>` with NO space after the colon, and the
+ *  `done` frame — not `[DONE]` — terminates the turn. Running this wire through
+ *  `pipePluginChatWithStrip` leaves `sawTerminal` false at EOF: that pipe recognizes
+ *  only a quoted `finish_reason` chunk or the `[DONE]` sentinel, neither of which
+ *  trae emits, so a CLEAN trae turn ends up reported as `upstream stream truncated
+ *  (openai)` and the client is handed a synthesized in-band error AFTER a
+ *  complete answer (observed 144× on the live seat, every one behind a forward
+ *  to `/api/agent/v3/llm_utils_chat`).
+ *
+ *  Frames are forwarded byte-verbatim — the agent's native tool loop must see
+ *  `tool_calls` fragments untouched (#1039) — while the two prose fields
+ *  (`response` / `reasoning_content`) run through the tag-echo state machine
+ *  (parity with the proxy-lane adapter, #206/#717/#2190) and the `token_usage`
+ *  frame feeds lastInputTokens so compression keeps tracking reality. */
+export async function pipePluginTraeWithStrip(
+    stream: ReadableStream<Uint8Array>,
+    res: ServerResponse,
+    session?: Session,
+    log?: (msg: string) => void,
+    upstreamOrigin?: string,
+): Promise<void> {
+    const reader = stream.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buf = "";
+    // One filter per prose field: `response` is the visible answer,
+    // `reasoning_content` the thought. Separate instances keep a held partial-tag
+    // tail in one field from swallowing the other's bytes.
+    const onTagDrop = (snippet: string) => {
+        loggerLog("warn", `[tag-echo] stripped model-emitted render tag (trae plugin mode): ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
+        log?.(`[tag-echo] stripped model-emitted render tag: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
+    };
+    const proseFilter = composeStreamFilters(createTagEchoFilter(onTagDrop), createMarkerLineFilter());
+    const reasoningFilter = createTagEchoFilter(onTagDrop);
+    let sawTerminal = false;
+    let finalFinishReason: string | undefined;
+    let visibleTextChars = 0;
+    let sawThinking = false;
+    let sawToolCall = false;
+    let diagBytes = 0;
+    let diagEvents = 0;
+    let diagUnparseable = 0;
+    const diagLastTypes: string[] = [];
+    const diagPushType = (label: string) => {
+        diagLastTypes.push(label);
+        if (diagLastTypes.length > 5) diagLastTypes.shift();
+    };
+    const acc: UsageSample = {};
+    const settleUsage = () => {
+        if (session && (acc.inputTokens !== undefined || acc.outputTokens !== undefined || acc.cachedTokens !== undefined || acc.creationTokens !== undefined)) {
+            // trae reports OpenAI-inclusive totals (prompt_tokens already counts
+            // the cached segment), so the openai protocol label is correct.
+            applyUsageSample(session, acc, "openai", upstreamOrigin);
+            markDirty(session);
+        }
+    };
+    const write = async (s: string) => {
+        if (res.destroyed || res.writableEnded) return;
+        if (!res.write(Buffer.from(s, "utf8"))) await awaitDrain(res);
+    };
+    /** Held tails ride their own `output` frame ahead of the terminal: a tag split
+     *  across pushes must not be swallowed when the turn ends. */
+    const flushTails = (): string => {
+        const prose = proseFilter.flush();
+        const thought = reasoningFilter.flush();
+        if (prose.length === 0 && thought.length === 0) return "";
+        return traeFrameBuf("output", {
+            response: prose,
+            reasoning_content: thought.length > 0 ? thought : null,
+            tool_calls: null,
+            multimodal_contents: null,
+            phase: null,
+        });
+    };
+    const buildDiag = (cause: "eof" | "read-error"): TruncationDiag => ({
+        cause,
+        classification: /^event:done/.test(buf.slice(0, 64)) ? "terminal-bytes-unrecognized" : "no-terminal-seen",
+        protocol: "trae",
+        events: diagEvents,
+        unparseableForwarded: diagUnparseable,
+        bytes: diagBytes,
+        lastEventTypes: [...diagLastTypes],
+        eofBufferBytes: buf.length,
+        ...(buf.length > 0 ? { eofBufferHead: buf.slice(0, 80).replace(/[\r\n]+/g, " ") } : {}),
+        ...(finalFinishReason !== undefined ? { finishReason: finalFinishReason } : {}),
+        visibleChars: visibleTextChars,
+        sawStrippedEcho: proseFilter.stats().dropped || reasoningFilter.stats().dropped,
+        retryZeroByteCutSpent: false,
+        retryDegenerateSpent: false,
+    });
+    const maybeWarnDegenerate = () => {
+        if (!sawTerminal || res.destroyed || res.writableEnded) return;
+        const st = proseFilter.stats();
+        const msg = degenerateTurnWarning({
+            reason: finalFinishReason,
+            terminalReason: "stop",
+            toolCalls: sawToolCall ? 1 : 0,
+            text: { inputChars: st.inputChars, outputChars: visibleTextChars, dropped: st.dropped, dropCount: st.dropCount },
+            sawThinking,
+            wire: "plugin-passthrough-trae",
+        });
+        if (msg) {
+            loggerLog("warn", msg);
+            log?.(msg);
+        }
+    };
+
+    const consume = async (text: string): Promise<void> => {
+        buf = normalizeSseLineEndings(buf + text);
+        let idx: number;
+        while ((idx = buf.indexOf("\n\n")) !== -1) {
+            const rawEvent = buf.slice(0, idx);
+            buf = buf.slice(idx + 2);
+            // The wire's frame name lives on its own `event:` line — with no
+            // space after the colon, unlike the OpenAI SSE this pipe's sibling
+            // handles. Keep the raw block intact for the verbatim passes.
+            let eventName = "";
+            const dataLines: string[] = [];
+            for (const l of rawEvent.split("\n")) {
+                if (l.startsWith("event:")) eventName = l.slice(6).trim();
+                else if (l.startsWith("data:")) dataLines.push(l.slice(5).replace(/^ /, ""));
+            }
+            if (dataLines.length === 0) {
+                diagEvents++;
+                diagPushType(eventName.length > 0 ? eventName : "frame");
+                await write(rawEvent + "\n\n");
+                continue;
+            }
+            const jsonStr = dataLines.join("\n").trim();
+            let payload: Record<string, unknown>;
+            try {
+                payload = JSON.parse(jsonStr) as Record<string, unknown>;
+            } catch {
+                diagEvents++;
+                diagUnparseable++;
+                diagPushType("unparseable");
+                auditRawForward(rawEvent);
+                await write(rawEvent + "\n\n");
+                continue;
+            }
+            diagEvents++;
+            diagPushType(eventName.length > 0 ? eventName : "frame");
+            if (eventName === "done") {
+                // WC-12c: `done` IS this wire's terminal.
+                sawTerminal = true;
+                const fr = payload["finish_reason"];
+                if (typeof fr === "string" && fr.length > 0) finalFinishReason = fr;
+                await write(flushTails() + rawEvent + "\n\n");
+                continue;
+            }
+            if (eventName === "error") {
+                // The wire's own error frame is terminal too: a later cut must
+                // not stack a second in-band error on top of it.
+                sawTerminal = true;
+                await write(flushTails() + rawEvent + "\n\n");
+                continue;
+            }
+            if (eventName === "token_usage") {
+                mergeUsageSample(acc, traeUsageSample(payload));
+                await write(rawEvent + "\n\n");
+                continue;
+            }
+            if (eventName !== "output") {
+                await write(rawEvent + "\n\n");
+                continue;
+            }
+            const toolCalls = payload["tool_calls"];
+            if (Array.isArray(toolCalls) && toolCalls.length > 0) sawToolCall = true;
+            const prose = payload["response"];
+            const thought = payload["reasoning_content"];
+            const hasProse = typeof prose === "string" && prose.length > 0;
+            const hasThought = typeof thought === "string" && thought.length > 0;
+            if (!hasProse && !hasThought) {
+                // Tool-call argument fragments, multimodal parts and phase
+                // markers ride byte-verbatim (#1039).
+                await write(rawEvent + "\n\n");
+                continue;
+            }
+            if (hasThought) sawThinking = true;
+            const cleanProse = hasProse ? proseFilter.push(prose as string) : "";
+            const cleanThought = hasThought ? reasoningFilter.push(thought as string) : "";
+            if (hasProse) visibleTextChars += cleanProse.length;
+            const proseChanged = hasProse && cleanProse !== (prose as string);
+            const thoughtChanged = hasThought && cleanThought !== (thought as string);
+            if (!proseChanged && !thoughtChanged) {
+                await write(rawEvent + "\n\n");
+                continue;
+            }
+            const rebuilt: Record<string, unknown> = { ...payload };
+            if (hasProse) rebuilt["response"] = cleanProse;
+            if (hasThought) rebuilt["reasoning_content"] = cleanThought;
+            await write(traeFrameBuf(eventName, rebuilt));
+        }
+    };
+    try {
+        for (;;) {
+            const { done, value } = await reader.read();
+            let pendingFinal: string | null = null;
+            if (done) {
+                // #2323: a CRLF / lone CR whose final byte arrived last is held
+                // back by the streaming normalizer; resolve it and re-drive the
+                // completed event through the same path before deciding truncation.
+                const resolved = finalizeSseLineEndings(buf);
+                if (resolved === buf) break;
+                buf = "";
+                pendingFinal = resolved;
+            } else {
+                if (value && value.length > 0) diagBytes += value.byteLength;
+                pendingFinal = value && value.length > 0 ? decoder.decode(value, { stream: true }) : null;
+            }
+            if (pendingFinal !== null) await consume(pendingFinal);
+            if (res.destroyed || res.writableEnded) break;
+        }
+        // A dangling partial frame cannot be forwarded as-is (it would fuse
+        // with the client's next read); drop it, matching the chat pipe's EOF
+        // handling. Held KNOWN tails still belong to the client and go first.
+        if (!res.destroyed && !res.writableEnded) {
+            const tail = flushTails();
+            if (tail.length > 0) await write(tail);
+        }
+        settleUsage();
+        maybeWarnDegenerate();
+        if (!sawTerminal && !res.destroyed && !res.writableEnded) {
+            // #721: a clean trae turn always carries `done`; only a genuine cut
+            // reaches here, and emitUpstreamTruncation declines to synthesize the
+            // error frame once a finish reason was already delivered.
+            emitUpstreamTruncation(res, "trae", finalFinishReason !== undefined, log, buildDiag("eof"));
+            return;
+        }
+    } catch (e) {
+        settleUsage();
+        if (res.destroyed || res.writableEnded) {
+            log?.("client aborted mid-stream");
+            return;
+        }
+        loggerLog("warn", `[plugin] upstream stream read failed (trae): ${String(e instanceof Error ? e.message : e)} — emitting in-band truncation signal`);
+        emitUpstreamTruncation(res, "trae", finalFinishReason !== undefined, log, buildDiag("read-error"));
+        return;
+    } finally {
+        reader.releaseLock();
+        res.end();
+    }
+}
+
+/** The trae `token_usage` frame reports OpenAI-style totals (prompt_tokens
+ *  already includes the cached segment); map onto the shared sample shape so
+ *  the plugin lane keeps lastInputTokens honest. */
+function traeUsageSample(payload: Record<string, unknown>): UsageSample {
+    const sample: UsageSample = {};
+    const input = num(payload["prompt_tokens"]);
+    if (input !== undefined) sample.inputTokens = input;
+    const output = num(payload["completion_tokens"]);
+    if (output !== undefined) sample.outputTokens = output;
+    // #5713/#779: same cached-token ladder as the proxy-lane adapter —
+    // openai-vocabulary fields first, this wire's native counter last.
+    const pd = payload["prompt_tokens_details"] as Record<string, unknown> | undefined;
+    const cached = num(pd?.["cached_tokens"]) ?? num(payload["prompt_cache_hit_tokens"]) ?? num(payload["cache_read_input_tokens"]);
+    if (cached !== undefined) sample.cachedTokens = cached;
+    const creation = num(payload["cache_creation_input_tokens"]);
+    if (creation !== undefined) sample.creationTokens = creation;
+    return sample;
+}
+
+function traeFrameBuf(event: string, payload: Record<string, unknown>): string {
+    return "event:" + event + "\ndata:" + JSON.stringify(payload) + "\n\n";
+}
 /** Retain only bounded, structured cause identity; never serialize upstream text. */
 function describeReadErrorCause(error: unknown): Array<{ name: string; code?: string }> | undefined {
     if (!(error instanceof Error)) return undefined;
@@ -5607,14 +5938,14 @@ export async function pipePluginResponsesWithStrip(
         // #7666: budget is the configured degenerate count, NOT a shared
         // stream-level one-shot — the truncation re-issues keep their own
         // budget (see the chat-pipe twin).
-        if (maxDegenerateRetries === 0 || degenerateRetries >= maxDegenerateRetries) return false;
+        if (refetch === undefined || maxDegenerateRetries === 0 || degenerateRetries >= maxDegenerateRetries) return false;
         // #2303: same shape as the chat-pipe twin — visible prose ending in a
         // compression-draft closing tag with no function call is non-converged.
         // #2612: except when the request itself demands that shape (client
         // compaction summary instruction) — see the chat-pipe twin.
         // #4764: lexical escape hatch only here (NOT the shape twin) — see the
         // chat-pipe twin above.
-        const draftTail = (visibleTextChars > 0 || heldVisibleChars > 0) && !sawFunctionCall && endsWithDraftClose(proseAcc) && !requestExpectsProseSummary(requestText);
+        const draftTail = (visibleTextChars > 0 || heldVisibleChars > 0) && !sawFunctionCall && isDraftDump(proseAcc) && !requestExpectsProseSummary(requestText);
         // #4764: same steer as the chat-pipe twin.
         const draftTailShape = draftTail ? draftTailKind(proseAcc) ?? "complete" : undefined;
         const draftNudge = draftTailShape === "truncated" ? DRAFT_TAIL_RETRY_NUDGE_TRUNCATED : draftTailShape === "complete" ? DRAFT_TAIL_RETRY_NUDGE_COMPLETE : undefined;
@@ -5687,6 +6018,12 @@ export async function pipePluginResponsesWithStrip(
         heldEvents = [];
         heldVisibleChars = 0;
         inRetry = true;
+        // The first attempt's adjudication counters describe frames the client
+        // already holds; the retry is judged on its own output (#5175).
+        proseAcc = "";
+        answerProse = "";
+        fastPathChars = 0;
+        sawStrippedEcho = false;
         // The first attempt's held filter state belongs to text the client never
         // saw (an emptying tag echo): the retry's content is filtered from
         // scratch, so a partial tag there cannot swallow its opening characters.
@@ -5950,7 +6287,26 @@ export async function pipePluginResponsesWithStrip(
                             await write(rawEvent + "\n\n");
                             continue;
                         }
-                        const clean = tagFilter.push(delta);
+                        const releasedDelta = tagFilter.push(delta);
+                        // #5175: the responses wire needs the SAME release-point
+                        // adjudication its chat twin does (pushField). The state
+                        // machine is tag-STRUCTURE scoped, so a drifted name
+                        // (`acpt`) never enters it and rides out verbatim, and the
+                        // whole-text pass that would catch it runs after the
+                        // client has already rendered the frame. Missing this made
+                        // the two lanes disagree — chat strips, responses leaks —
+                        // which is how defect A survived on the responses wire.
+                        // The signed-reasoning channel never reaches this branch
+                        // (it is handled above, byte-verbatim, #1960).
+                        // Evidence must also be taken from the RAW delta: once a
+                        // drift rule runs inside the filter tail chain too, the unit
+                        // is consumed BEFORE release, so `releasedDelta` is already
+                        // empty and a released-only comparison sees no change. That
+                        // is the #732/#821 silent empty-message failure — the turn
+                        // reaches the client with nothing in it and no retry armed.
+                        if (stripDriftResidue(delta) !== delta) sawStrippedEcho = true;
+                        const clean = stripDriftResidue(releasedDelta);
+                        if (clean !== releasedDelta) sawStrippedEcho = true;
                         lastDeltaMeta = { item_id: ev["item_id"], output_index: ev["output_index"], content_index: ev["content_index"] };
                         if (!inRetry && heldItemId === undefined && ev["item_id"] !== undefined) {
                             heldItemId = ev["item_id"];

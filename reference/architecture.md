@@ -26,6 +26,8 @@ billion-context/
 │   │   ├── handoff-response.ts   #   Retains parsed assistant output for handoff export without changing request snapshots; turn-final reply stashed in metadata.handoffReply for durable DB persistence (never lastMessages/messages table — the view is the ref-ledger's territory, #6947)
 │   │   ├── headers.ts            #   Client-provided id sanitization for dump filenames (#286)
 │   │   ├── inject.ts             #   Per-wire tool-injection wrappers + FORCE_TEXT_PROTOCOL switch (#1440)
+│   │   ├── native-identity-obs.ts       #   Native identity observation layer: live measurement of the #5571 collection table (default off) (#5571)
+│   │   ├── native-identity-profiles.ts #   Per-host native identity profiles feeding the observation layer (#5571)
 │   │   ├── observability.ts      #   Body dumps (dumps/req-*.json, raw/*), unrecognized-path stats
 │   │   ├── prepare-anthropic.ts  #   Anthropic request preparation (fold → rebuild → system/nudge injection) (#1440)
 │   │   ├── prepare-google.ts     #   Gemini request preparation incl. :countTokens twin (#1440)
@@ -81,6 +83,7 @@ billion-context/
 │   ├── egress-transforms.ts      # User-registerable egress request-body rewrite pipeline (#6003)
 │   ├── wire-drop-warn.ts         # Warn when a wire codec drops non-text parts (#1205)
 │   ├── commandcode-wire.ts       # commandcode CLI envelope codec: nested openai-completions request unwrap + bare JSONL response handling (#1295)
+│   ├── trae-wire.ts              # TRAE SOLO wire codec: `event:`/`data:` SSE envelope unwrap + rewrap, image parts kept, cache directives round-tripped (#1295)
 │   ├── text-safe.ts              # Surrogate-safe string prefix helper
 │   ├── sse-util.ts               # SSE parsing / line-ending normalization
 │   ├── stream.ts                 # SSE stream utilities + tag patching
@@ -107,9 +110,10 @@ billion-context/
 │   ├── compress-loop-responses.ts # Compress loop for Responses API format
 │   ├── compress-settings.ts      # Three-level compress config merge (global→provider→model)
 │   ├── chat-pack.ts              # Bundled chat prompt pack: relationship-first compress philosophy (#5319)
-│   ├── compress-tool.ts          # ACP tool surface — thin re-export from acp-kernel
+│   ├── compress-tool.ts          # ACP tool surface + host nudge rendering (standing-rule reuse / full fallback)
 │   ├── decompress-shared.ts      # Shared decompress logic + large-decompress tmp retention cap
 │   ├── fold-reconcile.ts         # Fold-anchor reconciliation for stable prefix cache
+│   ├── fold-taint.ts             # Per-range fold taint: gate-refused spans drop from the nudge menu (containment semantics, 10-min TTL, commit clears) (#7069)
 │   ├── generation-boundary.ts    # Standing generation-boundary note for post-switch stale-ref residue (#4305)
 │   ├── memory-toc.ts             # Windowed active compression-block index and env/file knob resolution (#5657)
 │   ├── orphan-gc.ts              # Orphan block garbage collection
@@ -181,6 +185,9 @@ billion-context/
 │   │   ├── plane.ts              #   Stage-0 decision glue: R3 identity check, 400 fault breaker, lane decide (#6181)
 │   │   ├── stage0.ts             #   Lane-agnostic stage-0 entry: pin + R3 + stage-0 decision + assembly, shared by the openai and responses lanes (#6181)
 │   │   └── types.ts              #   Shared stage-0 types (type-only, kernel-public-types only) (#6181)
+│   ├── bench.ts                  # Performance noise-floor bench runner (record-only, #5460 P2)
+│   ├── perf-fixture.ts           # Deterministic fixture generator for the bench runner (#5460 P2)
+│   ├── perf-telemetry.ts         # Per-request perf telemetry: sqlite ring buffer + memory sampler (#5460 P1)
 │   ├── storage/                  # Unified storage layer (schema, SQLite engine ladder, backends) (#2671)
 │   │   ├── backend.ts            #   Storage backend contract: sqlite + mysql operation seam (#3931)
 │   │   ├── canonical.ts          #   Shared canonicalization for storage digests (#2671)
@@ -208,6 +215,7 @@ billion-context/
 │   ├── preflight.ts              # Preflight compression gate (hold grace, dead-end cooldown)
 │   ├── external-summary.ts       # Isolated summary executor (ordered failover, deadlines, capacity)
 │   ├── external-summary-http.ts  # Internal single-attempt HTTP candidates using existing summary codecs
+│   ├── external-summary-quarantine.ts # Per-target deterministic-4xx quarantine (skip + 10 min cooldown)
 │   ├── external-summary-settings.ts # Global external-summary target and budget validation
 │   ├── external-summary-credentials.ts # Separate atomic credential store
 │   ├── external-summary-runtime.ts # Configured candidate plan and shared executor
@@ -244,6 +252,7 @@ billion-context/
 │   │   ├── core.ts               #   Protocol-neutral event model + tool adjudication
 │   │   ├── adapter-anthropic.ts  #   Anthropic wire adapter
 │   │   ├── adapter-commandcode.ts #   commandcode wire adapter: envelope unwrap/re-wrap over the OpenAI-family loop (#1295)
+│   │   ├── adapter-trae.ts       #   trae SOLO wire adapter: SSE dialect over the OpenAI-family loop, envelope restored at the wire boundary (#1295)
 │   │   ├── adapter-openai.ts     #   OpenAI chat adapter
 │   │   ├── adapter-responses.ts  #   Responses API adapter (+ over-long id healing)
 │   │   ├── adapter-google.ts     #   Google wire adapter

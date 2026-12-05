@@ -110,7 +110,7 @@ Pick by your client:
 | **gemini** (Gemini CLI) | `bili gemini` (launcher, `GOOGLE_GEMINI_BASE_URL` `/bili/` rewrite) or `/bili/` prefix — launcher-only (no in-loop tool seam, #1043) |
 | **iflow** (iFlow CLI) | `bili iflow` (launcher, `IFLOW_BASE_URL` `/bili/` rewrite) or `/bili/` prefix |
 | **qwen** (Qwen Code) | `bili qwen` (launcher, cert-MITM) or `/bili/` prefix |
-| **antigravity** (Antigravity CLI / agy, Google) | `bili antigravity` (launcher, `CLOUD_CODE_URL` `/bili/` rewrite of daily-cloudcode-pa.googleapis.com — Antigravity's real default upstream, #3129) or `/bili/` prefix — no plugin seam (closed Go language_server; its user-plugin surface is additive-only, #2115) — details: [docs/clients.md](docs/clients.md) |
+| **antigravity** (Antigravity CLI / agy + Desktop IDE, Google) | `bili antigravity` (CLI; launcher, `CLOUD_CODE_URL` `/bili/` rewrite of daily-cloudcode-pa.googleapis.com — Antigravity's real default upstream, #3129) or `bili antigravity-desktop` (Desktop IDE; same `CLOUD_CODE_URL` lane, probes desktop install paths, #4675) or `/bili/` prefix — no plugin seam (closed Go language_server; its user-plugin surface is additive-only, #2115) — details: [docs/clients.md](docs/clients.md) |
 | **mcode** (MiniMax Code) | [`billion-context`](https://github.com/ranxianglei/billion-context) via `bili mcode` (cert-MITM) or `/bili/` prefix — no native mode (event hooks only, no model-request seam, [#1050](https://github.com/ranxianglei/billion-context/issues/1050)) |
 | **aider** | [`billion-context`](https://github.com/ranxianglei/billion-context) via `bili aider` (cert-MITM) or `/bili/` prefix — no native mode (shell-command-only hooks, no tool-injection seam, [#1048](https://github.com/ranxianglei/billion-context/issues/1048)) |
 | **copilot** (GitHub Copilot CLI) | `bili copilot` (launcher, cert-MITM) — closed Go binary, no plugin seam (#1049) |
@@ -255,7 +255,7 @@ Notes:
 - `jcode` and `aider` have no native mode (no plugin/MCP/tool-injection seam: #962, #1048) — use `bili jcode` / `bili aider`.
 - `copilot`, `amp` and `goose` are launcher-only (#1049); goose cannot be cert-MITMed (rustls trusts no CA file) and rides plain-HTTP base-URL redirects instead.
 
-### Option 2 — Launcher (`bili pi` / `bili codex` / `bili claude` / `bili omp` / `bili opencode` / `bili hermes` / `bili dsh` / `bili codebuddy` / `bili qoder` / `bili trae` / `bili jcode` / `bili kimi` / `bili gemini` / `bili iflow` / `bili qwen` / `bili antigravity` / `bili mcode` / `bili aider` / `bili copilot` / `bili amp` / `bili goose` / `bili kiro`)
+### Option 2 — Launcher (`bili pi` / `bili codex` / `bili claude` / `bili omp` / `bili opencode` / `bili hermes` / `bili dsh` / `bili codebuddy` / `bili qoder` / `bili trae` / `bili jcode` / `bili kimi` / `bili gemini` / `bili iflow` / `bili qwen` / `bili antigravity` / `bili antigravity-desktop` / `bili mcode` / `bili aider` / `bili copilot` / `bili amp` / `bili goose` / `bili kiro`)
 
 The launcher wraps a client in one command: it starts a proxy on an
 independent port (a fresh instance is always spawned — a port is never
@@ -283,6 +283,7 @@ bili gemini                           # Gemini CLI (Google): GOOGLE_GEMINI_BASE_
 bili iflow                            # iFlow CLI: IFLOW_BASE_URL /bili/ rewrite to apis.iflow.cn/v1 (OpenAI chat-completions wire), real ~/.iflow untouched
 bili qwen                             # Qwen Code (multi-protocol gemini-cli fork, no base-URL hook): cert-MITM via HTTPS_PROXY + NODE_EXTRA_CA_CERTS, default DashScope/Qwen model hosts whitelisted, custom relays via --mitm-domain
 bili antigravity                      # Antigravity CLI (agy, Google): CLOUD_CODE_URL /bili/ rewrite of daily-cloudcode-pa.googleapis.com — the real default upstream (bare cloudcode-pa 400s on /v1internal:*, #3129); undocumented language-server env override, v2.19.1 binary-verified; wire recognized as Google native by path (#2115)
+bili antigravity-desktop              # Antigravity Desktop (IDE, Google): same CLOUD_CODE_URL lane as the CLI, probes standard desktop install paths, --bin override for custom locations (#4675)
 bili mcode                            # MiniMax Code CLI: same shape as kimi (proxy envs, unconditional loopback bypass, cert-MITM/absolute-form); session bound via X-Mavis-Session-Id (#1050)
 bili aider                            # Aider (Python pair programmer): cert-MITM via HTTPS_PROXY + SSL_CERT_FILE/REQUESTS_CA_BUNDLE; endpoint from OPENAI_API_BASE / ANTHROPIC_BASE_URL / --openai-api-base / .aider.conf.yml (#1048)
 bili copilot                          # Copilot CLI (GitHub, closed Go binary) — cert-MITM via HTTPS_PROXY + SSL_CERT_FILE, api.githubcopilot.com + per-plan subdomains whitelisted (#1049)
@@ -425,7 +426,10 @@ host-side file grows with every turn: each turn takes longer as it grows
 (measured: tens of seconds per turn at ~30K messages, #5796), and the
 practical convergence path is to **start a new session** when it gets heavy.
 The web session list badges sessions at 5,000+ requests (长会话/slow) as a
-reminder that this point has been reached.
+reminder that this point has been reached. If you plan to uninstall bili, see
+the dsh "Before you uninstall" note in [docs/clients.md](docs/clients.md) — a
+bili-era session already over the model window cannot be continued by stock
+dsh after uninstall (#6972).
 
 **Why does the first compaction wait until ~200k?** Compaction does not
 trigger on absolute window position but on growth intervals: by default the
@@ -545,6 +549,15 @@ bili --bin /path/to/client   # launcher: spawn this exact client binary instead 
 
 Flags override env vars and the config file. `bili --help` lists them all.
 
+### Performance tooling (`bili bench` / `bili fixture-gen`, #5460)
+
+Record-only performance harness: `bili bench <scenario>` boots the real proxy as a child process against an in-process deterministic fake upstream in throwaway XDG dirs (random ports, auto-update off), replays a seeded fixture as sequential full-resend rounds (the dsh plugin lane's traffic shape), then reads the child's `perf.sqlite` (#5460 P1) and prints a JSON artifact — `total_ms` p50/p95/max/min/mean, inbound/outbound byte totals, memory HWM, per-round errors. **It records, never judges:** slow metrics still exit 0; only harness failures (server never ready, every round failed, telemetry did not arm, mid-run crash) exit 1. Tolerance bands / baseline ratchet / FULL+nightly CI wiring are follow-ups (#5460 P3). `bili bench` with no scenario lists the catalog: `smoke-openai-tiny`, `proxy-append-openai-s-small`, `proxy-append-openai-s-med`, `proxy-append-anthropic-s-med`, `proxy-compress-openai-s-med` (declares a 16K window to force fold density), `proxy-append-openai-s-large` (~80 MiB fixture mirroring #5403 — nightly tier).
+
+```bash
+bili bench proxy-append-openai-s-med --rounds 3 --out report.json  # --keep-workdir keeps the throwaway dir; --dist PATH picks which dist/index.js to boot
+bili fixture-gen --seed 42 --msgs 2000 --shape anthropic > fx.json # pure function of seed/msgs/shape: same input ⇒ byte-identical output; --out FILE writes instead of stdout
+```
+
 ### Remote agents (`--host`)
 
 By default the proxy binds `127.0.0.1` and only accepts loopback connections. To serve agents on other machines: `bili --host 0.0.0.0` (or your LAN IP); remote agents point their model `baseURL` at `http://<this-host>:<port>/bili/…`.
@@ -569,7 +582,7 @@ Client-facing connections close gracefully after the final response: when the pr
 
 The proxy checks npm on startup and every 3 minutes; a newer version is installed in place and a notice is logged — **restart `bili` to pick it up**, unless you enable opt-in self-restart (`--auto-restart-on-update` flag, env `ACP_AUTO_RESTART_ON_UPDATE=1`, or `"autoRestartOnUpdate": true` in config — default OFF): with zero in-flight requests it verifies the new install, stops accepting connections, drains, spawns a replacement on the same port, and exits once it accepts connections (clients reconnect automatically; session state survives on disk). Safety gates: zero in-flight through the drain window, an install sanity check before re-exec, and a 10-minute cooldown marker so a flapping version can never loop-restart; any failure resumes the original listener and falls back to the plain reminder.
 
-**Staggered rollout (#3619):** a discovered version is not applied immediately by automatic updates. Each instance draws ONE random moment inside a delay window (built-in default **15 min – 48 h**) and upgrades when it arrives; the drawn moment is persisted, so restarts never re-roll. Fleet upgrades therefore spread across the window instead of completing within minutes of a release, leaving time to catch a bad release mid-rollout (#3401/#3600/#3394). The window plus emergency controls live in a public policy file (`auto-update-policy.json` in this repo, fetched anonymously with ETag caching): `hold` freezes automatic upgrades fleet-wide, `blocked` skips listed versions, `pinned` sets an upgrade ceiling. Fail-open by design — an unreachable or malformed file simply falls back to local defaults, and the file can steer timing/skip/pin only, never what gets installed. Per-machine exits: manual `bili update` bypasses `hold`/stagger (still respects `blocked`/`pinned`), `"staggerMinDelayMs": 0` + `"staggerMaxDelayMs": 0` (or `BILI_UPDATE_STAGGER_MIN_MS`/`BILI_UPDATE_STAGGER_MAX_MS`) restore legacy immediate upgrades, and `ACP_AUTO_UPDATE=0` disables auto-updates entirely. Local version lock (#6804): `bili pin [duration]` (or the Updates tab in the panel) pins the installed version — checks keep reporting newer tag-channel versions but never install them until the pin expires or is released; a version installed from a prerelease/temp build (e.g. a CI `pr.N` tag) is likewise only reported — auto-upgrade follows the tag channel and only moves temp builds along it. Explicit installs (`bili update [version]`) and advisory repairs always take precedence. Full format and semantics: [docs/configuration.md → `update`](docs/configuration.md#update).
+**Staggered rollout (#3619):** a discovered version is not applied immediately by automatic updates. Each instance draws ONE random moment inside a delay window (built-in default **15 min – 7 days**) and upgrades when it arrives; the drawn moment is persisted, so restarts never re-roll. Fleet upgrades therefore spread across the window instead of completing within minutes of a release, leaving time to catch a bad release mid-rollout (#3401/#3600/#3394). The window plus emergency controls live in a public policy file (`auto-update-policy.json` in this repo, fetched anonymously with ETag caching): `hold` freezes automatic upgrades fleet-wide, `blocked` skips listed versions, `pinned` sets an upgrade ceiling. Fail-open by design — an unreachable or malformed file simply falls back to local defaults, and the file can steer timing/skip/pin only, never what gets installed. Per-machine exits: manual `bili update` bypasses `hold`/stagger (still respects `blocked`/`pinned`), `"staggerMinDelayMs": 0` + `"staggerMaxDelayMs": 0` (or `BILI_UPDATE_STAGGER_MIN_MS`/`BILI_UPDATE_STAGGER_MAX_MS`) restore legacy immediate upgrades, and `ACP_AUTO_UPDATE=0` disables auto-updates entirely. Local version lock (#6804): `bili pin [duration]` (or the Updates tab in the panel) pins the installed version — checks keep reporting newer tag-channel versions but never install them until the pin expires or is released; a version installed from a prerelease/temp build (e.g. a CI `pr.N` tag) is likewise only reported — auto-upgrade follows the tag channel and only moves temp builds along it. Explicit installs (`bili update [version]`) and advisory repairs always take precedence. Full format and semantics: [docs/configuration.md → `update`](docs/configuration.md#update).
 
 While the running process is behind the on-disk install ("stale"), the web UI shows a banner (running vs installed version, auto-restart state) and `GET /__bili/status` returns `{version, diskVersion, stale, autoRestartOnUpdate, advisory, updatePolicy, inFlight}` for scripting (`advisory` is the active critical-defect entry or `null`, see below; `updatePolicy` reports the #3619 rollout state — policy source, `hold`/`pinned`/`blocked`, and the pending staggered upgrade with its due time). Disable permanently via `"autoUpdate": false` in config or `ACP_AUTO_UPDATE=0`.
 

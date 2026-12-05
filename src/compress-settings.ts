@@ -55,6 +55,7 @@ export function mergeCompress(
         modelContextLimit: pick("modelContextLimit"),
         outputHeadroomMaxPct: pick("outputHeadroomMaxPct"),
         maxContextLimit: pick("maxContextLimit"),
+        nudgeEscalationPct: pick("nudgeEscalationPct"),
         emergencyThresholdPercent: pick("emergencyThresholdPercent"),
         nudgeGrowthTokens: pick("nudgeGrowthTokens"),
         minPressureBenefitTokens: pick("minPressureBenefitTokens"),
@@ -70,6 +71,8 @@ export function mergeCompress(
         nudgeAdaptive: pick("nudgeAdaptive"),
         nudgeGrowthMin: pick("nudgeGrowthMin"),
         nudgeGrowthMax: pick("nudgeGrowthMax"),
+        nudgeDecisionTimeoutMs: pick("nudgeDecisionTimeoutMs"),
+        nudgeDecisionReasoning: pick("nudgeDecisionReasoning"),
         preserveRecentMessages: pick("preserveRecentMessages"),
         preserveRecentTokens: pick("preserveRecentTokens"),
         preserveRecentTurns: pick("preserveRecentTurns"),
@@ -302,7 +305,7 @@ export function hasCompressSettings(s: CompressSettings): boolean {
 // clone-safe DATA half of the isMessageProtected predicate: the stamp
 // (storeEffectiveConfig) strips function fields, and effectiveConfig rebuilds
 // the predicate from this list on the session-stamp read path.
-export type ResolvedKernelConfig = Config & { compress: Config["compress"] & Pick<CompressSettings, "memoryToc" | "memoryTocWindow">; preserveRecentTools?: string[]; externalSummary?: ExternalSummarySettings; protectedUserPatterns?: string[]; minFoldBenefitTokens?: number };
+export type ResolvedKernelConfig = Config & { compress: Config["compress"] & Pick<CompressSettings, "memoryToc" | "memoryTocWindow">; preserveRecentTools?: string[]; externalSummary?: ExternalSummarySettings; protectedUserPatterns?: string[]; minFoldBenefitTokens?: number; nudgeEscalationPct?: number };
 
 /** User-text half of the host predicate: literal substring match on
  *  user-role text messages only. Both the resolve-time builder
@@ -442,6 +445,11 @@ export function applyCompressSettings(base: Config, limit: number, s: CompressSe
         // like externalSummary. Absent (undefined) = the gate's default
         // (AUTO_FOLD_MIN_BENEFIT_TOKENS) applies.
         minFoldBenefitTokens: s.minFoldBenefitTokens ?? (base as ResolvedKernelConfig).minFoldBenefitTokens,
+        // Host-only escalation-nudge line (#5230): never passed to the kernel.
+        // Deepest-wins via mergeCompress; unset inherits base unchanged so a
+        // re-resolve without the field keeps its prior value; unset everywhere
+        // leaves it absent → budget.ts falls back to the 0.7 default.
+        nudgeEscalationPct: s.nudgeEscalationPct !== undefined ? parsePercent(s.nudgeEscalationPct) : (base as ResolvedKernelConfig).nudgeEscalationPct,
         ...(absorb !== undefined ? { absorb } : {}),
         // #5765: one-switch opt-in — absent `s.blockOps` leaves base untouched
         // (off); a present block normalizes enabled (absent/false = off).

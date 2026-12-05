@@ -3,7 +3,7 @@ import { googleSystemText, openaiToCore, responsesToCore, type BiliMessage, type
 import { estimateCoreMessages } from "../preflight.js";
 import { SELF_HEAL_SUPPRESS_CAP_MS, reductionKeyOf } from "../session-self-heal.js";
 import type { Session } from "../session.js";
-import { applyEstimateCalibration } from "../util.js";
+import { applyEstimateCalibration, currentCalibrationFactor } from "../util.js";
 
 // #6752: the output-budget field plumbing moved here from side-request.ts —
 // it is generic wire plumbing (used by the clamp, the restore path, and the
@@ -108,6 +108,20 @@ export function resolveEmergencyEscalationPct(maxContextLimitPct?: number): numb
         return Math.max(EMERGENCY_NUDGE_ESCALATION_PCT, maxContextLimitPct - (DEFAULT_MAX_CONTEXT_LIMIT_PCT - EMERGENCY_NUDGE_ESCALATION_PCT));
     }
     return EMERGENCY_NUDGE_ESCALATION_PCT;
+}
+
+// #5230: resolve the host-side escalation line off a resolved kernel config.
+// The value rides the ResolvedKernelConfig rail (host-only, never sent to the
+// kernel). An explicit positive compress.nudgeEscalationPct wins; an absent or
+// non-positive value falls back to the #7605 auto-track
+// (resolveEmergencyEscalationPct), which keeps the 0.70 default and tracks
+// maxContextLimitPct - 0.05 once an operator raises the over-limit line — so
+// behavior is byte-identical to pre-#5230 unless a level sets the field.
+export function resolveNudgeEscalationPct(config: unknown): number {
+    const c = config as { nudgeEscalationPct?: unknown; nudge?: { maxContextLimitPct?: number } } | null | undefined;
+    const v = c?.nudgeEscalationPct;
+    if (typeof v === "number" && Number.isFinite(v) && v > 0) return v;
+    return resolveEmergencyEscalationPct(c?.nudge?.maxContextLimitPct);
 }
 
 /** #2391: a budget view only; never forward this projection. OpenAI tool search
@@ -383,6 +397,32 @@ export function estimateWireOverhead(protocol: "anthropic" | "openai" | "respons
         + (protocol === "responses" ? countLoadedToolTokens(parsed) : 0);
 }
 
+/** #7621: the image-learning text side, in the SAME billing caliber as the usage
+ *  total it is subtracted from. settleImageLearning (cache-ledger.ts) computes the
+ *  observed image mass as billedTotal - textSide, so textSide must be the
+ *  provider-billed text — not the raw chars/4 local estimate. On a route with
+ *  active k̂ > 1 (CJK / code-heavy) the raw estimate underestimates the billed text
+ *  by (k-1)×, and that gap is mis-attributed to the images, inflating the learned
+ *  per-image cost (bounded only by the #4153 guards). Calibrate with the
+ *  origin-scoped k̂ (degrades to raw when the factor is absent or the route differs)
+ *  — the same mechanism as estimateInputTokens' local arm and the projectThinkingMass
+ *  calibration (#7608). `origin` is normalized internally by applyEstimateCalibration. */
+export function calibratedImageTextSide(
+    session: Session,
+    protocol: "anthropic" | "openai" | "responses" | "google",
+    msgs: CoreMessage[],
+    body: string | Buffer | Record<string, unknown>,
+    origin: string | undefined,
+): number {
+    const kFactor = currentCalibrationFactor(session.stats, session.metadata?.lastModel);
+    return applyEstimateCalibration(
+        estimateCoreMessages(msgs) + estimateWireOverhead(protocol, body),
+        kFactor,
+        session.stats.calibratedEstimateOrigin,
+        origin,
+    );
+}
+
 /** Output-budget cap so input+output <= window. Returns the clamped budget, or
  *  undefined when no reduction is needed (requested already fits, or the cap
  *  drops below OUTPUT_CLAMP_FLOOR — i.e. input alone nearly fills the window,
@@ -400,8 +440,16 @@ export function estimateWireOverhead(protocol: "anthropic" | "openai" | "respons
  *  reply. Floor the reduction target at min(OUTPUT_CLAMP_MIN_OUTPUT, window - input)
  *  — always <= window - input, so input+output can never exceed the window
  *  (fail-closed preserved). The sub-floor surrender above (cap < OUTPUT_CLAMP_FLOOR)
- *  stays byte-identical. */
-export function clampOutputBudget(requested: number, inputEstimate: number, nativeWindow: number, knownOutputCeiling?: number): number | undefined {
+ *  stays byte-identical.
+ *  #5596: `skipSafetyInflation` — set when the planning basis is NOT a token
+ *  estimate of what will actually be sent but an over-counting high-water
+ *  proxy of host-side scale (the dsh ledger floor: bytes/4, which reads ~18%
+ *  above dsh's own tokenizer in the field). The #5278 safe pass inflates a
+ *  systematically LOW local estimator; on an already-over-counting proxy it
+ *  double-counts and, near the window, slams the clamp into the 4096
+ *  capability-floor plateau (the #5596 field lane: 4096 where the raw formula
+ *  gives ~28K). Absent → the #5278 two-pass behavior, byte-identical. */
+export function clampOutputBudget(requested: number, inputEstimate: number, nativeWindow: number, knownOutputCeiling?: number, skipSafetyInflation?: boolean): number | undefined {
     const ceilingBound = typeof knownOutputCeiling === "number" && Number.isFinite(knownOutputCeiling) ? knownOutputCeiling : Number.POSITIVE_INFINITY;
     const clampFor = (est: number): number | undefined => {
         const margin = Math.max(OUTPUT_CLAMP_MIN_MARGIN, Math.ceil(est * OUTPUT_CLAMP_MARGIN_PCT));
@@ -427,6 +475,10 @@ export function clampOutputBudget(requested: number, inputEstimate: number, nati
         if (clamped >= requested) return undefined;
         return clamped;
     };
+    // #5596: the planning basis is already an over-counting high-water proxy
+    // (the dsh ledger floor) — the #5278 safe pass would double-count it.
+    // See the function doc for the field numbers.
+    if (skipSafetyInflation) return clampFor(inputEstimate);
     // #5278: judge on the safety-inflated estimate so a systematically low estimator
     // cannot eat the margin (see OUTPUT_CLAMP_ESTIMATE_SAFETY).
     const safe = clampFor(Math.ceil(inputEstimate * OUTPUT_CLAMP_ESTIMATE_SAFETY));
@@ -509,11 +561,11 @@ export function emergencyNudge(nudge: NudgeDecision | null | undefined, escalati
 
 export function emergencyNudgeForConfig(
     nudge: NudgeDecision | null | undefined,
-    loopConfig: { compress: { minCompressRange: number }; nudge: { maxContextLimitPct?: number } },
+    loopConfig: { compress: { minCompressRange: number }; nudge: { maxContextLimitPct?: number }; nudgeEscalationPct?: number },
 ): boolean {
     return emergencyNudge(
         nudge,
-        resolveEmergencyEscalationPct(loopConfig.nudge.maxContextLimitPct),
+        resolveNudgeEscalationPct(loopConfig),
         loopConfig.compress.minCompressRange,
     );
 }
@@ -540,18 +592,20 @@ export function emergencyNudgeForConfig(
  * call sites OR them in BEFORE the emergency arm, so normal cadence is
  * untouched. State lives in session.metadata.emergencyNudgeGate (survives
  * restarts with the snapshot, visible on /__bili/sessions like selfHeal).
- * The escalation line is config-aware (#7605): resolveEmergencyEscalationPct
- * keeps the default 0.70 and tracks maxContextLimitPct - 0.05 once an operator
- * raises the over-limit line above the 0.75 default. */
-export function emergencyNudgeArmed(
+  * The escalation line is config-aware: an explicit compress.nudgeEscalationPct
+  * (#5230) wins when set; otherwise resolveEmergencyEscalationPct (#7605) keeps
+  * the default 0.70 and tracks maxContextLimitPct - 0.05 once an operator raises
+  * the over-limit line above the 0.75 default. Call sites pass the resolved
+  * loop config; resolution goes through resolveNudgeEscalationPct. */
+ export function emergencyNudgeArmed(
     session: Session,
     nudge: NudgeDecision | null | undefined,
     minCompressRange: number,
     tokenCount: number,
     growthStep?: number,
-    maxContextLimitPct?: number,
+    loopConfig?: { nudge?: { maxContextLimitPct?: number }; nudgeEscalationPct?: number },
 ): boolean {
-    if (!emergencyNudge(nudge, resolveEmergencyEscalationPct(maxContextLimitPct), minCompressRange)) return false;
+    if (!emergencyNudge(nudge, resolveNudgeEscalationPct(loopConfig), minCompressRange)) return false;
     const now = Date.now();
     const key = reductionKeyOf(session);
     const raw = session.metadata["emergencyNudgeGate"];

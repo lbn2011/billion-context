@@ -23,8 +23,10 @@ import { IMAGE_PLACEHOLDER, imagePlaceholdersForSummary } from "./image-note.js"
 import { fetchWithTimeout, isTransientUpstreamError, replayMaxAttempts, replayBackoffMs, sleep, UpstreamHttpError } from "./fetch-util.js";
 import { noteUpstreamThrottleResolved } from "./upstream-throttle.js";
 import { dumpSummaryRejection } from "./error-dump.js";
-import { proxyDispatcher } from "./upstream-proxy.js";
-import { isTlsTrustCode, tlsTrustRemediation, TLS_TRUST_CODES, UPSTREAM_FIRST_BYTE_TIMEOUT_CODE } from "./upstream-fail.js";
+import { describeUpstreamFailure, proxyDispatcher, tlsEnterpriseSignal } from "./upstream-proxy.js";
+import { clearUpstreamAlertsForHost, recordUpstreamAlert, recordUpstreamCircuitFailure, recordUpstreamCircuitSuccess } from "./upstream-alerts.js";
+import { presentedCertOf, scheduleCertProbe } from "./upstream-cert-probe.js";
+import { isTlsTrustCode, tlsTrustRemediation, wantsCertProbe, TLS_TRUST_CODES, UPSTREAM_FIRST_BYTE_TIMEOUT_CODE } from "./upstream-fail.js";
 import { lastCompressSuffix, markDirty, type Session } from "./session.js";
 import { epochConfirmPending } from "./fold-reconcile.js";
 import { deadSkipKeys, filterDeadRanges, parseStructuralEmptyVerdict, recordDeadRange } from "./dead-ranges.js";
@@ -262,6 +264,10 @@ export type PreflightProtocol = "anthropic" | "openai" | "responses" | "google";
 // of index-0-only survives a host relocating the block.
 export const BILLING_ATTRIBUTION_PREFIX = "x-anthropic-billing-header:";
 
+function isBillingAttributionText(text: string): boolean {
+    return text.trimStart().startsWith(BILLING_ATTRIBUTION_PREFIX);
+}
+
 export function extractBillingAttributionBlock(
     system: string | Array<Record<string, unknown>> | undefined,
 ): { type: "text"; text: string } | undefined {
@@ -269,11 +275,30 @@ export function extractBillingAttributionBlock(
     for (const block of system) {
         if (!block || typeof block !== "object" || block.type !== "text") continue;
         const text = block.text;
-        if (typeof text === "string" && text.trimStart().startsWith(BILLING_ATTRIBUTION_PREFIX)) {
+        if (typeof text === "string" && isBillingAttributionText(text)) {
             return { type: "text", text };
         }
     }
     return undefined;
+}
+
+// #7726: the billing-attribution block rotates per turn (cch / cc_prev_msg
+// inside it change), so it must never enter a system-IDENTITY derivation —
+// hashing it flips systemFp (#1930) and the #5095 lane-token subagent key on
+// every turn even when the real persona prompt is byte-identical. Returns the
+// system with billing blocks removed; non-array systems (string / absent) pass
+// through unchanged because only the anthropic block-array wire carries the
+// block. This is an identity view ONLY: parsed.system (forwarding) and the
+// #2189 extraction above are untouched.
+export function systemExcludingBilling(
+    system: string | Array<Record<string, unknown>> | undefined,
+): string | Array<Record<string, unknown>> | undefined {
+    if (!Array.isArray(system)) return system;
+    return system.filter((block) => {
+        if (!block || typeof block !== "object" || block.type !== "text") return true;
+        const text = block.text;
+        return !(typeof text === "string" && text.trimStart().startsWith(BILLING_ATTRIBUTION_PREFIX));
+    });
 }
 
 // #2189: 429 + error.type "rate_limit_error" + the BARE message "Error" is
@@ -620,6 +645,38 @@ export function estimateRawBodyTokens(parsed: unknown, protocol?: WireProtocol):
     return tokens;
 }
 
+// #7013: the wire-format's PROMPT keys — the top-level fields the upstream's
+// tokenizer actually counts against the model window. Everything else (telemetry
+// uploads like DSH's `dsh_session_log`, config scalars, cache directives) rides
+// the wire but consumes NO window, so a window-fit judgment must price only
+// these — NOT a hardcoded exclusion of one plugin's field (the next plugin that
+// registers a different upload field would recur the #7013 bug). The keys mirror
+// what each prepare lane feeds its core converter: openai (messages + tools +
+// top-level system — the system prompt normally rides inside messages, but a
+// top-level system field is also counted to align with estimateWireOverhead),
+// anthropic (messages + tools + top-level system), google (contents +
+// systemInstruction + tools), responses (input + instructions + tools).
+export const PROMPT_BODY_KEYS: Record<WireProtocol, ReadonlySet<string>> = {
+    openai: new Set(["messages", "tools", "system"]),
+    anthropic: new Set(["messages", "tools", "system"]),
+    google: new Set(["contents", "systemInstruction", "tools"]),
+    responses: new Set(["input", "instructions", "tools"]),
+};
+
+// #7090: which DISPLAY bucket each wire-format's prompt key lands in — so the
+// breakdown's named buckets (messages/tools/system) align with the prompt mass
+// on EVERY lane, not just openai/anthropic. Without this, the responses lane's
+// `input` (the main prompt content) and the google lane's `contents` /
+// `systemInstruction` fall into the `other` catch-all, and the 413 clause's
+// "non-prompt, excluded" note would mislabel prompt mass as non-prompt. The
+// gate already prices `prompt` correctly (PROMPT_BODY_KEYS); this only fixes
+// the diagnostic split so `other` truly holds non-prompt mass on every lane.
+const PROMPT_KEY_BUCKET: Record<string, number> = {
+    messages: 0, contents: 0, input: 0,
+    tools: 1,
+    system: 2, systemInstruction: 2, instructions: 2,
+};
+
 /** #5000 item 3: which DIMENSION carries the outbound mass. The doom messages
  *  must say whether it is messages[] (a giant paste / tool result), tools[]
  *  (84 schemas in #5000), the system prompt, or structural other — "trim the
@@ -638,6 +695,8 @@ export function estimateRawBodyTokens(parsed: unknown, protocol?: WireProtocol):
  *  Privacy-safe: sizes only, no field contents. */
 export interface RawBodyBreakdown {
     total: number;
+    /** Model-context mass when a prompt-key set is supplied; otherwise zero. */
+    prompt: number;
     messages: number;
     tools: number;
     system: number;
@@ -647,60 +706,68 @@ export interface RawBodyBreakdown {
      *  descending by tokens — the field dominating `other` is the actionable
      *  signal in a measured-doom 413 (which host-attached field is metered).
      *  Empty when `other` is empty. */
-    otherTop: Array<{ field: string; tokens: number }>;
+    otherTop: Array<{ field: string; tokens: number; bytes: number }>;
     encryptedContent: number;
 }
 
-export function estimateRawBodyBreakdown(parsed: unknown, protocol?: WireProtocol): RawBodyBreakdown {
-    const buckets: [number, number, number, number, number] = [0, 0, 0, 0, 0]; // messages, tools, system, input, other
+export function estimateRawBodyBreakdown(parsed: unknown, protocolOrKeys?: WireProtocol | ReadonlySet<string>): RawBodyBreakdown {
+    // Protocol/legacy callers retain the distinct Responses input bucket and
+    // foreign-field exclusions. Prompt-key callers price model context only,
+    // while retaining non-prompt wire mass in the diagnostic other bucket.
+    const protocol = typeof protocolOrKeys === "string" ? protocolOrKeys : undefined;
+    const promptKeys = typeof protocolOrKeys === "object" ? protocolOrKeys : undefined;
     const foreign = protocol === undefined ? undefined : FOREIGN_CONVERSATION_FIELDS[protocol];
-    const otherByField = new Map<string, number>();
+    const buckets = [0, 0, 0, 0, 0]; // messages, tools, system, input, other
+    const otherByField = new Map<string, { tokens: number; bytes: number }>();
+    let prompt = 0;
     let encryptedContent = 0;
-    const pending: [unknown, string | undefined, number, string | undefined][] = [];
+    const pending: Array<[unknown, string | undefined, number, boolean, string | undefined, boolean]> = [];
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-            if (foreign?.has(k)) continue; // #6828: the other protocol's conversation field
-            if (MODEL_HIDDEN_BODY_KEYS.has(k)) continue;
-            if (isNonModelTopLevelKey(k)) continue;
-            const bucket = k === "messages" ? 0 : k === "tools" ? 1 : k === "system" ? 2 : k === "input" ? 3 : 4;
-            pending.push([v, k, bucket, bucket === 4 ? k : undefined]);
+        for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+            if (!promptKeys && (foreign?.has(key) || MODEL_HIDDEN_BODY_KEYS.has(key) || isNonModelTopLevelKey(key))) continue;
+            const isPrompt = promptKeys?.has(key) === true;
+            const bucket = promptKeys
+                ? (isPrompt ? (PROMPT_KEY_BUCKET[key] ?? 4) : 4)
+                : key === "messages" ? 0 : key === "tools" ? 1 : key === "system" ? 2 : key === "input" ? 3 : 4;
+            pending.push([value, key, bucket, isPrompt, bucket === 4 ? key : undefined, key === "input"]);
         }
     } else {
-        pending.push([parsed, undefined, 4, undefined]);
+        pending.push([parsed, undefined, 4, false, undefined, false]);
     }
     while (pending.length > 0) {
-        const [value, key, bucket, field] = pending.pop()!;
+        const [value, key, bucket, isPrompt, field, underInput] = pending.pop()!;
         if (typeof value === "string") {
             if (!key || !NON_TEXT_BODY_KEYS.has(key)) {
                 const tokens = defaultCountTokens(value);
                 buckets[bucket] += tokens;
-                if (key === "encrypted_content" && bucket === 3) encryptedContent += tokens;
-                if (bucket === 4 && field !== undefined) otherByField.set(field, (otherByField.get(field) ?? 0) + tokens);
+                if (isPrompt) prompt += tokens;
+                if (underInput && key === "encrypted_content") encryptedContent += tokens;
+                if (field !== undefined) {
+                    const previous = otherByField.get(field) ?? { tokens: 0, bytes: 0 };
+                    previous.tokens += tokens;
+                    previous.bytes += Buffer.byteLength(value, "utf8");
+                    otherByField.set(field, previous);
+                }
             }
-            continue;
-        }
-        if (Array.isArray(value)) {
-            for (const item of value) pending.push([item, key, bucket, field]);
-            continue;
-        }
-        if (value && typeof value === "object") {
-            for (const [k, v] of Object.entries(value as Record<string, unknown>)) pending.push([v, k, bucket, field]);
+        } else if (Array.isArray(value)) {
+            for (const item of value) pending.push([item, key, bucket, isPrompt, field, underInput]);
+        } else if (value && typeof value === "object") {
+            for (const [childKey, child] of Object.entries(value as Record<string, unknown>)) pending.push([child, childKey, bucket, isPrompt, field, underInput]);
         }
     }
-    const otherTopArr = [...otherByField.entries()]
-        .filter(([, t]) => t > 0)
-        .sort((a, b) => b[1] - a[1])
-        .map(([field, tokens]) => ({ field, tokens }));
     return {
-        total: buckets[0] + buckets[1] + buckets[2] + buckets[3] + buckets[4],
-        messages: buckets[0],
-        tools: buckets[1],
-        system: buckets[2],
-        input: buckets[3],
-        other: buckets[4],
-        encryptedContent,
-        otherTop: otherTopArr,
+        total: buckets.reduce((sum, value) => sum + value, 0),
+        messages: buckets[0], tools: buckets[1], system: buckets[2], input: buckets[3], other: buckets[4],
+        prompt, encryptedContent,
+        otherTop: [...otherByField].filter(([, value]) => value.tokens > 0).map(([field, value]) => ({ field, ...value })).sort((a, b) => b.tokens - a.tokens),
     };
+}
+
+// Prompt-key callers fail closed when a future protocol has no field table.
+export function promptMassForProtocol(parsed: unknown, protocol: WireProtocol): { tokens: number; breakdown: RawBodyBreakdown } {
+    const keys = PROMPT_BODY_KEYS[protocol];
+    const breakdown = estimateRawBodyBreakdown(parsed, keys);
+    return { tokens: keys ? breakdown.prompt : breakdown.total, breakdown };
 }
 
 // #7273: per-TOP-LEVEL-KEY breakdown of the raw body. The four-bucket split
@@ -769,12 +836,7 @@ export function estimateRawBodyTopKeys(parsed: unknown, topN = 8): RawBodyTopKey
 // from its protocol's set is reported non-prompt; the sets are intentionally
 // conservative — an unlisted prompt-carrying field is mislabeled non-prompt
 // (a cosmetic diagnostic inaccuracy), never the reverse.
-export const PROMPT_BODY_KEYS: Record<WireProtocol, ReadonlySet<string>> = {
-    openai: new Set(["messages", "tools"]),
-    anthropic: new Set(["messages", "system", "tools"]),
-    responses: new Set(["input", "instructions", "tools"]),
-    google: new Set(["contents", "systemInstruction", "tools"]),
-};
+
 
 /** #7587/#7589: one-line per-top-level-field byte sizes for the forward log.
  *  With a protocol, use its prompt-field table and formatBytes units; without
@@ -1807,8 +1869,8 @@ async function summarizeRange(deps: PreflightDeps, content: string, startRef: st
     }
 }
 
-// In-loop retry set — parity with the main model-request path's fail-fast
-// kinds (#1263/#1453 isFailFastUpstreamKind): a summary call must not die
+// In-loop retry set — parity with the main model-request path's transparently
+// replayable kinds (#1263/#1453 isTransparentReplayableKind): a summary call must not die
 // faster than the request it protects. TLS trust failures stay OUT on purpose:
 // a bad CA does not self-heal within the backoff window (the main path agrees).
 const TRANSIENT_SUMMARY_CODES = new Set(["ECONNRESET", "ECONNREFUSED", "EPIPE", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_SOCKET", "ENOTFOUND", "UND_ERR_CONNECT_TIMEOUT", "ECONNABORTED", UPSTREAM_FIRST_BYTE_TIMEOUT_CODE]);
@@ -1883,6 +1945,10 @@ async function requestSummaryBody(deps: PreflightDeps, body: string, stream: boo
             // #4743 review fix (#4772): a settled non-429 summary response proves the endpoint processed again — clear any hold. A 429 must NOT arm here: this request's own forward runs AFTER preflight and passes the relay gate, so arming now would block our own forward of a fitting payload (#301 contract: fits + preflight 429 → still forward). The arm lives at the caller's withhold verdict (server.ts) instead.
             if (result.response.status !== 429) noteUpstreamThrottleResolved(deps.url, outHeaders, result.response.status);
             if (!result.response.ok) throw new UpstreamHttpError(result.response.status, text, attempt);
+            // #1682/#4403: any resolved response proves the host is reachable again —
+            // same invariant the relay path applies to model traffic.
+            clearUpstreamAlertsForHost(deps.url);
+            recordUpstreamCircuitSuccess(deps.url);
             return text;
         } catch (err) {
             deps.signal?.throwIfAborted();
@@ -1916,6 +1982,16 @@ async function requestSummaryBody(deps: PreflightDeps, body: string, stream: boo
                     dumpSummaryRejection(failure.status, deps.session.id, body, failure.body);
                 }
                 deps.log("error", `[preflight] summary failed permanently after ${attempt} attempt${attempt === 1 ? "" : "s"} (${Date.now() - sentAt}ms): ${failure.message}`);
+                // #4403 P0-3: a FINAL pre-response transport death is reachability
+                // evidence for this host — same ledger as the relay path. Post-response
+                // failures already got headers (host answered), and aborts say nothing
+                // about the upstream, so neither counts.
+                if (failure instanceof SummaryTransportError && stage === "request" && !failure.aborted) {
+                    const viaProxy = deps.proxyUrl !== undefined;
+                    recordUpstreamAlert(deps.url, err, viaProxy);
+                    recordUpstreamCircuitFailure(deps.url, err, viaProxy, describeUpstreamFailure(err, deps.url, deps.proxyUrl).message);
+                    if (wantsCertProbe(err, viaProxy)) scheduleCertProbe(deps.url);
+                }
                 throw failure;
             }
             retryDetail = failure instanceof UpstreamHttpError ? `HTTP ${failure.status}` : failure.message;
@@ -4163,7 +4239,9 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                             // the client regardless of which code surfaced (a cert problem is not more
                             // terminal than a gzip corruption). Only an abort (client gone / idle budget)
                             // is not worth retrying; keep that case's field omitted as before.
-                            const caNote = isTlsTrustCode(err.code) ? ` — ${tlsTrustRemediation()}` : "";
+                            // #4403 P0-1: branch on code + captured cert + enterprise signal so a
+                            // poisoned-DNS cert never gets "install this CA" advice.
+                            const caNote = isTlsTrustCode(err.code) ? ` — ${tlsTrustRemediation({ code: err.code, hostname: safeHost(deps.url), enterpriseSignal: tlsEnterpriseSignal(deps.proxyUrl), cert: presentedCertOf(deps.url) })}` : "";
                             failure = { kind: "upstream", detail: `the summarization call failed: ${err.message}${caNote}`, ...(err.aborted ? {} : { retryable: true }) };
                             deps.log("warn", `[preflight] summarization failed: ${err.message}`);
                         } else {

@@ -347,20 +347,31 @@ export async function findPresentUnverifiedSameLaneTwin(
  *  compares it against the hash of the script it would spawn — so "same
  *  version" is never enough: two installs of 0.1.x with different dist
  *  contents (local rebuild, npm link, unpublished branch) must not be
- *  confused for one codebase. Unreadable file → undefined → never attach. */
-const scriptFingerprints = new Map<string, string>();
+ *  confused for one codebase. Unreadable file → undefined → never attach.
+ *  #5354: the cache follows the FILE, not the process — it is keyed on the
+ *  script's identity (dev/ino/size/mtime/ctime) and re-hashes when that
+ *  changes. The omp plugin lives inside the long-running agent host; a
+ *  path-only cache kept the first build's digest across an in-place update
+ *  (`npm i -g` renames the new dist over the old path), and #4125 then
+ *  stamped every respawned child with it — same code, different registered
+ *  fingerprints, no attach, a laddered lane port per respawn. */
+const scriptFingerprints = new Map<string, { identity: string; digest: string }>();
 export function entryScriptFingerprint(scriptPath?: string): string | undefined {
     if (!scriptPath) return undefined;
     const resolved = path.resolve(scriptPath);
-    const cached = scriptFingerprints.get(resolved);
-    if (cached !== undefined) return cached;
+    let identity: string;
     let digest: string;
     try {
+        const stat = fs.statSync(resolved);
+        identity = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+        const cached = scriptFingerprints.get(resolved);
+        if (cached?.identity === identity) return cached.digest;
         digest = createHash("sha256").update(fs.readFileSync(resolved)).digest("hex");
     } catch {
+        scriptFingerprints.delete(resolved);
         return undefined;
     }
-    scriptFingerprints.set(resolved, digest);
+    scriptFingerprints.set(resolved, { identity, digest });
     return digest;
 }
 
@@ -752,7 +763,24 @@ function liveOverlappingPeers(ownInstanceId: string, ownLane: string | undefined
     return readAllRegistryEntries().filter((e) => e.instanceId !== ownInstanceId && isPidAlive(e.pid) && lanesOverlap(ownLane, e.lane));
 }
 
+/** #8176: this process's own registry identity — set at the single
+ *  registration choke point (registerInstanceAndWarn) so storage opened by
+ *  this process can exclude ITS OWN marker when scanning the registry for
+ *  live foreign writers. A process that never registers (CLI maintenance
+ *  tools, the inline lane) has none: its pid is absent from the registry
+ *  anyway, so there is nothing to exclude. */
+let ownInstanceId: string | undefined;
+
+function setOwnInstanceId(id: string): void {
+    ownInstanceId = id;
+}
+
+export function getOwnInstanceId(): string | undefined {
+    return ownInstanceId;
+}
+
 export function registerInstanceAndWarn(entry: RegistryEntry, warn: (msg: string) => void, info?: (msg: string) => void): string[] {
+    setOwnInstanceId(entry.instanceId);
     const warned: string[] = [];
     for (const other of liveOverlappingPeers(entry.instanceId, entry.lane)) {
         const laneNote = entry.lane !== undefined && other.lane !== undefined ? ` on lane "${entry.lane}"` : "";

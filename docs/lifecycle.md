@@ -151,6 +151,7 @@
 | `BILI_CACHE_LEDGER_LINES_MAX` | compress.cacheLedgerLinesMax，默认 0＝不限——metadata_json 内 cache-ledger `lines` 窗口上限；账本仍是完整诊断历史（#6256），需要限制单次保存体积时才开启 |
 | `BILI_MYSQL_DSN` | storage.mysql.dsn——mysql 引擎连接串（env > 文件 > ""；空 = mysql 不可用走 sqlite，#3388/#3931） |
 | `BILI_TEST_FORCE_FULL_DDL` | 测试专用逃生口（KDD #25，#7735）：`egressPlane` 开启时**新建**库默认只建 7 表（核心三件套 sessions/session_ext/kv_store + 四张 egress 表）、12 张 legacy 表不建；断言门禁前 legacy 表形状的测试套件设 `=1` 强制建全表、模拟门禁前的库；生产永不设置（读点 src/storage/shadow.ts:429 `UnifiedShadow.maybeOpen`） |
+| `BILI_PERF_TELEMETRY` | `=0/false` 关闭 #5460 实时性能采集（缺省开）。DB 存储模式（sqlite/mysql）下每请求一行 + 30s 内存采样 → sessions 目录旁 `perf.sqlite`；纯 JSON 存储模式冻结不采集；写失败一次性降级停采，绝不影响服务 |
 
 ### 2.5 诊断
 
@@ -209,7 +210,7 @@
 | `BILI_RELEASE_NOTES_CHECK` | 发布说明检查（#1870，默认 ON） |
 | `BILI_RELEASE_NOTES_URL` | 发布说明 URL 覆盖 |
 | `BILI_UPDATE_POLICY_URL` | update.policyUrl——更新策略 URL 覆盖（**测试专用**：生产固定官方 repo，#3619 安全边界） |
-| `BILI_UPDATE_STAGGER_MIN_MS` / `BILI_UPDATE_STAGGER_MAX_MS` | update.staggerMin/MaxDelayMs——升级错峰窗口（env 为裸 ms；file 层另收 "15m"/"1d12h" 人读时长；0/0 = 本机回立即升级旧行为；默认上限窗 48h，#3619） |
+| `BILI_UPDATE_STAGGER_MIN_MS` / `BILI_UPDATE_STAGGER_MAX_MS` | update.staggerMin/MaxDelayMs——升级错峰窗口（env 为裸 ms；file 层另收 "15m"/"1d12h" 人读时长；0/0 = 本机回立即升级旧行为；默认上限窗 7d，#3619） |
 
 ### 2.8 图像计费 / zcode 兼容
 
@@ -232,7 +233,7 @@
 | `BILI_AUTO_MODE_FORGE` | autoModeForge.enabled，默认 on——auto-mode 分类判定本地 forge，零出账/计费（`=0` 恢复纯透传，留给付真实判定费的用户，#2740 owner 决定） |
 | `BILI_DSH_CONTEXT_TAB` | dsh.contextTab 的 env 层（#4237）：`=0` 隐藏 DSH 顶栏「上下文」标签页（压缩及其余入口全部不受影响）；其他值强制开并覆盖文件层；缺省按文件层（默认 true）；下次页面加载 / dsh 重启生效 |
 | `BILI_DSH_AUTOREVIEW_BLOCK` | dsh.autoReviewBlock 的 env 层（#4634）：默认拦截 dsh 自动审查请求并本地应答最小合法低风险裁决（零出账）；`=0`/`=false` 关闭拦截、恢复 #4438 直通转发；其他值强制开并覆盖文件层；缺省按文件层（默认 true）；按请求读取，热生效 |
-| `BILI_DSH_MAX_TESTED_VERSION` | dsh native lane「高于已测最高版」启动提示的上限（#4545）：从注入包上方最近的 node_modules/@deepseek-ai/dsh/package.json 读运行中的构建，**严格高于**上限才弹一条启动提示，建议先回滚；默认 0.2.0-rc.2（CI e2e 锚点），新版本验证通过后抬高；空串 = 关闭检查；只提示不拦截 |
+| `BILI_DSH_MAX_TESTED_VERSION` | dsh native lane「高于已测最高版」启动提示的上限（#4545）：从注入包上方最近的 node_modules/@deepseek-ai/dsh/package.json 读运行中的构建，**严格高于**上限才弹一条启动提示，建议先回滚；默认 0.2.0-rc.2（CI e2e 锚点），新版本验证通过后抬高；空串 = 关闭检查；只提示不拦截；读不到宿主构建（布局探测不可见，如 asar 打包，#5302）弹显式「未能检测到」提示而非沉默 |
 | `BILI_MEMORY_TOC` | compress.memoryToc 的 env 覆盖（#memory-toc）：`=0`/`false` 禁用系统提示词尾部压缩块目录；缺省按文件配置（默认 true） |
 | `BILI_MEMORY_TOC_WINDOW` | compress.memoryTocWindow 的 env 覆盖（#memory-toc）：TOC 显示的最近活跃块数量（整数，默认 10；`<=0` 显示全量） |
 

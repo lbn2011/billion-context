@@ -17,6 +17,7 @@ import { credentialFingerprint, generationParamFp, lastForwardedBody, noteCalibr
 import { warnCacheCollapse } from "../cache-warn.js";
 import { stampOutbound } from "../chain-checkpoint.js";
 import { rewrapCommandcodeBody } from "../commandcode-wire.js";
+import { rewrapTraeBody } from "../trae-wire.js";
 import { rewrapZedEnvelope } from "../zed-wire.js";
 import { applyCompatDropFields, dropCompatFieldsJson, resolveCompatDropFields } from "../compat-drop.js";
 import { applyCompatRoles, applyCompatRolesJson, detectRoleRejection, detectSystemPlacementError, hasOffHeadSystem, resolveCompatRoles, type CompatRoles } from "../compat-roles.js";
@@ -43,11 +44,12 @@ import { applyLaneCredential, laneCredential } from "../lane-credentials.js";
 import { getStore } from "../persist.js";
 import { CREDENTIAL_HEADER_RE, maskHeaderForLog, maskHeadersForLog, maskHostPortForDisplay, maskUrlForLog } from "../log-mask.js";
 import { createCommandcodeAdapter } from "../loop/adapter-commandcode.js";
+import { createTraeAdapter } from "../loop/adapter-trae.js";
 import { pickAdapter, readFcSamples, runCompressLoop } from "../loop/index.js";
 import { ABSORB_INSTRUCTION_MARKER, containsToolCallXmlFragment } from "../loop/tag-echo-filter.js";
 import { dumpsDir } from "../paths.js";
 import { noteKnownAttachmentIds } from "../phantom-attachment.js";
-import { pipePluginChatWithStrip, pipePluginJson, pipePluginJsonlWithStrip, pipePluginResponsesWithStrip, type UpstreamMeta } from "../plugin.js";
+import { pipePluginChatWithStrip, pipePluginJson, pipePluginJsonlWithStrip, pipePluginResponsesWithStrip, pipePluginTraeWithStrip, type UpstreamMeta } from "../plugin.js";
 import { extractWsOversizeError } from "../responses-ws.js";
 import { describeCoreTextDuplication, formatForwardFieldSizes, estimateCoreMessages, estimateCoreMessagesUpperBytes, estimateRawBodyTopKeys } from "../preflight.js";
 import { reasoningGuardEngages, runReasoningGuard } from "../reasoning-guard.js";
@@ -65,7 +67,8 @@ import { rewriteJsonResponseAsync, type RewriteCtx } from "../stream.js";
 import { safePrefix, safeSuffix, scrubLoneSurrogatesOnWire } from "../text-safe.js";
 import { clearUpstreamAlertsForHost, noteCircuitFailFastLog, recordUpstreamAlert, recordUpstreamCircuitFailure, recordUpstreamCircuitSuccess, upstreamCircuitBlockReason, upstreamCircuitLastFailureKind, upstreamCircuitRetryAfterSeconds, upstreamCircuitSkippedProxy } from "../upstream-alerts.js";
 import { describeUpstreamFailure, formatUpstreamError, proxyDispatcher, recordUpstreamConnection } from "../upstream-proxy.js";
-import { markExpectedFailFast, skippedProxySuffix, withUpstreamFailure, type UpstreamFailureKind } from "../upstream-fail.js";
+import { markExpectedFailFast, skippedProxySuffix, wantsCertProbe, withUpstreamFailure, type UpstreamFailureKind } from "../upstream-fail.js";
+import { scheduleCertProbe } from "../upstream-cert-probe.js";
 import { noteUpstreamThrottle429, noteUpstreamThrottleResolved, releaseUpstreamThrottleProbe, requestModelFromBody, throttle429ModelScope, type ThrottleLocalReject, upstreamThrottleGate, upstreamThrottlePeekReject } from "../upstream-throttle.js";
 import { applyEstimateCalibration, BILI_HOST_RECOVERY_OWNER_HEADER, BILI_HOST_RECOVERY_OWNER_OMP, currentCalibrationFactor, inspectContextOverflow, isMarkerlessOverflowReject, MIN_ASSUMED_WINDOW_TOKENS, normalizeUpstreamOrigin, usageOutputTotal, usageTotals, type ContextOverflowInfo, type WireProtocol } from "../util.js";
 import { billOutputUsage } from "../billing.js";
@@ -73,7 +76,7 @@ import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
 import { recordPckAblation } from "../pck-probe.js";
 import { detectThinkingSignatureRejection, rememberStrictThinkingPosture, stripUnsignedThinkingFromWire, thinkingPostureIsStrict } from "./thinking-posture.js";
 import { applyOutputSteering, applyOutputSteeringJson } from "../output-steering.js";
-import { estimateWireOverhead, outputBudgetField, readOutputBudget, writeOutputBudget } from "./budget.js";
+import { calibratedImageTextSide, outputBudgetField, readOutputBudget, writeOutputBudget } from "./budget.js";
 import { buildForwardHeaders, connectionNamedHeaders, RESPONSE_ONLY_STRIP_HEADERS, safeSessionId, UPSTREAM_HOP_HEADERS } from "./headers.js";
 import { bodyDumpEnabled, logDumpFailure } from "./observability.js";
 import { rejectionDiagnosticSuffix } from "./rejection-diagnostics.js";
@@ -436,10 +439,24 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // Antigravity inside the CloudCode envelope it arrived in. String-level for
     // the direct fetch sites; object-level via wireTransform below for loop re-sends.
     const v1Active = v1Meta !== undefined && prepared !== null;
+    // #6963: a continuationToken is bound to the EXACT inner bytes upstream
+    // last saw, so every v1 egress records its inner on the session (latest-
+    // wins, in-memory only) for the continuation leg to replay. countTokens
+    // egress never mints continuation tokens and must not clobber the cache.
+    const v1CountTokensEgress = typeof req.url === "string" && req.url.split("?")[0]?.endsWith("/v1internal:countTokens");
+    const noteV1EgressInner = (innerJson: string): void => {
+        if (v1CountTokensEgress) return;
+        const s = prepared;
+        if (s === null) return;
+        const t = s.session.transient ??= {};
+        t.v1ContinuationReplay = { body: innerJson, at: Date.now() };
+    };
     const v1Wrap = (b: string | Buffer): string | Buffer => {
         if (!v1Active || typeof b !== "string") return b;
         try {
-            return JSON.stringify(wrapV1Internal(JSON.parse(b) as Record<string, unknown>, v1Meta));
+            const inner = JSON.parse(b) as Record<string, unknown>;
+            noteV1EgressInner(b);
+            return JSON.stringify(wrapV1Internal(inner, v1Meta));
         } catch {
             return b;
         }
@@ -735,6 +752,13 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             wireBody = JSON.stringify(rewrapCommandcodeBody(JSON.parse(wireBody) as Record<string, unknown>, prepared.commandcode.meta));
         } catch { /* malformed flat body — pass through unchanged */ }
     }
+    // #1295: same boundary for the trae wire — its envelope keys (function,
+    // config_name, planner limits) live only in the meta captured at unwrap.
+    if (prepared?.traeWire && typeof wireBody === "string") {
+        try {
+            wireBody = JSON.stringify(rewrapTraeBody(JSON.parse(wireBody) as Record<string, unknown>, prepared.traeWire.meta));
+        } catch { /* malformed flat body — pass through unchanged */ }
+    }
     // zed cloud wire: same final-boundary rewrap for the /completions envelope.
     if (prepared?.zed && typeof wireBody === "string") {
         try {
@@ -801,16 +825,22 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // retry that dropped it would present flat OpenAI where the client's wire
     // expects the CLI envelope.
     const ccMetaForResend = prepared?.commandcode?.meta;
+    // #1295: same rule for the trae envelope on re-sent bodies.
+    const traeMetaForResend = prepared?.traeWire?.meta;
     const zedMetaForResend = prepared?.zed?.meta;
-    const wireTransform = compatProtocol || (steerCfg !== null && steerCfg.enabled) || compatDropPaths.length > 0 || v1Active || ccMetaForResend !== undefined || zedMetaForResend !== undefined
+    const wireTransform = compatProtocol || (steerCfg !== null && steerCfg.enabled) || compatDropPaths.length > 0 || v1Active || ccMetaForResend !== undefined || traeMetaForResend !== undefined || zedMetaForResend !== undefined
         ? (b: Record<string, unknown>): Record<string, unknown> => {
             let out = b;
             if (compatProtocol && compatRoles) applyCompatRolesJson(out, compatProtocol, compatRoles);
             if (steerCfg && steerCfg.enabled && steerProtocol) applyOutputSteeringJson(out, steerProtocol, steerCfg);
             if (compatDropPaths.length > 0) dropCompatFieldsJson(out, compatDropPaths);
             // #3129: re-nest the rebuilt inner request into the CloudCode envelope.
-            out = v1Active ? wrapV1Internal(out, v1Meta) : out;
+            if (v1Active) {
+                noteV1EgressInner(JSON.stringify(out));
+                out = wrapV1Internal(out, v1Meta);
+            }
             if (ccMetaForResend !== undefined) out = rewrapCommandcodeBody(out, ccMetaForResend);
+            if (traeMetaForResend !== undefined) out = rewrapTraeBody(out, traeMetaForResend);
             if (zedMetaForResend !== undefined) out = rewrapZedEnvelope(out, zedMetaForResend);
             return out;
         }
@@ -1097,6 +1127,10 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 }
                 return;
             }
+            // #7013: the fuse prices the wire-format's PROMPT mass (PROMPT_BODY_KEYS
+            // for prepared.protocol) — non-prompt fields (telemetry uploads like
+            // DSH's dsh_session_log, config scalars) ride the wire but consume no
+            // window, so they must not 413 a fitting prompt.
             const fuseMeasured = measuredOutbound(prepared);
             const fuseRawTokens = fuseMeasured?.tokens;
             if (fuseMeasured !== undefined && fuseRawTokens !== undefined && fuseRawTokens > fuseWindow) {
@@ -1105,10 +1139,10 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 // small. Log the measurement as evidence and forward; the
                 // upstream answers with its own real numbers (annotated in
                 // the upstream size-error branch below, same issue).
-                const fuseWallClause = operatorDeclared
-                    ? `vs the operator-declared model window ${declaredWindow.toLocaleString("en-US")} (compress.modelContextLimit, #5937)`
-                    : `vs the effective model window ${declaredWindow.toLocaleString("en-US")} (bars never assume below ${MIN_ASSUMED_WINDOW_TOKENS} tokens, #4079)`;
-                log("warn", `[${prepared.session.id}] egress window fuse profile: outbound body measures ~${fuseRawTokens.toLocaleString("en-US")} tokens (${measuredBreakdownClause(fuseMeasured.breakdown)}; the #554 meter) ${fuseWallClause} (model=${prepared.model ?? "unknown"}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative`);
+                // #5172: the wall is the UNRESERVED one — name it "declared",
+                // never "effective" (that label means the lower reserved
+                // judging window nudge/preflight use: one word, two numbers).
+                log("warn", `[${prepared.session.id}] egress window fuse profile: outbound body measures ~${fuseRawTokens.toLocaleString("en-US")} tokens (${measuredBreakdownClause(fuseMeasured.breakdown)}; the #554 meter) vs the declared model window ${declaredWindow.toLocaleString("en-US")} (the unreserved upstream wall — nudge/preflight judge against the lower reserved window, see [headroom]; model=${prepared.model ?? "unknown"}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative`);
                 log("info", `[${prepared.session.id}] egress window fuse profile (duplication): ${describeCoreTextDuplication(fuseMsgs)}`);
                 // #7273 diagnostics remain additive; #7537 keeps the upstream authoritative.
                 const topKeys = estimateRawBodyTopKeys(fuseMeasured.parsed);
@@ -1119,11 +1153,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             if (fuseBytes > Math.max(DOOMED_PROBE_ABSOLUTE_BYTES, fuseWindow * DOOMED_PROBE_BYTES_PER_TOKEN)) {
                 // #7537: byte-math profile over the local window bar — log and
                 // forward, same ruling as above.
-                const fuseFloorTokens = Math.ceil(fuseBytes / DOOMED_PROBE_BYTES_PER_TOKEN);
-                const wallClause = operatorDeclared
-                    ? `vs the operator-declared model window ${declaredWindow} (compress.modelContextLimit, #5937)`
-                    : `vs the effective model window ${declaredWindow} (bars never assume below ${MIN_ASSUMED_WINDOW_TOKENS} tokens, #4079)`;
-                log("warn", `[${prepared.session.id}] egress window fuse profile: outbound core text alone is ~${fuseBytes} bytes (≥ ~${fuseFloorTokens} tok at the densest observed density, #2122) ${wallClause} (model=${prepared.model ?? "unknown"}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative`);
+                log("warn", `[${prepared.session.id}] egress window fuse profile: outbound core text alone is ~${fuseBytes} bytes (≥ ~${Math.ceil(fuseBytes / DOOMED_PROBE_BYTES_PER_TOKEN)} tok at the densest observed density, #2122) vs the declared model window ${declaredWindow} (the unreserved upstream wall — nudge/preflight judge against the lower reserved window, see [headroom]; model=${prepared.model ?? "unknown"}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative`);
             }
         }
     }
@@ -1162,7 +1192,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // image mass = billed total - textSide. Retries within this forward
     // (#5708/#5835 refolds) re-send near-identical image sets — first-send
     // facts stay the pairing source, same as noteForwardedBody's semantics.
-    if (prepared && prepared.protocol && req.method !== "GET" && req.method !== "HEAD" && typeof wireBody === "string") {
+    if (prepared && !prepared.sidePassthrough && prepared.protocol && req.method !== "GET" && req.method !== "HEAD" && typeof wireBody === "string") {
         // parsedBody (the pre-serialization object) avoids re-parsing the
         // whole wire body here; a body that fails to parse carries no image
         // facts to learn — skip exactly like the old raw-probe miss. When the
@@ -1182,8 +1212,11 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 // Overhead against the SENT bytes: parsedBody drifts from wireBody
                 // once an egress transform rewrites the body; when nothing was
                 // rewritten, measuring the serialized bytes is exactly what
-                // pre-#5131 measured — one fewer branch, identical value.
-                textSide: estimateCoreMessages(msgs) + estimateWireOverhead(prepared.protocol, wireBody),
+                // pre-#5131 measured — one fewer branch, identical value. #7621: the
+                // text side is k̂-calibrated (billing caliber) so settleImageLearning's
+                // observed = billedTotal - textSide does not mis-attribute the tokenizer
+                // gap to the images on k̂>1 routes.
+                textSide: calibratedImageTextSide(prepared.session, prepared.protocol, msgs, wireBody, normalizeUpstreamOrigin(upstreamUrl)),
                 host: upstreamHost(learnUpstream),
                 fp: `${imageBillingFor(opts, learnUpstream)}:${imageTokenCapFor(opts, learnUpstream)}`,
             });
@@ -1412,6 +1445,10 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             recordUpstreamAlert(upstreamUrl, error, proxyUrl !== undefined, skippedProxy);
             const failure = describeUpstreamFailure(error, upstreamUrl, proxyUrl, skippedProxy, clientAbort.signal.aborted);
             recordUpstreamCircuitFailure(upstreamUrl, error, proxyUrl !== undefined, failure.message, skippedProxy);
+            // #4403 P0-2: a direct trust-code TLS failure is where DNS poisoning shows up —
+            // capture the presented certificate's identity for the log/502 forensics.
+            // Never through a proxy (the proxy presents its own cert, not the target's).
+            if (wantsCertProbe(error, proxyUrl !== undefined)) scheduleCertProbe(upstreamUrl);
             // #604: a network-level failure (socket reset, timeout abort) also never
             // reports usage — arm the emergency shrink like the 5xx branch below.
             if (prepared && req.method !== "GET" && req.method !== "HEAD") {
@@ -1574,7 +1611,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // request, no loops; the error body is buffered so the passthrough below
     // re-reads the same bytes (same pattern as the #552 ladder above).
     if (
-        prepared &&
+        prepared && !prepared.preserveProviderCacheKey &&
         req.method !== "GET" &&
         req.method !== "HEAD" &&
         typeof wireBody === "string" &&
@@ -2176,7 +2213,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             // longer change, so deliver the upstream failure in-band (protocol error
             // event for streams; verbatim error body under 200 otherwise).
             if (prepared?.stream) {
-                emitStreamError(res, prepared.commandcode ? "commandcode" : prepared.protocol, `upstream HTTP ${upstream.status}: ${snippet}`, (m) => loggerLog("info", m), opts.streamErrorShape);
+                emitStreamError(res, prepared.commandcode ? "commandcode" : prepared.traeWire ? "trae" : prepared.protocol, `upstream HTTP ${upstream.status}: ${snippet}`, (m) => loggerLog("info", m), opts.streamErrorShape);
             } else {
                 try { res.end(errBody ?? undefined); } catch { /* client gone */ }
             }
@@ -2301,7 +2338,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             let pluginBody = upstream.body as ReadableStream<Uint8Array>;
             // #1295: the JSONL wire has no fake-completion shape to detect —
             // its finish event IS the terminal frame.
-            if (prepared.stream && !prepared.commandcode && maxFakeCompletionRetries() > 0) {
+            if (prepared.stream && !prepared.commandcode && !prepared.traeWire && maxFakeCompletionRetries() > 0) {
                 // #1900: retry from wireBody — the exact bytes this request's main
                 // attempt shipped (post wireTransform and any same-request re-send),
                 // never the raw client body: upstream may have rejected those raw
@@ -2359,6 +2396,17 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                         res,
                         prepared.session,
                         (msg) => log("info", `[${prepared.session.id}] ${msg}`),
+                    );
+                } else if (prepared.traeWire) {
+                    // #1295: trae terminates on its own `done` frame, which the
+                    // chat pipe does not recognize — a separate pipe forwards
+                    // frames verbatim while still stripping render-tag echo.
+                    await pipePluginTraeWithStrip(
+                        pluginBody,
+                        res,
+                        prepared.session,
+                        (msg) => log("info", `[${prepared.session.id}] ${msg}`),
+                        targetOrigin,
                     );
                 } else if (prepared.protocol === "responses") {
                     // Codex cloud compaction: the client asked the server to
@@ -2509,7 +2557,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     try {
         // #1295: commandcode streams terminate with their own finish event —
         // no fake-completion shape exists to buffer-and-retry (#371 off).
-        if (prepared !== null && prepared.stream && !prepared.commandcode && !prepared.zed && !prepared.sidePassthrough && maxFakeCompletionRetries() > 0) {
+        if (prepared !== null && prepared.stream && !prepared.commandcode && !prepared.traeWire && !prepared.zed && !prepared.sidePassthrough && maxFakeCompletionRetries() > 0) {
             // #1900: retry from wireBody — the exact bytes this request's main
             // attempt shipped (post wireTransform and any same-request re-send),
             // never the raw client body: upstream may have rejected those raw
@@ -2613,7 +2661,13 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                     prepared.session?.id,
                 );
             } else {
-                await pipeThrough(toClient, res);
+                // #5175: the non-SSE twin of the strip pipe above. A native
+                // compaction that answers as plain JSON hands its whole text
+                // field back verbatim, and a compaction turn's context is by
+                // definition tag-laden — the model's echoed drift residue is
+                // the likeliest leak here. Same pipe as the JSON egress in the
+                // proxy branch below; no session, so usage accounting stays off.
+                await pipePluginJson(toClient, res, undefined, prepared.protocol, undefined, undefined, undefined, reply);
             }
             const terminal = await observed;
             if (terminal === "completed") {
@@ -2680,6 +2734,9 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                     degenerateRetryCfg?.maxAttempts,
                     witnessSid,
                 );
+            } else if (p.traeWire) {
+                // #1295: same reason as the plugin branch above.
+                await pipePluginTraeWithStrip(responseBody, res, undefined, tagLog, targetOrigin);
             } else {
                 await pipePluginChatWithStrip(
                     responseBody,
@@ -2817,6 +2874,8 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             // shape is openai-completions) but speaks bare JSONL on the wire.
             const adapter = prepared.commandcode
                 ? createCommandcodeAdapter(parsedReq, prepared.openaiSystemText, absorbActive ? absorbToolName(loopConfig) : undefined, prepared.systemNotes)
+                : prepared.traeWire
+                ? createTraeAdapter(parsedReq, prepared.openaiSystemText, absorbActive ? absorbToolName(loopConfig) : undefined, prepared.systemNotes)
                 : pickAdapter(prepared.protocol, parsedReq, textProtocol, prepared.responsesProjection, prepared.anthropicSystem, prepared.openaiSystemText, absorbActive ? absorbToolName(loopConfig) : undefined, prepared.google, prepared.systemNotes, opts.streamErrorShape, prepared.anthropicCacheMarks, prepared.anthropicClientCacheControls, absorbActive);
             // #564/#2627: separator slots for the CURRENT round's body, refreshed
             // by each fold. The loop reads this through `ctx.separatorSlots` so the
@@ -2930,7 +2989,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             }
             res.end();
         } catch (e) {
-            emitStreamError(res, prepared.commandcode ? "commandcode" : prepared.protocol, (e as Error)?.message ?? String(e), (m) => log("error", `[${prepared.session.id}] ${m}`), opts.streamErrorShape);
+            emitStreamError(res, prepared.commandcode ? "commandcode" : prepared.traeWire ? "trae" : prepared.protocol, (e as Error)?.message ?? String(e), (m) => log("error", `[${prepared.session.id}] ${m}`), opts.streamErrorShape);
         } finally {
             clearUpstreamTimer();
             if (dumpRaw) await dumpRaw;

@@ -602,7 +602,18 @@ test("S20: deferred alignment keeps legacy refs when mapped ids own no rows (#55
             for (let i = 1; i <= 9; i++) {
                 assert.equal(aligned!.state.messageRefs.byRaw[idOf(i)], refOf(i), `${idOf(i)} already at seq+1 — no-op alignment`);
             }
+            // #5608-C: the high-water mark raised by the re-stamp must ride
+            // kstate_json — the PRESENCE pin. The folded corpus in
+            // storage-unified.test.ts skips the re-stamp by design (#5599), so
+            // it pins fidelity instead.
             store2.closeQuietly();
+            const probe2 = UnifiedStore.open(join(dir2, "index.db"), undefined as never) as unknown as UnifiedStore;
+            try {
+                const rowKstate = JSON.parse(probe2.getSessionRow("pr3-complete")!.kstateJson) as Record<string, unknown>;
+                assert.equal(typeof rowKstate.timestampsHighWaterRefSeq, "number", "timestampsHighWaterRefSeq persists through kstate_json (#5608-C)");
+            } finally {
+                probe2.close();
+            }
         } finally {
             _setStoreForTest({} as never);
             rmSync(dir2, { recursive: true, force: true });

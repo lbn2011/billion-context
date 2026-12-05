@@ -12,13 +12,14 @@ import { executeSearchContextTarget, resolveDecompress } from "./decompress-shar
 import { ONE_CALL_HINT } from "acp-kernel";
 import { drainPendingRetrievals } from "./store.js";
 import { recordThreadTail } from "./server/thread-tracking.js";
-import { peekStoredTailView } from "./persist.js";
+import { storedTailViewStatus } from "./persist.js";
 import { imagePlaceholdersForSummary } from "./image-note.js";
 import { containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, stripAcpTags } from "./loop/tag-echo-filter.js";
 import { maxShrinkPerCompress } from "./fetch-util.js";
 import { compressResult, toolFail, type ProxyToolResult } from "./proxy-tool-result.js";
 import { attachSubagentSessions, subagentSessionNote, subagentSessionsOf, syncSubagentSessions } from "./subagent-sessions.js";
 import { METADATA_DRIFT_ESCALATED } from "./fold-reconcile.js";
+import { clearFoldTaint, recordFoldTaintRefusal } from "./fold-taint.js";
 import { safePrefix, safeSuffix, scrubLoneSurrogates } from "./text-safe.js";
 import { applyConfiguredCompression } from "./external-summary-compress.js";
 import type { ResolvedKernelConfig } from "./compress-settings.js";
@@ -500,6 +501,78 @@ export function compressLastFailureCause(session: Session): string | undefined {
     const s = readCompressLoopStreak(session);
     if (!s || Date.now() - s.lastAt > COMPRESS_LOOP_DECAY_MS) return undefined;
     return s.cause;
+}
+
+// #7049: the no-net-shrink and coverage-regression gate refusals are
+// deliberately NOT fed into the #2146 circuit breaker (#847: a too-long
+// summary is recoverable, so arming "stop calling compress entirely" would
+// wrongly kill legit folds). But the nudge keeps re-inviting the model to
+// compress, and the model re-issues the same refused call — a loop the #2146
+// breaker never sees (it only counts failures it was fed). This damper tracks
+// consecutive gate refusals (any spec) per session; at N with no commit in
+// between, it suppresses nudge injection until a commit lands or a decay
+// elapses. The model can still call compress (user-driven or spontaneous);
+// the nudge just stops re-inviting it. Respects the #847 intent (no "stop
+// calling compress entirely" receipt text — the damper only dampens the
+// nudge, not the compress tool).
+const GATE_REFUSAL_LOOP_KEY = "compressGateRefusalStreak";
+const GATE_REFUSAL_LOOP_THRESHOLD = 3;
+const GATE_REFUSAL_LOOP_DECAY_MS = 10 * 60 * 1000;
+
+type GateRefusalStreak = { n: number; lastAt: number };
+
+function readGateRefusalStreak(session: Session): GateRefusalStreak | undefined {
+    const v = session.metadata[GATE_REFUSAL_LOOP_KEY];
+    if (!v || typeof v !== "object") return undefined;
+    const o = v as Record<string, unknown>;
+    if (typeof o["n"] !== "number" || !Number.isFinite(o["n"]) || typeof o["lastAt"] !== "number") return undefined;
+    return {
+        n: Math.max(0, Math.floor(o["n"] as number)),
+        lastAt: o["lastAt"] as number,
+    };
+}
+
+function writeGateRefusalStreak(session: Session, s: GateRefusalStreak | undefined): void {
+    if (s === undefined) delete session.metadata[GATE_REFUSAL_LOOP_KEY];
+    else session.metadata[GATE_REFUSAL_LOOP_KEY] = s;
+    markDirty(session);
+}
+
+// #7049: record one gate refusal (no-net-shrink or coverage-regression).
+// Returns "" always — the damper does NOT change the receipt text (per #847,
+// the receipt keeps its existing advice). The damper only suppresses nudge
+// injection (gated in the prepare-* files via gateRefusalDamperArmed).
+// Callers gate this on trackLoop: preflight backstop folds
+// (loopTracking:false) are bili's own internal folds, not model re-issues —
+// they must not arm the model-loop damper (same discipline as the #2146
+// breaker's noteCompressLoopFailure sites).
+function noteGateRefusal(ctx: RewriteCtx, specLabel: string): string {
+    const now = Date.now();
+    let streak = readGateRefusalStreak(ctx.session);
+    if (streak && now - streak.lastAt > GATE_REFUSAL_LOOP_DECAY_MS) streak = undefined;
+    const n = (streak?.n ?? 0) + 1;
+    writeGateRefusalStreak(ctx.session, { n, lastAt: now });
+    if (n === GATE_REFUSAL_LOOP_THRESHOLD) {
+        ctx.log(`[warn: gate-refusal-damper] nudge dampened after ${n} consecutive gate refusals (last spec: ${specLabel || "unknown"}) — nudge injection suppressed until a commit lands or ${GATE_REFUSAL_LOOP_DECAY_MS / 60000} min quiet`);
+    } else if (n > GATE_REFUSAL_LOOP_THRESHOLD) {
+        ctx.log(`[warn: gate-refusal-damper] refusal ${n} in dampened streak (last spec: ${specLabel || "unknown"})`);
+    }
+    return "";
+}
+
+function clearGateRefusalStreak(session: Session): void {
+    if (readGateRefusalStreak(session)) writeGateRefusalStreak(session, undefined);
+}
+
+// #7049: gate-refusal-damper state for the nudge injection gates. A streak
+// counts as armed while n >= threshold AND within the decay window — the same
+// two conditions noteGateRefusal applies, so a decayed-but-not-yet-overwritten
+// streak reads as disarmed here even before the next refusal rewrites the
+// metadata.
+export function gateRefusalDamperArmed(session: Session): boolean {
+    const s = readGateRefusalStreak(session);
+    if (!s || s.n < GATE_REFUSAL_LOOP_THRESHOLD) return false;
+    return Date.now() - s.lastAt <= GATE_REFUSAL_LOOP_DECAY_MS;
 }
 
 // #2360 §2: while the breaker is armed, the kernel's per-error retry guidance
@@ -1081,7 +1154,7 @@ const DEGENERATE_FOLD_COVERAGE = 0.8;
 export function noVisibleContextRefusal(
     ctx: RewriteCtx,
     ranges: ParsedRange[],
-    opts?: { loopTracking?: boolean },
+    opts?: { loopTracking?: boolean; /** #5111: why the persisted-view fallback (#3982) came up empty — named so the receipt stops asserting a cause the diagnostics endpoint contradicts. */ tailViewReason?: string },
 ): ProxyToolResult | null {
     const view = ctx.compressMessages ?? ctx.messages;
     const mappedRefs = Object.keys(ctx.session.state.messageRefs?.byRef ?? {}).length;
@@ -1108,24 +1181,45 @@ export function noVisibleContextRefusal(
     const detail = ranges.map((r) => `${r.startRef}–${r.endRef}`).join(", ");
     // #3918: the "self-heals on the next model request" promise holds ONLY when
     // the reloaded session survives between requests. When this session's
-    // last-known live weight cannot fit alongside the current residents within
+    // last-known live weight cannot fit alongside the ACTIVE residents within
     // the byte budget, every request cycle ends with it evicted again and this
     // exact refusal repeats forever — say so plainly instead of advising an
     // impossible retry (the incident: a ~444 MiB image session ping-ponging
-    // against an ~87.5 MiB peer under the 512 MiB default budget).
+    // against an ~87.5 MiB peer under the 512 MiB default budget). #5111: idle
+    // peers do not break the promise — admission evicts them to seat the
+    // reloaded session — so permanence is judged against active peers only, and
+    // a session too heavy for the WHOLE budget gets its own exit advice (closing
+    // others cannot help there).
     const pressure = residentPressure(ctx.session.id);
+    const selfExceedsBudget = (pressure.weightBytes ?? 0) > pressure.budgetBytes;
+    // #5111: the stamped weight is a snapshot of eviction time — name its age so
+    // a later /__bili/memory reading (the pool DRAINS between requests) is not
+    // misread as contradicting this refusal.
+    const ageSec = pressure.weightAgeMs !== undefined ? Math.max(1, Math.round(pressure.weightAgeMs / 1000)) : undefined;
+    const weightNote = ageSec !== undefined ? `, measured ${ageSec}s ago` : "";
+    const recoveryReason = opts?.tailViewReason && opts.tailViewReason !== "recovered" && opts.tailViewReason !== "live-view" ? opts.tailViewReason : undefined;
+    const tailLogNote = recoveryReason ? `; persisted-view recovery unavailable (${recoveryReason})` : "";
     ctx.log(pressure.permanent
-        ? `[acp-proxy: compress REFUSED ${detail} — no visible context (view=0 message(s), ${mappedRefs} ref(s) mapped); refs left untouched and nothing recorded as dead — PERMANENT: last-known weight ${formatMiB(pressure.weightBytes)} + other residents ${formatMiB(pressure.otherBytes)} > budget ${formatMiB(pressure.budgetBytes)}; the session cannot stay resident between model requests (#3918)]`
-        : `[acp-proxy: compress REFUSED ${detail} — no visible context (view=0 message(s), ${mappedRefs} ref(s) mapped); refs left untouched and nothing recorded as dead — the view self-heals on the next model request (#3126)]`);
+        ? `[acp-proxy: compress REFUSED ${detail} — no visible context (view=0 message(s), ${mappedRefs} ref(s) mapped); refs left untouched and nothing recorded as dead — PERMANENT: last-known weight ${formatMiB(pressure.weightBytes)}${weightNote}${selfExceedsBudget ? " alone exceeds the whole budget" : ` + active other residents ${formatMiB(pressure.activeOtherBytes)} (idle peers excluded)`} > budget ${formatMiB(pressure.budgetBytes)}; the session cannot stay resident between model requests (#3918/#5111)${tailLogNote}]`
+        : `[acp-proxy: compress REFUSED ${detail} — no visible context (view=0 message(s), ${mappedRefs} ref(s) mapped); refs left untouched and nothing recorded as dead — the view self-heals on the next model request (#3126)${tailLogNote}]`);
     const specKey = normalizedSpecKey(ranges);
     const repeatGuard = recordCompressFailure(ctx.session, specKey, pressure.permanent
-        ? "This failure repeats until the resident pool can hold this session alongside the others — closing another open session or raising sessions.residentMaxBytes clears it; waiting for the next turn does NOT."
+        ? (selfExceedsBudget
+            ? "This failure repeats until the pool budget can hold this session ALONE — closing other sessions will NOT free room for it; raise sessions.residentMaxBytes above ~the session's footprint and restart bili."
+            : "This failure repeats until the resident pool can hold this session alongside the others — closing another open session or raising sessions.residentMaxBytes clears it; waiting for the next turn does NOT.")
         : "This failure is the proxy's missing in-memory message view, not your refs — it clears on the next model request. Wait for that turn instead of re-issuing.");
     const loopGuard = opts?.loopTracking === false ? "" : noteCompressLoopFailure(ctx, specKey, undefined, "no-visible-context");
     const healClause = pressure.permanent
-        ? ` THIS REFUSAL IS NOT TRANSIENT: your session's last measured memory footprint (~${formatMiB(pressure.weightBytes)}) plus the other resident sessions (~${formatMiB(pressure.otherBytes)}) exceed the resident pool budget (${formatMiB(pressure.budgetBytes)}), so every reload of this session is evicted again and no usable view survives between model requests — retrying now or after the next turn fails identically. To recover: finish or close the other open session(s), or raise sessions.residentMaxBytes in ~/.config/billion-context/billion-context.json (env twin BILI_SESSION_RESIDENT_MAX_BYTES) above ~${formatMiB((pressure.weightBytes ?? 0) + pressure.otherBytes)} and restart bili.`
+        ? (selfExceedsBudget
+            ? ` THIS REFUSAL IS NOT TRANSIENT: your session's last measured memory footprint (~${formatMiB(pressure.weightBytes)}${weightNote}) alone exceeds the resident pool budget (${formatMiB(pressure.budgetBytes)}) — closing other sessions will NOT free room for it, so retrying now or after the next turn fails identically. To recover: raise sessions.residentMaxBytes in ~/.config/billion-context/billion-context.json (env twin BILI_SESSION_RESIDENT_MAX_BYTES) above ~${formatMiB(pressure.weightBytes)} and restart bili.`
+            : ` THIS REFUSAL IS NOT TRANSIENT: your session's last measured memory footprint (~${formatMiB(pressure.weightBytes)}${weightNote}) plus the other ACTIVE resident sessions (~${formatMiB(pressure.activeOtherBytes)}) exceed the resident pool budget (${formatMiB(pressure.budgetBytes)}), so every reload of this session is evicted again and no usable view survives between model requests — retrying now or after the next turn fails identically. To recover: finish or close the other open session(s), or raise sessions.residentMaxBytes in ~/.config/billion-context/billion-context.json (env twin BILI_SESSION_RESIDENT_MAX_BYTES) above ~${formatMiB((pressure.weightBytes ?? 0) + pressure.activeOtherBytes)} and restart bili.`)
         : "Do NOT retry now — every retry fails identically until the next model request re-sends the conversation and restores the view. Continue your task; after the next turn you can compress the same ranges again.";
-    const receipt = `[Compression FAILED: no visible context — the proxy holds no live message view of this conversation right now (its in-memory copy was dropped between model requests, e.g. by memory eviction or a restart). Your refs are intact and NOTHING was marked dead: ${mappedRefs} ref(s) remain mapped, and this is NOT a ref problem.${healClause} [cause: no-visible-context]${repeatGuard}${loopGuard}]`;
+    // #5111: name why the persisted-view fallback (#3982) could not serve this
+    // call — "no readable fallback copy" has several distinct causes, and the
+    // old receipt asserted over-budget eviction as THE cause even when the pool
+    // had since drained below budget. Additive line; existing wording untouched.
+    const tailReceiptNote = recoveryReason ? ` Persisted-view recovery was attempted and found nothing readable (${recoveryReason}).` : "";
+    const receipt = `[Compression FAILED: no visible context — the proxy holds no live message view of this conversation right now (its in-memory copy was dropped between model requests, e.g. by memory eviction or a restart). Your refs are intact and NOTHING was marked dead: ${mappedRefs} ref(s) remain mapped, and this is NOT a ref problem.${healClause}${tailReceiptNote} [cause: no-visible-context]${repeatGuard}${loopGuard}]`;
     return compressResult(receipt, "refused", 0, "gate:no-visible-context");
 }
 
@@ -1136,13 +1230,18 @@ export function noVisibleContextRefusal(
  *  A non-empty live view stays authoritative — the store is never consulted
  *  for it. Shared by the plain-compress lane (applyRanges) and the external-
  *  summary lane (applyConfiguredCompression). */
-export function recoverEvictedView(ctx: RewriteCtx): void {
-    if ((ctx.compressMessages ?? ctx.messages).length > 0) return;
-    const recovered = peekStoredTailView(ctx.session.id);
-    if (recovered && recovered.length > 0) {
-        ctx.compressMessages = recovered;
-        ctx.log(`[acp-proxy: view recovered from the unified store — ${recovered.length} message(s); folding against the persisted raw view (#3982)]`);
+export function recoverEvictedView(ctx: RewriteCtx): string {
+    if ((ctx.compressMessages ?? ctx.messages).length > 0) return "live-view";
+    const { view, reason } = storedTailViewStatus(ctx.session.id);
+    if (view && view.length > 0) {
+        ctx.compressMessages = view;
+        ctx.log(`[acp-proxy: view recovered from the unified store — ${view.length} message(s); folding against the persisted raw view (#3982)]`);
+        return "recovered";
     }
+    // #5111: the reason is now part of the answer — the refusal receipt quotes
+    // it so "no fallback copy" stops being an unexplained assertion.
+    ctx.log(`[acp-proxy: persisted-view recovery unavailable (${reason}) — keeping the honest empty-view path (#5111)]`);
+    return reason;
 }
 
 function formatMiB(bytes: number | undefined): string {
@@ -1754,8 +1853,8 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         const ids = ctx.messages.slice(0, 10).map((m) => `${saltedMsgIdForLog(m.id)}(${(m.text ?? "").length}c)`).join(", ");
         ctx.log(`[acp-proxy: first msg ids: ${ids}]`);
     }
-    recoverEvictedView(ctx);
-    const noView = noVisibleContextRefusal(ctx, ranges, { loopTracking: trackLoop });
+    const tailViewReason = recoverEvictedView(ctx);
+    const noView = noVisibleContextRefusal(ctx, ranges, { loopTracking: trackLoop, tailViewReason });
     if (noView) return noView;
     // #2749: reject summaries that are byte-identical to a display stub the
     // model can currently see (the fragments it can "recall" after the
@@ -1810,8 +1909,10 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                 const sample = [...lostCoverage].slice(0, 5).map((id) => saltedMsgIdForLog(id)).join(", ");
                 const specKey = normalizedSpecKey(ranges);
                 const repeatGuard = recordCompressFailure(ctx.session, specKey);
+                if (trackLoop) noteGateRefusal(ctx, specKey);
                 ctx.log(`[acp-proxy: compress REFUSED ${detail} — coverage regression: ${lostCoverage.size} previously-folded message(s) would lose ALL covering block(s) (${sample}); committing it grows the live view and can push the local estimate past the model window (#3322). State left uncommitted, prefix cache untouched.]`);
-                const receipt = `[Compression refused: coverage regression — folding these ranges would leave ${lostCoverage.size} already-folded message(s) without any covering block, so the live context view would GROW instead of shrink (and the size estimate can blow past the model window, bricking the session behind permanent preflight rejections). Nothing was folded: no block was created and the context prefix/cache were left untouched. Retry with ranges aligned to whole turns (do not cut through a reasoning/tool-call/result group), target fewer blocks, or continue your task without compressing.${repeatGuard !== "" ? " " + repeatGuard : ""}]`;
+                const taintNote = recordFoldTaintRefusal(ctx.session, specKey); // #7049: stop advertising this span
+                const receipt = `[Compression refused: coverage regression — folding these ranges would leave ${lostCoverage.size} already-folded message(s) without any covering block, so the live context view would GROW instead of shrink (and the size estimate can blow past the model window, bricking the session behind permanent preflight rejections). Nothing was folded: no block was created and the context prefix/cache were left untouched. Retry with ranges aligned to whole turns (do not cut through a reasoning/tool-call/result group), target fewer blocks, or continue your task without compressing.${repeatGuard !== "" ? " " + repeatGuard : ""}${taintNote !== "" ? " " + taintNote : ""}]`;
                 return compressResult(receipt, "refused", 0, "gate:coverage-regression");
             }
         }
@@ -1928,6 +2029,8 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             // "stop calling compress entirely" would wrongly kill legit folds.
             const specKey = normalizedSpecKey(ranges);
             const repeatGuard = recordCompressFailure(ctx.session, specKey);
+            if (trackLoop) noteGateRefusal(ctx, specKey);
+            const taintNote = gateReason === "gate:no-net-shrink" ? recordFoldTaintRefusal(ctx.session, specKey) : "";
             ctx.log(`[acp-proxy: compress REFUSED ${detail} — ${gateReason} (net delta=${netDelta} tok across ${touchedBlocks} touched block(s), floor=${minBenefitFloor}); state left uncommitted, prefix cache untouched]`);
             let receipt: string;
             if (gateReason === "gate:below-min-benefit") {
@@ -1938,6 +2041,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                     : `committing it leaves the context size unchanged`;
                 receipt = `[Compression refused: no net shrink — the summary you supplied is not smaller than the range it replaces (${netDesc}). Nothing was folded: no block was created and the context prefix/cache were left untouched.${revNote} Do not re-issue this same range and summary; supply a much shorter summary for the range, target a larger span so the summary shrinks it, or continue your task without compressing.${repeatGuard !== "" ? " " + repeatGuard : ""}]`;
             }
+            if (taintNote !== "") receipt += " " + taintNote;
             return compressResult(receipt, "refused", 0, gateReason);
         }
         ctx.session.state = res.state;
@@ -2132,7 +2236,11 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             .filter((b) => !beforeIds.has(b.blockId) || beforeSummaries.get(b.blockId) !== b.summary)
             .reduce((n, b) => n + defaultCountTokens(b.summary), 0);
         const netSaved = Math.max(0, r.tokensCompressed - newSummaryTokens);
+        clearFoldTaint(ctx.session); // #7049: a proven fold clears the refusal taint
         clearCompressLoopStreak(ctx.session, netSaved);
+        // #7051: any successful commit breaks the gate-refusal loop — the model
+        // found a working call, so the nudge may resume inviting it.
+        clearGateRefusalStreak(ctx.session);
 
         // #189 observability: record the rewrite magnitude + fold point so a
         // downstream transient rejection (GLM 3007) can be correlated with it.
@@ -2398,20 +2506,24 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
 
 export type JsonToolCall = { name: string; args: unknown; id?: string };
 
-export function runJsonRewrite(steps: Generator<JsonToolCall, unknown, string>, execute: (call: JsonToolCall) => string): unknown {
+export function isFailedProxyToolResult(result: ProxyToolResult): boolean {
+    return result.outcome === "refused" || result.outcome === "failure";
+}
+
+export function runJsonRewrite(steps: Generator<JsonToolCall, unknown, ProxyToolResult>, execute: (call: JsonToolCall) => ProxyToolResult): unknown {
     let step = steps.next();
     while (!step.done) step = steps.next(execute(step.value));
     return step.value;
 }
 
-export async function runJsonRewriteAsync(steps: Generator<JsonToolCall, unknown, string>, execute: (call: JsonToolCall) => Promise<string>): Promise<unknown> {
+export async function runJsonRewriteAsync(steps: Generator<JsonToolCall, unknown, ProxyToolResult>, execute: (call: JsonToolCall) => Promise<ProxyToolResult>): Promise<unknown> {
     let step = steps.next();
     while (!step.done) step = steps.next(await execute(step.value));
     return step.value;
 }
 
 export function rewriteJsonResponse(body: unknown, ctx: RewriteCtx): unknown {
-    return runJsonRewrite(rewriteJsonSteps(body, ctx), (call) => executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx).text);
+    return runJsonRewrite(rewriteJsonSteps(body, ctx), (call) => executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx));
 }
 
 export async function executeAnthropicProxyToolAsync(name: string, args: Record<string, unknown>, ctx: RewriteCtx, id?: string, signal?: AbortSignal): Promise<ProxyToolResult> {
@@ -2425,10 +2537,10 @@ export async function executeAnthropicProxyToolAsync(name: string, args: Record<
 
 export async function rewriteJsonResponseAsync(body: unknown, ctx: RewriteCtx, signal?: AbortSignal): Promise<unknown> {
     return runJsonRewriteAsync(rewriteJsonSteps(body, ctx), async (call) =>
-        (await executeAnthropicProxyToolAsync(call.name, call.args as Record<string, unknown>, ctx, call.id, signal)).text);
+        (await executeAnthropicProxyToolAsync(call.name, call.args as Record<string, unknown>, ctx, call.id, signal)));
 }
 
-function* rewriteJsonSteps(body: unknown, ctx: RewriteCtx): Generator<JsonToolCall, unknown, string> {
+function* rewriteJsonSteps(body: unknown, ctx: RewriteCtx): Generator<JsonToolCall, unknown, ProxyToolResult> {
     if (!body || typeof body !== "object") return body;
     const b = body as { content?: unknown[]; stop_reason?: string };
     if (!Array.isArray(b.content)) return body;
@@ -2440,12 +2552,21 @@ function* rewriteJsonSteps(body: unknown, ctx: RewriteCtx): Generator<JsonToolCa
         if (blk.type === "tool_use" && typeof blk.name === "string" && isProxyToolFor(blk.name, ctx.session, ctx.config)) {
             converted = true;
             const args = (blk.input && typeof blk.input === "object" ? blk.input : {}) as Record<string, unknown>;
-            const text = yield { name: blk.name, args, id: blk.id };
-            newContent.push({ type: "text", text });
+            const result = yield { name: blk.name, args, id: blk.id };
+            // Control-plane refusal/failure receipts are suppressed from client-visible assistant text;
+            // server-side failure tracking (recordCompressFailure / loop breaker) has already run.
+            if (isFailedProxyToolResult(result)) {
+                ctx.log(`[warn: proxy tool suppressed] non-stream anthropic proxy tool ${blk.name} failed (outcome=${result.outcome}${result.reason ? ` reason=${result.reason}` : ""}): ${result.text.slice(0, 120).replace(/\n/g, " ")}`);
+            } else if (typeof result.text === "string" && result.text.trim().length > 0) {
+                newContent.push({ type: "text", text: result.text });
+            }
         } else {
             if (blk.type === "tool_use") sawRealToolUse = true;
             newContent.push(block);
         }
+    }
+    if (converted && newContent.length === 0) {
+        newContent.push({ type: "text", text: "" });
     }
     b.content = newContent;
     if (converted && !sawRealToolUse) b.stop_reason = "end_turn";

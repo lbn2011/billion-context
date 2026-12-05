@@ -42,6 +42,7 @@ import { LazyBlockContents, invalidateResidentWeight, isDroppedMetadata, lazyMet
 import type { Session, BlockContent, BlockView } from "./session.js";
 import { HISTORY_GENERATIONS_VERSION, type HistoryArchive } from "./history-generations.js";
 import { orphanContents, resolveStorageMode, UnifiedShadow, hadIntegrityQuickCheckFailure, type StorageMode } from "./storage/shadow.js";
+import { perfTelemetryInit, perfTelemetryReleaseIfBound } from "./perf-telemetry.js";
 import { noteColdLoad } from "./attach-heartbeat.js";
 import { resolveBackendName } from "./storage/backend.js";
 import { toLegacyLike, type LegacySessionLike } from "./storage/ingest.js";
@@ -339,6 +340,17 @@ function historyGenerationsRelPathFor(id: string, protocol?: string, upstreamOri
     return base.slice(0, -".json".length) + ".history-generations.json";
 }
 
+/** #5599 migrate guard: the CCR sidecar paired with a session ROUTE FILE (as
+ *  opposed to an id) — <base>.json → <base>.content-store.json, and a .fb.json
+ *  fallback source keeps its <base>.content-store.json name. Mirrors the
+ *  source-file rule of candidateContentStorePaths so detection agrees with
+ *  what loadContentStore would read for that exact file. */
+export function ccrSidecarForRouteFile(file: string): string {
+    return file.endsWith(".fb.json")
+        ? `${file.slice(0, -".fb.json".length)}.content-store.json`
+        : `${file.slice(0, -".json".length)}.content-store.json`;
+}
+
 /** #1937: true when a walked FILENAME is the canonical (or legacy flat /
  *  .fb fallback) name for record `id` — mirrors the kernel StateStore.loadAll
  *  owner check so independent directory walkers agree with loadSync about
@@ -430,12 +442,20 @@ interface LegacyMigrateSessionResult {
     /** Same-id route files that were NOT used as representative (left untouched). */
     alternates?: number;
     decodedBytes?: number;
+    /** A #1097 CCR sidecar co-resides with one of this id's route files — NOT
+     *  imported by migrate (the acp_retrieve originals stay file-backed); it
+     *  must be kept until those originals are absorbed into the index. */
+    ccrSidecar?: boolean;
 }
 
 export interface LegacyMigrateReport {
     scannedFiles: number;
     results: LegacyMigrateSessionResult[];
     counts: { imported: number; indexed: number; drifted: number; failed: number; planned: number };
+    /** Sessions carrying a paired CCR sidecar — reported, never imported. */
+    ccrSidecarSessions: number;
+    /** CCR sidecars with no matching scanned envelope — reported, never touched. */
+    unpairedCcrSidecars: string[];
 }
 
 export class SessionStore {
@@ -723,6 +743,10 @@ export class SessionStore {
                 fileStorageJsonWriter(),
             ).then((sh) => {
                 this.shadow = sh ?? undefined;
+                // #5460 P1: DB-backed mode → telemetry armed (local perf.sqlite).
+                // Pure-JSON ("legacy") mode stays frozen even when it rides this
+                // branch (a mysql backend with storage.unified=legacy) — zero footprint.
+                perfTelemetryInit(storageMode === "legacy" ? "json" : "mysql", { dir: this.sessionsDir, log: baseLog });
             });
             // #5046 chain (2026-10-30): openAsync now REJECTS on backend failure
             // (no degradation in any case). Boot awaits ready() and exits
@@ -744,8 +768,14 @@ export class SessionStore {
                 // closed for a full cooldown window.
                 this.syncSidecarOpen = { legacyLoad };
                 this.shadow = UnifiedShadow.maybeOpen(this.sessionsDir, process.env, legacyLoad, fileStorageUnified(), fileStorageWalJournalSizeLimit(), fileStorageBackend(), fileStorageJsonWriter()) ?? undefined;
+                // #5460 P1: DB-backed mode → telemetry armed (local perf.sqlite).
+                // Pure-JSON ("legacy") mode flows through this branch too
+                // (maybeOpen returns null for it) but stays frozen — zero footprint.
+                perfTelemetryInit(storageMode === "legacy" ? "json" : "sqlite", { dir: this.sessionsDir, log: baseLog });
             } else {
+                // #5460: pure-JSON storage mode is frozen — telemetry stays off there.
                 this.shadow = undefined;
+                perfTelemetryInit("json", { log: baseLog });
             }
         }
         this.store = new StateStore<PersistedSession>({
@@ -1961,10 +1991,21 @@ export class SessionStore {
         const byId = new Map<string, Array<{ file: string; savedAt: number }>>();
         const badFiles: Array<{ file: string; reason: string }> = [];
         let scannedFiles = 0;
+        const relOf = (file: string): string =>
+            file.startsWith(`${this.sessionsDir}-cold${path.sep}`)
+                ? `cold:${path.relative(`${this.sessionsDir}-cold`, file)}`
+                : path.relative(this.sessionsDir, file);
+        // #5599 guard: #1097 CCR sidecars are REPORTED, never counted or
+        // imported — deleting them after a "clean" migrate would lose the
+        // acp_retrieve originals this tool does not move into the index.
+        const ccrSidecars = new Map<string, string>(); // abs path -> rel path
         for (const root of [this.sessionsDir, `${this.sessionsDir}-cold`] as string[]) {
             if (!existsSync(root)) continue;
             for (const file of walkJsonFilesSync(root)) {
-                if (path.basename(file).endsWith(".content-store.json")) continue;
+                if (path.basename(file).endsWith(".content-store.json")) {
+                    ccrSidecars.set(file, relOf(file));
+                    continue;
+                }
                 scannedFiles++;
                 const parsed = await this.readRawFileWithBytes(file);
                 if (!parsed) {
@@ -1985,15 +2026,20 @@ export class SessionStore {
                 byId.set(rec.payload.id, list);
             }
         }
-        const relOf = (file: string): string =>
-            file.startsWith(`${this.sessionsDir}-cold${path.sep}`)
-                ? `cold:${path.relative(`${this.sessionsDir}-cold`, file)}`
-                : path.relative(this.sessionsDir, file);
         const indexedBefore = new Set(this.unifiedListSessionIds() ?? []);
+        let ccrSidecarSessions = 0;
+        const matchedCcr = new Set<string>();
         for (const id of [...byId.keys()].sort()) {
             const files = byId.get(id)!;
-            // Boot's survivor rule: newest savedAt wins, lexicographic path breaks ties.
+            // Survivor rule for the one-shot import: newest savedAt wins, lexicographic path breaks ties.
+            // Deliberately simplified vs boot's full rule (loadNamespacedPool, which also orders by requests desc,
+            // nextBlockId desc, and exact-route-first); the ahead-probe re-imports on the next live open, so the
+            // final state converges to boot's pick regardless of which file is imported here.
             const rep = [...files].sort((a, b) => b.savedAt - a.savedAt || a.file.localeCompare(b.file))[0];
+            // #5599 guard: which #1097 sidecars pair with this id's route files.
+            const pairedCcr = new Set(
+                files.map((f) => ccrSidecarForRouteFile(f.file)).filter((p) => ccrSidecars.has(p)),
+            );
             let status: LegacyMigrateSessionResult["status"] = "failed";
             let reason: string | undefined;
             let decodedBytes: number | undefined;
@@ -2050,6 +2096,11 @@ export class SessionStore {
             if (reason) entry.reason = reason;
             if (decodedBytes !== undefined) entry.decodedBytes = decodedBytes;
             if (files.length > 1) entry.alternates = files.length - 1;
+            if (pairedCcr.size > 0) {
+                entry.ccrSidecar = true;
+                ccrSidecarSessions++;
+                for (const p of pairedCcr) matchedCcr.add(p);
+            }
             results.push(entry);
             counts[status]++;
         }
@@ -2058,8 +2109,15 @@ export class SessionStore {
             results.push(entry);
             counts.failed++;
         }
-        this.log("info", `[persist] storage migrate${dryRun ? " (dry run)" : ""}: ${scannedFiles} files scanned, ${counts.imported} imported, ${counts.indexed} indexed, ${counts.drifted} drifted, ${counts.failed} failed`);
-        return { scannedFiles, results, counts };
+        const unpairedCcrSidecars = [...ccrSidecars.entries()]
+            .filter(([abs]) => !matchedCcr.has(abs))
+            .map(([, rel]) => rel)
+            .sort();
+        const ccrNote = ccrSidecarSessions > 0 || unpairedCcrSidecars.length > 0
+            ? `, ${ccrSidecarSessions} session(s) with CCR sidecar(s), ${unpairedCcrSidecars.length} unpaired CCR sidecar(s)`
+            : "";
+        this.log("info", `[persist] storage migrate${dryRun ? " (dry run)" : ""}: ${scannedFiles} files scanned, ${counts.imported} imported, ${counts.indexed} indexed, ${counts.drifted} drifted, ${counts.failed} failed${ccrNote}`);
+        return { scannedFiles, results, counts, ccrSidecarSessions, unpairedCcrSidecars };
     }
 
     /** Shared post-load fixups for the unified read path: rebuilds the
@@ -2178,7 +2236,8 @@ export class SessionStore {
             // ghosts have no rows; the tail re-based at seq 0) would let the
             // stamp evict the ghost bindings onto fresh numbers and re-target
             // saved citations at newer bodies. Incomplete → keep legacy refs
-            // (JSON-load parity); the next fold retries once rows exist.
+            // (JSON-load parity); #5608-D: the next post-fold save boundary
+            // retries once rows exist (cold loads no longer attempt alignment).
             // Query failure fails safe to skip: never restamp on uncertain input.
             const mapped = Object.keys(state.messageRefs.byRaw).filter((id) => state.messageRefs.byRaw[id] !== "BLOCKED");
             const backed = this.unifiedBackedMsgIds(session.id, mapped);
@@ -2909,6 +2968,19 @@ export class SessionStore {
             return this.shadow.tailViewRows(sessionId);
         } catch {
             return null; // sidecar degraded mid-call: treat as unavailable
+        }
+    }
+
+    /** #5111: same read as unifiedTailViewRows, but WHY it came back empty is
+     *  part of the answer — the no-visible-context refusal quotes this reason so
+     *  a reporter can distinguish "store never had a copy" from "store degraded". */
+    unifiedTailViewDiagnostic(sessionId: string): { rows: import("./storage/store.js").MessageRow[] | null; reason: string } {
+        if (!this.shadow) return { rows: null, reason: "unified-store-off" };
+        if (this.shadow.stats.disabled) return { rows: null, reason: "sidecar-degraded" };
+        try {
+            return { rows: this.shadow.tailViewRows(sessionId), reason: "ok" };
+        } catch {
+            return { rows: null, reason: "read-error" };
         }
     }
 
@@ -4125,6 +4197,9 @@ export class SessionStore {
                 // holds the same bytes on disk.
                 this.lastSaveLanded.set(session.id, true);
             }
+            // #5228: settle afterNextFlush waiters like every other landing path —
+            // this branch deleted the armed microtask whose finally would have drained them.
+            this.drainFlushWaiters(session.id, true);
             return;
         }
         // #6793-review: full-build path (store.writeNow) never consults the
@@ -4137,6 +4212,9 @@ export class SessionStore {
             await this.withPreoomSnapshot(session.id, session.meta, () => this.store.writeNow(session.id, () => { const r = this.guardedBuild(session)(); rec.v = r; return r; }));
         } catch (err) {
             this.saveWritesInFlight.delete(session.id);
+            // #5228: settle waiters even on failure — waiting on a flush must never
+            // wedge past a failed write (mirrors the debounce timer's .finally).
+            this.drainFlushWaiters(session.id, false);
             throw err;
         }
         this.stampOwnWrite(session.id); // #3406: the write LANDED — prove our bytes are on disk
@@ -4480,6 +4558,7 @@ export class SessionStore {
         await this.flushScheduledSaves();
         await this.store.flushAll();
         this.shadow?.close();
+        perfTelemetryReleaseIfBound(this.sessionsDir);
     }
 
     /** #3406: drain the host-owned debounced saves before the kernel store's
@@ -4520,11 +4599,12 @@ export class SessionStore {
     /** Close the unified sidecar without flushing pending writes. Intended for
      *  short-lived stores (CLI export, one-shot loaders): cancels debounced
      *  writes first so nothing builds against a closed handle. Windows cannot
-     *  delete a directory while index.db is open, so leaking the handle pins
-     *  the caller's cleanup. Never throws. */
+     *  delete a directory while index.db (or perf.sqlite, #5460) is open, so
+     *  leaking the handle pins the caller's cleanup. Never throws. */
     closeQuietly(): void {
         this.cancelAll();
         this.shadow?.close();
+        perfTelemetryReleaseIfBound(this.sessionsDir);
     }
 
     /** #3931 step 3: async twin of closeQuietly for network backends —
@@ -4536,6 +4616,7 @@ export class SessionStore {
         await this.ready();
         this.cancelAll();
         await this.shadow?.closeAsync();
+        perfTelemetryReleaseIfBound(this.sessionsDir);
     }
 
     /** Whether a write is currently pending (debounce timer armed) for a id. */
@@ -5081,26 +5162,34 @@ function peekStoreForStamp(): SessionStore | null {
  *  session from the unified transcript. Read-only and peek-only — the module
  *  singleton must already exist (never construct a store on a compress path);
  *  a disabled/unavailable sidecar, zero rows, or ANY unparsable row returns
- *  null so callers keep their honest refusal instead of folding against a
- *  half-readable view. Rows are the raw client view caliber (#2627 — what a
- *  live model request would have re-sent), persisted on every save via the
- *  raw-tail ingest. */
-export function peekStoredTailView(sessionId: string): BiliMessage[] | null {
+ *  unreadable (view: null + named reason) so callers keep their honest
+ *  refusal instead of folding against a half-readable view. Rows are the raw
+ *  client view caliber (#2627 — what a live model request would have
+ *  re-sent), persisted on every save via the raw-tail ingest. #5111: the
+ *  failure reason is named, so the refusal receipt can say WHY no fallback
+ *  copy was readable instead of only that none was. */
+export function storedTailViewStatus(sessionId: string): { view: BiliMessage[] | null; reason: string } {
     const store = peekStoreForStamp();
-    if (!store) return null;
-    const rows = store.unifiedTailViewRows(sessionId);
-    if (!rows || rows.length === 0) return null;
+    if (!store) return { view: null, reason: "store-inactive" };
+    const { rows, reason } = store.unifiedTailViewDiagnostic(sessionId);
+    if (!rows) return { view: null, reason };
+    if (rows.length === 0) return { view: null, reason: "no-persisted-rows" };
     const messages: BiliMessage[] = [];
     for (const row of rows) {
         try {
             const parsed = JSON.parse(row.content) as BiliMessage;
-            if (typeof parsed?.id !== "string" || typeof parsed?.role !== "string") return null;
+            if (typeof parsed?.id !== "string" || typeof parsed?.role !== "string") return { view: null, reason: "unparsable-row" };
             messages.push(parsed);
         } catch {
-            return null;
+            return { view: null, reason: "unparsable-row" };
         }
     }
-    return messages;
+    return { view: messages, reason: "recovered" };
+}
+
+/** Read-only compatibility view for status callers that do not need a reason. */
+export function peekStoredTailView(sessionId: string): BiliMessage[] | null {
+    return storedTailViewStatus(sessionId).view;
 }
 
 export function getStore(): SessionStore {

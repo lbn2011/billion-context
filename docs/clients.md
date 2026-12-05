@@ -200,6 +200,17 @@ Two lanes, same plugin (#941):
      `DSH_HOME` is unset) — `- id: preset-standard` / `preset-ptc` /
      `preset-minimal` / `preset-cordis`, each with `inject: null`. Top-level
      keys are replaced wholesale, clearing the pending latch.
+   - **Before you uninstall (#6972):** while bili is active the host's
+     auto-compaction is off and bili never rewrites the host's session file,
+     so a long bili-era session's host-side history can grow past the model
+     window. Once you uninstall, stock dsh's overflow recovery answers that by
+     replaying the WHOLE oversized region into a single summarization call —
+     itself over the window, so it can never succeed: the session is stuck on
+     a provider context-length error every turn (its fallback compaction 400s
+     the same way). Before removing `billion-context` from
+     `dsh.profile.bundles`, rotate any heavy session to a new one; a session
+     already over the window cannot be continued by stock dsh after uninstall
+     — reinstalling bili is the only in-place recovery.
    - **Global copy shadows the profile copy at load time (#2891):** dsh resolves
     the bare `billion-context` name in `dsh.profile.bundles` installation-
     anchor-first — from its own install tree (the global npm root) before the
@@ -391,7 +402,10 @@ pure-stdlib Python module shipped inside the npm package:
   opt in), the 8787 user-zone daemon as last-resort fallback — or spawns its
   own on an ephemeral port (declared `lane: hermes` so no other lane can ride
   it; parent-pid watchdog tears it down when
-  hermes exits; concurrent starts arbitrate through the same starting-marker
+  hermes exits — the plugin heartbeats its pid to the proxy every 5 s
+  (`hb: true`, #7491), so the watchdog ages a dead host out by heartbeat
+  silence even when its pid is recycled, which kill-0 alone cannot prove
+  (#3544); concurrent starts arbitrate through the same starting-marker
   protocol the launcher uses). Only once the proxy is verified healthy does it
   point hermes' httpx stack at it via `HTTPS_PROXY` / `https_proxy` (https)
   + `SSL_CERT_FILE` (bili's combined CA bundle — current hermes resolves ambient
@@ -858,9 +872,25 @@ the four have a base-URL env hook; one doesn't:
    `daily-cloudcode-pa.googleapis.com` (Antigravity's real default endpoint;
    the bare `cloudcode-pa` name 400s on `/v1internal:*`, #3129) to
    `"mitm".domains` and trust bili's root CA.
-  The desktop app and the IDE extension share this same language_server
-  channel; the launcher drives the CLI specifically — desktop users can export
-  `CLOUD_CODE_URL` manually or use the MITM recipe.
+   The desktop app and the IDE extension share this same language_server
+   channel; `bili antigravity-desktop` (#4675) drives the desktop binary
+   through the identical lane (below).
+- **`bili antigravity-desktop`** — Google Antigravity **Desktop** (the IDE
+  app) (#4675). The desktop app spawns the *same* Go `language_server` as
+  `agy` and honors the identical `CLOUD_CODE_URL` hook, so this launcher
+  reuses the exact same env lane as `bili antigravity` — it only changes which
+  binary is spawned. It probes the standard desktop install paths (Windows
+  `%LOCALAPPDATA%\Programs\antigravity\Antigravity.exe`, then
+  `%PROGRAMFILES%\antigravity\Antigravity.exe`; macOS
+  `/Applications/Antigravity.app/Contents/MacOS/Antigravity`; Linux
+  `/usr/bin/antigravity`, then `~/.local/share/antigravity/antigravity`), and
+  a `--bin`/`BILI_CLIENT_BIN` override wins for custom locations. The desktop
+  is a single-instance app: if one is already running, the new process just
+  focuses the existing window and exits (which tears down the launcher's
+  proxy) — close any open Antigravity window first. To attach a
+  manually-started instance to a running `bili start` daemon instead:
+  `export CLOUD_CODE_URL="http://localhost:8787/bili/https://daily-cloudcode-pa.googleapis.com"`
+  and launch the app from that shell (or use the MITM recipe above).
 
 **Long-newline output trips the text-run guard (#5036).** Gemini-family models
 legitimately pad their visible text with long runs of blank lines — a stretch of

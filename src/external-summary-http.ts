@@ -1,13 +1,16 @@
 import type { SummaryBudget, SummaryCandidate, SummaryWork } from "./external-summary.js";
 import { summaryAbortSource } from "./external-summary.js";
 import { defaultCountTokens } from "acp-kernel";
-import { classifyUpstreamFailure, isFailFastUpstreamKind, type UpstreamFailureKind } from "./upstream-fail.js";
+import { classifyUpstreamFailure, isTransparentReplayableKind, wantsCertProbe, type UpstreamFailureKind } from "./upstream-fail.js";
+import { clearUpstreamAlertsForHost, recordUpstreamAlert, recordUpstreamCircuitFailure, recordUpstreamCircuitSuccess } from "./upstream-alerts.js";
 import { fetchWithTimeout, isTransientUpstreamError, sleep } from "./fetch-util.js";
+import { quarantineKeyFor, recordQuarantine } from "./external-summary-quarantine.js";
 import { extractSummaryFromSse, extractSummaryText, summaryPayload, type PreflightProtocol } from "./preflight.js";
 import { log as loggerLog } from "./logger.js";
 import { maskUrlForLog, maskUrlsInText } from "./log-mask.js";
 import { bufferedSseEvents, finalizeSseLineEndings } from "./sse-util.js";
-import { proxyDispatcher } from "./upstream-proxy.js";
+import { describeUpstreamFailure, proxyDispatcher } from "./upstream-proxy.js";
+import { scheduleCertProbe } from "./upstream-cert-probe.js";
 import { PACKAGE_NAME, VERSION } from "./version.js";
 
 /** #3488: bounded retry budget for one candidate call. Total dispatches
@@ -300,25 +303,46 @@ export function createSummaryHttpCandidate(target: SummaryHttpTarget, maxRespons
                     else if (source === "cancelled") kind = "client-abort";
                     else { retryable = classifyUpstreamFailure(error, { viaProxy: plan.proxyUrl !== undefined, externalAborted: signal.aborted }); kind = retryable; }
                     loggerLog("warn", `[external-summary] candidate ${plan.model} attempt ${attempt}/${SUMMARY_MAX_ATTEMPTS} failed before response (${kind}; ${diagnostics()}): ${maskUrlsInText(error instanceof Error ? error.message : String(error))}`);
-                    if (retryable !== undefined && attempt < SUMMARY_MAX_ATTEMPTS && !signal.aborted && isFailFastUpstreamKind(retryable)) {
+                    if (retryable !== undefined && attempt < SUMMARY_MAX_ATTEMPTS && !signal.aborted && isTransparentReplayableKind(retryable)) {
                         await waitBeforeRetry(backoffDelayMs(attempt), signal);
                         continue;
                     }
+                    // #4403 P0-3: a FINAL pre-response failure on this host is reachability
+                    // evidence exactly like the main relay path's — account it in the same
+                    // alert/circuit ledger so a summary-only outage can still alert and trip
+                    // the circuit gate instead of dying silently per-candidate.
+                    recordUpstreamAlert(plan.url, error, plan.proxyUrl !== undefined);
+                    recordUpstreamCircuitFailure(plan.url, error, plan.proxyUrl !== undefined, describeUpstreamFailure(error, plan.url, plan.proxyUrl).message);
+                    if (wantsCertProbe(error, plan.proxyUrl !== undefined)) scheduleCertProbe(plan.url);
                     throw error;
                 }
                 try {
                     if (!dispatched.response.ok) {
+                        const status = dispatched.response.status;
                         const snippet = await readErrorSnippet(dispatched.response);
                         // Mask only for the log line: the verdict below needs the raw body markers.
-                        loggerLog("warn", `[external-summary] candidate ${plan.model} attempt ${attempt}/${SUMMARY_MAX_ATTEMPTS} rejected: HTTP ${dispatched.response.status} (${diagnostics()}) from ${host}${snippet ? ` — ${maskUrlsInText(snippet)}` : ""}`);
-                        if (attempt < SUMMARY_MAX_ATTEMPTS && !signal.aborted && isTransientUpstreamError(dispatched.response.status, snippet)) {
+                        loggerLog("warn", `[external-summary] candidate ${plan.model} attempt ${attempt}/${SUMMARY_MAX_ATTEMPTS} rejected: HTTP ${status} (${diagnostics()}) from ${host}${snippet ? ` — ${maskUrlsInText(snippet)}` : ""}`);
+                        const transient = isTransientUpstreamError(status, snippet);
+                        if (transient && attempt < SUMMARY_MAX_ATTEMPTS && !signal.aborted) {
                             await waitBeforeRetry(retryAfterDelayMs(dispatched.response.headers.get("retry-after"), backoffDelayMs(attempt)), signal);
                             continue;
                         }
-                        throw new Error(`External summary upstream rejected the request with HTTP ${dispatched.response.status}`);
+                        // #8080: a deterministic (non-retryable) 4xx — wrong or removed
+                        // model, bad credentials — parks the target for a cooldown so
+                        // later batches stop re-sending it every compress. 3xx, 5xx and
+                        // transient 4xx (429, rate-limit markers) are NOT quarantined:
+                        // they are not configuration errors.
+                        if (!transient && status >= 400 && status < 500) {
+                            recordQuarantine(quarantineKeyFor(plan.model, plan.url), plan.model, `HTTP ${status}`);
+                        }
+                        throw new Error(`External summary upstream rejected the request with HTTP ${status}`);
                     }
                     const result = parseSummary(plan.protocol, await readResponse(dispatched.response, maxResponseBytes));
                     signal.throwIfAborted();
+                    // #1682/#4403: any resolved response proves the host is reachable again —
+                    // same invariant the relay path applies to model traffic.
+                    clearUpstreamAlertsForHost(plan.url);
+                    recordUpstreamCircuitSuccess(plan.url);
                     return result;
                 } finally {
                     dispatched.clearTimer();

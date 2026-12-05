@@ -18,6 +18,7 @@
  *   bili -s pi                     force the proxy posture: spawn/attach, never inline
  *   bili export [id] [--full]     export a persisted session as a handoff doc
  *                                  (--jsonl: deterministic JSONL dump #2671)
+ *   bili handoff <id>             mint a rollover token for a persisted session (#1539)
  *   bili acp-cache diff <dir>     attribute cache breaks from ACP_DUMP_BODY dumps
  *   bili sessions ls|rm|archive|restore [id]   manage persisted sessions
  *   bili storage gc [--days N]    run the storage sweep now (--dry-run plans only)
@@ -33,6 +34,7 @@
  * for the full config-file schema (which also supports `debug`, `port`, etc.
  * — flags are just convenient overrides).
  */
+import fs from "node:fs";
 import { loadOptions, ensureConfigTemplate } from "./config.js";
 import path from "node:path";
 import { execFile } from "node:child_process";
@@ -65,10 +67,13 @@ import { runSessionsCommand, runStorageGcCommand, runStorageMigrateCommand } fro
 import { runStorageBackupCommand, runStorageRepairCommand } from "./storage-backup-repair.js";
 import { installPackFromNpm, removePackFile } from "./pack-install.js";
 import { listResolvedPacks } from "./compress-settings.js";
+import { handoffSession } from "./handoff.js";
 import { renderJson, renderText, runDiff } from "./acp-cache-diff.js";
 import { fixDshLedgers, renderDoctorReport, renderLedgerFixReport, runDoctor } from "./doctor.js";
 import { VERSION, PACKAGE_NAME, BUILD_COMMIT, BUILD_INFO, buildLine, describeChannel } from "./version.js";
 import { disableProxyService, enableProxyService, installProxyService, proxyServiceStatus, removeProxyService, restartProxyService } from "./proxy-service/service.js";
+import { BENCH_SCENARIOS, runBench } from "./bench.js";
+import { generateFixture } from "./perf-fixture.js";
 
 const HELP = `bili ${VERSION} — billion-context proxy
 
@@ -93,6 +98,7 @@ Usage:
   bili iflow [opts --] [args]      start a proxy + launch iFlow CLI against it (IFLOW_BASE_URL /bili/ rewrite)
   bili qwen [opts --] [args]       start a proxy + launch Qwen Code against it (cert-MITM)
   bili antigravity [opts --] [args] start a proxy + launch Antigravity CLI (agy) against it (CLOUD_CODE_URL /bili/ rewrite)
+  bili antigravity-desktop [opts --] [args] start a proxy + launch Antigravity Desktop (IDE) against it (same CLOUD_CODE_URL lane; probes desktop install paths)
   bili mcode [opts --] [args]      start a proxy + launch MiniMax Code against it (cert-MITM)
   bili aider [opts --] [args]      start a proxy + launch aider against it (cert-MITM)
   bili copilot [opts --] [args]    start a proxy + launch Copilot CLI against it (cert-MITM)
@@ -142,6 +148,9 @@ Usage:
   bili pack list / remove <name>   list resolvable packs / delete a local pack file
                                    (--project targets ./.billion-context/packs/ instead;
                                     install also accepts --force to replace an existing pack)
+  bili handoff <session>           list sessions / mint a rollover token for one (#1539);
+                                    paste the token into a NEW blank agent session to carry
+                                    over the ACP compression state (--output FILE)
   bili acp-cache diff <dir>        offline prefix-diff attribution over ACP_DUMP_BODY
                                    dumps: pairs adjacent requests per session and classifies
                                    each (pure-append / mid-stream-rewrite / prefix-stable-miss);
@@ -198,12 +207,22 @@ Usage:
   bili mcp                         run the bili MCP server standalone (stdio)
   bili plugin-register <id>        pre-bind a conversation to the plugin mode
                                     (--origin URL, --agent name)
+  bili bench [scenario]            perf harness (#5460 P2): boots a hermetic proxy
+                                    against a deterministic fake upstream in throwaway
+                                    XDG dirs, replays a seeded fixture as full-resend
+                                    rounds, reports p50/p95/HWM from perf.sqlite —
+                                    RECORD ONLY, never judges metrics; no scenario
+                                    lists the catalog (--rounds N, --out FILE,
+                                    --keep-workdir, --dist PATH)
+  bili fixture-gen                 emit a deterministic perf fixture — pure function
+                                    of --seed K --msgs N --shape openai|anthropic
+                                    (--out FILE writes JSON instead of stdout)
   bili --version                   print version, build time, and where this
                                    install came from (npm registry / git source /
                                    local build)
   bili --help                      show this help
 
-Launcher (bili pi / bili codex / bili claude / bili omp / bili opencode / bili hermes / bili dsh / bili codebuddy / bili qoder / bili trae / bili jcode / bili kimi / bili gemini / bili iflow / bili qwen / bili antigravity / bili mcode / bili aider / bili copilot / bili amp / bili crush / bili zed / bili goose / bili kiro):
+Launcher (bili pi / bili codex / bili claude / bili omp / bili opencode / bili hermes / bili dsh / bili codebuddy / bili qoder / bili trae / bili jcode / bili kimi / bili gemini / bili iflow / bili qwen / bili antigravity / bili antigravity-desktop / bili mcode / bili aider / bili copilot / bili amp / bili crush / bili zed / bili goose / bili kiro):
   Brings up a proxy on an independent port (a fresh instance every launch), then runs the client pointed at it via HTTPS_PROXY + the proxy's
   MITM CA — no config-file edits. Discovered HTTPS upstream domains are
   auto-whitelisted for MITM so the proxy TLS-terminates exactly the hosts the
@@ -231,6 +250,7 @@ Launcher (bili pi / bili codex / bili claude / bili omp / bili opencode / bili h
     bili iflow                            # launch iFlow CLI through the proxy (IFLOW_BASE_URL /bili/ rewrite of apis.iflow.cn/v1)
     bili qwen                             # launch Qwen Code through the proxy (cert-MITM; DashScope/Qwen gateways whitelisted by default, custom relays via --mitm-domain)
     bili antigravity                      # launch Antigravity CLI (agy) through the proxy (CLOUD_CODE_URL /bili/ rewrite of daily-cloudcode-pa.googleapis.com — real default upstream, #3129)
+    bili antigravity-desktop              # launch Antigravity Desktop (IDE) through the proxy (same CLOUD_CODE_URL lane as the CLI; probes standard desktop install paths, #4675)
     bili mcode                            # launch MiniMax Code through the proxy (cert-MITM; provider hosts from ~/.minimax*/config.yaml or the official agent.minimax.* endpoints)
     bili aider                            # launch aider through the proxy (cert-MITM; endpoint from OPENAI_API_BASE/--openai-api-base/.aider.conf.yml or api.openai.com+api.anthropic.com by default)
     bili copilot                          # launch Copilot CLI through the proxy (cert-MITM; api.githubcopilot.com + plan subdomains whitelisted by default)
@@ -274,7 +294,7 @@ Docs: https://github.com/ranxianglei/billion-context
 `;
 
 type Parsed = {
-    command: "start" | "update" | "pin" | "unpin" | "install" | "doctor" | "help" | "version" | "launch" | "test" | "export" | "plugin-register" | "mcp" | "plugin" | "acp-cache" | "service" | "sessions" | "storage" | "pack";
+    command: "start" | "update" | "pin" | "unpin" | "install" | "doctor" | "help" | "version" | "launch" | "test" | "export" | "handoff" | "plugin-register" | "mcp" | "plugin" | "acp-cache" | "service" | "sessions" | "storage" | "pack" | "bench" | "fixture-gen";
     client?: ClientName;
     /** #4368: client lane a manual `start` instance declares (KNOWN_LANES). */
     lane?: string;
@@ -295,6 +315,8 @@ type Parsed = {
     exportOutput?: string;
     exportFull?: boolean;
     exportJsonl?: boolean;
+    handoffSelector?: string;
+    handoffOutput?: string;
     registerConversationId?: string;
     pluginAction?: "install" | "remove" | "update" | "list";
     serviceAction?: "install" | "status" | "restart" | "enable" | "disable" | "remove";
@@ -328,6 +350,14 @@ type Parsed = {
     jsonOutput?: boolean;
     doctorJson?: boolean;
     doctorFix?: boolean;
+    benchScenario?: string;
+    benchRounds?: number;
+    benchKeepWorkdir?: boolean;
+    benchDist?: string;
+    outFile?: string;
+    fixtureSeed?: number;
+    fixtureMsgs?: number;
+    fixtureShape?: "openai" | "anthropic";
 };
 
 export function parseArgs(argv: string[]): Parsed {
@@ -344,6 +374,8 @@ export function parseArgs(argv: string[]): Parsed {
     let exportOutput: string | undefined;
     let exportFull = false;
     let exportJsonl = false;
+    let handoffSelector: string | undefined;
+    let handoffOutput: string | undefined;
     let pluginAction: Parsed["pluginAction"];
     let serviceAction: Parsed["serviceAction"];
     let pluginAgent: Parsed["pluginAgent"];
@@ -382,6 +414,14 @@ export function parseArgs(argv: string[]): Parsed {
     let installDuration: string | undefined;
     let installStatusCmd = false;
     let doctorFix = false;
+    let benchScenario: string | undefined;
+    let benchRounds: number | undefined;
+    let benchKeepWorkdir = false;
+    let benchDist: string | undefined;
+    let outFile: string | undefined;
+    let fixtureSeed: number | undefined;
+    let fixtureMsgs: number | undefined;
+    let fixtureShape: Parsed["fixtureShape"];
 
     for (let i = 0; i < argv.length; i++) {
         const a = argv[i]!;
@@ -466,6 +506,7 @@ export function parseArgs(argv: string[]): Parsed {
                     process.exit(2);
                 }
                 exportOutput = val;
+                handoffOutput = val;
                 break;
             }
             case "--with-mcp":
@@ -585,14 +626,83 @@ export function parseArgs(argv: string[]): Parsed {
                     console.error(`bili: ${a} requires a non-empty value`);
                     process.exit(2);
                 }
-                // #4368: loud-fail on unknown names — a typo'd lane would be
-                // recorded in the instance file and silently match no hook,
-                // re-creating exactly the worst-class misroute this flag fixes.
                 if (!(KNOWN_LANES as readonly string[]).includes(val)) {
                     console.error(`bili: unknown lane "${val}" (known lanes: ${KNOWN_LANES.join(", ")})`);
                     process.exit(2);
                 }
                 lane = val;
+                break;
+            }
+            case "--out": {
+                const val = argv[++i];
+                if (val === undefined) {
+                    console.error(`bili: ${a} requires a value`);
+                    process.exit(2);
+                }
+                outFile = val;
+                break;
+            }
+            case "--rounds": {
+                const val = argv[++i];
+                if (val === undefined) {
+                    console.error(`bili: ${a} requires a value`);
+                    process.exit(2);
+                }
+                const n = Number(val);
+                if (!Number.isInteger(n) || n < 1) {
+                    console.error(`bili: --rounds expects a positive integer (got "${val}")`);
+                    process.exit(2);
+                }
+                benchRounds = n;
+                break;
+            }
+            case "--keep-workdir":
+                benchKeepWorkdir = true;
+                break;
+            case "--dist": {
+                const val = argv[++i];
+                if (val === undefined || val.length === 0) {
+                    console.error(`bili: ${a} requires a non-empty value`);
+                    process.exit(2);
+                }
+                benchDist = val;
+                break;
+            }
+            case "--seed": {
+                const val = argv[++i];
+                if (val === undefined) {
+                    console.error(`bili: ${a} requires a value`);
+                    process.exit(2);
+                }
+                const n = Number(val);
+                if (!Number.isInteger(n) || n < 0) {
+                    console.error(`bili: --seed expects a non-negative integer (got "${val}")`);
+                    process.exit(2);
+                }
+                fixtureSeed = n;
+                break;
+            }
+            case "--msgs": {
+                const val = argv[++i];
+                if (val === undefined) {
+                    console.error(`bili: ${a} requires a value`);
+                    process.exit(2);
+                }
+                const n = Number(val);
+                if (!Number.isInteger(n) || n < 1) {
+                    console.error(`bili: --msgs expects a positive integer (got "${val}")`);
+                    process.exit(2);
+                }
+                fixtureMsgs = n;
+                break;
+            }
+            case "--shape": {
+                const val = argv[++i];
+                if (val !== "openai" && val !== "anthropic") {
+                    console.error(`bili: --shape expects openai or anthropic (got "${val ?? ""}")`);
+                    process.exit(2);
+                }
+                fixtureShape = val;
                 break;
             }
             case "-F":
@@ -679,6 +789,9 @@ export function parseArgs(argv: string[]): Parsed {
                 console.error(`bili service: unknown action "${action ?? ""}" (try "bili service install|status|restart|enable|disable|remove")`);
                 process.exit(2);
             }
+        } else if (cmd === "handoff") {
+            command = "handoff";
+            handoffSelector = positional[1];
         } else if (cmd === "plugin-register") {
             command = "plugin-register";
             registerConversationId = positional[1];
@@ -785,6 +898,11 @@ export function parseArgs(argv: string[]): Parsed {
                 process.exit(2);
             }
             storageSub = sub as Parsed["storageSub"];
+        } else if (cmd === "bench") {
+            command = "bench";
+            benchScenario = positional[1];
+        } else if (cmd === "fixture-gen") {
+            command = "fixture-gen";
         } else {
             console.error(`bili: unknown command "${cmd}" (try "bili --help")`);
             process.exit(2);
@@ -828,11 +946,11 @@ export function parseArgs(argv: string[]): Parsed {
 
     if (command === "plugin" && commandForce) pluginForce = true;
 
-    return { command, client, lane, clientArgs, mitmDomains, overrides, updateVersion, updateForce, pinDuration, pinClear, installRef, installDuration, installStatusCmd, installForce, exportSelector, exportOutput, exportFull, exportJsonl, registerConversationId, pluginAction, serviceAction, pluginAgent, pluginWithMcp, pluginSpec, pluginForce, pluginHome, acpCacheDir, acpCacheLog, acpCacheNoLog, acpCacheSession, sessionsSub, sessionsTarget, sessionsNoVacuum, sessionsApply, sessionsRestoreTarget, storageDays, storageVacuum, storageDryRun, storageSub, storageKeep, storageFrom, jsonOutput, doctorJson, doctorFix, packAction, packSpec, packProject, packForce };
+    return { command, client, lane, clientArgs, mitmDomains, overrides, updateVersion, updateForce, pinDuration, pinClear, installRef, installDuration, installStatusCmd, installForce, exportSelector, exportOutput, exportFull, exportJsonl, handoffSelector, handoffOutput, registerConversationId, pluginAction, serviceAction, pluginAgent, pluginWithMcp, pluginSpec, pluginForce, pluginHome, acpCacheDir, acpCacheLog, acpCacheNoLog, acpCacheSession, sessionsSub, sessionsTarget, sessionsNoVacuum, sessionsApply, sessionsRestoreTarget, storageDays, storageVacuum, storageDryRun, storageSub, storageKeep, storageFrom, jsonOutput, doctorJson, doctorFix, packAction, packSpec, packProject, packForce, benchScenario, benchRounds, benchKeepWorkdir, benchDist, outFile, fixtureSeed, fixtureMsgs, fixtureShape };
 }
 
 export async function main(): Promise<void> {
-    const { command, client, lane, clientArgs, mitmDomains, overrides, updateVersion, updateForce, pinDuration, pinClear, installRef, installDuration, installStatusCmd, installForce, exportSelector, exportOutput, exportFull, exportJsonl, registerConversationId, pluginAction, serviceAction, pluginAgent, pluginWithMcp, pluginSpec, pluginForce, pluginHome, acpCacheDir, acpCacheLog, acpCacheNoLog, acpCacheSession, sessionsSub, sessionsTarget, sessionsNoVacuum, sessionsApply, sessionsRestoreTarget, storageDays, storageVacuum, storageDryRun, storageSub, storageKeep, storageFrom, jsonOutput, doctorJson, doctorFix, packAction, packSpec, packProject, packForce } = parseArgs(process.argv.slice(2));
+    const { command, client, lane, clientArgs, mitmDomains, overrides, updateVersion, updateForce, pinDuration, pinClear, installRef, installDuration, installStatusCmd, installForce, exportSelector, exportOutput, exportFull, exportJsonl, handoffSelector, handoffOutput, registerConversationId, pluginAction, serviceAction, pluginAgent, pluginWithMcp, pluginSpec, pluginForce, pluginHome, acpCacheDir, acpCacheLog, acpCacheNoLog, acpCacheSession, sessionsSub, sessionsTarget, sessionsNoVacuum, sessionsApply, sessionsRestoreTarget, storageDays, storageVacuum, storageDryRun, storageSub, storageKeep, storageFrom, jsonOutput, doctorJson, doctorFix, packAction, packSpec, packProject, packForce, benchScenario, benchRounds, benchKeepWorkdir, benchDist, outFile, fixtureSeed, fixtureMsgs, fixtureShape } = parseArgs(process.argv.slice(2));
     // -c/--config fail-fast: a bare NAME that resolves to a missing
     // <configDir>/NAME.json names the typo + the available siblings instead of
     // silently starting on an empty config (see paths.ts for path behavior).
@@ -859,6 +977,46 @@ export async function main(): Promise<void> {
         if (built) process.stdout.write(`${built}\n`);
         const channel = describeChannel(VERSION, BUILD_INFO, await readPin());
         if (channel) process.stdout.write(`channel ${channel}\n`);
+        return;
+    }
+    if (command === "fixture-gen") {
+        try {
+            if (fixtureSeed === undefined || fixtureMsgs === undefined) {
+                console.error("bili fixture-gen: --seed K and --msgs N are required (e.g. bili fixture-gen --seed 42 --msgs 50)");
+                process.exit(2);
+            }
+            const fx = generateFixture({ seed: fixtureSeed, msgs: fixtureMsgs, shape: fixtureShape ?? "openai" });
+            const text = JSON.stringify({ seed: fx.seed, shape: fx.shape, count: fx.count, bytes: fx.bytes, messages: fx.messages }, null, 1);
+            if (outFile) {
+                fs.writeFileSync(outFile, text);
+            } else {
+                process.stdout.write(text + "\n");
+            }
+        } catch (error) {
+            console.error(`bili fixture-gen: ${error instanceof Error ? error.message : String(error)}`);
+            process.exit(1);
+        }
+        return;
+    }
+    if (command === "bench") {
+        if (benchScenario === undefined) {
+            const lines = BENCH_SCENARIOS.map((s) => `  ${s.id.padEnd(34)} [${s.tier.padEnd(7)}] ${s.desc}`);
+            process.stdout.write(`bench scenarios (#5460 P2 — record-only, never judges):\n${lines.join("\n")}\n\nrun: bili bench <scenario> [--rounds N] [--out FILE] [--keep-workdir] [--dist PATH]\n`);
+            return;
+        }
+        try {
+            const { artifact } = await runBench({ scenarioId: benchScenario, rounds: benchRounds, dist: benchDist, keepWorkdir: benchKeepWorkdir, log: (m) => console.error(m) });
+            const text = JSON.stringify(artifact, null, 1);
+            if (outFile) {
+                fs.writeFileSync(outFile, text);
+                console.error(`bench artifact written to ${outFile}`);
+            } else {
+                process.stdout.write(text + "\n");
+            }
+        } catch (error) {
+            console.error(`bili bench: ${error instanceof Error ? error.message : String(error)}`);
+            process.exit(1);
+        }
         return;
     }
     if (command === "acp-cache") {
@@ -1074,6 +1232,19 @@ export async function main(): Promise<void> {
         }
         return;
     }
+    if (command === "handoff") {
+        for (const [k, v] of Object.entries(overrides)) {
+            if (v !== undefined) process.env[k] = v;
+        }
+        try {
+            const text = await handoffSession(handoffSelector, { output: handoffOutput });
+            process.stdout.write(text + "\n");
+        } catch (error) {
+            console.error(`bili handoff: ${error instanceof Error ? error.message : String(error)}`);
+            process.exit(1);
+        }
+        return;
+    }
     if (command === "doctor") {
         // Read-only lane audit (#1235). Same egress/channel wiring as `bili
         // update` so the registry freshness check honors -F and updateTag.
@@ -1097,7 +1268,7 @@ export async function main(): Promise<void> {
                 // #3496: explicit repair pass — the read-only audit above stays
                 // read-only; --fix is the only thing that writes dsh-profile
                 // ledgers, and it prints every change it makes.
-                const fixes = fixDshLedgers();
+                const fixes = await fixDshLedgers(process.env, { resolveProxy: updaterResolveProxy });
                 report.ledgerFixes = fixes;
                 process.stdout.write(doctorJson ? JSON.stringify(report, null, 2) + "\n" : renderDoctorReport(report) + "\n" + renderLedgerFixReport(fixes));
                 if (fixes.some((f) => f.error !== undefined || f.residualFindings.length > 0)) process.exitCode = 1;
