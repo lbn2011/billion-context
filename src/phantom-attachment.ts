@@ -33,11 +33,13 @@ const MAX_IDS_PER_SESSION = 8192;
 const MAX_LEDGERS = 2048;
 const MAX_SHOWN_IN_WARN = 5;
 
-interface PhantomLedger { known: Set<string>; }
+interface PhantomLedger { known: Set<string>; saturatedWarned?: boolean; }
 
 const ledgers = new Map<string, PhantomLedger>();
 
-function extractIds(text: string, out: Set<string>): void {
+/** Stream every attachment-shaped identifier in `text` to `cb`; the callback
+ *  returns false to stop early (callers bound their own work, #7885). */
+function forEachId(text: string, cb: (id: string) => boolean | void): void {
     for (const re of [SHA256_ID, OBJECT_PATH_DIGEST, FILE_API_ID, JSON_FILE_ID]) {
         re.lastIndex = 0;
         let m: RegExpExecArray | null;
@@ -48,7 +50,7 @@ function extractIds(text: string, out: Set<string>): void {
             // case) so one blob dedupes against whichever form the request
             // shipped.
             const isDigest = re === SHA256_ID || re === OBJECT_PATH_DIGEST;
-            out.add(isDigest ? raw.toLowerCase() : raw);
+            if (cb(isDigest ? raw.toLowerCase() : raw) === false) return;
         }
     }
 }
@@ -72,14 +74,11 @@ function ledgerFor(sessionId: string): PhantomLedger {
  *  legitimately quotable by the model without warning. */
 export function noteKnownAttachmentIds(sessionId: string | undefined, text: string): void {
     if (!sessionId || text.length === 0) return;
-    const found = new Set<string>();
-    extractIds(text, found);
-    if (found.size === 0) return;
     const l = ledgerFor(sessionId);
-    for (const id of found) {
-        if (l.known.size >= MAX_IDS_PER_SESSION) break;
+    forEachId(text, (id) => {
+        if (l.known.size >= MAX_IDS_PER_SESSION) return false;
         l.known.add(id);
-    }
+    });
 }
 
 /** Response side: warn once per unique identifier that appears in this turn's
@@ -89,16 +88,25 @@ export function noteKnownAttachmentIds(sessionId: string | undefined, text: stri
  *  about new ids, matching request-side admission. */
 export function scanModelOutputForPhantomAttachments(sessionId: string | undefined, text: string): void {
     if (!sessionId || text.length === 0) return;
-    const found = new Set<string>();
-    extractIds(text, found);
-    if (found.size === 0) return;
     const l = ledgerFor(sessionId);
     const phantoms: string[] = [];
-    for (const id of found) {
-        if (l.known.size >= MAX_IDS_PER_SESSION) break;
-        if (l.known.has(id)) continue;
+    // #7885: the response side used to insert every unseen id with no bound —
+    // model output that keeps minting identifiers grew `known` without limit
+    // (32MB at 400k ids). Apply the same per-session cap as the request side
+    // and say once that tracking stopped instead of dropping silently.
+    let saturated = false;
+    forEachId(text, (id) => {
+        if (l.known.has(id)) return;
+        if (l.known.size >= MAX_IDS_PER_SESSION) {
+            saturated = true;
+            return false;
+        }
         l.known.add(id);
         phantoms.push(id);
+    });
+    if (saturated && !l.saturatedWarned) {
+        l.saturatedWarned = true;
+        loggerLog("warn", `[${sessionId}] [phantom-attachment] per-session id ledger reached its ${MAX_IDS_PER_SESSION}-entry cap; further unseen ids are not tracked (#7885)`);
     }
     if (phantoms.length === 0) return;
     const shown = phantoms.slice(0, MAX_SHOWN_IN_WARN).join(", ");
@@ -107,4 +115,9 @@ export function scanModelOutputForPhantomAttachments(sessionId: string | undefin
 
 export function resetPhantomLedgersForTest(): void {
     ledgers.clear();
+}
+
+/** Test-only: current ledger size for a session (#7885 cap assertion). */
+export function phantomLedgerSizeForTest(sessionId: string): number {
+    return ledgers.get(sessionId)?.known.size ?? 0;
 }
