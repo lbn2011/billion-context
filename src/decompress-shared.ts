@@ -4,6 +4,8 @@ import {
     markBlockRestoredInline,
     matchToolMessagePattern,
     parseBoundary,
+    retrieveByRef,
+    retrievedMessageId,
     searchBlocks,
     toolPathOf,
     type CompressionBlock,
@@ -21,6 +23,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { blockContentSnapshot, currentBlockView, historicalBlockCitations, mayHaveHistoricalCitations, markDirty, preCompactionArchiveOf, peekSession, findSessionByCanonicalId, type BlockView, type Session } from "./session.js";
 import { getStore } from "./persist.js";
+import { ccrEnabled, contentStoreOf } from "./store.js";
 import { safePrefix } from "./text-safe.js";
 import { decompressTmpCap as knobDecompressTmpCap } from "./knobs.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
@@ -251,9 +254,7 @@ export function resolveDecompress(
     // emit "" for optional fields, and treating that as a range request produced
     // an unsatisfiable retry loop (fill in a real range → refused in plugin mode).
     if (hasRangeArgs(args)) {
-        // #7755: range restore (startId/endId) depended on the CCR content
-        // store and was removed with it — whole-block restore still works.
-        return toolFail(`[decompress FAILED: range restore (startId/endId) was removed (#7755) — restore the whole block: {"blockId":"${blockId}"}]`);
+        return resolveDecompressRange(args, ctx, block);
     }
 
     const full = args.full === true || args.full === "true";
@@ -276,9 +277,13 @@ export function resolveDecompress(
     const restored = full ? nestedFullView(ctx.session, block, snapshot) : snapshot;
     const { text: body, count } = currentBlockView(ctx.session, block, restored, full || (!!cached && !cached.one));
     // #1336: retrieve-quality proxy — a whole-block restore where a precise
-    // path existed is the failure shape plan-aware search steering exists to
-    // prevent.
+    // path existed (per-message coverage recorded AND CCR armed ⇒ range-restore
+    // or targeted acp_retrieve would have sufficed) is the failure shape plan-
+    // aware search steering exists to prevent.
     ctx.session.stats.wholeBlockRestores = (ctx.session.stats.wholeBlockRestores ?? 0) + 1;
+    if (coveredRefSpan(ctx.session.state, block) !== null && ccrEnabled(ctx.session)) {
+        ctx.session.stats.wholeBlockRestoresPreciseAvailable = (ctx.session.stats.wholeBlockRestoresPreciseAvailable ?? 0) + 1;
+    }
 
     const header = `[Block ${blockId} content — ${count} item(s)${full ? ", full" : ""}]`;
     const toFileOut = toFilePointer(args, ctx, header, body);
@@ -705,6 +710,8 @@ const PLANNING_TOOL_PATTERNS = ["TodoWrite", "todowrite", "todo_list", "update_p
 // dominate ranking (risk mitigation from the issue).
 const PLAN_WINDOW_MESSAGES = 40;
 const PLAN_TEXT_CHAR_CAP = 4000;
+// A ref retrieved this many times earns a range-restore hint in steering.
+const REPEAT_RETRIEVE_HINT_THRESHOLD = 2;
 
 const PLAN_STOPWORDS = new Set([
     "the", "and", "for", "with", "this", "that", "from", "have", "has", "had",
@@ -914,6 +921,25 @@ function buildSteering(
             const span = coveredRefSpan(state, s.block);
             return span ? `${s.block.blockId} [${span.text} · ${span.count} msgs]` : s.block.blockId;
         }).join(", ")}`);
+    }
+    const counts = session.retrieveCountsByRef;
+    if (counts && counts.size > 0) {
+        const seen = new Set<string>();
+        const hints: string[] = [];
+        outer: for (const s of scored.slice(0, 5)) {
+            const cov = coveredMessages(state, s.block);
+            if (!cov) continue;
+            for (const { num } of cov.raws) {
+                const ref = `m${String(num).padStart(5, "0")}`;
+                const n = counts.get(ref);
+                if ((n ?? 0) >= REPEAT_RETRIEVE_HINT_THRESHOLD && !seen.has(ref)) {
+                    seen.add(ref);
+                    hints.push(`${ref} retrieved ${n} times this session — decompress({blockId:"${s.block.blockId}",startId:"${ref}",endId:"${ref}"}) may be cheaper than repeat acp_retrieve`);
+                    if (hints.length >= 2) break outer;
+                }
+            }
+        }
+        if (hints.length > 0) parts.push(hints.join("; "));
     }
     return parts.length > 0 ? `\n\n[plan-aware] ${parts.join("\n")}` : "";
 }

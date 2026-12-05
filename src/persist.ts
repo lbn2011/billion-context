@@ -4296,6 +4296,61 @@ export class SessionStore {
         return false;
     }
 
+    /** #4788 phase 2 (owner decision 2026-10-31, discussion #3916-E): the CCR
+     *  content store folds away too — by the time this runs its last growth has
+     *  provably landed (durableRevision gate above + contentStoreDirty veto,
+     *  because adoptContentStore marks dirty exactly when refs appear), so the
+     *  non-empty originals live in the unified ccr mirror and/or the
+     *  .content-store.json sidecar (payload-first write order, #2674). The proxy
+     *  is never undefined while held: saveContentStore, the ingest's ccr_json /
+     *  ccr_entries, fork records and publicSnapshotStoredRefs all see the full
+     *  set transparently — only RAM goes quiet, one narrow read per burst.
+     *  BILI_SESSION_CONTENT_STORE_PIN restores the previous always-resident
+     *  behavior for operators who want it. */
+    private dropResidentContentStore(session: Session): void {
+        // #5805: index-only saves leave the envelope stale; the lazy CCR
+        // loader would restore from the unified mirror at a full read cost
+        // while the resident set is already the freshest copy.
+        if (this.writerOffActive() || session.inFlight > 0 || !this.enabled) return;
+        if (isDroppedContentStore(session.contentStore)) return;
+        if (session.contentStoreDirty) return; // unsaved growth stays resident until its own save settles
+        if (contentStorePinned()) return;     // owner escape hatch
+        const store = session.contentStore;
+        if (!store || Object.keys(store.byRef).length === 0) return; // nothing to fold
+        const meta = session.meta ?? undefined;
+        if (!this.contentStoreLanded(session.id, meta)) {
+            // No provably-landed copy on disk — folding would make the next
+            // touch throw where a resident set still exists. Fork children are
+            // the canonical case: their store rides in the ENVELOPE's
+            // forkContentStore with no sidecar of their own; staying resident
+            // costs a few KB at fork time. The lazy loader below has exactly
+            // these two sources, so prove one of them before dropping RAM.
+            return;
+        }
+        session.contentStore = lazyContentStore(session.id, (id) =>
+            this.unifiedCcrFor(id)
+            ?? this.contentStoreById(id, { protocol: meta?.protocol, upstreamOrigin: meta?.upstreamOrigin }));
+    }
+
+    /** #4788 phase 2, landing proof for dropResidentContentStore: mirrors the
+     *  lazy loader's candidate set (unified ccr mirror first, then the same
+     *  sidecar paths readContentStoreRels probes) and answers "will the next
+     *  touch find data?" WITHOUT parsing — the mirror read is one narrow index
+     *  fetch, the rest is pure existence checks. Conservative by design: any
+     *  uncertainty keeps the store resident. */
+    private contentStoreLanded(id: string, meta?: { protocol?: string; upstreamOrigin?: string } | null): boolean {
+        if (this.unifiedCcrFor(id) !== null) return true;
+        // Same candidate set the lazy loader probes (candidateContentStorePaths);
+        // existence checks only, no parsing.
+        for (const p of this.candidateContentStorePaths(id, [
+            contentStoreRelPathFor(id, meta?.protocol, meta?.upstreamOrigin),
+            contentStoreRelPathFor(id),
+        ])) {
+            try { if (existsSync(p)) return true; } catch { /* probe only */ }
+        }
+        return false;
+    }
+
     /** #5188: recover a sidecar whose FIRST synchronous open died on a
      *  transient OS error (fd exhaustion under test/CI load, momentary
      *  disk-full, a spike of EBUSY). Before this, one failure at

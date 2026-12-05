@@ -290,6 +290,23 @@ export interface CcrConfig {
   retrieveInlineTokens?: number;
 }
 
+export interface CcrConfig {
+  enabled: boolean;
+  /** Model-facing retrieve tool name (adapters may rename, e.g. acp_retrieve). */
+  toolName: string;
+  /** Only tool results >= this many tokens are stored + replaced. 0 = all. */
+  minToolTokens: number;
+  /** Tool-name patterns (glob suffix allowed) never CCR-stored, independent of protectedTools. */
+  excludeTools: string[];
+  /** Max characters for the placeholder's head/command preview. */
+  maxHeadChars: number;
+  /** Retrieved originals below this many tokens are inlined into the
+   *  acp_retrieve tool result; at/above it they are exported to a file under
+   *  the host-provided export dir (pointer rides the tool result). Default
+   *  4000 (RETRIEVE_INLINE_TOKENS_DEFAULT). */
+  retrieveInlineTokens?: number;
+}
+
 export interface CompressionState {
   blocks: CompressionBlock[];
   messageRefs: MessageRefMap;
@@ -636,6 +653,8 @@ export interface Config {
   blockOps?: BlockOpsConfig;
   /** Persistent acp_rule reminders (see rules.ts). Absent/disabled = feature off. */
   rules?: RulesConfig;
+  /** Deterministic tool-result compression, tier 1 of the absorb gate (see crush.ts). Requires absorb enabled. */
+  crush?: CrushConfig;
   /** Lossless content-cached retrieval for oversized tool results (see ccr.ts). Absent/disabled = feature off. */
   ccr?: CcrConfig;
   messageFilters?: import("./filter/types.js").MessageFiltersConfig;

@@ -58,6 +58,42 @@ export function ccrEnabled(session: Session | undefined): boolean {
     return effectiveCcr(session)?.enabled === true;
 }
 
+export type CcrSettings = NonNullable<CompressSettings["ccr"]>;
+
+const EFFECTIVE_CCR_KEY = "effectiveCcr";
+
+/** Stamp the last-resolved CCR policy onto the session (per-request; the
+ *  processTurn loop config must match or be stripped, mirroring absorb). */
+export function storeEffectiveCcr(session: Session, ccr: CcrSettings | undefined): void {
+    session.metadata[EFFECTIVE_CCR_KEY] = ccr ?? null;
+    // [review #1273] Disarming must also drop any queued full-text injection:
+    // a retrieve issued on a lane that later switches to a non-CCR wire
+    // (responses/google, or the plugin base-config gate above) would otherwise
+    // flush as a stale trailing full-text message whenever the lane re-arms at
+    // an unrelated conversation point. [#1343] The drop is now OBSERVABLE —
+    // every acked-but-undelivered ref is logged with its reason and a
+    // corrective note is queued, instead of a silent truncate.
+    if (!ccr) {
+        const carrierRefs = carrierOf(session).map((p) => p.ref);
+        const ledgerRefs = readLedger(session).map((e) => e.ref);
+        const allRefs = [...new Set([...carrierRefs, ...ledgerRefs])];
+        if (allRefs.length > 0) dropRetrievals(session, allRefs, "CCR disarmed before delivery");
+    }
+}
+
+/** Read back the CCR policy stamped by {@link storeEffectiveCcr}. */
+export function effectiveCcr(session: Session | undefined): CcrSettings | undefined {
+    const meta = session?.metadata[EFFECTIVE_CCR_KEY];
+    if (meta && typeof meta === "object" && typeof (meta as CcrSettings).enabled === "boolean") {
+        return meta as CcrSettings;
+    }
+    return undefined;
+}
+
+export function ccrEnabled(session: Session | undefined): boolean {
+    return effectiveCcr(session)?.enabled === true;
+}
+
 // #3400: the acp_read_original_image TOOL registration gate. The rescale PASS
 // itself runs on every lane (governed by the BILI_IMAGE_RESCALE knob); only the
 // manifest registration and the annotation's invocation entry follow this stamp —
