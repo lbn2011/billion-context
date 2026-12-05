@@ -2839,6 +2839,12 @@ export async function handlePluginTool(
                 // report shouldInject=false and falsely claim every offered range
                 // is folded. mem holds it from rememberPluginMessages.
                 lastNudge: mem?.nudge,
+                // The block-content ORIGINAL cache must be built from the
+                // TAGGED processed view the model saw (the fold view above is
+                // the raw client history without ACP tags — a full decompress
+                // must return originals with citable refs; session-
+                // continuity proof).
+                blockContentSource: messages,
                 session,
                 log: (m) => deps.log("info", `[${session.id}] [plugin] ${m}`),
             }, callId, undefined, deps.signal);

@@ -279,6 +279,9 @@ export interface LoopCtx {
      *  this in transient.pluginMessages (rememberPluginMessages) and now passes
      *  it through here; lanes without one fall back to the live recompute. */
     lastNudge?: NudgeDecision;
+    /** View the block-content ORIGINAL cache is built from (see
+     *  RewriteCtx.blockContentSource). */
+    blockContentSource?: CoreMessage[];
     session: Session;
     reply?: HandoffReply;
     log: (msg: string) => void;
