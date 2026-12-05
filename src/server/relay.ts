@@ -71,7 +71,7 @@ import { billOutputUsage } from "../billing.js";
 import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
 import { recordPckAblation } from "../pck-probe.js";
 import { detectThinkingSignatureRejection, rememberStrictThinkingPosture, stripUnsignedThinkingFromWire, thinkingPostureIsStrict } from "./thinking-posture.js";
-import { applyOutputSteering, applyOutputSteeringJson } from "../output-steering.js";
+import { applyOutputSteering, applyOutputSteeringJson, applyNudgeEffortClamp, applyNudgeEffortClampJson, nudgeLowEffortDecision } from "../output-steering.js";
 import { estimateWireOverhead, outputBudgetField, readOutputBudget, writeOutputBudget } from "./budget.js";
 import { buildForwardHeaders, connectionNamedHeaders, RESPONSE_ONLY_STRIP_HEADERS, safeSessionId, UPSTREAM_HOP_HEADERS } from "./headers.js";
 import { bodyDumpEnabled, logDumpFailure } from "./observability.js";
@@ -683,6 +683,27 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                     invalidateSeparatorOwnership();
                     log("info", `[${prepared?.session.id ?? "passthrough"}] [output-steering] applied (${applied.labels.join(", ")})`);
                 }
+            }
+        }
+        // #1780: first delivered nudge only; side calls do not advance the episode.
+        if (prepared && !prepared.sidePassthrough && prepared.processedMessages.length > 0 && typeof wireBody === "string") {
+            const decision = nudgeLowEffortDecision(prepared.nudgeOutcome === "injected", prepared.session.metadata.nudgeLowEffortPrev === true, opts.compress.nudgeLowEffort === true);
+            prepared.session.metadata.nudgeLowEffortPrev = decision.nextPrev;
+            if (decision.clamp) {
+                const graph = separatorManifest !== undefined ? wireGraph() : null;
+                let changed = false;
+                if (graph !== null) {
+                    changed = applyNudgeEffortClampJson(graph, protocol);
+                    if (changed) commitGraph();
+                } else {
+                    const clamped = applyNudgeEffortClamp(wireBody, protocol);
+                    changed = clamped.changed;
+                    if (changed) {
+                        wireBody = clamped.body;
+                        invalidateSeparatorOwnership();
+                    }
+                }
+                if (changed) log("info", `[${prepared.session.id}] [nudge-low-effort] clamped thinking/effort on first nudge turn`);
             }
         }
         // #1757: compat.dropFields — AFTER every other body mutation (roles,
