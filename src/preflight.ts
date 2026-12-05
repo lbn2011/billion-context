@@ -2936,25 +2936,6 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
         // listener are served instead of queueing behind the whole compression
         // run.
         await yieldToEventLoop();
-        // #3573: client-patience admission (LLM fold path only). Rounds that
-        // make upstream calls are admitted only while the wall clock leaves
-        // room for the next one — see PREFLIGHT_WALL_BUDGET_MS above. Stopping
-        // here is progress, not failure: every completed fold is persisted, so
-        // the caller's fit gate either forwards the now-fitting payload or
-        // fails fast and the client retry resumes from the smaller view.
-        const admissionNow = Date.now();
-        if (lastRoundStart > 0) lastRoundMs = admissionNow - lastRoundStart;
-        if (round > 0 && !emergencyFold) {
-            const elapsedMs = admissionNow - wallStart;
-            const estNextMs = lastRoundMs > 0 ? lastRoundMs * 2 : 0;
-            if (elapsedMs + estNextMs > (preflightWallBudgetOverrideMs ?? PREFLIGHT_WALL_BUDGET_MS)) {
-                wallBudgetHit = true;
-                wallStopAfterRounds = round;
-                deps.log("warn", `[preflight] stopping after round ${round}: ${elapsedMs}ms elapsed + ~${estNextMs}ms for the next round exceeds the wall budget (${preflightWallBudgetOverrideMs ?? PREFLIGHT_WALL_BUDGET_MS}ms) — ${result.compressedRanges} fold(s) from this attempt are persisted; the client retry resumes from the smaller view (#3573)`);
-                break;
-            }
-        }
-        lastRoundStart = admissionNow;
         // Re-run the pipeline each round: a successful compress hides its
         // range behind a new block, changing the visible view; refs stay
         // stable per-session snapshots (#387), but which ranges are

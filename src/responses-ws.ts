@@ -169,11 +169,6 @@ function untypedErrorEnvelope(frame: unknown): { frame: JsonObject; error: JsonO
     return { frame, error: frame.error };
 }
 
-function isPrewarmProbe(body: JsonObject): boolean {
-    return body.generate === false && Array.isArray(body.input) && body.input.every(item =>
-        object(item) && (item.type === undefined || item.type === "message") && (item.role === "developer" || item.role === "system" || item.role === "user"));
-}
-
 function describeEventType(frame: unknown): string {
     if (frame === null) return "null";
     if (!object(frame)) return Array.isArray(frame) ? "array" : String(typeof frame);

@@ -1,8 +1,8 @@
 import type {
+  CcrConfig,
   Config,
   CompressionState,
   CoreMessage,
-  ResolvedCcrConfig,
 } from "./types.js";
 import { refForRaw, BLOCKED_REF } from "./refs.js";
 import { ACP_TOOL_NAMES, BLOCK_OP_TOOL_NAMES } from "./compress-tools.js";
@@ -52,7 +52,7 @@ export const RETRIEVE_TOOL_NAME = "acp_retrieve";
  *  the pointer. Mirrors the arrival-time store threshold. */
 export const RETRIEVE_INLINE_TOKENS_DEFAULT = 4000;
 
-export const DEFAULT_CCR_CONFIG: ResolvedCcrConfig = {
+export const DEFAULT_CCR_CONFIG: CcrConfig = {
   enabled: false,
   toolName: RETRIEVE_TOOL_NAME,
   minToolTokens: 4000,
@@ -61,7 +61,7 @@ export const DEFAULT_CCR_CONFIG: ResolvedCcrConfig = {
   retrieveInlineTokens: RETRIEVE_INLINE_TOKENS_DEFAULT,
 };
 
-export function resolveCcrConfig(config: Config): ResolvedCcrConfig {
+export function resolveCcrConfig(config: Config): CcrConfig {
   return { ...DEFAULT_CCR_CONFIG, ...config.ccr };
 }
 
@@ -361,7 +361,9 @@ export function restoreStoredPlaceholderText(
   });
 }
 
-export interface RetrieveOptions {
+export interface ApplyRetrieveInput {
+  store: MessageContentStore;
+  ref: string;
   /** Host-managed directory for exported originals. When set, originals
    *  with entry.tokens >= inlineTokenLimit are exported to
    *  `<dir>/<ref>.txt` (an effect the host writes; the kernel performs no
@@ -372,11 +374,6 @@ export interface RetrieveOptions {
    *  resolveCcrConfig(config).retrieveInlineTokens; defaults to
    *  RETRIEVE_INLINE_TOKENS_DEFAULT (4000). */
   inlineTokenLimit?: number;
-}
-
-export interface ApplyRetrieveInput extends RetrieveOptions {
-  store: MessageContentStore;
-  ref: string;
 }
 
 export type ApplyRetrieveResult =

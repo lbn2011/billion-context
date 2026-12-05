@@ -2,21 +2,14 @@ import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
 
-// Match every Han extension plus kana/Hangul, with an allocation-free ASCII fast path.
-const CJK_RANGE_RE = /[\p{Script=Han}\u3040-\u30ff\uac00-\ud7af]/u;
-
 export function defaultCountTokens(text: string): number {
   if (!text) return 0;
-  if (!CJK_RANGE_RE.test(text)) return Math.ceil(text.length / 4);
-  let cjkCount = 0;
-  let cjkUnits = 0;
-  for (const char of text) {
-    if (CJK_RANGE_RE.test(char)) {
-      cjkCount++;
-      cjkUnits += char.length;
-    }
-  }
-  return cjkCount + Math.ceil((text.length - cjkUnits) / 4);
+  // CJK chars tokenize ~1:1 (chars/4 badly underestimates them). Count them
+  // directly, then estimate the non-CJK remainder with chars/4 so digits,
+  // punctuation, and symbols in code/JSON are not dropped to zero.
+  const cjk = text.match(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g);
+  const cjkCount = cjk?.length ?? 0;
+  return cjkCount + Math.ceil((text.length - cjkCount) / 4);
 }
 
 export function estimateMessageTokens(text: string | undefined): number {

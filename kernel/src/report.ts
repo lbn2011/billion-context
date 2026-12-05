@@ -1,4 +1,4 @@
-import { clampPrefix, scrubLoneSurrogates } from "./truncate.js";
+import { clampPrefix } from "./truncate.js";
 import { isToolMessage } from "./message-kind.js";
 import { BLOCKED_REF, orderedRefPair, refForRaw } from "./refs.js";
 import { countMessageTokens } from "./tokenize.js";
@@ -14,12 +14,7 @@ import {
   collectAgedCompressCallIds,
   isCompressToolName,
 } from "./protected.js";
-import {
-  computeProtectedRefs,
-  crossingOwnersBetween,
-  ownedHoles,
-  refNumber,
-} from "./recommend.js";
+import { computeProtectedRefs } from "./recommend.js";
 import {
   buildProjectionShared,
   collectCoverage,
@@ -41,18 +36,6 @@ function formatTokens(n: number): string {
 function pct(n: number, total: number): number {
   if (n <= 0 || total <= 0) return 0;
   return Math.round((n / total) * 100);
-}
-
-// #6168: bound + clean a projection exception for display on a flag line —
-// one bad row must not flood a status report, and the reason must survive
-// intact enough to distinguish a stale ref from other failures (the old flat
-// "refs unresolvable" verdict misdiagnosed known protection as ledger
-// corruption; #5667 family).
-function cleanProjectionError(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err);
-  const single = raw.replace(/\s+/g, " ").trim();
-  if (single.length <= 100) return single || "projection failed";
-  return `${single.slice(0, 97)}...`;
 }
 
 function numericPart(blockId: string): number {
@@ -556,17 +539,6 @@ function renderUncompressedRanges(
   // ordering would mis-sort equal-size ranges.
   if (sort !== "time")
     merged.sort((a, b) => b.tokens - a.tokens || a.startIndex - b.startIndex);
-  // Honest span labels: rows derived from surface-replacing views can bridge
-  // folded territory (the covered ids left no array slot or gap flag). Name
-  // the hiding active blocks inline — display only, eligibility untouched.
-  const holes = ownedHoles(state);
-  const crossedFolded = (r: Merged): string | undefined => {
-    const [lo, hi] = orderedRefPair(r.startRef, r.endRef);
-    const loN = refNumber(lo);
-    const hiN = refNumber(hi);
-    if (loN === null || hiN === null) return undefined;
-    return crossingOwnersBetween(holes, loN, hiN)?.join(", ");
-  };
   // #3236: screen displayed rows through the SAME projection applySingleRange
   // executes so a row that would be rejected wholesale carries a ⚠ flag. The
   // diagnostic view flags rather than drops — it must keep showing what is
@@ -607,18 +579,13 @@ function renderUncompressedRanges(
           protectedMessageIds: protectedRefs,
           shared,
         });
-      } catch (err) {
-        // #6168: range rows are built from resolvable refs only (rangeable),
-        // so a throw here is a GENUINE projection failure — surface its real
-        // reason, not the flat "refs unresolvable" misdiagnosis (#5667 family).
-        return `\u26a0 not foldable: ${cleanProjectionError(err)}`;
+      } catch {
+        return "\u26a0 not foldable: refs unresolvable";
       }
       if (proj.fatal?.kind === "zone")
         return "\u26a0 not foldable: protected zone only";
       if (proj.fatal?.kind === "split")
         return `\u26a0 not foldable: would split ${splitDescOf(proj)}`;
-      if (proj.fatal?.kind === "window")
-        return "\u26a0 not foldable: would merge block(s) beyond the requested ref window";
       if (proj.filteredIds.length === 0 && proj.consumedBlockIds.length === 0)
         return "\u26a0 not foldable: nothing new to fold";
       return null;
@@ -637,9 +604,8 @@ function renderUncompressedRanges(
           ? r.startRef
           : orderedRefPair(r.startRef, r.endRef).join("–");
       const flag = flagFor ? flagFor(r) : null;
-      const crossed = crossedFolded(r);
       lines.push(
-        `  ${range}  (${r.count} msgs, ${formatTokens(r.tokens)}${r.count > 1 ? ` (${Math.round(r.tokens / r.count)}/msg)` : ""}) ${dominantTool(r.toolTokens)}${crossed ? ` · spans folded ${crossed}` : ""}${flag ? `  ${flag}` : ""}`,
+        `  ${range}  (${r.count} msgs, ${formatTokens(r.tokens)}${r.count > 1 ? ` (${Math.round(r.tokens / r.count)}/msg)` : ""}) ${dominantTool(r.toolTokens)}${flag ? `  ${flag}` : ""}`,
       );
     }
     if (merged.length > limit) {
@@ -872,9 +838,7 @@ export function buildRecap(state: CompressionState, blockId?: string): string {
       return `Block ${blockId} not found. Active blocks: ${activeList}`;
     }
     if (!block.active) {
-      return block.supersedesBlockId
-        ? `Block ${blockId} is inactive (deactivated by nested compression, superseded by ${block.supersedesBlockId}).`
-        : `Block ${blockId} is inactive (deactivated by nested compression).`;
+      return `Block ${blockId} is inactive (deactivated by nested compression).`;
     }
     const range = `${block.effectiveMessageIds.length} messages`;
     return `[Compressed conversation section]\n${block.summary}\n\n[${blockId} | ${range} | topic: "${block.topic ?? "(none)"}"]`;

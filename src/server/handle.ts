@@ -4765,7 +4765,6 @@ export function reserveJudgingWindow(input: {
     // headroom; reserving bili's default share on top double-counts it and
     // walls the session below codex's own auto-compact point. An explicit
     // operator outputHeadroomMaxPct and a proven completion share still apply.
-    const operatorHeadroomCap = resolvedHeadroomCompress.outputHeadroomMaxPct !== undefined;
     const skipForCodexWindow = codexWindowNetsOutput && !operatorHeadroomCap;
     const reserveByProtocol = shouldReserveOutputHeadroom(protocol, headroomOrigin, requestModel) && !skipForCodexWindow;
     if (skipForCodexWindow && provenReserve === 0) {

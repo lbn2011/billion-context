@@ -907,3 +907,58 @@ entries:
     desc_ja: "クリーンな再送とみなす追記テールの最大メッセージ数。この範囲ならフォールド照合はバックボーンを前進させるだけで、クレーム梯子全体を走査しない。78k メッセージの定常ターンではその走査に 7.5 秒中 3.2 秒を要した。"
     site_en: "Largest appended tail still treated as a clean resend (default 512 messages)."
     site_zh: "仍按干净重发处理的最大追加尾部（默认 512 条消息）。"
+  - key: compress.nudgeAdaptive
+    type: boolean
+    default: "true"
+    group: compress
+    id: cw.nad
+    render: compress-row
+    desc_en: "Adaptive nudge cadence: scale the growth gate to the observed foldable mass instead of the flat default (#5937)."
+    desc_zh: "自适应提醒节奏：按观测到的可折叠质量缩放增长门槛，而不是固定默认值（#5937）。"
+    desc_ja: "適応型ナッジ間隔：固定デフォルトではなく、観測された折りたたみ可能量に成長ゲートを合わせる (#5937)。"
+    site_en: "Adaptive nudge cadence (default true): the growth gate tracks the observed foldable mass."
+    site_zh: "自适应提醒节奏（默认开）：增长门槛跟随观测到的可折叠质量。"
+  - key: compress.nudgeGrowthMin
+    type: number
+    default: "derived (nudgeGrowthTokens)"
+    group: compress
+    id: cw.ngn
+    render: compress-row
+    desc_en: "Lower clamp for the adaptive growth gate; unset = derived from nudgeGrowthTokens."
+    desc_zh: "自适应增长门槛的下限；未设置时由 nudgeGrowthTokens 派生。"
+    desc_ja: "適応型成長ゲートの下限。未設定の場合は nudgeGrowthTokens から導出される。"
+    site_en: "Lower clamp for the adaptive growth gate (default derived from nudgeGrowthTokens)."
+    site_zh: "自适应增长门槛的下限（默认由 nudgeGrowthTokens 派生）。"
+  - key: compress.nudgeGrowthMax
+    type: number
+    default: "derived (2 × nudgeGrowthTokens)"
+    group: compress
+    id: cw.ngx
+    render: compress-row
+    desc_en: "Upper clamp for the adaptive growth gate; unset = 2 × nudgeGrowthTokens."
+    desc_zh: "自适应增长门槛的上限；未设置时为 nudgeGrowthTokens 的 2 倍。"
+    desc_ja: "適応型成長ゲートの上限。未設定の場合は nudgeGrowthTokens の 2 倍。"
+    site_en: "Upper clamp for the adaptive growth gate (default 2 × nudgeGrowthTokens)."
+    site_zh: "自适应增长门槛的上限（默认 2 倍 nudgeGrowthTokens）。"
+  - key: compress.preserveRecentTurns
+    type: number
+    default: "0"
+    group: compress
+    id: cw.prt2
+    render: compress-row
+    desc_en: "Soft-protect the most recent N conversational turns (user + assistant pairs) from folds; 0 disables turn-based protection."
+    desc_zh: "按对话轮次（用户+助手成对）软保护最近 N 轮不被折叠；0 关闭按轮次保护。"
+    desc_ja: "直近 N 往復（ユーザー + アシスタントの組）を折りたたみからソフト保護する。0 で無効。"
+    site_en: "Soft-protect the most recent N turns from folds (default 0 = off)."
+    site_zh: "按轮次软保护最近 N 轮不被折叠（默认 0 关闭）。"
+  - key: compress.protectUserMessages
+    type: boolean
+    default: "false"
+    group: compress
+    id: cw.pum
+    render: compress-row
+    desc_en: "Never fold user-authored messages; the model keeps every instruction verbatim at the cost of a larger tail."
+    desc_zh: "永不折叠用户消息；模型保留全部指令原文，代价是尾部更大。"
+    desc_ja: "ユーザー作成のメッセージを折りたたまない。指示はすべて原文で残るが、テールが大きくなる。"
+    site_en: "Never fold user messages (default off)."
+    site_zh: "永不折叠用户消息（默认关）。"

@@ -316,6 +316,12 @@ This index is generated from `website/config-reference/*.yaml` — edit the seed
 | `codexCompact` | "intercept" \| "pass" | "intercept" | BILI_CODEX_COMPACT | Handle Codex's compaction requests inside bili (intercept, default) or forward them upstream (pass): the explicit forms (compaction_trigger + /responses/compact) and the inline auto-compact that transits as an ordinary turn, detected by its SUMMARIZATION_PROMPT template (#3008) — a user-overridden compact_prompt falls out of detection and transits verbatim; a compaction bili only observed (pass/gate) is rebased post-hoc (#2372). The forged handoff is coverage-complete (#4035): besides the active block summaries it carries the recent work since the last fold (the uncovered tail) — trigger form as structured items in the v2 blob envelope (expanded on echo), prompt form rendered into the adopted summary text. |
 | `decompressTmpCap` | number | 50 | BILI_DECOMPRESS_TMP_CAP | Size cap (blocks) for temporary decompressed content held in-session. |
 
+**Audit (offline accounting)**
+
+| Key | Type | Default | Env | Description |
+|-----|------|---------|-----|-------------|
+| `audit.offline.enabled` | boolean | false | — | Offline audit mode: count-only accounting with no alerts and no model calls (env BILI_AUDIT_OFFLINE_ENABLED overrides). |
+
 **Compression (global level)**
 
 | Key | Type | Default | Env | Description |
@@ -415,6 +421,11 @@ This index is generated from `website/config-reference/*.yaml` — edit the seed
 | `compress.cacheLedgerLinesMax` | number (≥ 0) | 0 | BILI_CACHE_LEDGER_LINES_MAX | Cap on the cache-ledger `lines` array kept in session metadata. The ledger rides inside metadata_json, which is rewritten as one blob on every save; unbounded, one session reached 39,448 lines / 16.7 MiB and made each save multi-second. Off by default (0 = unlimited) because the ledger is a diagnostic history; opt in to bound the per-save cost. |
 | `compress.foldMaxOrder` | number (≥ 1) | 32768 | BILI_FOLD_MAX_ORDER | Length of the fold order backbone (ids + positional canon) persisted in session metadata, and the anchor window kept alongside it. Larger values tolerate longer client resends before the backbone is treated as stale; the default keeps the blob near 4.6 MB on a 1,400-block session. |
 | `compress.foldFastResendDelta` | number (≥ 1) | 512 | BILI_FOLD_FAST_RESEND_DELTA | Largest appended tail (in messages) still recognized as a clean resend: the fold reconcile pass then rolls the backbone forward instead of walking the full claim ladder. On a 78k-message steady-state turn that walk cost 3.2 s of a 7.5 s local turn. |
+| `compress.nudgeAdaptive` | boolean | true | — | Adaptive nudge cadence: scale the growth gate to the observed foldable mass instead of the flat default (#5937). |
+| `compress.nudgeGrowthMin` | number | derived (nudgeGrowthTokens) | — | Lower clamp for the adaptive growth gate; unset = derived from nudgeGrowthTokens. |
+| `compress.nudgeGrowthMax` | number | derived (2 × nudgeGrowthTokens) | — | Upper clamp for the adaptive growth gate; unset = 2 × nudgeGrowthTokens. |
+| `compress.preserveRecentTurns` | number | 0 | — | Soft-protect the most recent N conversational turns (user + assistant pairs) from folds; 0 disables turn-based protection. |
+| `compress.protectUserMessages` | boolean | false | — | Never fold user-authored messages; the model keeps every instruction verbatim at the cost of a larger tail. |
 
 **Provider route fields**
 

@@ -127,33 +127,6 @@ export function isCodexCatalogRequest(url: string, init: FetchOptions): boolean 
     }
 }
 
-function awaitCatalogAbort<T>(pending: Promise<T>, signal: AbortSignal, onLate?: (value: T) => void): Promise<T> {
-    return new Promise<T>((resolve, reject) => {
-        let settled = false;
-        const finish = (complete: () => void) => {
-            if (settled) return;
-            settled = true;
-            signal.removeEventListener("abort", abort);
-            complete();
-        };
-        const abort = () => finish(() => reject(signal.reason ?? new DOMException("Aborted", "AbortError")));
-        void pending.then(
-            (value) => {
-                if (settled) {
-                    // Round already settled (deadline or caller abort): late-response cleanup
-                    // is best-effort and must not surface past the settled outcome.
-                    try { onLate?.(value); } catch { /* best-effort cleanup */ }
-                    return;
-                }
-                finish(() => resolve(value));
-            },
-            (error: unknown) => finish(() => reject(error)),
-        );
-        signal.addEventListener("abort", abort, { once: true });
-        if (signal.aborted) abort();
-    });
-}
-
 export function createCodexCatalogFetch(
     options: {
         directory?: string | null;

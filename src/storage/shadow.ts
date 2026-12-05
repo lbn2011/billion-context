@@ -2248,25 +2248,6 @@ function warnCorruptSkips(
     }
 }
 
-/** #7335: poison-row isolation report — unparseable rows the builder skipped
- *  so a single corrupt row cannot abort the whole load (previously one bad
- *  row threw out of finish(), the session was rebuilt from scratch and every
- *  block and ref was discarded). */
-function warnCorruptSkips(
-    id: string,
-    builder: { skippedCorruptRows: { table: string; key: string; error: string }[] },
-): void {
-    const rows = builder.skippedCorruptRows;
-    if (rows.length > 0) {
-        loggerLog(
-            "warn",
-            `[storage] unified view degraded for ${id}: ${rows.length} unparseable row(s) skipped (${rows
-                .map((r) => `${r.table} ${r.key}: ${r.error}`)
-                .join("; ")}); the session loaded without them (#7335)`,
-        );
-    }
-}
-
 function shadowDigest(view: unknown): string {
     return canonicalDigest(view);
 }

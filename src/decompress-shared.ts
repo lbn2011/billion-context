@@ -1305,10 +1305,6 @@ export function executeSearchContext(
         const inactiveNote = b.active ? "" : foreignSessionId ? " [inactive]" : ` [inactive — folded away; decompress ${b.blockId} restores it]`;
         return `${b.blockId} (T${b.tier}) "${topic}"${spanNote}${restoreWarnings.get(b.blockId) ?? inactiveNote}\n  ${preview}`;
     });
-    const origLines = origHits.map(({ blockId, preview, spanText, count }) => {
-        const action = restoreWarnings.get(blockId) ?? (foreignSessionId ? "" : ` [decompress ${blockId} with full:true for the full record]`);
-        return `${blockId} (original text, not in any summary)${spanText ? ` [${spanText}${count ? ` · ${count} msgs` : ""}]` : ""}${action}\n  ${preview}`;
-    });
     const origLabel = pool.length > 0 ? "original text, summary not listed above" : "original text, not in any summary";
     const origLines = origHits.map(({ r, spanText, count }) =>
         `${r.blockId} (${origLabel})${spanText ? ` [${spanText}${count ? ` · ${count} msgs` : ""}]` : ""}\n  ${r.preview}`

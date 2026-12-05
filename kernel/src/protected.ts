@@ -139,9 +139,6 @@ export function collectAgedCompressCallIds(
  *  - `decompress`: large restored content as an inline tool result.
  *  - `search_context`: large result lists (10 ranked hits with previews).
  *  - `read`: file/image contents — the largest common source of context bloat.
- *  - `read_file`: same as `read` but the name Hermes (and some other hosts)
- *    use; without it a ~10 KB file read eats half the 5000-token recent-zone
- *    budget and pins the zone back over older ranges forever (#7726).
  *  - `bash`: command output (build/test/logs) — frequently large and spent.
  *
  *  Note: this only affects the recent-zone computation. Such messages remain
@@ -150,7 +147,6 @@ export const NEVER_PRESERVE_RECENT_TOOLS = [
   "decompress",
   "search_context",
   "read",
-  "read_file",
   "bash",
 ] as const;
 
@@ -318,22 +314,6 @@ export function virtualToolPathOf(
   return config.messagePathOf?.(msg);
 }
 
-/** True for a genuine user text message — role "user", plain text content,
- *  not a pasted summary carrier. #4593 protectUserMessages hard-protection
- *  rides on this: user instructions are the only non-regenerable input in a
- *  session (tool results can be re-run, summaries rewritten), so once one
- *  leaves the wire it can no longer be checked verbatim. Summary carriers
- *  are excluded so tier-merge of blocks that contain user messages stays
- *  possible; host-injected runtime-context user messages ARE protected on
- *  purpose (conservative default: over-protecting costs compression ratio,
- *  under-protecting loses an instruction). */
-export function isUserTextMessage(msg: CoreMessage): boolean {
-  if (msg.role !== "user") return false;
-  if (msg.contentType !== "text") return false;
-  if (msg.text?.startsWith(SUMMARY_HEADER)) return false;
-  return true;
-}
-
 /** #5109: the newest HUMAN user request — the Rule-3 protection anchor.
  *  Backward scan skipping (a) bili's own summary carriers and covered ids
  *  (same predicate as recommend's isSyntheticOrPruned, restated here to keep
@@ -365,19 +345,12 @@ export function lastUserAnchor(
 
 export function isMessageProtected(
   msg: CoreMessage,
-  config: Pick<Config, "protectedTools" | "isToolProtected" | "isMessageProtected" | "messagePathOf" | "isCompressTool" | "protectUserMessages">,
+  config: Pick<Config, "protectedTools" | "isToolProtected" | "isMessageProtected" | "messagePathOf" | "isCompressTool">,
   failedToolCallIds?: ReadonlySet<string>,
 ): boolean {
   // Host-declared message-level protection (#2419): applies to ANY content
   // type and outranks everything below — the host owns the decision.
   if (config.isMessageProtected?.(msg)) return true;
-
-  // #4593: user-text hard protection (protectUserMessages). Checked before
-  // the tool-path branches because its domain (role "user" text) never
-  // overlaps them.
-  if (config.protectUserMessages === true && isUserTextMessage(msg)) {
-    return true;
-  }
 
   // #4289: a compress exchange that applied ZERO ranges is refuse, not
   // metadata — no block carries its arguments and decompress never consults
@@ -791,38 +764,15 @@ export function isPlainTextSystemMessage(raw: unknown): boolean {
   );
 }
 
-/** #6949: top-level keys a responses message item may carry beyond
- *  type/role/content without becoming structural. `id` is the standard item
- *  id — the plain-text rewrite path (wire/responses.ts) already re-emits
- *  plain-text items without it. `internal_chat_message_metadata_passthrough`
- *  is Codex's per-message bookkeeping (turn_id, content_item_kinds,
- *  provenance): the model never reads it and it dies with the message on
- *  fold. Strict shape checks — a different value shape still pins, and any
- *  OTHER unknown key keeps the conservative #4166 behavior. */
-function isHarmlessResponsesItemKey(key: string, value: unknown): boolean {
-  if (key === "id") return typeof value === "string";
-  if (key === "internal_chat_message_metadata_passthrough")
-    return (
-      typeof value === "object" && value !== null && !Array.isArray(value)
-    );
-  return false;
-}
-
 /** #4166: plain-text responses system/developer item — content is a
  *  string or an all-text parts array (input_text/output_text), so its bytes
- *  live entirely in `text` and folding loses nothing structural. #6949:
- *  known-harmless top-level metadata keys (isHarmlessResponsesItemKey)
- *  don't make the item structural either. */
+ *  live entirely in `text` and folding loses nothing structural. */
 function isPlainTextResponsesSystemItem(raw: unknown): boolean {
   const m = asObj(raw);
   if (
     !m ||
     Object.keys(m).some(
-      (k) =>
-        k !== "type" &&
-        k !== "role" &&
-        k !== "content" &&
-        !isHarmlessResponsesItemKey(k, m[k]),
+      (k) => k !== "type" && k !== "role" && k !== "content",
     )
   )
     return false;

@@ -30,7 +30,7 @@ export function defaultConfig(
     promotionThreshold: 5,
     truncate: { threshold: 0.95, terminalEscapeAfter: 3 },
     compress: {
-      minCompressRange: 1250,
+      minCompressRange: 5000,
       maxSummaryLength: 20000,
       minSummaryLength: 50,
     },
@@ -44,11 +44,18 @@ export function defaultConfig(
     absorb: {
       enabled: false,
       toolName: "absorb",
-      // Absorb threshold (issue #352): forced distillation only fires above
-      // this bar; smaller tool results stay in the view verbatim.
+      // Raised 1000 → 4000 (issue #352): lossless CCR takes over large-result
+      // handling; absorb's forced distillation only fires above the new bar.
       minToolTokens: 4000,
       contextThresholdPct: 0,
       excludeTools: [],
+    },
+    ccr: {
+      enabled: false,
+      toolName: "acp_retrieve",
+      minToolTokens: 4000,
+      excludeTools: [],
+      maxHeadChars: 96,
     },
   };
   return {
@@ -61,6 +68,7 @@ export function defaultConfig(
     absorb: overrides.absorb
       ? { ...base.absorb, ...overrides.absorb }
       : base.absorb,
+    ccr: overrides.ccr ? { ...base.ccr, ...overrides.ccr } : base.ccr,
   };
 }
 
@@ -143,37 +151,19 @@ export function validateConfig(config: Config): string[] {
   ) {
     errors.push("preserveRecentTools must be a string array");
   }
-  if (
-    config.preserveRecentTurns !== undefined &&
-    (!Number.isFinite(config.preserveRecentTurns) ||
-      config.preserveRecentTurns < 0)
-  ) {
-    errors.push("preserveRecentTurns must be a finite number >= 0");
-  }
-  if (
-    config.protectUserMessages !== undefined &&
-    typeof config.protectUserMessages !== "boolean"
-  ) {
-    errors.push("protectUserMessages must be a boolean");
-  }
   if (config.absorb) {
-    const absorb = config.absorb;
-    if (
-      absorb.enabled &&
-      absorb.toolName !== undefined &&
-      (typeof absorb.toolName !== "string" || absorb.toolName === "")
-    ) {
+    if (config.absorb.enabled && !config.absorb.toolName) {
       errors.push("absorb.toolName must be a non-empty string when enabled");
     }
     if (
-      absorb.minToolTokens !== undefined &&
-      (!Number.isFinite(absorb.minToolTokens) || absorb.minToolTokens < 0)
+      !Number.isFinite(config.absorb.minToolTokens) ||
+      config.absorb.minToolTokens < 0
     ) {
       errors.push("absorb.minToolTokens must be >= 0");
     }
     if (
-      absorb.contextThresholdPct !== undefined &&
-      (absorb.contextThresholdPct < 0 || absorb.contextThresholdPct > 1)
+      config.absorb.contextThresholdPct < 0 ||
+      config.absorb.contextThresholdPct > 1
     ) {
       errors.push("absorb.contextThresholdPct must be in [0, 1]");
     }
@@ -194,23 +184,18 @@ export function validateConfig(config: Config): string[] {
     }
   }
   if (config.ccr) {
-    const ccr = config.ccr;
-    if (
-      ccr.enabled &&
-      ccr.toolName !== undefined &&
-      (typeof ccr.toolName !== "string" || ccr.toolName === "")
-    ) {
+    if (config.ccr.enabled && !config.ccr.toolName) {
       errors.push("ccr.toolName must be a non-empty string when enabled");
     }
     if (
-      ccr.minToolTokens !== undefined &&
-      (!Number.isFinite(ccr.minToolTokens) || ccr.minToolTokens < 0)
+      !Number.isFinite(config.ccr.minToolTokens) ||
+      config.ccr.minToolTokens < 0
     ) {
       errors.push("ccr.minToolTokens must be >= 0");
     }
     if (
-      ccr.maxHeadChars !== undefined &&
-      (!Number.isFinite(ccr.maxHeadChars) || ccr.maxHeadChars < 0)
+      !Number.isFinite(config.ccr.maxHeadChars) ||
+      config.ccr.maxHeadChars < 0
     ) {
       errors.push("ccr.maxHeadChars must be >= 0");
     }

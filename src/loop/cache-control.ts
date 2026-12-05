@@ -409,3 +409,23 @@ export function stampSystemWithinAnthropicBudget(
     const remainingBudget = Math.max(0, ANTHROPIC_BREAKPOINT_BUDGET - reservedNonMsg - (effectiveMarks?.size ?? 0));
     return stampAnthropicSystemCacheControl(systemOut, true, remainingBudget);
 }
+
+/** Count explicit cache_control breakpoints on Anthropic system blocks. */
+export function countAnthropicSystemCacheControls(system: unknown): number {
+  if (!Array.isArray(system)) return 0;
+  let count = 0;
+  for (const block of system) {
+    if (typeof block === "object" && block !== null && "cache_control" in block) count += 1;
+  }
+  return count;
+}
+
+/** Count explicit cache_control breakpoints on Anthropic tool definitions. */
+export function countAnthropicToolsCacheControls(tools: unknown): number {
+  if (!Array.isArray(tools)) return 0;
+  let count = 0;
+  for (const tool of tools) {
+    if (typeof tool === "object" && tool !== null && "cache_control" in tool) count += 1;
+  }
+  return count;
+}

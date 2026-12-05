@@ -181,6 +181,7 @@ qwen / mcode / aider / copilot / amp / goose      (full list: bili --help)</code
           <thead><tr><th data-i18n="d.cf.th_param">Parameter</th><th data-i18n="d.cf.th_type">Type</th><th data-i18n="d.cf.th_desc">What it does</th></tr></thead>
           <tbody>
 <!-- bili:gen compress-table -->
+            <tr><td class="mono">enabled</td><td class="mech">boolean</td><td data-i18n="au.off">Offline audit mode (default false): count-only, no alerts, no model calls.</td></tr>
             <tr><td class="mono">modelContextLimit</td><td class="mech">number | "N%"</td><td data-i18n="cw.mcl">Effective context window (tokens or "N%"): denominator of the usage ratio and a hard preflight wall. Highest-priority window source below upstream 400 evidence — overrides per-route / per-model declarations plus the top-level default; also the wall for every token-measured egress guard (post-fold fit proof, relay egress fuse, DSH host-side oversize gate), where an explicit declaration disables the fuse's 1M anti-guess floor (#5937).</td></tr>
             <tr><td class="mono">maxContextLimit</td><td class="mech">number | "N%"</td><td data-i18n="cw.mxcl">Forced-compression nudge threshold (default "75%"): once history passes this share of the window the nudge fires immediately, bypassing the growth gates. Not a hard cap.</td></tr>
             <tr><td class="mono">nudgeEscalationPct</td><td class="mech">number | "N%"</td><td data-i18n="cw.nesc">Host-side escalation-nudge line (default 0.7): injects a compression nudge once usage crosses this ratio even while the kernel cadence stays silent — covers the climb below maxContextLimit (#5230). Host-only, never sent to the kernel; an absent or non-positive value keeps the 0.7 default byte-for-byte.</td></tr>
@@ -226,6 +227,11 @@ qwen / mcode / aider / copilot / amp / goose      (full list: bili --help)</code
             <tr><td class="mono">cacheLedgerLinesMax</td><td class="mech">number (≥ 0)</td><td data-i18n="cw.cllm">Cap on cache-ledger lines retained in session metadata (default 0 = unlimited).</td></tr>
             <tr><td class="mono">foldMaxOrder</td><td class="mech">number (≥ 1)</td><td data-i18n="cw.fmo">Fold order backbone length persisted in session metadata (default 32768).</td></tr>
             <tr><td class="mono">foldFastResendDelta</td><td class="mech">number (≥ 1)</td><td data-i18n="cw.ffrd">Largest appended tail still treated as a clean resend (default 512 messages).</td></tr>
+            <tr><td class="mono">nudgeAdaptive</td><td class="mech">boolean</td><td data-i18n="cw.nad">Adaptive nudge cadence (default true): the growth gate tracks the observed foldable mass.</td></tr>
+            <tr><td class="mono">nudgeGrowthMin</td><td class="mech">number</td><td data-i18n="cw.ngn">Lower clamp for the adaptive growth gate (default derived from nudgeGrowthTokens).</td></tr>
+            <tr><td class="mono">nudgeGrowthMax</td><td class="mech">number</td><td data-i18n="cw.ngx">Upper clamp for the adaptive growth gate (default 2 × nudgeGrowthTokens).</td></tr>
+            <tr><td class="mono">preserveRecentTurns</td><td class="mech">number</td><td data-i18n="cw.prt2">Soft-protect the most recent N turns from folds (default 0 = off).</td></tr>
+            <tr><td class="mono">protectUserMessages</td><td class="mech">boolean</td><td data-i18n="cw.pum">Never fold user messages (default off).</td></tr>
 <!-- /bili:gen -->
           </tbody>
         </table>

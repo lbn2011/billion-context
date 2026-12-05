@@ -51,11 +51,9 @@ export interface CompressParseDiagnostics {
   /** True when a non-array `content` value (single entry object or nested
    *  `ranges` array) was recovered into the canonical array form (#470). */
   contentSalvage?: boolean;
-  /** First 800 chars of the raw string input, or of the stringified
-   *  content array when it was truncated (host argCorruption receipt). */
+  /** First 800 chars of the raw string input (string inputs only). */
   rawPrefix?: string;
-  /** Raw string input length, or the stringified content-array length when
-   *  it was truncated (host argCorruption receipt). */
+  /** Raw string input length (string inputs only). */
   length?: number;
   /** Top-level keys of the parsed object — catches `content` vs `ranges` drift. */
   keys?: string[];
@@ -204,23 +202,6 @@ function parseObjectValue(
       parsed === null ||
       (parsed.entries.length === 0 && content.trim().length > 0)
     ) {
-      // A truncated JSON array — content opens with `[` and is structurally
-      // cut off (unbalanced brackets / an unterminated string, the
-      // mid-stream cutoff signature) — is NOT a line-form attempt. The
-      // line-form ladder below would misread the JSON prefix as headerless
-      // prose and report content-not-array / no-valid-ranges, steering the
-      // model away from a format that was legal all along. Classify it as
-      // truncated (finishSalvage already establishes "truncated input →
-      // kind=truncated" even with zero ranges) and record the length so the
-      // host's argCorruption receipt fires instead of the array-wrap hint.
-      // The gate fires ONLY on the truncation signature: a balanced-but-
-      // malformed document keeps today's line-form path (no regression).
-      const fenceStripped = stripFence(content.trim());
-      if (fenceStripped.startsWith("[") && looksTruncated(fenceStripped)) {
-        diag.length = content.length;
-        diag.rawPrefix = clampPrefix(content, 800);
-        return finishSalvage(parsed?.entries ?? [], callId, diag, true);
-      }
       // Not a JSON array (or nothing salvageable): bare line-form text.
       // Strip JSON-wrapper residue (stringified ["…"] with broken
       // escaping) — the line form needs structure only in the refs
@@ -274,13 +255,6 @@ function parseObjectValue(
     entries = parsed.entries;
     salvaged = parsed.salvaged;
     if (parsed.quoteRepaired) diag.quoteSalvage = true;
-    // A truncated content string that DID salvage complete entries (object
-    // or string) is still a truncated input; record the length so the host
-    // receipt reads as arg-corruption, not a generic no-valid-ranges.
-    if (salvaged) {
-      diag.length = content.length;
-      diag.rawPrefix = clampPrefix(content, 800);
-    }
   } else if (content !== null && typeof content === "object") {
     // #470: a single entry OBJECT in the content slot instead of a
     // one-element array — the SAME drift the top level already recovers
@@ -522,12 +496,8 @@ const SINGLE_REF_IN_LINE = /^([mb]\d{1,7})\b/i;
 // An unrecognized divider between two refs (punctuation run + a ref right
 // after) — the pair regex missed a separator variant. Folding as a single
 // ref would silently compress ONE message of a many-message range.
-// #6071: the run may mix punctuation with Han-script letters — CJK range
-// words (到/至) are \p{L}, so the original class let "m07890到m07950" through
-// as a single-ref header and narrowed a multi-message fold to one message,
-// exactly what this guard exists to prevent.
 const UNRECOGNIZED_REF_SEP_RE =
-  /^\s*(?:[^\p{L}\p{N}\s]|\p{Script=Han}){1,3}\s*[mb]\d{1,7}\b/iu;
+  /^\s*[^\p{L}\p{N}\s]{1,3}\s*[mb]\d{1,7}\b/iu;
 
 function normalizeLineRef(raw: string): string {
   const lower = raw.toLowerCase();
@@ -541,6 +511,7 @@ function parseLineEntry(
 ): EntryOutcome {
   const nl = entry.indexOf("\n");
   const head = (nl === -1 ? entry : entry.slice(0, nl)).trim();
+  const summary = (nl === -1 ? "" : entry.slice(nl + 1)).trim();
   const pair = REF_PAIR_IN_LINE.exec(head);
   let startRef: string;
   let endRef: string;
@@ -566,20 +537,13 @@ function parseLineEntry(
     endRef = startRef;
     afterRefs = single.index + single[0].length;
   }
-  // Text after the refs on the header line. In a one-line entry (no newline)
-  // this IS the summary — the advertised contract ("summary on the same or the
-  // next line", #7821) requires accepting it; treating it as topic-only
-  // rejected the one-line form the tool description advertises. In a multi-line
-  // entry it is the optional topic; the summary is the remaining lines.
-  const headerText = head.slice(afterRefs).trim();
-  const summary = nl === -1 ? headerText : entry.slice(nl + 1).trim();
   if (summary.length === 0)
     // #4521: name the two most common shapes behind this parse error — a
     // stray note line about an already-folded range, and a block rewrite
     // written as refs — so the model fixes the entry instead of resending it
     // verbatim (each resend was a full failed round-trip).
     return { reason: "line entry: missing summary after the refs header line (every entry needs refs THEN its summary text on the same or the next line; a note about an already-folded range does not belong in the batch — drop it; to rewrite an existing block use a bN..bM block-id header entry)" };
-  const explicitTopic = nl !== -1 ? headerText : "";
+  const explicitTopic = head.slice(afterRefs).trim();
   const range: CompressRangeSpec = {
     startRef,
     endRef,
@@ -591,52 +555,6 @@ function parseLineEntry(
   };
   if (callId !== undefined) range.compressCallId = callId;
   return { range };
-}
-
-/** One entry of a plain-text (line-form) compress `content` string. Entries
- *  whose header carries no parsable refs keep only `source`/`header` so a
- *  consumer can re-emit them verbatim; they never claim a range. */
-export interface CompressLineContentEntry {
-  /** Normalized start ref (m-refs padded to 5 digits, lowercased). */
-  startRef?: string;
-  endRef?: string;
-  topic?: string;
-  /** Summary body verbatim (empty when the entry is header-only or unparsable). */
-  summary: string;
-  /** Original (trimmed, residue-stripped) entry text for faithful re-layout. */
-  source: string;
-  /** Trimmed first line of `source` — the refs/topic header. */
-  header: string;
-}
-
-/** Parse a plain-text (line-form) compress `content` string into structured
- *  entries using the SAME ladder the compress tool accepts when `content` is
- *  not a JSON array (#3975): stripJsonWrapperResidue → splitLineEntries →
- *  per-entry parseLineEntry. hide-consumed must resolve ranges from exactly
- *  what the tool accepts — a second, hand-rolled reader would drift. The
- *  single-source input is already split at ref headers by splitLineEntries,
- *  so coalesceLineEntries (array-of-siblings pairing) is not needed here. */
-export function parseLineContent(content: string): CompressLineContentEntry[] {
-  const bare = stripJsonWrapperResidue(content);
-  return splitLineEntries(bare).map((part): CompressLineContentEntry => {
-    const s = typeof part === "string" ? part : "";
-    const nl = s.indexOf("\n");
-    const base: CompressLineContentEntry = {
-      header: (nl === -1 ? s : s.slice(0, nl)).trim(),
-      summary: "",
-      source: s,
-    };
-    if (typeof part !== "string") return base;
-    const outcome = parseLineEntry(part, undefined);
-    if ("reason" in outcome) return base;
-    return {
-      ...base,
-      startRef: outcome.range.startRef,
-      endRef: outcome.range.endRef,
-      summary: outcome.range.summary,
-      topic: outcome.range.topic,
-    };
-  });
 }
 
 /** Display/retrieval label for line-form entries without an explicit topic:
@@ -1059,11 +977,9 @@ function looksTruncated(s: string): boolean {
 /**
  * Recover the complete entries of the `content` array from a truncated JSON
  * prefix. Walks the prefix with a small state machine (string / escape /
- * bracket depth); every entry — an object `{…}` or a string `"…"` — that
- * opens and closes at the top level of the content array (depth 0) is
- * re-parsed leniently and kept only if it still parses. Partial entries
- * (an unclosed trailing object or string) are dropped — the parser never
- * invents model content.
+ * bracket depth); every object that opens and closes at depth 1 is
+ * re-parsed leniently and kept only if it still parses. Partial entries are
+ * dropped — the parser never invents model content.
  */
 function salvageContentEntries(raw: string): unknown[] {
   const match = /"content"\s*:\s*\[/.exec(raw);
@@ -1079,24 +995,11 @@ function salvageContentEntries(raw: string): unknown[] {
     if (inString) {
       if (escaped) escaped = false;
       else if (ch === "\\") escaped = true;
-      else if (ch === '"') {
-        inString = false;
-        // A string that opened at depth 0 is a complete string entry (the
-        // line-form sibling of the object entries). Capture it; a partial
-        // trailing string never closes, so it is dropped, never guessed.
-        if (depth === 0 && entryStart !== -1) {
-          const entrySlice = raw.slice(entryStart, i + 1);
-          entryStart = -1;
-          const parsed = tryParseLenient(entrySlice);
-          if (parsed !== undefined) entries.push(parsed);
-        }
-      }
+      else if (ch === '"') inString = false;
       continue;
     }
     if (ch === '"') {
       inString = true;
-      // A string opening at depth 0 is the start of a string entry.
-      if (depth === 0 && entryStart === -1) entryStart = i;
       continue;
     }
     if (ch === "{" || ch === "[") {

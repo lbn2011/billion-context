@@ -377,3 +377,16 @@ export function armEventLoopWatchdog(opts: ArmEventLoopWatchdogOptions = {}): Ev
         },
     };
 }
+
+/** #7 shared-proxy semantics: live watchers other than the probed owner.
+ *  An absent registry means no host has attached yet — report 0 so the
+ *  off-loop reaper still runs for a single owner. */
+export function otherOwnerCount(
+  watchers: Set<number> | undefined,
+  ownerPid: number | undefined,
+): number {
+  if (!watchers) return 0;
+  let count = 0;
+  for (const pid of watchers) if (pid !== ownerPid) count += 1;
+  return count;
+}

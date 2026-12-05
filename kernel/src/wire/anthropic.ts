@@ -34,8 +34,6 @@ export type AnthropicThinking = {
   type: "thinking";
   thinking: string;
   signature?: string;
-  cache_control?: unknown;
-  [key: string]: unknown;
 };
 export type AnthropicRedactedThinking = {
   type: "redacted_thinking";
@@ -97,16 +95,11 @@ export function buildSystem(
   return text;
 }
 
-type Flat = {
-  msgs: BiliMessage[];
-  cacheControls: Map<string, unknown>;
-  clientMessageControls: Map<string, unknown>;
-};
+type Flat = { msgs: BiliMessage[]; cacheControls: Map<string, unknown> };
 
 export function anthropicToCore(body: AnthropicRequestBody): Flat {
   const msgs: BiliMessage[] = [];
   const cacheControls = new Map<string, unknown>();
-  const clientMessageControls = new Map<string, unknown>();
   const clusters = new ClusterCounter();
   // Backfill toolName onto tool-results from their paired tool_use: the wire
   // format only carries the call id on results, but kernel guards
@@ -129,7 +122,6 @@ export function anthropicToCore(body: AnthropicRequestBody): Flat {
       if (mark) cacheControls.set(core.id, mark);
       continue;
     }
-    const msgLevelCtrl = (m as { cache_control?: unknown }).cache_control;
     const blocks =
       typeof m.content === "string"
         ? [{ type: "text" as const, text: m.content }]
@@ -211,26 +203,14 @@ export function anthropicToCore(body: AnthropicRequestBody): Flat {
             "reasoning",
             b.thinking,
           );
-          const id = clusters.next(base);
-          const hasExtra = Object.keys(b).some(
-            (k) =>
-              k !== "type" &&
-              k !== "thinking" &&
-              k !== "signature" &&
-              k !== "cache_control",
-          );
           msgs.push({
-            id,
+            id: clusters.next(base),
             role: "assistant",
             contentType: "reasoning",
             text: b.thinking,
             anthropicThinking: true,
-            ...(typeof b.signature === "string"
-              ? { thinkingSignature: b.signature }
-              : {}),
-            ...(hasExtra ? { rawAnthropicBlock: b } : {}),
+            ...(b.signature ? { thinkingSignature: b.signature } : {}),
           });
-          if (b.cache_control) cacheControls.set(id, b.cache_control);
           break;
         }
         case "image": {
@@ -260,9 +240,8 @@ export function anthropicToCore(body: AnthropicRequestBody): Flat {
                   ? imageMediaFingerprint(source.url)
                   : undefined,
           });
-          const id = clusters.next(base);
           msgs.push({
-            id,
+            id: clusters.next(base),
             role: m.role,
             contentType: "text",
             text: CANONICAL_IMAGE_TEXT,
@@ -270,9 +249,6 @@ export function anthropicToCore(body: AnthropicRequestBody): Flat {
             rawAnthropicBlock: b,
             ...mediaSidecar,
           });
-          if ((b as { cache_control?: unknown }).cache_control) {
-            cacheControls.set(id, (b as { cache_control?: unknown }).cache_control);
-          }
           break;
         }
         case "redacted_thinking": {
@@ -287,17 +263,13 @@ export function anthropicToCore(body: AnthropicRequestBody): Flat {
             "text",
             CANONICAL_REDACTED_THINKING_TEXT,
           );
-          const id = clusters.next(base);
           msgs.push({
-            id,
+            id: clusters.next(base),
             role: m.role,
             contentType: "text",
             text: "[redacted_thinking]",
             rawAnthropicBlock: b,
           });
-          if ((b as { cache_control?: unknown }).cache_control) {
-            cacheControls.set(id, (b as { cache_control?: unknown }).cache_control);
-          }
           break;
         }
         default: {
@@ -311,17 +283,13 @@ export function anthropicToCore(body: AnthropicRequestBody): Flat {
           const label =
             typeof unknownType === "string" ? `[${unknownType}]` : "[unknown]";
           const base = deriveCanonicalMessageId(m.role, "text", label);
-          const id = clusters.next(base);
           msgs.push({
-            id,
+            id: clusters.next(base),
             role: m.role,
             contentType: "text",
             text: label,
             rawAnthropicBlock: b,
           });
-          if ((b as { cache_control?: unknown }).cache_control) {
-            cacheControls.set(id, (b as { cache_control?: unknown }).cache_control);
-          }
           break;
         }
       }
@@ -329,17 +297,8 @@ export function anthropicToCore(body: AnthropicRequestBody): Flat {
     for (let k = before; k < msgs.length; k++) {
       (msgs[k] as BiliMessage).wireIndex = wireIndex;
     }
-    if (msgLevelCtrl !== undefined) {
-      for (let k = msgs.length - 1; k >= before; k--) {
-        const cand = msgs[k]!;
-        if (cand.contentType !== "reasoning") {
-          clientMessageControls.set(cand.id, msgLevelCtrl);
-          break;
-        }
-      }
-    }
   }
-  return { msgs, cacheControls, clientMessageControls };
+  return { msgs, cacheControls };
 }
 
 // Mid-conversation system messages (Pi's tool_addition / tool_removal
@@ -383,11 +342,7 @@ function systemMessageMark(m: AnthropicSystemMessage): unknown {
 
 // Verbatim unless the kernel rewrote the text (e.g. emergency truncation of
 // a plain-text message) — re-emitting the original would undo it. A mark the
-// original lacks (host-stamped, #1637) lands on the last block; a string
-// content cannot carry one, so it upgrades to the single-text-block form —
-// deterministic across turns and semantically identical for Anthropic, the
-// same conversion stampAnthropicSystemCacheControl applies to the head system
-// (#4199). Returning raw verbatim here would silently drop the mark.
+// original lacks (host-stamped, #1637) lands on the last block.
 function rebuildSystemMessage(
   m: BiliMessage,
   mark: unknown,
@@ -398,11 +353,8 @@ function rebuildSystemMessage(
   if (text !== systemMessageText(raw) && isPlainTextSystemMessage(raw)) {
     return { role: "system", content: [{ type: "text", text, ...cc }] };
   }
-  if (!mark || systemMessageMark(raw)) {
+  if (!mark || systemMessageMark(raw) || typeof raw.content === "string") {
     return raw;
-  }
-  if (typeof raw.content === "string") {
-    return { ...raw, content: [{ type: "text", text: raw.content, ...cc }] };
   }
   const last = raw.content.length - 1;
   if (last < 0) return raw;
@@ -458,104 +410,10 @@ function isDirectiveOnlySystem(e: AnthropicWireMessage): boolean {
 // never re-voiced — a demotion would mint an empty-content user message that
 // 400s on its own — but per #7270 it is no longer exempt at illegal PRECEDE
 // positions: it is moved to the trailing run there instead (see
-// isDirectiveOnlySystem above). #4818: carriers of functional tool deltas are
-// RELOCATED instead of demoted (settleToolDeltaPositions): stripping their
-// blocks splits paired chains — a stripped tool_addition leaves a later
-// tool_removal referencing an unknown tool (hard 400
-// tool_reference_unresolved), and an addition-only carrier silently
-// deactivates deferred-load tools for the rest of the session. Demotion stays
-// their last resort when no legal slot exists. Fresh objects only — sidecars
-// stay intact for future verbatim emission once re-legitimized.
+// isDirectiveOnlySystem above). Fresh objects only — sidecars stay intact for
+// future verbatim emission once re-legitimized.
 function isToolUpdateBlock(b: { type?: unknown }): boolean {
   return b.type === "tool_addition" || b.type === "tool_removal";
-}
-
-/** #4818: does this wire message carry a functional tool delta? */
-function carriesToolDelta(e: AnthropicWireMessage): boolean {
-  return (
-    Array.isArray(e.content) &&
-    e.content.some((b) => isToolUpdateBlock(b as { type?: unknown }))
-  );
-}
-
-/** #4818: are BOTH position halves legal for the system run containing
- *  index j? Mirrors the demote pass's judgment exactly (run-aware precede
- *  half; nearest non-system predecessor for the follow half; no predecessor
- *  at array start is legal by contract). */
-function isLegalSystemSlot(out: AnthropicWireMessage[], j: number): boolean {
-  let k = j + 1;
-  while (k < out.length && out[k]!.role === "system") k++;
-  const next = out[k];
-  if (next && next.role !== "assistant") return false;
-  let p = j - 1;
-  while (p >= 0 && out[p]!.role === "system") p--;
-  return legitimatesFollowSide(p >= 0 ? out[p] : undefined);
-}
-
-/** #4818: relocate misplaced tool-delta carriers instead of demoting them.
- *  When any carrier sits in an illegal position, remove ALL carriers (order
- *  preserved) and reinsert them contiguously at the earliest slot at or
- *  after the first carrier's original index where the whole group is legal.
- *  Moving system messages never changes any other message's position
- *  judgment (systems are transparent to both halves), so one group move
- *  settles the whole set; the search starts at (never before) the first
- *  carrier's original index so a delta never takes effect earlier than the
- *  host placed it. Only when NO forward slot exists (nothing but
- *  assistant-text turns follows, e.g. a trailing run behind a plain
- *  assistant) do the carriers go back to their original indices and the
- *  demote pass below handles them per the owner-approved #5438 semantics —
- *  with a warn naming the dropped tools so silent tool loss stays
- *  diagnosable. */
-function settleToolDeltaPositions(out: AnthropicWireMessage[]): void {
-  const deltaIdx: number[] = [];
-  let anyIllegal = false;
-  for (let j = 0; j < out.length; j++) {
-    const e = out[j]!;
-    if (e.role !== "system" || isDirectiveOnlySystem(e)) continue;
-    if (!carriesToolDelta(e)) continue;
-    deltaIdx.push(j);
-    if (!isLegalSystemSlot(out, j)) anyIllegal = true;
-  }
-  if (!anyIllegal) return; // cache-safe no-op on healthy sessions
-  const group = deltaIdx.map((i) => out[i]!);
-  for (let d = deltaIdx.length - 1; d >= 0; d--) out.splice(deltaIdx[d]!, 1);
-  let slot = -1;
-  for (let pos = deltaIdx[0]!; pos <= out.length; pos++) {
-    // The group lands at pos..pos+len-1; whatever currently sits at pos in
-    // the reduced array becomes its first non-group follower.
-    if (pos === 0 || !legitimatesFollowSide(out[pos - 1])) continue;
-    let k = pos;
-    while (k < out.length && out[k]!.role === "system") k++;
-    if (out[k] && out[k]!.role !== "assistant") continue;
-    slot = pos;
-    break;
-  }
-  if (slot === -1) {
-    const names = group.flatMap((g) =>
-      (g.content as Array<Record<string, unknown>>).flatMap((b) => {
-        if (b.type === "tool_addition") {
-          const t = b.tool as { definition?: { name?: string } } | undefined;
-          return [t?.definition?.name ?? (b.name as string | undefined) ?? "unknown"];
-        }
-        if (b.type === "tool_removal") {
-          const t = b.tool as { name?: string } | undefined;
-          return [
-            t?.name ??
-              (b.tool_reference as string | undefined) ??
-              (b.tool_name as string | undefined) ??
-              "unknown",
-          ];
-        }
-        return [];
-      }),
-    );
-    console.warn(
-      `[acp-kernel] healIllegalSystemPositions: no legal position for tool-delta system(s); demoting and dropping tool_addition/tool_removal block(s) for: ${names.join(", ")}`,
-    );
-    for (let d = 0; d < group.length; d++) out.splice(deltaIdx[d]!, 0, group[d]!);
-    return;
-  }
-  out.splice(slot, 0, ...group);
 }
 
 /** #5438: does this wire message legitimize a following mid-conversation
@@ -578,9 +436,6 @@ function legitimatesFollowSide(m: AnthropicWireMessage | undefined): boolean {
 }
 
 function healIllegalSystemPositions(out: AnthropicWireMessage[]): void {
-  // #4818: tool-delta carriers relocate instead of demoting; everything else
-  // keeps the demote semantics below.
-  settleToolDeltaPositions(out);
   let prevNonSystem = -1;
   // #7270: directive-only systems in an illegal PRECEDE position are moved to
   // the trailing run (preserving effort/tool-control semantics) instead of
@@ -605,10 +460,6 @@ function healIllegalSystemPositions(out: AnthropicWireMessage[]): void {
       }
       continue;
     }
-    // #4818: a carrier the settle pass relocated into a legal slot is done;
-    // an illegal one here is the fallback re-insertion above, which falls
-    // through to the demote below exactly as before.
-    if (carriesToolDelta(e) && isLegalSystemSlot(out, j)) continue;
     let k = j + 1;
     while (k < out.length && out[k]!.role === "system") k++;
     const next = out[k];
@@ -742,25 +593,11 @@ function healUnpairedServerToolBlocks(out: AnthropicWireMessage[]): number {
     });
     if (kept.length === blocks.length) continue;
     dropped += blocks.length - kept.length;
-    const final = kept as unknown as AnthropicBlock[];
-    // #5864 second producer: dropping the orphaned server-tool half can leave a
-    // thinking-family block as the FINAL block — Anthropic 400s the whole
-    // request ("the final block in an assistant message cannot be thinking").
-    // Append the same placeholder the emptied case uses so the thinking block
-    // is never final. The thinking block itself is untouched (KDD #10: its
-    // bytes and signature round-trip verbatim); only a sibling text block is
-    // added after it.
-    const last = final[final.length - 1];
-    if (
-      last &&
-      (last.type === "thinking" || last.type === "redacted_thinking")
-    )
-      final.push({ type: "text", text: SERVER_TOOL_FOLDED_PLACEHOLDER });
     out[mi] = {
       role: "assistant",
       content:
-        final.length > 0
-          ? final
+        kept.length > 0
+          ? (kept as unknown as AnthropicBlock[])
           : [{ type: "text", text: SERVER_TOOL_FOLDED_PLACEHOLDER }],
     };
   }
@@ -802,7 +639,7 @@ export function coreToAnthropic(
     switch (m.contentType) {
       case "text": {
         if (m.rawAnthropicBlock) {
-          current.blocks.push({ ...(m.rawAnthropicBlock as AnthropicBlock), ...cc(m.id) });
+          current.blocks.push(m.rawAnthropicBlock as AnthropicBlock);
           break;
         }
         // Cross-lane image: no foreign raw block to reuse — rebuild the
@@ -833,7 +670,7 @@ export function coreToAnthropic(
         break;
       case "tool-result":
         if (m.rawAnthropicBlock) {
-          current.blocks.push({ ...(m.rawAnthropicBlock as AnthropicBlock), ...cc(m.id) });
+          current.blocks.push(m.rawAnthropicBlock as AnthropicBlock);
           break;
         }
         current.blocks.push({
@@ -845,26 +682,11 @@ export function coreToAnthropic(
         });
         break;
       case "reasoning":
-        if (m.rawAnthropicBlock) {
-          current.blocks.push({
-            ...(m.rawAnthropicBlock as AnthropicThinking),
-            type: "thinking",
-            thinking: m.text ?? "",
-            ...(typeof m.thinkingSignature === "string"
-              ? { signature: m.thinkingSignature }
-              : {}),
-            ...cc(m.id),
-          });
-          break;
-        }
         if (m.thinkingSignature) {
           current.blocks.push({
             type: "thinking",
             thinking: m.text ?? "",
-            ...(typeof m.thinkingSignature === "string"
-              ? { signature: m.thinkingSignature }
-              : {}),
-            ...cc(m.id),
+            signature: m.thinkingSignature,
           });
         } else if (m.anthropicThinking && (m.text ?? "").length > 0) {
           // Same-lane round-trip (#5495): this core came from an Anthropic
@@ -872,14 +694,14 @@ export function coreToAnthropic(
           // accepted it without a signature and REQUIRES it passed back
           // verbatim ("content[].thinking ... must be passed back"). Re-emit
           // as a thinking block, never as text.
-          current.blocks.push({ type: "thinking", thinking: m.text ?? "", ...cc(m.id) });
+          current.blocks.push({ type: "thinking", thinking: m.text ?? "" });
         } else if ((m.text ?? "").length > 0) {
           // Unsigned reasoning of FOREIGN origin (cross-lane re-render,
           // e.g. openai reasoning_content after a model switch): the
           // Anthropic API rejects unsigned thinking blocks it did not issue,
           // so degrade to a visible text block — pi's requiresThinkingAsText
           // parity. Same-lane signed behavior is unchanged.
-          current.blocks.push({ type: "text", text: m.text ?? "", ...cc(m.id) });
+          current.blocks.push({ type: "text", text: m.text ?? "" });
         }
         break;
     }

@@ -1,3 +1,4 @@
+import type { MessageContentStore } from "./content-store.js";
 
 export type MessageRole = "user" | "assistant" | "system" | "tool";
 
@@ -51,12 +52,6 @@ export interface CoreMessage {
    *  The render path only ever READS this stored value — it never calls
    *  Date.now() itself (prefix-cache invariant). */
   ts?: number;
-  /** #6762: the tool result FAILED (Anthropic tool_result.is_error). Set by the
-   *  wire adapters on a `role:"tool"` / `contentType:"tool-result"` core so the
-   *  nudge decision can see a failed turn: while the model's LAST action just
-   *  failed, a pressure-band nudge would push it to compress and the failure
-   *  context is the first thing lost. Metering/decision-only: never rendered. */
-  toolIsError?: boolean;
 }
 
 export type CompressionTier = 1 | 2 | 3;
@@ -76,9 +71,6 @@ export interface CompressionBlock {
   tier: CompressionTier;
   topic?: string;
   summary: string;
-  /** Render-only fallback: stable surviving user successor when coverage is
-   * absent from the current view. Never a coverage claim or array position. */
-  fallbackUserMessageId?: string;
   directMessageIds: string[];
   effectiveMessageIds: string[];
   directBlockIds: string[];
@@ -130,15 +122,6 @@ export interface CompressionBlock {
    *  Undefined = unstamped traffic or provably-loose coverage; never guessed. */
   startSeq?: number;
   endSeq?: number;
-  /** Nested-compression lineage: id of the newer block that CONSUMED this one.
-   *  Set once at applySingleRange's single consumption site (which deactivates
-   *  every input block). Absent = never consumed — all other deactivation causes
-   *  (orphan GC, host expand, stale-view reconciliation) leave no lineage, so
-   *  storage/web/stats derivations can tell "absorbed into parent" apart from
-   *  every other reason a block went inactive. Round-trips through the
-   *  payload_json serialization; the read-side column mapping lives in
-   *  src/storage/ingest.ts. */
-  supersedesBlockId?: string;
 }
 
 /** A compression block's current ref span, pre-resolved for display. */
@@ -165,17 +148,6 @@ export interface NudgeState {
    *  tiers. Using a record (not N named fields) so adding tier 4+ needs no
    *  schema change. */
   lastShownByTier: Record<number, number>;
-  /** Last tier that received a nudge slot (growth or pressure path). Unlike
-   *  lastShownByTier this is NOT cleared by a successful applyCompression: it
-   *  is the rotation memory that keeps an explicitly configured
-   *  tier2Trigger/tier3Trigger alternating with T1 instead of being starved by
-   *  a persistently high T1 pending (#509). Absent-only storage: a slot stamp
-   *  writes the actual tier and nothing ever stores null — absent = never
-   *  injected = legacy T1-first (the sole reader normalizes undefined via
-   *  `?? null`). A stored null default would serialize into every re-
-   *  hydrated snapshot and drift the storage-corpus pins. */
-  lastInjectedTier?: CompressionTier | null;
-
   /** #5415: growth debt + absorb count booked by the host's #5293
    *  abort-absorb. absorbAbortedTurnGrowth() re-anchors the reference to
    *  the current meter, which skips not just the aborted turn's unreported
@@ -190,35 +162,16 @@ export interface NudgeState {
    *  by applyCompression alongside the other baselines. */
   absorbedDebt?: number;
   absorbCount?: number;
-
-  /** #5698: the raw T1 pending mass (decision breakdown.pendingT1) recorded
-   *  when the most recent T1 nudge fired (growth or pressure path). Consumed
-   *  by the next successful applyCompression, which compares its own
-   *  tokensCompressed against it to set or clear t1HarvestStall — this is how
-   *  partial compliance ("every nudge folds only a few K") becomes measurable
-   *  as T1-channel ineffectiveness instead of invisible. Optional for
-   *  pre-#5698 persisted states (absent = nothing armed = no measurement). */
+  /** #5698: pendingT1 (effective) recorded at the last tier-1 nudge fire —
+   *  the denominator for T1 harvest-stall detection. Consumed by the first
+   *  applyCompression after the fire; re-recorded at every tier-1 fire. */
   lastT1FirePending?: number;
-  /** #5698: latched by applyCompression when the last successful T1-shaped
-   *  fold harvested less than STALL_HARVEST_RATIO of the offered mass. While
-   *  set, decideNudge routes the growth-path slot to a higher tier whose MASS
-   *  leg crossed its own threshold (dropping the legacy "> t1Eff" demand) and
-   *  removes T1 from the pressure candidates whenever the remaining tiers can
-   *  clear minPressureBenefit. Cleared by a harvest at/above the ratio or by a
-   *  distillation fold. Optional, absent-only storage: a latch stores true, a clear
-   *  DELETES the key rather than storing false, so feature-inactive snapshots stay
-   *  byte-identical to pre-#5698 ones. Absent = no stall = legacy arbitration. */
+  /** #5698: the last tier-1 fire was answered by a fold harvesting <
+   *  STALL_HARVEST_RATIO of the offered pending — the T1 channel is not
+   *  draining (partial model compliance). While set, tier arbitration lets
+   *  a mass-qualified T2/T3 fire ahead of T1 instead of starving forever.
+   *  Cleared by a compliant harvest or any distillation. */
   t1HarvestStall?: boolean;
-  /** #6720: one-shot re-inject armed by a PARTIAL tier-1 fold (the fold
-   *  harvested < STALL_HARVEST_RATIO of the offered pending, leaving >= half
-   *  the threshold on the table). While armed, the NEXT processTurn re-offers
-   *  T1 without waiting for the full growth floor — this kills the ratchet
-   *  where each partial fold's remainder rides along and the post-fold floor
-   *  rises monotonically (#6720). Cleared when the re-injected T1 nudge is
-   *  displayed (the model gets its one re-offer) or by a compliant full fold;
-   *  an ignored re-offer keeps lastNudgeShownTokens set so the normal growth
-   *  gate re-asserts and this never loops on an unresponsive session. */
-  partialFoldReinjectArmed?: boolean;
   /** #5865 estimate-hold backstop: count of CONSECUTIVE processTurn events
    *  whose meter reading was estimate-grade. Reset to 0 by any usage-grade
    *  reading. Only consulted while nudge.requireUsageSampleForPressure is on:
@@ -235,6 +188,10 @@ export interface CompressionStats {
   compressionCount: number;
   /** Cumulative tokens reclaimed by absorb (instant tool-result hiding). Optional for pre-absorb persisted states. */
   absorbedTokens?: number;
+  /** Cumulative messages stored in the CCR content store. Optional for pre-CCR persisted states. */
+  storedCount?: number;
+  /** Cumulative successful acp_retrieve calls. Optional for pre-CCR persisted states. */
+  retrievalCount?: number;
 }
 
 /** View-latch entry shape (#3939 ⑤) — see CompressionState.viewLatches. */
@@ -258,14 +215,14 @@ export interface AbsorbRecord {
 
 export interface AbsorbConfig {
   enabled: boolean;
-  /** Model-facing absorb tool name (adapters may rename, e.g. acp_absorb). Default "absorb". */
-  toolName?: string;
-  /** Only tool results >= this many tokens get the forced absorb prompt. 0 = all. Default 4000. */
-  minToolTokens?: number;
-  /** Only prompt when context usage >= this fraction of modelContextLimit. 0 = size gate alone. Default 0. */
-  contextThresholdPct?: number;
-  /** Tool-name patterns (glob suffix allowed) never absorbable, independent of protectedTools. Default []. */
-  excludeTools?: string[];
+  /** Model-facing absorb tool name (adapters may rename, e.g. acp_absorb). */
+  toolName: string;
+  /** Only tool results >= this many tokens get the forced absorb prompt. 0 = all. */
+  minToolTokens: number;
+  /** Only prompt when context usage >= this fraction of modelContextLimit. 0 = size gate alone. */
+  contextThresholdPct: number;
+  /** Tool-name patterns (glob suffix allowed) never absorbable, independent of protectedTools. */
+  excludeTools: string[];
   /** #3402: when true, only image-bearing tool results are candidates, and they bypass minToolTokens. */
   mediaOnly?: boolean;
 }
@@ -277,14 +234,6 @@ export interface AbsorbConfig {
 export interface BlockOpsConfig {
   enabled: boolean;
 }
-
-/** AbsorbConfig after default-backed fields have been resolved against
- *  DEFAULT_ABSORB_CONFIG (see resolveAbsorbConfig). mediaOnly stays optional:
- *  the kernel deliberately leaves it unset, while the host chooses its policy.
- *  Partial AbsorbConfig values are legal input — `enabled` is the activation
- *  switch, everything else inherits its default. */
-export type ResolvedAbsorbConfig = Required<Omit<AbsorbConfig, "mediaOnly">> &
-  Pick<AbsorbConfig, "mediaOnly">;
 
 /** Emitted when the session's irreducible floor (system prompt + block
  *  summaries + protected zones + small uncompressible tail) exceeds
@@ -326,26 +275,20 @@ export interface RulesConfig {
 
 export interface CcrConfig {
   enabled: boolean;
-  /** Model-facing retrieve tool name (adapters may rename, e.g. acp_retrieve). Default "acp_retrieve". */
-  toolName?: string;
-  /** Only tool results >= this many tokens are stored + replaced. 0 = all. Default 4000. */
-  minToolTokens?: number;
-  /** Tool-name patterns (glob suffix allowed) never CCR-stored, independent of protectedTools. Default []. */
-  excludeTools?: string[];
-  /** Max characters for the placeholder's head/command preview. Default 96. */
-  maxHeadChars?: number;
+  /** Model-facing retrieve tool name (adapters may rename, e.g. acp_retrieve). */
+  toolName: string;
+  /** Only tool results >= this many tokens are stored + replaced. 0 = all. */
+  minToolTokens: number;
+  /** Tool-name patterns (glob suffix allowed) never CCR-stored, independent of protectedTools. */
+  excludeTools: string[];
+  /** Max characters for the placeholder's head/command preview. */
+  maxHeadChars: number;
   /** Retrieved originals below this many tokens are inlined into the
    *  acp_retrieve tool result; at/above it they are exported to a file under
    *  the host-provided export dir (pointer rides the tool result). Default
    *  4000 (RETRIEVE_INLINE_TOKENS_DEFAULT). */
   retrieveInlineTokens?: number;
 }
-
-/** CcrConfig after every field has been resolved against DEFAULT_CCR_CONFIG
- *  (see resolveCcrConfig): the shape consumers of a resolved config receive.
- *  Partial CcrConfig values are legal input — `enabled` is the activation
- *  switch, everything else inherits its default. */
-export type ResolvedCcrConfig = Required<CcrConfig>;
 
 export interface CompressionState {
   blocks: CompressionBlock[];
@@ -403,19 +346,6 @@ export interface CompressionState {
    *  Carries the position so the sweep is cache-neutral: it only removes records
    *  the fold already invalidated. Optional: absent until the first post-fix fold. */
   pendingOrphanSweepMinRef?: number;
-  /** UPPER bound of the same pending orphan-sweep window (#6116): the highest
-   *  allocated m-ref at the moment the most recent pending fold committed
-   *  (highestUsedIndex of messageRefs in applyCompression). Every message that
-   *  was already in history then carries a ref <= this value; the successful
-   *  compress call itself and anything issued after it (mixed multi-tool turns)
-   *  only gets a ref on the NEXT assignRefs pass — strictly above it — so it
-   *  stays out of the sweep and its failure feedback remains visible for the
-   *  model to react to. Consumed together with pendingOrphanSweepMinRef (the
-   *  sweep condition becomes min <= refNum <= max). Across several folds that
-   *  commit before one consuming turn it keeps the running MAX, mirroring the
-   *  min side's running MIN. Optional: states written before #6116 lack it, and
-   *  a missing max degrades to the pre-fix unbounded sweep (upgrade compat). */
-  pendingOrphanSweepMaxRef?: number;
   /** Emergency-truncation latch (#3939 ③/#3691): the clipped texts (post-clip
    *  bytes, keyed by padded ref) of messages clipped by the emergency-truncate
    *  node. The watermark decision is made ONCE — replaying these clips on every
@@ -473,7 +403,8 @@ export interface CompressionState {
    *  per-feature: every transform output is latched at first application and
    *  replays until the next successful fold (applyCompression resets the
    *  whole map — the refresh rides the fold's own history rewrite); new or
-   *  edited messages (new ref) latch fresh at their arrival boundary.
+   *  edited messages (new ref) latch fresh at their arrival boundary. ccr
+   *  needs no latch (replace-once-at-arrival, byte-stable by design #1460).
    *  Entry: text=null = passthrough (source bytes stand); text=string =
    *  transformed bytes; hidden=true = dropped from the view. Optional:
    *  absent until the first latched transform. */
@@ -520,15 +451,11 @@ export interface CompressionState {
 export interface TierConfig {
   enabled: boolean;
   /** Distill to tier 2 once the count of ACTIVE tier-1 blocks reaches this.
-   *  Default 1000 (#379: block count is not a need signal, so the path
-   *  defaults OFF; lowering it explicitly opts back in, and a count-ready
-   *  tier then alternates slots with a ready T1 on the growth path instead
-   *  of being short-circuited behind it — #509). Independent of raw-message
-   *  pending: summaries are ~10:1 condensed, so a token-mass comparison
-   *  against T1 pending would starve. */
+   *  Default 5. Independent of raw-message pending: summaries are ~10:1
+   *  condensed, so a token-mass comparison against T1 pending would starve. */
   tier2Trigger: number;
   /** Condense to tier 3 once the count of ACTIVE tier-2 blocks reaches this.
-   *  Default 2000 (#379, see tier2Trigger). */
+   *  Default 10. */
   tier3Trigger: number;
 }
 
@@ -577,29 +504,23 @@ export interface NudgeConfig {
    *  left no usage report) structurally run high, and acting on them
    *  rewrites content off a bad meter; deferring costs at most one round
    *  because the very next request carries a fresh billing report.
-   *  The same guard covers the emergency-truncate watermark (#6882): a
-   *  crossing of truncate.threshold on an estimate reading is held under the
-   *  same backstop instead of latching clips off a meter the bill never saw
-   *  (already-latched clips still replay byte-for-byte).
-   *  Default true; set false to restore estimate-driven pressure injection
-   *  AND estimate-driven truncation. Non-pressure tiers (growth/cadence
-   *  arms) are unaffected either way. */
+   *  Default true; set false to restore estimate-driven pressure injection.
+   *  Non-pressure tiers (growth/cadence arms) are unaffected either way. */
   requireUsageSampleForPressure?: boolean;
   /** #5865 ruling (estimate-hold backstop): while that guard is on, a run of
    *  consecutive ESTIMATE-grade readings is only held for at most
    *  `maxEstimateHoldRounds` rounds; from the following round onward the
-   *  pressure band AND the emergency-truncate watermark (#6882) act on the
-   *  estimate again (legacy behavior). Without the bound, an upstream that
-   *  NEVER reports usage (anonymous zero-baseline / silent-backend sessions —
-   *  see #728/#553, where the local estimate is the only pressure signal)
-   *  would be deferred forever: every round is estimate-grade and the "next
-   *  request carries a fresh billing report" premise never materializes.
-   *  Default 2: covers the observed double-ghost windows (aborted turn + its
-   *  follow-up before the aborted cycle's report can land) while capping
-   *  worst-case starvation at two missed opportunities. 0 disables the hold
-   *  entirely (the pressure band and the truncate watermark fire on the very
-   *  first estimate round — same practical effect as
-   *  requireUsageSampleForPressure=false for both). */
+   *  pressure band acts on the estimate again (legacy behavior). Without the
+   *  bound, an upstream that NEVER reports usage (anonymous zero-baseline /
+   *  silent-backend sessions — see #728/#553, where the local estimate is
+   *  the only pressure signal) would be deferred forever: every round is
+   *  estimate-grade and the "next request carries a fresh billing report"
+   *  premise never materializes. Default 2: covers the observed double-ghost
+   *  windows (aborted turn + its follow-up before the aborted cycle's report
+   *  can land) while capping worst-case starvation at two missed
+   *  opportunities. 0 disables the hold entirely (the pressure band fires on
+   *  the very first estimate round — same practical effect as
+   *  requireUsageSampleForPressure=false for the pressure band). */
   maxEstimateHoldRounds?: number;
 }
 
@@ -616,7 +537,7 @@ export interface TruncateConfig {
 }
 
 export interface CompressValidationConfig {
-  /** Minimum total TOKENS of original messages in a range to allow compression (same token unit as the rest of the kernel — language-neutral). 0 = disabled. Default 1250. */
+  /** Minimum total chars of original messages in a range to allow compression. 0 = disabled. Default 5000. */
   minCompressRange: number;
   /** Maximum summary length (chars). Summary exceeding this is rejected unless summaryMaxChars override is used. 0 = disabled. Default 20000. */
   maxSummaryLength: number;
@@ -631,9 +552,8 @@ export interface CompressValidationConfig {
 export interface Config {
   tiers: TierConfig;
   nudge: NudgeConfig;
-  // young→old promotion after N survivals (drives a display-only generation
-  // label: written once in advanceSurvival, read only by the status report).
-  // Age-based deactivation is GONE — blocks are never dropped for being old.
+  // young→old promotion after N survivals (drives merge-blocks). Age-based
+  // deactivation is GONE — blocks are never dropped for being old.
   promotionThreshold: number;
   truncate: TruncateConfig;
   compress: CompressValidationConfig;
@@ -648,18 +568,6 @@ export interface Config {
    *  it (billion-context#2970). Unset = bare-name only (byte-identical to
    *  before). Must be pure and cheap: runs once per message per pass. */
   isCompressTool?: (toolName: string) => boolean;
-  /** Host-declared predicate marking a core whose position must never become
-   *  the FINAL block of its assistant message — a signed Anthropic
-   *  thinking/redacted_thinking block (#1658/#1960: signed thinking must
-   *  round-trip with its tool_use sibling and cannot be dropped or rewritten).
-   *  When the core immediately preceding a compress call matches,
-   *  hideConsumedCompressCalls keeps that call+result pair VISIBLE instead of
-   *  hiding it, so the thinking block is never stranded as a thinking-final
-   *  assistant message (upstream 400 "the final block in an assistant message
-   *  cannot be thinking", billion-context#5864). Unset = no protection
-   *  (byte-identical to before). Must be pure and cheap: runs once per hidden
-   *  compress call per pass. */
-  strandedProtectedPredecessor?: (msg: CoreMessage) => boolean;
   /** Host-declared message-level hard protection (billion-context#2419):
    *  when set, ANY message for which the predicate returns true is excluded
    *  from compression exactly like a protectedTools hit — BLOCKED ref in
@@ -713,36 +621,8 @@ export interface Config {
    *  `(neverPreserveRecentTools ?? built-in) minus preserveRecentTools`;
    *  unset or empty = no subtraction (pure no-op). */
   preserveRecentTools?: string[];
-  /** #4593: per-turn retention — the last N user-initiated turns stay
-   *  verbatim on the wire. A turn boundary is a visible user message (not a
-   *  summary carrier, not already covered by an active block); consecutive
-   *  user messages count as ONE boundary. Everything at or after the
-   *  (N+1)-th-from-last boundary (inclusive) is protected; when fewer than
-   *  N+1 boundaries exist the ENTIRE conversation is retained. Recomputed
-   *  every turn (the window slides with each new user message), so it rides
-   *  the soft-protection set rather than the permanent BLOCKED-ref decision;
-   *  projectUnit enforces it in two tiers — a submitted range PARTIALLY
-   *  overlapping the window is carved at the boundary with an auditable
-   *  receipt warning, a range ENTIRELY inside it is REJECTED (explicit user
-   *  intent aimed at protected content). Fractional N floors (host parse and
-   *  kernel agree). `0`/unset = off. */
-  preserveRecentTurns?: number;
-  /** #4593: hard-exclude every ordinary user text message from compression
-   *  (BLOCKED ref, same semantics as protectedTools): user instructions are
-   *  the only non-regenerable input — once folded they survive only as a
-   *  model-written paraphrase in the summary, which the model later quotes
-   *  as if it were the original. Summary carriers (SUMMARY_HEADER prefix)
-   *  are exempt so tier distillation keeps working; tool results are never
-   *  user-role in core space (they project to role "tool"), so nothing but
-   *  genuine user text — including host-injected runtime-context snapshots,
-   *  which are deliberately protected too — is affected. Unset/false = off. */
-  protectUserMessages?: boolean;
   preserveRecentMessages: number;
   preserveRecentTokens: number;
-  /** Pin the very first user message unconditionally as the prefix-cache head
-   *  anchor (`true`, default) or dynamically allow pruning it once covered as
-   *  long as another uncovered user message survives (`false`). */
-  preserveFirstUser?: boolean;
   modelContextLimit: number;
   /** #8153: denominator for the nudge percentage bands (usage, pressure,
    *  escalation) — the UNRESERVED window the host declares, while
@@ -756,12 +636,15 @@ export interface Config {
   blockOps?: BlockOpsConfig;
   /** Persistent acp_rule reminders (see rules.ts). Absent/disabled = feature off. */
   rules?: RulesConfig;
-  /** Deterministic Anchor Sidecar (see anchor-sidecar.ts): mechanically
-   *  appends a compact verbatim index of file paths, error signatures, and
-   *  durable identifiers to folded summaries and carries them across T2/T3
-   *  distillation. Absent/disabled = feature off (byte-identical summaries). */
-  anchorSidecar?: AnchorSidecarConfig;
+  /** Lossless content-cached retrieval for oversized tool results (see ccr.ts). Absent/disabled = feature off. */
+  ccr?: CcrConfig;
   messageFilters?: import("./filter/types.js").MessageFiltersConfig;
+  /** #4593: per-turn retention window (kernel-only; see turn-retention.ts). */
+  preserveRecentTurns?: number;
+  /** #4593: hard-protect user messages from folding. */
+  protectUserMessages?: boolean;
+  /** #8153: opt-in deterministic anchor sidecar for folded blocks. */
+  anchorSidecar?: AnchorSidecarConfig;
 }
 
 export interface AnchorSidecarConfig {
@@ -794,13 +677,14 @@ export interface CompressibleRange {
   endRef: string;
   count: number;
   tokens: number;
-  /** Range size in characters (sum of message text lengths) — informational /
-   *  display only. The minCompressRange gate counts TOKENS (`tokens`), not
-   *  chars, so both recommend- and apply-side gates read `tokens` and stay
-   *  language-neutral (#511). Always set on ranges produced by
-   *  buildCompressibleRanges / mergeRangesToThreshold; hand-built ranges
-   *  without it fall back to the historical tokens*4 estimate for backwards
-   *  compat. */
+  /** Range size in characters (sum of message text lengths). The apply-side
+   *  minCompressRange gate counts raw `msg.text.length`, so recommend-side
+   *  gates must use this field — NOT `tokens` — or the two sides disagree
+   *  whenever a host injects a tokenizer where tokens != chars/4 (e.g. a
+   *  CJK-aware estimator: 1 token per char, making `tokens*4` a ~4x
+   *  overestimate). Always set on ranges produced by buildCompressibleRanges
+   *  / mergeRangesToThreshold; hand-built ranges without it fall back to the
+   *  historical tokens*4 estimate for backwards compat. */
   chars?: number;
   toolPct: number;
   textPct: number;
@@ -824,16 +708,6 @@ export interface CompressibleRange {
    *  has no index gap and the index check alone would let mergeRangesToThreshold
    *  bridge back into one doomed span bracketing the dead ref. */
   noMergeBefore?: boolean;
-  /** Display-only honesty flag (#5508 family): active block ids whose owned
-   *  messages sit in ref-number holes INSIDE this range's label — territory
-   *  invisible on surface-replacing (pruned) views, where the folded messages
-   *  left the array without leaving a gap flag, so a contiguous run renders as
-   *  one label that actually spans an already-folded block. NEVER participates
-   *  in eligibility (KDD #12: the projection/fold gate is the single source of
-   *  truth); it only tells the model which advertised spans already contain
-   *  folded territory (blindly resubmitting such a span nests those blocks
-   *  into a redundant parent fold). Absent on hand-built ranges. */
-  crossesCoveredBy?: string[];
   /** buildCompressibleRanges sets this when the gap immediately before this
    *  range is SPAN-SAFE: composed exclusively of members the apply side
    *  tolerates INSIDE a spanning fold — protected-tool exchanges
@@ -935,10 +809,6 @@ export interface NudgeBreakdown {
    *     (NudgeConfig.requireUsageSampleForPressure); the host early-
    *     advertising arm (emergencyNudge) must mirror this bit. Absent on
    *     hand-built decisions — pre-fix semantics apply there.
-   *   - toolFailureHold (1/0, #6762): the pressure-band injection was held
-   *     because the latest tool result FAILED — the model is about to act on
-   *     a fresh failure, so a nudge would make it compress and lose the error
-   *     context. Self-recovering: the nudge re-arms on the next turn.
    */
   [key: string]: number;
 }
@@ -973,13 +843,6 @@ export interface ApplyCompressionResult {
      *  source. Hosts render it with the "[Compression no-op:" prefix and fold
      *  the exchange away like other zero-applied compress results (#4289). */
     noop?: true;
-    /** #6720: tokens of the last tier-1 offer that this fold did NOT harvest
-     *  (offered pending minus what actually folded, floored at 0). Present
-     *  only on a PARTIAL tier-1 fold — the host renders it into the compress
-     *  receipt so the model sees the remainder instead of a "done" receipt,
-     *  which is what let weak models treat a partial fold as complete and let
-     *  the floor ratchet up. Omitted on full/compliant folds and no-ops. */
-    remainingPending?: number;
   };
 }
 
@@ -994,6 +857,10 @@ export interface ProcessTurnResult {
   /** Set when emergency truncation ran at/above its threshold but reclaimed
    *  nothing — hosts should warn-log this (it was silent before, #300). */
   truncationSkipped?: string;
+  /** Per-session content store after this turn (pass back as input.contentStore
+   *  next turn and persist via the host's own mechanism). Always present;
+   *  empty until CCR stores something. */
+  contentStore: MessageContentStore;
 }
 
 export interface StatusReport {

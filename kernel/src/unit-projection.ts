@@ -8,22 +8,18 @@ import {
   buildIndexByMessageId,
   resolveBoundaries,
   blockVisibleInRange,
-  parseBoundary,
 } from "./boundaries.js";
-import { indexToRef, refToIndex } from "./refs.js";
 import { isSummaryMessageId } from "./prune.js";
 import {
-  collectAgedCompressCallIds,
   collectFailedCompressCallIds,
   collectLatestProtected,
   hasUnrecoverableMediaPayload,
   isMessageLatestProtected,
   isMessageProtected,
-  isUserTextMessage,
+  collectAgedCompressCallIds,
   lastUserAnchor,
 } from "./protected.js";
 import type { LatestProtected } from "./protected.js";
-import { computeTurnRetention } from "./turn-retention.js";
 import {
   buildIntegrityPre,
   computeIntegrityWithdrawals,
@@ -95,7 +91,7 @@ export interface UnitProjectionInput {
 }
 
 export interface UnitProjectionFatal {
-  kind: "zone" | "split" | "window";
+  kind: "zone" | "split";
   error: Error;
   /** #7596: set only by the fresh-fold path where the integrity withdrawal
    *  left the range with NOTHING foldable (not a merge). applySingleRange
@@ -336,95 +332,6 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
     }
   }
 
-  // #5830: the supplied summary describes exactly the requested ref window
-  // [startRef..endRef]. A plain message-ref range that would CONSUME an active
-  // block whose coverage extends outside that window replaces that block's
-  // wider-span summary with one that never saw part of it — silent
-  // active-summary coverage loss (incident: one tail-range summary left
-  // standing over a merged span back to the conversation start). Block-
-  // boundary merges (bN..bM) are exempt by contract — they exist to absorb
-  // the boundary blocks' coverage and the caller named the blocks. Pure
-  // resubmits (no new direct messages) are exempt too: they create no block,
-  // so there is no replacement to guard against (#4521 no-op class).
-  //
-  // #5531: pair/reasoning boundary widening is the fold's OWN defined scope —
-  // the widened cells ride under the same summary by design, so when both
-  // endpoints resolved IN PLACE (the requested message itself still occupies
-  // its slot), containment is judged against the WIDENED span, not the
-  // literal window. What must stay fatal is the #5830 producer itself: an
-   // endpoint that RESOLVED ELSEWHERE (stale inherited ref snapping to a
-   // distant inheriting-block anchor) sweeps territory the summary never
-   // described regardless of widening — hold the line at the requested
-   // window then. Coverage ids carrying NO ref entry (synthetic outbound-only
-   // markers, e.g. #2627 turn separators that legacy polluted views registered
-   // into block coverage) describe no client-side real-history content, so a
-   // replaced summary cannot lose anything they stand for — they ride along.
-   // A block whose ENTIRE coverage is unmappable still fails closed
-   // (containment unprovable).
-  if (!isBlockBoundary && consumedBlockIds.length > 0 && filteredIds.length > 0) {
-    const startBoundary = parseBoundary(input.startRef);
-    const endBoundary = parseBoundary(input.endRef);
-    if (startBoundary?.kind === "message" && endBoundary?.kind === "message") {
-      const windowLo = Math.min(startBoundary.numericId, endBoundary.numericId);
-      const windowHi = Math.max(startBoundary.numericId, endBoundary.numericId);
-      const startRaw = input.state.messageRefs.byRef[startBoundary.raw];
-      const endRaw = input.state.messageRefs.byRef[endBoundary.raw];
-      const resolvedEndpointIds = [
-        input.messages[resolved.startIndex]?.id,
-        input.messages[resolved.endIndex]?.id,
-      ];
-      const resolutionInPlace =
-        startRaw !== undefined &&
-        endRaw !== undefined &&
-        resolvedEndpointIds.includes(startRaw) &&
-        resolvedEndpointIds.includes(endRaw);
-      let spanLo = windowLo;
-      let spanHi = windowHi;
-      if (resolutionInPlace) {
-        for (const id of rangeMessageIds) {
-          const ref = input.state.messageRefs.byRaw[id];
-          const num = ref === undefined ? null : refToIndex(ref);
-          if (num === null) continue;
-          if (num < spanLo) spanLo = num;
-          if (num > spanHi) spanHi = num;
-        }
-      }
-      const offenders: string[] = [];
-      for (const consumedId of consumedBlockIds) {
-        const block = blockById(input.state, consumedId);
-        if (!block || block.effectiveMessageIds.length === 0) continue;
-        let minNum: number | null = null;
-        let maxNum: number | null = null;
-        let outOfSpan = false;
-        for (const mid of block.effectiveMessageIds) {
-          const ref = input.state.messageRefs.byRaw[mid];
-          const num = ref === undefined ? null : refToIndex(ref);
-          if (num === null) continue;
-          if (num < spanLo || num > spanHi) outOfSpan = true;
-          if (minNum === null || num < minNum) minNum = num;
-          if (maxNum === null || num > maxNum) maxNum = num;
-        }
-        if (minNum === null || maxNum === null) {
-          offenders.push(`${consumedId} [unmapped coverage]`);
-        } else if (outOfSpan) {
-          offenders.push(`${consumedId} [${indexToRef(minNum)}..${indexToRef(maxNum)}]`);
-        }
-      }
-      if (offenders.length > 0) {
-        return finish({
-          fatal: {
-            kind: "window",
-            error: new Error(
-              resolutionInPlace
-                ? `Range ${input.startRef}..${input.endRef} would merge ${offenders.join(", ")}, whose existing coverage lies outside the fold's span (${indexToRef(spanLo)}..${indexToRef(spanHi)}) — folding them would replace their summaries with one that does not cover their span. To merge them deliberately, reference the block ids directly (e.g. compress bN..bM); otherwise narrow the range.`
-                : `Range ${input.startRef}..${input.endRef} would merge ${offenders.join(", ")}, whose existing coverage extends beyond the requested ref window (${indexToRef(windowLo)}..${indexToRef(windowHi)}) — folding them would replace their summaries with one that does not cover their span. To merge them deliberately, reference the block ids directly (e.g. compress bN..bM); otherwise narrow the range so its endpoints bound the blocks' coverage.`,
-            ),
-          },
-        });
-      }
-    }
-  }
-
   const mediaExcluded = directMessageIds.filter((id) => {
     const msg = msgById(id);
     return !!msg && hasUnrecoverableMediaPayload(msg);
@@ -462,32 +369,10 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
     // alike) stays visible and causality holds. A protected message at the
     // range TAIL (the advisory recent-zone brush this carve was built for)
     // has nothing after it inside the range — truncation is a no-op there.
-    // #8159: protection is ELEMENT-granular, not row-granular. Coverage is
-    // judged per base id (prune.ts baseIdOf/isCovered), so folding ANY sibling
-    // of a protected row (another #pN part of the same message) would re-cover
-    // the protected row's base and prune the WHOLE element from the rendered
-    // view — the #8152 incident: a protected head of a 7-row element vanished
-    // while its tool-call parts folded, and the receipt still promised
-    // "stays visible". Rule: a protected row keeps its whole element visible —
-    // an element folds whole or not at all.
-    const protectedBases = new Set(hitProtectedRaw.map(baseIdOf));
     const firstProtectedIdx = filteredIds.findIndex((id) => protectedSet.has(id));
     let truncatedAfter = 0;
-    // #8159: non-protected rows kept visible because their element is protected.
-    let elementSaved = 0;
     if (firstProtectedIdx >= 0) {
-      // #8159: back the cut up to the protected element's start so the fold
-      // never splits an element — the head and earlier parts before the first
-      // protected row would otherwise fold while the protected row stays,
-      // re-covering its base (see above).
-      let cutIdx = firstProtectedIdx;
-      while (
-        cutIdx > 0 &&
-        protectedBases.has(baseIdOf(filteredIds[cutIdx - 1]!))
-      ) {
-        cutIdx--;
-      }
-      const truncatable = filteredIds.length - cutIdx - hitProtectedRaw.length;
+      const truncatable = filteredIds.length - firstProtectedIdx - hitProtectedRaw.length;
       // Truncate only when the truncated prefix still has work to do AND the
       // cut does not strand a tool call/result pair across it (kept call,
       // dropped result or vice versa — the #684 gate would either fatal at
@@ -502,8 +387,8 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
       // Set so membership stays O(1) — the previous .includes() inside .some()
       // made this branch quadratic in unit width.
       const pairByCallId = shared?.pairByCallId ?? buildPairMap(input.messages);
-      const keptIds = filteredIds.slice(0, cutIdx);
-      const droppedIds = filteredIds.slice(cutIdx);
+      const keptIds = filteredIds.slice(0, firstProtectedIdx);
+      const droppedIds = filteredIds.slice(firstProtectedIdx);
       const droppedSet = new Set(droppedIds);
       const strandsPair = keptIds.some((id) => {
         const m = msgById(id);
@@ -516,49 +401,23 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
           )
         );
       });
-      if (truncatable > 0 && cutIdx > 0 && !strandsPair) {
+      if (truncatable > 0 && firstProtectedIdx > 0 && !strandsPair) {
         truncatedAfter = truncatable;
-        elementSaved += firstProtectedIdx - cutIdx;
         filteredIds = keptIds;
         for (const id of droppedIds) effectiveMessageIds.delete(id);
       }
     }
-    filteredIds = filteredIds.filter(
-      (id) => !protectedSet.has(id) && !protectedBases.has(baseIdOf(id)),
-    );
-    // Remove protected messages — and #8159 their element-mates — from
-    // effective coverage too, so none of the element is hidden by the new
-    // block (all of it must stay fully visible).
-    for (const id of [...effectiveMessageIds]) {
-      if (!protectedBases.has(baseIdOf(id))) continue;
-      if (!protectedSet.has(id)) elementSaved++;
-      effectiveMessageIds.delete(id);
-    }
+    filteredIds = filteredIds.filter((id) => !protectedSet.has(id));
+    // Remove protected messages from effective coverage too, so they are NOT
+    // hidden by the new block (they must stay fully visible).
+    for (const id of hitProtectedRaw) effectiveMessageIds.delete(id);
 
     const hitRefs = hitProtectedRaw
       .map((id) => input.state.messageRefs.byRaw[id])
       .filter((v): v is string => typeof v === "string");
 
-    // #4593: name every active retention regime so the receipt attributes
-    // skips to their cause. Turn-retention refs form a contiguous tail (the
-    // newest), so a count suffices to tell the two families apart.
-    const zoneParts = [
-      `the last ${input.config.preserveRecentMessages} messages and/or the most recent user message`,
-    ];
-    const retention = computeTurnRetention(input.messages, input.state, input.config);
-    let turnRetainedCount = 0;
-    if (retention) {
-      zoneParts.push(`the last ${retention.turns} turns`);
-      const retained = new Set<string>();
-      for (let i = retention.boundaryIndex; i < input.messages.length; i++) {
-        retained.add(input.messages[i]!.id);
-      }
-      turnRetainedCount = hitProtectedRaw.filter((id) => retained.has(id)).length;
-    }
-    const zoneDesc =
-      zoneParts.length > 1 ? `${zoneParts[0]} plus ${zoneParts[1]}` : zoneParts[0];
-
     if (filteredIds.length === 0 && consumedBlockIds.length === 0) {
+      const recentN = input.config.preserveRecentMessages;
       // #5789: an empty-after-exclusion span is NOT the protected-zone case —
       // every nested block was excluded by the recovery ladder because its
       // coverage strands a live conflict. Zone fatals are treated as no-op
@@ -576,7 +435,7 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
           error:
             excludedFatal ??
             new Error(
-              `Range is entirely within the protected zone (${zoneDesc}): ${hitRefs.join(
+              `Range is entirely within the protected zone (the last ${recentN} messages and/or the most recent user message): ${hitRefs.join(
                 ", ",
               )}. Adjust startId/endId to older messages.`,
             ),
@@ -599,9 +458,6 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
       `Excluded ${hitProtectedRaw.length} protected message(s) ${hitRefs.join(
         ", ",
       )} from compression range (recent/last-user zone) — they stay visible outside the new block; do not target them in another compress call.` +
-        (elementSaved > 0
-          ? ` Their element's other ${elementSaved} row(s) (head/parts) stay visible with them — an element folds whole or not at all (#8159).`
-          : "") +
         anchorNote +
         (truncatedAfter > 0
           ? ` Range truncated at that boundary — ${truncatedAfter} later message(s) (including replies to the protected message) stay visible too, so no summary can land above the question it answers (#3953).`
@@ -614,18 +470,11 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
   // applyPairBoundaryAdjustments completed the range, which can split a turn.
   // The DIRECTIONAL invariant that strict-echo providers enforce: an assistant
   // tool-call message that survives the fold must keep its reasoning run
-  // (DeepSeek thinking mode: "reasoning_content ... must be passed back") —
-  // on the Gemini wire, the turn's thought-signature anchor too: Gemini
-  // signs ONE part of a parallel-functionCall burst, and an unsigned sibling
-  // call rebuilt without that anchor 400s the request (#7913).
+  // (DeepSeek thinking mode: "reasoning_content ... must be passed back").
   // The reverse split — reasoning + text kept while the call and result fold —
   // leaves a valid message stream and stays allowed (#564 depends on it), so
   // only turns whose KEPT side carries a tool-call while the FOLDED side
   // carries the reasoning are withdrawn, entirely (all members stay visible).
-  // Signed thinking-family blocks are the exception (#4885 INV3): a run of
-  // consecutive assistant messages carrying one rebuilds into ONE provider
-  // message, so a partially folded signed run is withdrawn wholesale in
-  // either direction — leaving part of it behind orphans the signature.
   // The same carve can also strip a call and its result onto opposite sides of
   // the fold. Either half alone is invalid — a visible call whose result folded
   // is an unanswered tool_call_id, a visible result whose call folded answers
@@ -633,7 +482,7 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
   // visible. Whole pairs may still fold while the turn's reasoning and text
   // stay visible (#564).
   //
-  // All three invariants are re-checked to a fixed point inside
+  // Both invariants are re-checked to a fixed point inside
   // computeIntegrityWithdrawals: withdrawing a pair for the result half can
   // strand a turn whose reasoning still folds and whose call now stays visible.
   {
@@ -1194,22 +1043,13 @@ function applyPairBoundaryAdjustments(
   if (resolved.boundaryKind === "block") {
     return resolved.messageIds;
   }
-  // Compose tool-pair and reasoning-pair boundary adjustments to a TRUE
-  // fixpoint (#4197). Each pass only sees pairs of messages already inside
-  // the range at the start of the pass, so an interleaved chain needs one
-  // pass PER LINK: reasoning may pull in a tool-call whose result tool-pairs
-  // then extends for, and each newly pulled member's own pair (an earlier
-  // call or reasoning run) only becomes visible on the NEXT pass. The old
-  // ≤2-pass cap truncated longer chains — the boundary still cut through a
-  // pair, leaving an orphan half outside the fold (orphaned reasoning →
-  // provider 400). Both adjusters only ever WIDEN the range, so every
-  // changing pass grows the width by at least 1 against a maximum of
-  // messages.length − 1: the loop terminates, and messages.length is a safe
-  // bound.
+  // Compose tool-pair and reasoning-pair boundary adjustments to a fixpoint
+  // (≤2 passes). Reasoning may pull in a tool-call whose result tool-pairs
+  // then extends for; tool-pairs may pull in a tool-call whose preceding
+  // reasoning is then drawn in. Both only ever WIDEN the range.
   let startIndex = resolved.startIndex;
   let endIndex = resolved.endIndex;
-  let changed = true;
-  for (let pass = 0; changed && pass < messages.length; pass++) {
+  for (let pass = 0; pass < 2; pass++) {
     const reasoningAdjusted = adjustBoundariesForReasoningPairs(
       startIndex,
       endIndex,
@@ -1221,11 +1061,12 @@ function applyPairBoundaryAdjustments(
       messages,
       shared?.toolPairExtremes,
     );
-    changed =
+    const changed =
       toolAdjusted.startIndex !== startIndex ||
       toolAdjusted.endIndex !== endIndex;
     startIndex = toolAdjusted.startIndex;
     endIndex = toolAdjusted.endIndex;
+    if (!changed) break;
   }
   if (startIndex === resolved.startIndex && endIndex === resolved.endIndex) {
     return resolved.messageIds;

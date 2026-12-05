@@ -29,13 +29,9 @@ export function pkgRoot(): string | undefined {
 
 function readPkgField(field: string, fallback: string): string {
     const root = pkgRoot();
-    if (root !== undefined) {
-        try {
-            return (JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"))[field] as string) ?? fallback;
-        } catch {
-            // fall through to the fallback
-        }
-        return fallback;
+    if (root === undefined) return fallback;
+    try {
+        return (JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"))[field] as string) ?? fallback;
     } catch {
         return fallback;
     }

@@ -1,5 +1,6 @@
 import { activeBlocks, blockById } from "./state.js";
 import { isRenderedSummaryMessage, summaryMessageId } from "./prune.js";
+import { isRetrievedMessage } from "./ccr.js";
 import { BLOCKED_REF, highestUsedIndex, refToIndex } from "./refs.js";
 import type {
   CompressionBlock,
@@ -153,12 +154,13 @@ export function resolveBoundaries(
   const messageIds: string[] = [];
   for (let index = startIndex; index <= endIndex; index++) {
     const message = input.messages[index];
-    // Synthetic summary messages are transient view representations, not
-    // compressible content: exclude them so they never
+    // Synthetic summary and retrieval-injection messages are transient view
+    // representations, not compressible content: exclude them so they never
     // leak into a new block's effectiveMessageIds/directMessageIds.
     if (
       message &&
-      !isRenderedSummaryMessage(message)
+      !isRenderedSummaryMessage(message) &&
+      !isRetrievedMessage(message)
     )
       messageIds.push(message.id);
   }
@@ -247,19 +249,6 @@ function resolveAnchorIndex(
       // hole (pruned or skipped) and must not be read as cross-session.
       const highest = highestUsedIndex(state.messageRefs);
       if (boundary.numericId > highest) {
-        // #7821: a START endpoint at exactly highest+1 is the assistant message
-        // the model is currently writing — it has no ref yet (refs are minted
-        // on the next request). The generic "stale artifact or typo" message
-        // sent the model probing for a valid number instead of continuing the
-        // turn, and each probe re-armed the breaker. A dedicated message tells
-        // it to continue the turn; the message becomes compressible next call.
-        if (endpoint === "start" && boundary.numericId === highest + 1) {
-          throw new BoundaryNotFoundError(
-            "unknown",
-            endpoint,
-            `${label}="${boundary.raw}" is the assistant message you are currently writing — it has no ref yet (refs are minted on the next request). Do not compress it now; continue the turn and it will be compressible on a later call.`,
-          );
-        }
         // #4521: an endId above the highest allocated ref is the model aiming
         // at "the newest tail" without knowing where it ends — the single most
         // common compress failure on long sessions (it cannot see refs minted
@@ -436,7 +425,7 @@ function inheritedContentIds(
 // Ref numbers are assigned in session order and never recycled, so the visible
 // list is an order-preserving subsequence: nearest-by-ref-number ==
 // nearest-by-position. Synthetic summary/retrieved messages carry no ref and
-// permanently protected ones hold BLOCKED_REF, so both are skipped here. Returns the
+// protected ones hold BLOCKED_REF, so both are skipped here. Returns the
 // anchor's stored ref text as well: the phantom-frontier clamp needs it to
 // record the effective endpoint instead of the phantom request.
 function snapToNeighborVisible(

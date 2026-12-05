@@ -316,6 +316,12 @@ helper 只在启动时把配置文件读入进程内存一次，之后不会自�
 | `codexCompact` | "intercept" \| "pass" | "intercept" | BILI_CODEX_COMPACT | 在 bili 内处理 Codex 的压缩请求（intercept，默认）还是转给上游（pass）：覆盖显式形态（compaction_trigger + /responses/compact）与以普通请求形态过线的内联自动压缩（按 SUMMARIZATION_PROMPT 模板检测，#3008）—— 用户自定义 compact_prompt 后锚点失配、按原样转发；bili 仅旁路观察到的压缩（pass/安全阀放行）走事后 rebase（#2372）。伪造交接是覆盖完整的（#4035）：除活跃块摘要外，还携带上次折叠以来的近期工作（未压缩尾巴）——trigger 形态以结构化条目放进 v2 blob 信封（回显时展开），prompt 形态渲染进被采纳的摘要文本。 |
 | `decompressTmpCap` | number | 50 | BILI_DECOMPRESS_TMP_CAP | 会话内临时展开内容的大小上限（按块计）。 |
 
+**审计（离线记账）**
+
+| Key | Type | Default | Env | Description |
+|-----|------|---------|-----|-------------|
+| `audit.offline.enabled` | boolean | false | — | 离线审计模式：只计数，不发告警、不调模型（环境变量 BILI_AUDIT_OFFLINE_ENABLED 可覆盖）。 |
+
 **压缩（全局层级）**
 
 | Key | Type | Default | Env | Description |
@@ -415,6 +421,11 @@ helper 只在启动时把配置文件读入进程内存一次，之后不会自�
 | `compress.cacheLedgerLinesMax` | number (≥ 0) | 0 | BILI_CACHE_LEDGER_LINES_MAX | 会话元数据中 cache-ledger `lines` 数组的上限。账本存在 metadata_json 里，每次保存整块重写；不设上限时（有会话达到 39,448 行 / 16.7 MiB）单次保存需数秒。默认关闭（0＝不限制），因为账本是诊断历史，需要限制时可自行开启。 |
 | `compress.foldMaxOrder` | number (≥ 1) | 32768 | BILI_FOLD_MAX_ORDER | 会话元数据中持久化的折叠顺序主干（ids＋位置 canon）长度，以及同时保留的锚点窗口。值越大，可容忍的客户端重发越长；默认值在 1,400 块的会话上把该块控制在约 4.6 MB。 |
 | `compress.foldFastResendDelta` | number (≥ 1) | 512 | BILI_FOLD_FAST_RESEND_DELTA | 仍视为干净重发的最大追加尾部（消息数）：此时折叠对账只前推主干，不再走完整声明阶梯。在 78k 消息的稳态回合中，该遍历曾占 7.5 秒本地耗时的 3.2 秒。 |
+| `compress.nudgeAdaptive` | boolean | true | — | 自适应提醒节奏：按观测到的可折叠质量缩放增长门槛，而不是固定默认值（#5937）。 |
+| `compress.nudgeGrowthMin` | number | derived (nudgeGrowthTokens) | — | 自适应增长门槛的下限；未设置时由 nudgeGrowthTokens 派生。 |
+| `compress.nudgeGrowthMax` | number | derived (2 × nudgeGrowthTokens) | — | 自适应增长门槛的上限；未设置时为 nudgeGrowthTokens 的 2 倍。 |
+| `compress.preserveRecentTurns` | number | 0 | — | 按对话轮次（用户+助手成对）软保护最近 N 轮不被折叠；0 关闭按轮次保护。 |
+| `compress.protectUserMessages` | boolean | false | — | 永不折叠用户消息；模型保留全部指令原文，代价是尾部更大。 |
 
 **路由表字段**
 

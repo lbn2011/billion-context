@@ -304,6 +304,12 @@
 | `codexCompact` | "intercept" \| "pass" | "intercept" | BILI_CODEX_COMPACT | bili 内で Codex のコンパクト化要求を処理する (intercept, デフォルト) または上流へ転送する (pass): 明示的な形式 (compaction_trigger + /responses/compact) と、通常のターンとして通過するインライン自動コンパクト化 (SUMMARIZATION_PROMPT テンプレート (#3008) によって検出) — ユーザーが上書きした compact_prompt は検出から外れ、そのまま通過する; bili が観察のみ (pass/gate) したコンパクト化は事後にリベースされる (#2372)。 |
 | `decompressTmpCap` | number | 50 | BILI_DECOMPRESS_TMP_CAP | セッション内で保持される一時的な展開済みコンテンツのサイズ上限 (ブロック数)。 |
 
+**監査（オフライン集計）**
+
+| キー | 型 | デフォルト | 環境変数 | 説明 |
+|-----|------|---------|-----|-------------|
+| `audit.offline.enabled` | boolean | false | — | オフライン監査モード：カウントのみで、アラートもモデル呼び出しも行わない（環境変数 BILI_AUDIT_OFFLINE_ENABLED が優先）。 |
+
 **圧縮（グローバルレベル）**
 
 | キー | 型 | デフォルト | 環境変数 | 説明 |
@@ -403,6 +409,11 @@
 | `compress.cacheLedgerLinesMax` | number (≥ 0) | 0 | BILI_CACHE_LEDGER_LINES_MAX | セッションメタデータに保持する cache-ledger `lines` 配列の上限。台帳は metadata_json 内にあり保存のたびにブロブ全体を書き直すため、無制限だと（あるセッションで 39,448 行 / 16.7 MiB）保存に数秒かかった。既定は無効（0＝無制限）。台帳は診断用の履歴なので、必要な場合のみ有効化する。 |
 | `compress.foldMaxOrder` | number (≥ 1) | 32768 | BILI_FOLD_MAX_ORDER | セッションメタデータに永続化するフォールド順序バックボーン（ids + positional canon）の長さと、併存するアンカーウィンドウ。大きいほど長いクライアント再送に耐える。既定値では 1,400 ブロックのセッションで約 4.6 MB に収まる。 |
 | `compress.foldFastResendDelta` | number (≥ 1) | 512 | BILI_FOLD_FAST_RESEND_DELTA | クリーンな再送とみなす追記テールの最大メッセージ数。この範囲ならフォールド照合はバックボーンを前進させるだけで、クレーム梯子全体を走査しない。78k メッセージの定常ターンではその走査に 7.5 秒中 3.2 秒を要した。 |
+| `compress.nudgeAdaptive` | boolean | true | — | 適応型ナッジ間隔：固定デフォルトではなく、観測された折りたたみ可能量に成長ゲートを合わせる (#5937)。 |
+| `compress.nudgeGrowthMin` | number | derived (nudgeGrowthTokens) | — | 適応型成長ゲートの下限。未設定の場合は nudgeGrowthTokens から導出される。 |
+| `compress.nudgeGrowthMax` | number | derived (2 × nudgeGrowthTokens) | — | 適応型成長ゲートの上限。未設定の場合は nudgeGrowthTokens の 2 倍。 |
+| `compress.preserveRecentTurns` | number | 0 | — | 直近 N 往復（ユーザー + アシスタントの組）を折りたたみからソフト保護する。0 で無効。 |
+| `compress.protectUserMessages` | boolean | false | — | ユーザー作成のメッセージを折りたたまない。指示はすべて原文で残るが、テールが大きくなる。 |
 
 **プロバイダールートフィールド**
 

@@ -2263,7 +2263,6 @@ export class SessionStore {
                 const restampedStore = restampContentStore(store, state.messageRefs.byRaw);
                 if (restampedStore !== store) session.contentStore = restampedStore;
             }
-            const outcome = restampRefsToLedger(state, seqByRawId);
             if (outcome.superseded.size > 0) {
                 session.restampSuperseded = outcome.superseded;
             } else {

@@ -1,5 +1,6 @@
 import { rawForRef, refForRaw, BLOCKED_REF } from "./refs.js";
 import { ACP_TOOL_NAMES, ABSORB_TOOL_NAME, BLOCK_OP_TOOL_NAMES } from "./compress-tools.js";
+import { isStoredPlaceholderText } from "./ccr.js";
 import {
   collectFailedCompressCallIds,
   collectLatestProtected,
@@ -11,11 +12,11 @@ import {
   type LatestProtected,
 } from "./protected.js";
 import type {
+  AbsorbConfig,
   AbsorbRecord,
   Config,
   CompressionState,
   CoreMessage,
-  ResolvedAbsorbConfig,
 } from "./types.js";
 
 /**
@@ -31,17 +32,17 @@ import type {
 
 export const ABSORB_PROMPT_MARKER = "[ACP absorb]";
 
-export const DEFAULT_ABSORB_CONFIG: ResolvedAbsorbConfig = {
+export const DEFAULT_ABSORB_CONFIG: AbsorbConfig = {
   enabled: false,
   toolName: ABSORB_TOOL_NAME,
-  // Absorb threshold (issue #352): forced distillation only fires above this
-  // bar; smaller tool results stay in the view verbatim.
+  // Raised 1000 → 4000 (issue #352): lossless CCR takes over large-result
+  // handling; absorb's forced distillation only fires above the new bar.
   minToolTokens: 4000,
   contextThresholdPct: 0,
   excludeTools: [],
 };
 
-export function resolveAbsorbConfig(config: Config): ResolvedAbsorbConfig {
+export function resolveAbsorbConfig(config: Config): AbsorbConfig {
   return { ...DEFAULT_ABSORB_CONFIG, ...(config.absorb ?? {}) };
 }
 
@@ -76,7 +77,7 @@ Some tool results end with a ${ABSORB_PROMPT_MARKER} instruction. When you see o
 
 function isAcpOrConfiguredTool(
   toolName: string | undefined,
-  cfg: ResolvedAbsorbConfig,
+  cfg: AbsorbConfig,
 ): boolean {
   if (!toolName) return false;
   if (toolName === cfg.toolName) return true;
@@ -97,6 +98,7 @@ export function isAbsorbCandidate(
   failedCompressCallIds?: Set<string>,
 ): boolean {
   if (msg.contentType !== "tool-result" || !msg.toolCallId) return false;
+  if (isStoredPlaceholderText(msg.text ?? "")) return false;
   const cfg = resolveAbsorbConfig(config);
   if (isAcpOrConfiguredTool(msg.toolName, cfg)) return false;
   if (
@@ -338,19 +340,6 @@ export function applyAbsorb(input: AbsorbInput): AbsorbOutcome {
       ok: false,
       resultText: `absorb failed: ${target.toolName} is an ACP-managed tool result — it is not absorbable.`,
     };
-  }
-  // #7826: isAbsorbCandidate refuses excludeTools patterns, but the execution
-  // path used to record them anyway — applyAbsorb then hid a result the config
-  // promised would never be absorbed. Screening and execution share one
-  // judgment (same discipline as the #3371 mediaOnly gate below).
-  for (const pattern of cfg.excludeTools) {
-    if (target.toolName && matchToolPattern(target.toolName, pattern)) {
-      return {
-        state: input.state,
-        ok: false,
-        resultText: `absorb failed: ${target.toolName} is excluded from absorb (compress.absorb.excludeTools) — its results must stay visible.`,
-      };
-    }
   }
   if (
     isMessageProtectedWithPairing(

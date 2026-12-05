@@ -1411,6 +1411,7 @@ export function findVisibleStubResubmissions(ctx: RewriteCtx, ranges: ParsedRang
 // #5049 item 4: supersededRefRejection (imported above) lives in
 // ./superseded-refs.ts so the decompress range path can share it without an
 // import cycle; re-exported for the existing import sites.
+import { supersededRefRejection } from "./superseded-refs.js";
 export { supersededRefRejection };
 
 // #5683: out-of-bounds gate helpers. The recommendation set a compress call may

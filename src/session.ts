@@ -337,6 +337,14 @@ export class LazyBlockContents extends Map<string, BlockContent> {
 /** #3050 R3 ②c: dropped lazy-metadata proxies (see lazyMetadata). */
 const droppedMetadataProxies = new WeakSet<object>();
 
+/** Proxies for CCR content stores currently folded away (none in this lineage). */
+const droppedContentStoreProxies = new WeakSet<object>();
+
+/** True when the record is a lazy content-store proxy currently folded away. */
+export function isDroppedContentStore(value: unknown): boolean {
+    return typeof value === "object" && value !== null && droppedContentStoreProxies.has(value);
+}
+
 /** True when the record is a lazy metadata proxy currently folded away. */
 export function isDroppedMetadata(value: unknown): boolean {
     return typeof value === "object" && value !== null && droppedMetadataProxies.has(value);

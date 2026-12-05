@@ -28,25 +28,6 @@ function imageFingerprintsOfParts(parts: unknown[]): string[] {
   return out;
 }
 
-/** #6875: a DSH image part — `{type:"image",
- *  attachment:{attachmentId, ...}}` — is the one tool-result shape the
- *  codec preserves into a sidecar. The attachmentId is a durable
- *  content-addressed handle (media-refs.ts enumerates it), so carrying it
- *  through is what makes the message foldable instead of invisibly
- *  media-carrying. Any other opaque tool-result part keeps the legacy
- *  text-only reduction: a sidecar the classifier does not recognize would
- *  newly pin the message (the #6875 trap — codec and enumeration must land
- *  together). */
-function isDshAttachmentPart(part: unknown): part is OpenAIContentPart {
-  if (!part || typeof part !== "object") return false;
-  const p = part as { type?: unknown; attachment?: unknown };
-  if (p.type !== "image") return false;
-  const attachment = p.attachment;
-  if (!attachment || typeof attachment !== "object") return false;
-  const id = (attachment as { attachmentId?: unknown }).attachmentId;
-  return typeof id === "string" && id.length > 0;
-}
-
 export type OpenAIContentPart =
   | { type: "text"; text: string }
   | { type: "image_url"; image_url: { url: string } }
@@ -345,17 +326,6 @@ export function openaiToCore(body: OpenAIRequestBody): Flat {
           { toolName: m.name || toolNames.get(m.tool_call_id ?? "") },
         );
         const name = m.name || toolNames.get(m.tool_call_id ?? "");
-        // #6875: a DSH read_image result carries its image as
-        // `{type:"image", attachment:{attachmentId, ...}}` in the content
-        // array. stringContent() below drops every non-text part, so
-        // without a sidecar the attachment never reaches CoreMessage and
-        // extractMediaRefs can never see it — the message looks like plain
-        // text while its media is invisible. Preserve ONLY the
-        // attachment-carrying image parts (see isDshAttachmentPart): any
-        // other opaque part keeps the legacy text-only reduction.
-        const attachmentParts = Array.isArray(m.content)
-          ? m.content.filter(isDshAttachmentPart)
-          : [];
         msgs.push({
           id: clusters.next(base),
           role: "tool",
@@ -363,9 +333,6 @@ export function openaiToCore(body: OpenAIRequestBody): Flat {
           toolCallId: m.tool_call_id ?? "",
           text: stringContent(m.content),
           ...(name ? { toolName: name } : {}),
-          ...(attachmentParts.length > 0
-            ? { rawOpenaiContentParts: attachmentParts }
-            : {}),
         });
         break;
       }
@@ -519,11 +486,7 @@ export function coreToOpenai(messages: BiliMessage[]): OpenAIMessage[] {
           ) {
             out.push({
               role: m.originalRole === "developer" ? "developer" : "system",
-              // #4201: re-lay keeps part-level extras (gateway-stamped
-              // cache_control etc.) — only the text value is replaced.
-              content: Array.isArray(raw.content)
-                ? [rewrittenTextPart(raw.content, text)]
-                : text,
+              content: typeof raw.content === "string" ? text : [{ type: "text", text }],
             });
           } else {
             out.push(raw);
@@ -566,28 +529,11 @@ export function coreToOpenai(messages: BiliMessage[]): OpenAIMessage[] {
         }
         userRun.push(m);
       } else if (m.role === "tool") {
-        // #6875: a tool result carrying preserved DSH attachment parts
-        // re-emits them after its text part (mirror of flushUserRun) so
-        // the parse→rebuild round trip keeps the attachment; text-only
-        // results keep the legacy plain-string shape byte-identically.
-        const parts = m.rawOpenaiContentParts;
-        if (Array.isArray(parts) && parts.length > 0) {
-          const content: OpenAIContentPart[] = [];
-          if (m.text) content.push({ type: "text", text: m.text });
-          for (const part of parts)
-            content.push(part as OpenAIContentPart);
-          out.push({
-            role: "tool",
-            tool_call_id: m.toolCallId ?? "",
-            content,
-          });
-        } else {
-          out.push({
-            role: "tool",
-            tool_call_id: m.toolCallId ?? "",
-            content: m.text ?? "",
-          });
-        }
+        out.push({
+          role: "tool",
+          tool_call_id: m.toolCallId ?? "",
+          content: m.text ?? "",
+        });
       }
     }
   }
@@ -607,17 +553,6 @@ export function injectOpenaiSystem(
     (messages[0]?.role === "system" || messages[0]?.role === "developer")
   ) {
     const head = messages[0] as OpenAIMessage;
-    // #4201: a parts-array head keeps its shape — every original part stays
-    // byte-exact (part-level extras such as gateway-stamped cache_control
-    // survive; structured blocks are client data, #4166) and the injected
-    // text rides a fresh trailing text part. The "---" separator only
-    // disambiguates two texts inside ONE string field.
-    if (Array.isArray(head.content)) {
-      return [
-        { ...head, content: [...head.content, { type: "text", text: extra }] },
-        ...messages.slice(1),
-      ];
-    }
     const base = stringContent(head.content);
     const merged = base ? `${base}\n\n---\n\n${extra}` : extra;
     return [{ ...head, content: merged }, ...messages.slice(1)];
@@ -637,19 +572,6 @@ export function conversationSignalOpenai(
   const firstUser = msgs.find((m) => m?.role === "user");
   const seed = firstUser ? stringContent(firstUser.content) : "default";
   return hashId(seed);
-}
-
-/** #4201: rebuild the single text part of a rewritten system-family message
- *  without losing any extra keys the original parts carried (a gateway or
- *  host may stamp part-level metadata such as `cache_control`); later parts
- *  win per key — the anthropic wire's harvest-last mark discipline. */
-function rewrittenTextPart(
-  parts: OpenAIContentPart[],
-  text: string,
-): OpenAIContentPart {
-  let base: Record<string, unknown> = {};
-  for (const p of parts) base = { ...base, ...(p as Record<string, unknown>) };
-  return { ...base, type: "text", text } as OpenAIContentPart;
 }
 
 /** #4166: true when content is a plain string or an all-text parts array —
