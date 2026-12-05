@@ -15,9 +15,8 @@ import { yieldToEventLoop } from "./yield-loop.js";
 import { bufferedSseEvents } from "./sse-util.js";
 import { buildCompressSystemPrompt, parseCompressInput } from "./compress-tool.js";
 import { IMAGE_PLACEHOLDER, imagePlaceholdersForSummary } from "./image-note.js";
-import { applyAbsorbView } from "./absorb.js";
-import { adoptContentStore, ccrLoopConfig, contentStoreOf } from "./store.js";
-import { applyRanges, normalizeRangeOrder, type RewriteCtx } from "./stream.js";
+ import { applyAbsorbView } from "./absorb.js";
+ import { applyRanges, normalizeRangeOrder, type RewriteCtx } from "./stream.js";
 import { fetchWithTimeout, isTransientUpstreamError, replayMaxAttempts, replayBackoffMs, sleep, UpstreamHttpError } from "./fetch-util.js";
 import { dumpSummaryRejection } from "./error-dump.js";
 import { proxyDispatcher } from "./upstream-proxy.js";
@@ -1763,10 +1762,9 @@ function recentZoneBoundaryRef(deps: PreflightDeps, messages: CoreMessage[], tok
     const probe = deps.core.processTurn({
         messages,
         state: deps.session.state,
-        config: noEmergencyTruncate(ccrLoopConfig(deps.session, deps.config)),
+        config: noEmergencyTruncate(deps.config),
         tokenCount,
         renderTags: "text-only",
-        contentStore: contentStoreOf(deps.session),
     });
     let boundary = -1;
     for (const r of probe.nudge?.compressibleRanges ?? []) {
@@ -1777,7 +1775,7 @@ function recentZoneBoundaryRef(deps: PreflightDeps, messages: CoreMessage[], tok
 
 // #2383: CPU-only stand-in for the LLM summary in the emergency-fold regime.
 // A fold only needs a summary the kernel accepts that nets a shrink; the
-// folded originals stay restorable because applyRanges caches them (CCR store)
+// folded originals stay restorable because applyRanges caches them
 // exactly like any other preflight fold. The digest is structural — per-entry
 // ref/label/size plus a head fragment — so a reader can see what was folded
 // and where it lives. Three fallback forms guarantee the result fits BOTH
@@ -1941,7 +1939,6 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
     const adoptMeasuredTurn = (turn: ReturnType<CompressionCore["processTurn"]>): void => {
         turn.state.nudge.estimateHoldStreak = deps.session.state.nudge.estimateHoldStreak;
         deps.session.state = turn.state;
-        adoptContentStore(deps.session, turn.contentStore);
     };
     // #4288: set when the round-top fit exit fired — the walk ended in a
     // forward decision, and no later verdict may override it (see the final
@@ -2205,8 +2202,8 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
         let measuredNudge: NudgeDecision | undefined;
         const measureEst = (): number => {
             const turn = deps.core.processTurn({
-                messages, state: deps.session.state, config: noEmergencyTruncate(ccrLoopConfig(deps.session, activeConfig)),
-                tokenCount: currentTokens, renderTags: "text-only", contentStore: contentStoreOf(deps.session),
+                messages, state: deps.session.state, config: noEmergencyTruncate(activeConfig),
+                tokenCount: currentTokens, renderTags: "text-only",
             });
             measuredNudge = turn.nudge;
             adoptMeasuredTurn(turn);
@@ -2445,10 +2442,9 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
         const turn = deps.core.processTurn({
             messages,
             state: deps.session.state,
-            config: noEmergencyTruncate(ccrLoopConfig(deps.session, activeConfig)),
+            config: noEmergencyTruncate(activeConfig),
             tokenCount: currentTokens,
             renderTags: "text-only",
-            contentStore: contentStoreOf(deps.session),
         });
         adoptMeasuredTurn(turn);
         // Absorbed pairs are hidden on the wire, so the fit check must see the
@@ -2624,10 +2620,9 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                     const probe = deps.core.processTurn({
                         messages,
                         state: deps.session.state,
-                        config: noEmergencyTruncate(ccrLoopConfig(deps.session, relaxedConfig(deps.config))),
+                        config: noEmergencyTruncate(relaxedConfig(deps.config)),
                         tokenCount: currentTokens,
                         renderTags: "text-only",
-                        contentStore: contentStoreOf(deps.session),
                     });
                     // #2638: structural verdicts hold under relax too (coverage-based, zone-independent) — dead mass cannot close the gap either.
                     const relaxedRanges = filterDeadRanges(deps.session, viableRanges(probe.nudge?.compressibleRanges ?? []).filter((r) => minChars <= 0 || (r.chars ?? r.tokens * 4) >= minChars));
