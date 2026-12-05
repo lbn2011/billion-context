@@ -5,12 +5,13 @@
 // action words) come from the web layer; activity predicates live HERE so the
 // server-side judgment never scatters back into route handlers.
 import { effectivePromptCacheRouting, loadConfigFile } from "./config.js";
-import { fileStorageBackend, fileStorageJsonWriter, fileStorageUnified, persistEnabled, resolveJsonWriterChoice, resolveStorageMode, unifiedSelectionIsSqlite } from "./knobs.js";
+import { dshAutoReviewBlockEnabled, fileStorageBackend, fileStorageJsonWriter, fileStorageUnified, persistEnabled, resolveJsonWriterChoice, resolveStorageMode, unifiedSelectionIsSqlite } from "./knobs.js";
 import { dshIotThinkingActive } from "./dsh-channel.js";
 import { featureOverrideAbsent } from "./rollout.js";
 import { resolveBackendName } from "./storage/backend.js";
 import { getBlindTunnelStats } from "./mitm.js";
-import { BLIND_TUNNEL_NOTICE_ID, IOT_INCOMPAT_NOTICE_ID, PCK_NOTICE_ID, SQLITE_DEFAULT_NOTICE_ID, WM_FASTPATH_INTRO_ID, dismissedUpgradeNotices, pckNoticeActive } from "./pck-notice.js";
+import { AUTO_REVIEW_NOTICE_ID, BLIND_TUNNEL_NOTICE_ID, IOT_INCOMPAT_NOTICE_ID, PCK_NOTICE_ID, SQLITE_DEFAULT_NOTICE_ID, WM_FASTPATH_INTRO_ID, dismissedUpgradeNotices, pckNoticeActive } from "./pck-notice.js";
+import { autoReviewBlockStats } from "./server/dsh-auto-review-block.js";
 export { SQLITE_DEFAULT_NOTICE_ID };
 
 interface NoticeEntry {
@@ -21,6 +22,13 @@ interface NoticeEntry {
 }
 
 export const NOTICES: readonly NoticeEntry[] = [
+    {
+        id: AUTO_REVIEW_NOTICE_ID,
+        tone: "warn",
+        keys: { on: "autoreview.on", desc: "autoreview.desc", hint: "autoreview.hint", dismiss: "autoreview.dismiss_btn" },
+        active: () => dshAutoReviewBlockEnabled() && autoReviewBlockStats().blockedCount > 0
+            && !dismissedUpgradeNotices(process.env).has(AUTO_REVIEW_NOTICE_ID),
+    },
     // #5079: prompt_cache.routing default flip (auto → disabled). Visible while
     // the effective routing is still "disabled" and not dismissed — users who
     // re-enabled auto made their call and are not nagged.

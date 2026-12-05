@@ -29,6 +29,15 @@ entries:
     desc_en: "Env tier for dsh.keepCommandCompact (#4872): 1/true keeps @deepseek-ai/dsh-command-compact enabled under the #3354 load-time overlay (only auto-compaction compaction-basic stays disabled), restoring the explicit /compact command for third-party plugins bridging through ctx.commands.find(agent, \"compact\"); 0/false or unset = today's both-packages rule. Takes effect on the next dsh restart."
     desc_zh: "dsh.keepCommandCompact 的 env 层（#4872）：1/true 在 #3354 加载期 overlay 下保留 @deepseek-ai/dsh-command-compact 启用（只禁自动压缩 compaction-basic），恢复显式 /compact 命令给通过 ctx.commands.find(agent, \"compact\") 桥接的第三方插件；0/false 或缺省 = 现状两包同禁。下次 dsh 重启生效。"
     desc_ja: "dsh.keepCommandCompact の環境変数ティア (#4872): 1/true は #3354 のロード時オーバーレイの下で @deepseek-ai/dsh-command-compact を有効のままにします (自動コンパクションの compaction-basic のみ無効化)、ctx.commands.find(agent, \"compact\") でブリッジするサードパーティプラグイン向けに明示的な /compact コマンドを復元します; 0/false または未設定 = 現在の両パッケージ無効ルール。次の dsh リスタート時に有効化。"
+  - key: BILI_DSH_AUTOREVIEW_BLOCK
+    type: boolean
+    default: "true (on by default, #4634)"
+    kind: env-only
+    audience: user
+    group: envonly
+    desc_en: "Env tier for dsh.autoReviewBlock (#4634): 0/false restores forwarding of dsh auto-review traffic upstream; any other value forces the local block on over the file tier; unset = file tier applies (default on). Read per-request, no restart needed."
+    desc_zh: "dsh.autoReviewBlock 的 env 层（#4634）：0/false 恢复把 dsh auto-review 流量转发上游；其他值强制开启本地拦截并覆盖文件层；未设 = 文件层生效（默认开）。每请求读取，无需重启。"
+    desc_ja: "dsh.autoReviewBlock (#4634) の環境変数ティア: 0/false で dsh auto-review トラフィックの上流転送を復元 (ローカルブロックを解除); その他の値はファイルティアを上書きしてローカルブロックを強制オン; 未設定 = ファイルティアが適用 (デフォルトオン)。リクエストごとに読み取られ、再起動は不要。"
   - key: BILI_DSH_MAX_TESTED_VERSION
     type: string
     default: "0.2.0-rc.2 (CI e2e anchor)"
