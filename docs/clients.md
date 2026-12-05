@@ -345,13 +345,17 @@ pure-stdlib Python module shipped inside the npm package:
   it; parent-pid watchdog tears it down when
   hermes exits; concurrent starts arbitrate through the same starting-marker
   protocol the launcher uses). Only once the proxy is verified healthy does it
-  point hermes' httpx stack at it via `HTTPS_PROXY` / `https_proxy` +
-  `SSL_CERT_FILE` (bili's combined CA bundle — current hermes resolves ambient
-  trust there; `HERMES_CA_BUNDLE` stays set for older builds) —
-  `~/.hermes/config.yaml` is never touched. `NO_PROXY`/`no_proxy` default to
-  keeping loopback and hermes' own code/dependency hosts (github.com, pypi,
-  npm registries) direct so the host's git/uv/npm children never ride the lane
-  (#6862); an operator-set value wins. Provider https hosts are read from hermes' config and whitelisted
+  point hermes' httpx stack at it via `HTTPS_PROXY` / `https_proxy` (https)
+  + `SSL_CERT_FILE` (bili's combined CA bundle — current hermes resolves ambient
+  trust there; `HERMES_CA_BUNDLE` stays set for older builds). Plain-http
+  providers additionally ride `HTTP_PROXY` / `http_proxy` — #5116: HTTPS_PROXY
+  alone left them invisible to bili; the plugin-lane half of that fix ships in
+  #5117, while the `bili hermes` launcher lane already routes both schemes.
+  `NO_PROXY`/`no_proxy` default to keeping loopback and hermes' own
+  code/dependency hosts (github.com, pypi, npm registries) direct so the
+  host's git/uv/npm children never ride the lane (#6862); the launcher's static
+  value is the whole value (the inherited env is stripped first). `~/.hermes/config.yaml` is never touched. Provider https hosts are read
+  from hermes' config and whitelisted
   for MITM; everything else blind-tunnels exactly like launcher mode. If no
   proxy can be made healthy, the plugin stands down silently and traffic goes
   direct (no compression, no dead port).
@@ -394,8 +398,12 @@ two small node scripts that do the work around the client:
 
 - **Install:** `bili plugin install zcode` writes `~/.zcode/cli/config.json`:
   sets `hooks.enabled = true`, appends a `SessionStart` process hook
-  (`node <root>/dist/zcode/bootstrap-hook.js`) and registers a stdio MCP
-  server `mcp.servers.bili` (`node <root>/dist/zcode/mcp-entry.js`). A
+  (`<node> <root>/dist/zcode/bootstrap-hook.js`) and registers a stdio MCP
+  server `mcp.servers.bili` (`<node> <root>/dist/zcode/mcp-entry.js`), where
+  `<node>` is the ABSOLUTE path of the node binary bili runs under — ZCode
+  spawns the JSON `command` directly (no shell), so a bare `node` only
+  resolves through the client's own PATH and the spawn dies silently when
+  node is not there (#6891). A
   pre-existing user-owned `mcp.servers.bili` entry is never overwritten — the
   installer refuses loudly instead. No URL is frozen at install time; routing
   happens per session. Remove with `bili plugin remove zcode` (strips only

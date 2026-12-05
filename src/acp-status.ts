@@ -3,6 +3,7 @@ import {
     countMessageTokens,
     defaultCountTokens,
     formatRanges,
+    hasUnrecoverableMediaPayload,
     viableRanges,
     type CompressionCore,
     type Config,
@@ -15,15 +16,18 @@ import { conflictClientOf, conflictEventsOf, formatConflictSection } from "./con
 import { getOpenUpstreamCircuits } from "./upstream-alerts.js";
 import { activeThrottleHolds } from "./upstream-throttle.js";
 import { dshLedgerFloorTokens } from "./server/budget.js";
+import { REMOTE_IMAGE_TOKENS } from "./image-tokens.js";
 import { getBlindTunnelStats } from "./mitm.js";
 import { pckAblations } from "./pck-probe.js";
 import { getUnrecognizedPathStats } from "./server/observability.js";
-import { ccrEnabled, ccrLoopConfig, contentStoreOf } from "./store.js";
 import { coveredRefSpan } from "./decompress-shared.js";
+import { readGenerationBoundary } from "./generation-boundary.js";
 import { describeUncoveredRuns, formatProtectedMass, shortTokenCount, uncoveredAudit } from "./uncovered.js";
 import { withoutTurnSeparators } from "./turn-separator.js";
 import { forkAdoptionSkippedOf } from "./fork-adoption.js";
-import { preCompactionArchiveOf, statusInputBaseline, type Session } from "./session.js";
+import { foldDriftOf, preCompactionArchiveOf, statusInputBaseline, type Session } from "./session.js";
+import { filterDeadRanges } from "./dead-ranges.js";
+import { sizePressureOf } from "./size-pressure.js";
 import { compressBreakerDetail, compressLastFailureCause } from "./stream.js";
 import { describeAdvisory, getAdvisoryState } from "./advisory.js";
 import { getResolverWedgeState } from "./resolver-wedge.js";
@@ -83,17 +87,19 @@ export function liveCompressionRanges(ctx: AcpStatusCtx): { nudge: NudgeDecision
         // their whole units vanish from the offer silently.
         messages: withoutTurnSeparators(ctx.messages),
         state: ctx.session.state,
-        config: ccrLoopConfig(ctx.session, ctx.config),
+        config: ctx.config,
         tokenCount: statusInputBaseline(ctx.session),
         renderTags: "none",
-        contentStore: contentStoreOf(ctx.session),
         applyView: ctx.compressMessages,
     });
     if (!turn.nudge) return undefined;
     const minChars = ctx.config.compress.minCompressRange;
     return {
         nudge: turn.nudge,
-        ranges: excludeDeadRefRanges(viableRanges(turn.nudge.compressibleRanges).filter((r) => minChars <= 0 || (r.chars ?? r.tokens * 4) >= minChars), ctx.session.state.deadRefs),
+        // #7852: the host's remember-dead memory (#2638) applies to every advertised
+        // surface — without it acp_status lists spans the prepare-offer gate refuses,
+        // and the refusal receipt points the model back at that same list.
+        ranges: filterDeadRanges(ctx.session, excludeDeadRefRanges(viableRanges(turn.nudge.compressibleRanges).filter((r) => minChars <= 0 || (r.chars ?? r.tokens * 4) >= minChars), ctx.session.state.deadRefs)),
     };
 }
 
@@ -112,6 +118,88 @@ function fmtBytes(n: number): string {
 // #2366: usage fraction at which the PRESSURE NOTE becomes worth showing —
 // below it the window still has headroom and "stop folding" is noise.
 const PRESSURE_NOTE_USAGE_FRACTION = 0.6;
+// #5620: unrecoverable-media floor — live messages carrying remote-URL / file-ref
+// media can never fold (#1188/#2609) and turn integrity pins the turns around
+// them (#684); when that mass is a meaningful share of the window, name it so a
+// high-usage low-compressible session explains its own floor instead of reading
+// as a broken compressor.
+const MEDIA_FLOOR_REPORT_FRACTION = 0.05;
+// #5620 review fix: the local text meter only sees the "[image]" placeholder
+// for openai-wire image parts (kernel/src/wire/openai.ts) — ~2 tok per remote
+// image against its billed cost, so estimate-only mass never crosses the gate
+// in exactly the sessions this line exists for. Add the billed-grade prior the
+// billing lane already uses for images whose bytes bili never sees
+// (REMOTE_IMAGE_TOKENS, src/image-tokens.ts) per remote-URL image payload.
+// Mirrors the media branches of hasUnrecoverableMediaPayload over the shapes
+// reachable in ctx.messages. Mid-conversation system messages keep their
+// rawAnthropicMessage sidecar in the core array (kernel/src/wire/anthropic.ts),
+// so the predicate's system sidecar branches CAN fire — like any payload with
+// no remote-image branch here (file refs, Google fileData/videoMetadata) they
+// count toward `count` without an image prior.
+interface MediaSidecarView {
+    rawOpenaiContent?: unknown;
+    rawOpenaiContentParts?: unknown;
+    rawAnthropicBlock?: unknown;
+    rawResponsesItem?: unknown;
+}
+const asSidecarObj = (v: unknown): Record<string, unknown> | undefined =>
+    typeof v === "object" && v !== null ? (v as Record<string, unknown>) : undefined;
+// Same inline test as the kernel predicate (isInlineDataUrl): data: URLs carry
+// their bytes and stay archivable (#2607); everything else is remote.
+const isRemoteImageUrl = (u: unknown): boolean =>
+    typeof u === "string" && !/^data:[^;,]+(?:;base64)?,.+$/i.test(u);
+function remoteImagePayloadCount(m: CoreMessage & MediaSidecarView): number {
+    let n = 0;
+    const part = asSidecarObj(m.rawOpenaiContent);
+    if (part?.type === "image_url") {
+        if (isRemoteImageUrl(asSidecarObj(part.image_url)?.url)) n += 1;
+    } else if (Array.isArray(m.rawOpenaiContentParts)) {
+        for (const p of m.rawOpenaiContentParts) {
+            const po = asSidecarObj(p);
+            if (po?.type === "image_url" && isRemoteImageUrl(asSidecarObj(po.image_url)?.url)) n += 1;
+        }
+    }
+    // anthropic wire: url-source images, block-level or inside tool_result.
+    const imgSourceRemote = (source: unknown): boolean => {
+        const s = asSidecarObj(source);
+        return s?.type === "url" ? isRemoteImageUrl(s.url) : false;
+    };
+    const ab = asSidecarObj(m.rawAnthropicBlock);
+    if (ab) {
+        if (ab.type === "image") {
+            if (imgSourceRemote(ab.source)) n += 1;
+        } else if (ab.type === "tool_result" && Array.isArray(ab.content)) {
+            for (const b of ab.content) {
+                const bo = asSidecarObj(b);
+                if (bo?.type === "image" && imgSourceRemote(bo.source)) n += 1;
+            }
+        }
+    }
+    // responses wire: input_image items carry image_url as a bare string.
+    const item = asSidecarObj(m.rawResponsesItem);
+    if (item) {
+        const imgs: unknown[] = [];
+        if (item.type === "input_image") imgs.push(item);
+        for (const key of ["content", "output"] as const) {
+            const arr = item[key];
+            if (Array.isArray(arr))
+                for (const p of arr) if (asSidecarObj(p)?.type === "input_image") imgs.push(p);
+        }
+        for (const p of imgs) if (isRemoteImageUrl(asSidecarObj(p)?.image_url)) n += 1;
+    }
+    return n;
+}
+function mediaFloorMass(messages: readonly CoreMessage[]): { count: number; tokens: number } {
+    let count = 0;
+    let tokens = 0;
+    for (const m of messages) {
+        if (!hasUnrecoverableMediaPayload(m)) continue;
+        count += 1;
+        tokens += countMessageTokens(m, defaultCountTokens);
+        tokens += remoteImagePayloadCount(m as CoreMessage & MediaSidecarView) * REMOTE_IMAGE_TOKENS;
+    }
+    return { count, tokens };
+}
 // #2362: render dead refs as compact ref spans ("m09539, m09543–m09558").
 function formatDeadRefSpans(refs: string[]): string {
     const nums = refs
@@ -182,6 +270,14 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
     // structured context view by default; pass protectedMass:true for the
     // on-demand ledger here.
     const wantProtectedMass = args.protectedMass === true;
+    // A compressed drilldown reads the block ledger even when the message view is missing.
+    const checkRetained = ctx.messages.length === 0 && (!scope || scope === "uncompressed");
+    const retainedRefs = checkRetained ? Object.keys(ctx.session.state.messageRefs?.byRef ?? {}).length : 0;
+    const retainedBlocks = checkRetained ? ctx.session.state.blocks.filter((b) => b.active).length : 0;
+    const viewUnavailable = retainedRefs > 0 || retainedBlocks > 0;
+    if (viewUnavailable && scope === "uncompressed") {
+        return toolOk("⚠️ LIVE MESSAGE VIEW UNAVAILABLE — uncompressed messages and ranges are unknown. Send a model request with this conversation's history, then retry acp_status.");
+    }
     let base = buildStatusReport(ctx.session.state, ctx.messages, defaultCountTokens, {
         scope,
         view,
@@ -190,7 +286,7 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
         limit,
         // #3236: screen uncompressed rows through the same projection apply
         // executes — on the exact array class this lane applies on.
-        config: ccrLoopConfig(ctx.session, ctx.config),
+        config: ctx.config,
         originalMessages: ctx.compressMessages ?? ctx.messages,
         meta: {
             pack: ctx.session.meta.activePack ?? "default",
@@ -203,9 +299,8 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
                 core: ctx.core,
                 messages: ctx.messages,
                 state: ctx.session.state,
-                config: ccrLoopConfig(ctx.session, ctx.config),
+                config: ctx.config,
                 tokenCount: statusInputBaseline(ctx.session),
-                contentStore: contentStoreOf(ctx.session),
                 applyView: ctx.compressMessages,
             });
             const line = formatProtectedMass(audit.mass);
@@ -216,6 +311,18 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
     }
     if (scope) return toolOk(base);
     const extra: string[] = [];
+    // #4975: eviction/cold-load leaves refs+blocks but NO readable message
+    // view (transient dropped on eviction, pluginSnapshot persists for fork
+    // sessions only, and the unified-store net recovered nothing or was
+    // absent). Every view-derived figure in this report — uncompressed
+    // breakdown, nudge, compressible ranges — then reads ZERO by artifact,
+    // not by measurement; a retained session must never read as "nothing to
+    // compress". Gated on retained state so a genuinely fresh session keeps
+    // today's exact output.
+    if (viewUnavailable) {
+        extra.push("");
+        extra.push(`⚠️ LIVE MESSAGE VIEW UNAVAILABLE — the session retains ${retainedRefs} ref(s) and ${retainedBlocks} active block(s), but no message view is readable right now (resident-pool eviction or process restart, and the unified store has no readable copy). Every view-derived figure above and below (uncompressed breakdown, nudge, compressible ranges) reflects the MISSING VIEW, not an empty conversation. Any model request restores the view (#3126); re-run acp_status after that turn for true figures.`);
+    }
     // #3925 → #3011 C9: a fork that started with zero inherited blocks used to
     // be invisible here — "COMPRESSED BLOCKS — none" reads as "nothing folded
     // yet", not "inheritance was skipped". Name the gap and its recovery path:
@@ -257,9 +364,39 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
         if (estTotal > 0) billedLine += ` · est-view total ${estTotal} tok · ratio ${(billed / estTotal).toFixed(1)}×`;
         extra.push("");
         extra.push(billedLine);
-        if (estTotal > 0 && billed / estTotal >= 1.5) {
-            extra.push("NOTE: the token figures in the report above are local estimates and run well below what upstream actually bills (tokenizer-dependent; CJK-heavy content is the usual cause). Judge context pressure from BILLED INPUT; use the breakdown only to locate what to compress.");
+        // #5021: occupancy anchor. BILLED INPUT is an absolute count with no
+        // denominator, and the kernel's COMPRESSED BLOCKS header prints a
+        // LIFETIME "original" total right above it — an agent that does not
+        // know the route's window reads both as current occupancy and
+        // concludes the context is nearly full (measured incident: a session
+        // at 116,902 of a 1,000,000-token window reported "context exhausted"
+        // to its user and stopped working at 11.7%). One line answers "how
+        // much is left" without the agent having to guess a domain it cannot
+        // see: the window only lives in this process's config.
+        const occupancyLimit = ctx.config.modelContextLimit;
+        if (occupancyLimit > 0) {
+            const used = Math.max(0, billed);
+            const occupancyPct = (used / occupancyLimit) * 100;
+            const remaining = Math.max(0, occupancyLimit - used);
+            extra.push(`CONTEXT: ${used} / ${occupancyLimit} tok used (${occupancyPct.toFixed(1)}%) · ${remaining} tok remaining of the input budget`);
         }
+        if (estTotal > 0 && billed / estTotal >= 1.5) {
+            // #4975: with an unavailable view the divergence IS the missing
+            // history, not a tokenizer gap — the marker above names it; the
+            // CJK attribution would send the agent hunting the wrong cause.
+            if (!viewUnavailable) {
+                extra.push("NOTE: the token figures in the report above are local estimates and run well below what upstream actually bills (tokenizer-dependent; CJK-heavy content is the usual cause). Judge context pressure from BILLED INPUT; use the breakdown only to locate what to compress.");
+            }
+        }
+    }
+    // #4959 option B: a session measuring far past its own judging window can't
+    // be brought back inside by any single fold pass — every forward now costs a
+    // multi-round preflight fold. Pure diagnostic (never blocks/rewrites traffic);
+    // the same signal rides the web-list badge and /__bili/sessions JSON.
+    const sizePressure = sizePressureOf(ctx.session);
+    if (!viewUnavailable && sizePressure?.warn) {
+        extra.push("");
+        extra.push(`SIZE PRESSURE: this session measures ~${shortTokenCount(sizePressure.tokens)} tok but only fits ~${shortTokenCount(sizePressure.target)} tok (${sizePressure.ratio.toFixed(1)}× over its own window) — no single fold pass can bring it back under its own window, so each request pays a long multi-fold preflight before forwarding. Starting a fresh conversation is the reliable reset.`);
     }
     // #3376: idle cache-keepalive state — only-when-observed (absent = zero
     // bytes), so a long-idle cache hit is explainable instead of reading as luck.
@@ -310,12 +447,22 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
             // deadlock invisible from the estimate view alone — tell the agent
             // further folding is futile (each fold rewrites the prefix and
             // forfeits the cache hit for almost-nothing reclaimed).
-            if (!nudge.shouldInject && nudge.contextUsage >= PRESSURE_NOTE_USAGE_FRACTION && nudge.breakdown.maxPending < nudge.breakdown.nudgeGrowthTokens) {
+            // #4975: unavailable views cannot establish exhausted mass.
+            if (!viewUnavailable && !nudge.shouldInject && nudge.contextUsage >= PRESSURE_NOTE_USAGE_FRACTION && nudge.breakdown.maxPending < nudge.breakdown.nudgeGrowthTokens) {
                 // #8153: contextUsage judges the band (unreserved) window when
                 // the host reserved output headroom — say the number it is a
                 // percentage OF, not the reserved judging window.
                 const usageBase = ctx.config.bandBaseLimit ?? ctx.config.modelContextLimit;
                 extra.push(`PRESSURE NOTE: billed input sits at ${Math.round(nudge.contextUsage * 100)}% of the ${usageBase}-token window while max compressible mass is only ~${nudge.breakdown.maxPending} tokens — little left to fold. Repeated small folds rewrite the prefix (forfeiting cache hits) while reclaiming almost nothing; continue the task instead of folding again unless pressure climbs further.`);
+            }
+            // #5620: the note above misses the media-wall case — its gate needs
+            // maxPending < growth step, but pinned turns keep a range advertised
+            // forever, so report the never-foldable mass itself whenever it is a
+            // meaningful share of the window.
+            const limit = ctx.config.modelContextLimit;
+            const mediaFloor = mediaFloorMass(ctx.messages);
+            if (mediaFloor.count > 0 && limit > 0 && mediaFloor.tokens >= MEDIA_FLOOR_REPORT_FRACTION * limit) {
+                extra.push(`MEDIA FLOOR: ${mediaFloor.count} live message(s) carry unrecoverable media (remote URL / file references with no stored bytes) ≈ ${mediaFloor.tokens} tok (text estimate + ${REMOTE_IMAGE_TOKENS} tok per remote image; ~${Math.round((100 * mediaFloor.tokens) / limit)}% of the ${limit}-token limit) — these can never fold (#1188/#2609) and turn integrity pins the turns around them (#684); the context floor includes this mass plus system/tools/block anchors. Only fewer such images (or a fresh session) lowers the floor.`);
             }
             // #847: only advertise ranges the submit gate accepts — the gate
             // counts raw chars (minCompressRange), not tokens, so a range can
@@ -346,7 +493,8 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
         // Base-only report; never fall back to a stale snapshot.
     }
     // #4331: uncovered history — contiguous runs outside every active block AND
-    // outside the live offer above (older than the protected recent window).
+    // outside the live offer above (older than the protected window, or inside
+    // one of its components).
     // They keep going upstream raw while no surface names them; additive
     // section, rendered only when non-trivial. Advisory: any failure skips it.
     try {
@@ -354,9 +502,8 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
             core: ctx.core,
             messages: ctx.messages,
             state: ctx.session.state,
-            config: ccrLoopConfig(ctx.session, ctx.config),
+            config: ctx.config,
             tokenCount: billed,
-            contentStore: contentStoreOf(ctx.session),
             applyView: ctx.compressMessages,
             actionableSpans: offeredSpans ?? [],
             normalRanges: offeredSpans,
@@ -366,7 +513,7 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
             const totalMsgs = runs.reduce((s, r) => s + r.count, 0);
             const totalTok = runs.reduce((s, r) => s + r.tokens, 0);
             extra.push("");
-            extra.push(`UNCOVERED HISTORY — ${totalMsgs} msg(s) across ${runs.length} run(s), ${shortTokenCount(totalTok)} tok, sit outside every active block and are absent from the Compressible-ranges list above (older than the protected recent window): ${describeUncoveredRuns(runs)}. They keep going upstream raw (runs may sit below the fold-size gate — named for visibility, not as fold suggestions); inspect their rows with scope:"uncompressed".`);
+            extra.push(`UNCOVERED HISTORY — ${totalMsgs} msg(s) across ${runs.length} run(s), ${shortTokenCount(totalTok)} tok, sit outside every active block and are absent from the Compressible-ranges list above (outside the offered ranges — either older than the protected window, or inside one of its components): ${describeUncoveredRuns(runs)}. They keep going upstream raw (runs may sit below the fold-size gate — named for visibility, not as fold suggestions); inspect their rows with scope:"uncompressed".`);
         }
     } catch {
         // Advisory section; never break the status report.
@@ -378,7 +525,12 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
     const deadRefs = ctx.session.state.deadRefs;
     if (deadRefs !== undefined && deadRefs.length > 0) {
         extra.push("");
-        extra.push(`DEAD REFS — ${deadRefs.length} ref(s) no longer back any visible or folded message (the client history no longer carries them — host-native compaction or a bulk rewrite). Ranges citing them can NEVER compress; target only the live refs listed above: ${formatDeadRefSpans(deadRefs)}`);
+        extra.push(
+            `DEAD REFS — ${deadRefs.length} ref(s) no longer back any visible or folded message (the client history no longer carries them — host-native compaction or a bulk rewrite). ` +
+            "The missing messages cannot be folded. A range may still fold eligible neighbors. " +
+            "Choose live endpoints from the current compressible ranges. Replace any endpoint that cannot be anchored with a live one. " +
+            `Dead refs to avoid — ${formatDeadRefSpans(deadRefs)}`,
+        );
     }
     // #4458: host-native compaction landed under this session — an explicit per-session
     // marker so an operator/agent can tell "the host compacted this conversation" from
@@ -400,6 +552,24 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
                 extra.push(`HOST-NATIVE COMPACTION — the client (${lane ?? "unknown lane"}) compacted this conversation natively at ${atIso} and bili rebased onto it at ${rebasedIso}. Refs minted before that boundary no longer resolve — compress only the live refs listed above (DEAD REFS names which ones died).`);
             }
         }
+    }
+    // #5542: witnessed/detected generation boundary — the ref ledger restarted
+    // mid-conversation (persona fork or native-compaction rebase) or previous-
+    // generation residue was detected. Display-only, user-visible in tool
+    // output: the canonical surface saying "your old refs are dead and here is
+    // why", so the model stops retrying them and verifies execution tails.
+    try {
+        const genBnd = readGenerationBoundary(ctx.session);
+        if (genBnd) {
+            const genIso = new Date(genBnd.at).toISOString();
+            const why = genBnd.reason ?? "previous-generation ref residue detected in visible history";
+            const detailTxt = genBnd.detail ? ` ${genBnd.detail}.` : "";
+            const frontierTxt = genBnd.frontier ? ` Previous-generation frontier: ${genBnd.frontier}.` : "";
+            extra.push("");
+            extra.push(`GENERATION BOUNDARY — this session's ref ledger was reset mid-conversation (${why}, ${genIso}).${detailTxt}${frontierTxt} Refs above that frontier belong to the previous generation and are PERMANENTLY INERT here: compress/decompress targeting them always fails by design — do not retry variations. Any number at or below the frontier that exists in this report may point at a DIFFERENT message than before the boundary. If your last pre-boundary instruction involved executing steps (writes, commands, pushes, syncs, deploys), verify disk/git state before reporting completion.`);
+        }
+    } catch {
+        // Display-only; never break the status report.
     }
     if (breaker) {
         extra.push("");
@@ -462,45 +632,11 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
         extra.push("");
         extra.push(`OUTPUT BUDGET CLAMP —${lastClamp !== undefined ? ` last: max_tokens ${lastClamp.raw} -> ${lastClamp.capped} (window ${lastClamp.window}, input~${Math.round(lastClamp.planningInput)}) @ ${new Date(lastClamp.at).toISOString()}` : ""} · planning floor ${ledgerFloor} tok from the refused dsh compaction replay (#2490, sticky for the session lifetime). Only compression can recover the input; this clamp guarantees native-window fit.`);
     }
-    // #1097: the processTurn above already resolved the envelope when armed
-    // (contentStoreOf is idempotent); when disarmed skip the disk read.
-    const ccrArmed = ccrEnabled(ctx.session);
-    const storeCount = ccrArmed ? Object.keys(contentStoreOf(ctx.session).byRef).length : 0;
-    if (ccrArmed && (storeCount > 0 || (ctx.session.stats.retrieveCalls ?? 0) > 0)) {
-        const st = ctx.session.stats;
-        const calls = st.retrieveCalls ?? 0;
-        const hits = st.retrieveHits ?? 0;
-        const rate = calls > 0 ? Math.round((hits / calls) * 100) : 0;
-        extra.push("");
-        const rangeRestores = st.rangeRestores ?? 0;
-        const delivered = st.retrieveDelivered ?? 0;
-        const dropped = st.retrieveDropped ?? 0;
-        extra.push(`STORE (CCR) — ${storeCount} item(s) · ${fmtBytes(st.storedBytes ?? 0)} stored · ${fmtBytes(st.storeBytesSaved ?? 0)} saved on wire · retrieved ${hits}/${calls}${calls > 0 ? ` (${rate}%)` : ""}${delivered > 0 ? ` · delivered ${delivered}` : ""}${dropped > 0 ? ` · dropped ${dropped}` : ""}${rangeRestores > 0 ? ` · range-restored ${rangeRestores}` : ""}`);
-    }
-    // #1336: retrieve-quality proxy — whole-block restores where a cheaper
-    // precise path existed at restore time. Independent of CCR arming (the
-    // whole-block restore path works with or without the content store).
+    // #1336: whole-block restore count (advisory ledger).
     const wbRestores = ctx.session.stats.wholeBlockRestores ?? 0;
     if (wbRestores > 0) {
-        const precise = ctx.session.stats.wholeBlockRestoresPreciseAvailable ?? 0;
         extra.push("");
-        extra.push(`RETRIEVAL QUALITY — whole-block restores: ${wbRestores} total${precise > 0 ? `, ${precise} had a cheaper precise path available (${Math.round((precise / wbRestores) * 100)}%)` : ""}`);
-    }
-    // #1179 CCR v2: block → covered message-ref linkage, so the model can
-    // target acp_retrieve / range decompress at individual messages. Gated on
-    // arming (#1207 review): with CCR off those refs are unretrievable, so
-    // listing them would advertise a capability that doesn't exist.
-    if (ccrArmed) {
-        const spans: string[] = [];
-        for (const b of ctx.session.state.blocks) {
-            if (!b.active) continue;
-            const s = coveredRefSpan(ctx.session.state, b);
-            if (s) spans.push(`${b.blockId}=${s.text}${isExternalSummaryBlock(b) ? " ⚡ext" : ""}`);
-        }
-        if (spans.length > 0) {
-            extra.push("");
-            extra.push(`BLOCK SPANS — ${spans.slice(0, 12).join(" · ")}${spans.length > 12 ? ` (+${spans.length - 12} more)` : ""}`);
-        }
+        extra.push(`DECOMPRESS — whole-block restores: ${wbRestores} total`);
     }
     // #2671: effective storage mode right in the tool output, so "which mode
     // am I on" never requires shell access to the lane log.
@@ -530,6 +666,14 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
         extra.push("");
         extra.push(...formatConflictSection(cevents, Date.now(), conflictClientOf(ctx.session)));
     }
+    // #4920: lost fold coverage must be visible where agents actually look —
+    // the [acp-drift] warn alone lives in logs users never open, and a silently
+    // unfolded session is exactly how the provider-switch incident went dead.
+    const drift = foldDriftOf(ctx.session);
+    if (drift) {
+        extra.push("");
+        extra.push(`FOLD DRIFT (session-level): ${drift.expected - drift.matched} covered message id(s) lost fold coverage since ${drift.at} (#4920) — ${drift.matched}/${drift.expected} covered id(s) retain fold coverage; the lost id(s)' folded content rides the wire raw again until coverage re-anchors; see the [acp-drift] lines in the bili log.`);
+    }
     const adv = getAdvisoryState();
     if (adv.active) {
         // #1577: native/plugin lanes spawn the proxy with stdio→log file on an
@@ -543,8 +687,12 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
     // wedge — detection-only alarm surface, same lane as the advisory above.
     const rw = getResolverWedgeState();
     if (rw) {
+        const cold = rw.coldStartHosts.length;
+        const remedy = cold > 0
+            ? `egress routes through an upstream proxy (-F/--forward-proxy) — ${cold} of these were never resolved by this process, so restarting the proxy is unlikely to help (a fresh process would hit the same resolver)`
+            : `the proxy process restarts or egress routes through an upstream proxy (-F/--forward-proxy) — this process resolved these hosts before the wedge`;
         extra.push("");
-        extra.push(`RESOLVER WEDGE SUSPECTED (instance-level): this process's OS name resolution keeps failing for ${rw.hosts.length} host(s) that resolved fine before (${rw.hosts.slice(0, 5).join(", ")}${rw.hosts.length > 5 ? ", …" : ""}) — model requests 502 until the proxy process restarts or egress routes through an upstream proxy (-F/--forward-proxy). Live state: the resolverWedge field of GET /__bili/status.`);
+        extra.push(`RESOLVER WEDGE SUSPECTED (instance-level): this process's OS name resolution keeps failing for ${rw.hosts.length} host(s) (${rw.hosts.slice(0, 5).join(", ")}${rw.hosts.length > 5 ? ", …" : ""}) — model requests 502 until ${remedy}. Live state: the resolverWedge field of GET /__bili/status.`);
     }
     const upd = getUpdateVisibility(VERSION);
     const updateAction = updateBannerPayload(upd);

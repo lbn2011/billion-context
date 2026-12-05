@@ -52,11 +52,6 @@ interface Stats {
     cacheSamples: number;
     lastInputTokens: number;
     contextTokens: number;
-    retrieveCalls: number;
-    retrieveHits: number;
-    retrieveMisses: number;
-    storedBytes: number;
-    storeBytesSaved: number;
     compressCreditTokens: number;
     rangeRestores: number;
     wholeBlockRestores?: number;
@@ -64,7 +59,7 @@ interface Stats {
 }
 
 function zeroStats(): Stats {
-    return { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, compressCreditTokens: 0, rangeRestores: 0, wholeBlockRestores: 0, wholeBlockRestoresPreciseAvailable: 0 };
+    return { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0, rangeRestores: 0, wholeBlockRestores: 0, wholeBlockRestoresPreciseAvailable: 0 };
 }
 
 function makeSession(id: string, meta: Session["meta"] = {}, patch: Partial<Stats> = {}, lastSeen = Date.now()): Session {
@@ -270,6 +265,41 @@ withSessionsDir("buildSessionDetail returns blocks, ledger and rendered handoff"
     assert.equal(typeof d.handoffHtml, "string");
     assert.ok(d.handoffHtml.includes("Sum &lt;text&gt;"), "handoff markdown is HTML-escaped");
     assert.equal(await buildSessionDetail("nope"), null);
+});
+
+withSessionsDir("buildSessionDetail exposes authoredCheckpointLanded after an authored-checkpoint rebase (#7788)", async (dir) => {
+    const store = new SessionStore({ dir, debounceMs: 0, enabled: true });
+    // Session A: an authored checkpoint landed (dshAuthoredCheckpointLanded) and
+    // the ACP state was rebased — blocks wiped to 0 by design.
+    const a = makeSession("rebased-1", { protocol: "openai" });
+    a.metadata["dshAuthoredCheckpointLanded"] = true;
+    a.metadata["nativeCompactionAt"] = Date.now();
+    await store.writeNow(a);
+    // Session B: a fresh session that never compressed — no authored checkpoint.
+    const b = makeSession("fresh-1", { protocol: "openai" });
+    await store.writeNow(b);
+
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    _resetDiskCacheForTest();
+    const da = await buildSessionDetail("rebased-1");
+    assert.ok(da);
+    assert.equal(da.blockDetails.length, 0, "rebased session has 0 blocks");
+    assert.equal(da.authoredCheckpointLanded, true, "authoredCheckpointLanded is true after an authored rebase");
+    const db = await buildSessionDetail("fresh-1");
+    assert.ok(db);
+    assert.equal(db.blockDetails.length, 0, "fresh session has 0 blocks");
+    assert.equal(db.authoredCheckpointLanded, undefined, "no authoredCheckpointLanded on a fresh session");
+});
+
+test("#7788: the panel explains a 0-block state after an authored-checkpoint rebase", () => {
+    // The client renders the note (det.blocks_empty_rebased) only when the detail
+    // carries authoredCheckpointLanded — a fresh 0-block session keeps the
+    // plain "no blocks yet" message.
+    assert.ok(WEB_CLIENT.includes("det.blocks_empty_rebased"), "client references the rebased empty-state note");
+    assert.ok(WEB_CLIENT.includes("authoredCheckpointLanded"), "client reads the authoredCheckpointLanded flag");
+    // Both i18n locales carry the note.
+    assert.ok(WEB_CLIENT.includes("Went through an authored-checkpoint rebase"), "en note present");
+    assert.ok(WEB_CLIENT.includes("经历过 authored checkpoint rebase"), "zh note present");
 });
 
 withSessionsDir("tokensSaved derives from active blocks when the stat is dead (#2734)", async (dir) => {

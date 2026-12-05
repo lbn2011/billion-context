@@ -11,9 +11,11 @@
 // contents — changes), and the agent-loop runtime-context snapshot (#2481:
 // sandbox/approval policy state, self-declared "supersedes earlier
 // runtime-context snapshots" — resent only when the runtime context CHANGES,
-// not every turn) — plus a FOURTH carrier from the dsh PLUGIN ecosystem
+// not every turn) — plus TWO carriers from the dsh PLUGIN ecosystem
 // (#2446: dsh-skill-mcp-manager's \x3cmcp_catalog\x3e block, the first entry
-// whose emitter is not dsh core). ACP compression treats every history
+// whose emitter is not dsh core; #4495: dsh-mnemon's runtime memory snapshot
+// — the user profile + working reference, re-injected only when the rendered
+// text CHANGES). ACP compression treats every history
 // message as consumable, so one fold of any carrier silently kills its
 // guidance forever (the host will not resend what it believes is already
 // present). The structured source.kind these hosts stamp internally never
@@ -112,6 +114,32 @@ export function dshSkillCatalogPath(msg: CoreMessage): string | undefined {
     return msg.role !== "assistant" && msg.contentType === "text" && typeof msg.text === "string"
         && opensSystemReminderFrame(msg.text) && msg.text.includes("\x3cavailable_skills\x3e")
         ? "durable/skill-catalog"
+        : undefined;
+}
+
+/** dsh skill-load identity (#7264): the skill BODY injected when the user
+ *  invokes a skill (e.g. /prompt-refiner) — a user-role text message carrying
+ *  the \x3cskill_content name="…"\x3e block with the skill's full programmatic
+ *  steps (source: dsh asar, dsh-tool-skill; reporter evidence 2026-11-19: 73
+ *  occurrences across 51 dumps, ALL in text blocks, 0 in tool_result). The
+ *  skill CATALOG (#2419, durable/skill-catalog) is protected, but the BODY was
+ *  not — one fold of a 7K-char skill body collapses it to a 1–1.3K summary,
+ *  dropping the programmatic input-classification rules and example strategies
+ *  the model needs to follow the skill. The host loads the body once per
+ *  invocation and does NOT resend it (unlike the catalog's fingerprint gate),
+ *  so one fold kills the skill's steps forever — the #2419 failure mode on the
+ *  body channel. Classified as durable/skill-load so the default
+ *  latest-per-identity policy pins the most recently loaded skill body while
+ *  superseded loads (previous invocations) fold normally — the model follows
+ *  the latest skill, and the always-pinned catalog still lists every skill for
+ *  re-invocation. The match is on the distinctive tag-prefix
+ *  \x3cskill_content name= (the name attribute value varies, so the full tag
+ *  cannot be a fixed string); a literal user echo is benign (a matching message
+ *  simply stays visible). #2766: assistant-role messages are never carriers
+ *  (see dshSkillCatalogPath). */
+export function dshSkillLoadPath(msg: CoreMessage): string | undefined {
+    return msg.role !== "assistant" && msg.contentType === "text" && typeof msg.text === "string" && msg.text.includes("\x3cskill_content name=")
+        ? "durable/skill-load"
         : undefined;
 }
 
@@ -245,6 +273,29 @@ export function dshRuntimeContextPath(msg: CoreMessage): string | undefined {
         : undefined;
 }
 
+/** dsh mnemon memory-snapshot identity (#4495): the durable runtime memory
+ *  snapshot injected by the THIRD-PARTY plugin dsh-mnemon — the user's
+ *  always-on persona context (USER.md user profile + MEMORY.md working
+ *  reference) carried as ONE plain user/text message whose body starts with
+ *  the header line "MNEMON RUNTIME MEMORY SNAPSHOT" followed by a Revision
+ *  line and \x3cruntime-memory-file name=…\x3e sections (source:
+ *  dsh-mnemon/lib/index.js memorySnapshotMessage(); author-reported shape,
+ *  verified against a live session in the #4495 report). The plugin gates
+ *  re-injection on exact-text equality (injectedMemoryText), so a stable
+ *  profile is injected ONCE and never again — one fold silently kills the
+ *  session's persona forever (same fingerprint-gate contract as #2419;
+ *  second entry whose emitter is the dsh plugin ecosystem rather than dsh
+ *  core, cf. #2446). The marker matches the header line rather than any
+ *  inner section tag so a layout change cannot silently disarm the
+ *  classifier; matching stays narrow on purpose (a false positive is benign
+ *  — a matching message simply stays visible). #2766: assistant-role
+ *  messages are never carriers (see dshSkillCatalogPath). */
+export function dshMnemonMemoryPath(msg: CoreMessage): string | undefined {
+    return msg.role !== "assistant" && msg.contentType === "text" && typeof msg.text === "string" && msg.text.includes("MNEMON RUNTIME MEMORY SNAPSHOT")
+        ? "durable/mnemon-memory"
+        : undefined;
+}
+
 /** #2286 wire shape (AUTO_INJECTED_NOTIFICATION_PREFIXES in src/server.ts):
  *  the dsh agent loop injects one timestamp notice before each turn,
  *  "Time sampled while preparing turn N, step M: <ts> …". Kept local — this
@@ -253,7 +304,7 @@ const TIME_CONTEXT_MARKER = "Time sampled while preparing turn";
 
 /** dsh per-turn time-context carrier (#5142, superseding #5109's naming):
  *  the timestamp notice injected before each turn (marker above).
- *  Deliberately FOLDABLE by design — unlike the four durable carriers it
+ *  Deliberately FOLDABLE by design — unlike the five durable carriers it
  *  carries no state beyond its own turn and must NEVER be pinned, so its
  *  path lives in the oneshot/ namespace where no protection pattern matches
  *  it (kernel-foldable) while still riding dshDurableToolPath. Its problem is
@@ -338,6 +389,26 @@ export function dshMnemonPath(msg: CoreMessage): string | undefined {
     return msg.role !== "assistant" && msg.contentType === "text" && typeof msg.text === "string" &&
         (startsWithAsciiCI(msg.text.trimStart(), "[MNEMON] ") || startsWithAsciiCI(msg.text.trimStart(), "[MNEMON RUNTIME MEMORY"))
         ? "oneshot/mnemon"
+        : undefined;
+}
+
+/** dsh prime-memory recall injection (#8177, source evidence: dsh-prime-memory
+ *  dist/hooks/recall.js:531-547,576-577): recalled-memory injections ride
+ *  user-role messages prefixed \x3crelevant-memories\x3e (source.kind=
+ *  plugin:memory), PREPENDED before the real user message. One-shot per recall
+ *  event: a folded instance is never re-sent verbatim, so its retirement is
+ *  accounted via oneShotCarrierPaths. Prefix match (case-sensitive, trimmed)
+ *  on the leading \x3crelevant-memories\x3e tag — the XML-tag family convention
+ *  (case folding would grow the false-positive surface). Slot exclusion is the
+ *  point (#8177): when the real user message is already folded (covered), the
+ *  backward lastUserAnchor scan lands on the prepended recall block and quotes
+ *  an old topic the user never asked as the "Last-user anchor" — the model then
+ *  answers a phantom question. #2766: assistant-role messages are never
+ *  carriers. */
+export function dshMemoryRecallPath(msg: CoreMessage): string | undefined {
+    return msg.role !== "assistant" && msg.contentType === "text" && typeof msg.text === "string" &&
+        msg.text.trimStart().startsWith("\x3crelevant-memories\x3e")
+        ? "oneshot/memory-recall"
         : undefined;
 }
 
@@ -452,8 +523,8 @@ function startsWithAsciiCI(hay: string, needle: string): boolean {
     return true;
 }
 
-/** dsh lane classifier: any of the twelve evidence-backed identities → its
- *  canonical path (four durable carriers + eight foldable one-shot injections).
+/** dsh lane classifier: any of the fifteen evidence-backed identities → its
+ *  canonical path (six durable carriers + nine foldable one-shot injections).
  *  Every classified message loses Rule-3 last-user anchor eligibility (#5109/
  *  #5173); only `durable/*` paths are actually pinned by the default policy —
  *  the oneshot/ families ride here purely so an injection can never displace
@@ -461,13 +532,16 @@ function startsWithAsciiCI(hay: string, needle: string): boolean {
 function dshDurableToolPath(msg: CoreMessage): string | undefined {
     return (
         dshSkillCatalogPath(msg) ??
+        dshSkillLoadPath(msg) ??
         dshWorkspaceInstructionsPath(msg) ??
         dshRuntimeContextPath(msg) ??
         dshMcpCatalogPath(msg) ??
+        dshMnemonMemoryPath(msg) ??
         dshTimeContextPath(msg) ??
         dshPastedImagePath(msg) ??
         dshToolJobNoticePath(msg) ??
         dshMnemonPath(msg) ??
+        dshMemoryRecallPath(msg) ??
         dshSubagentSettledPath(msg) ??
         dshAgentRelayPath(msg) ??
         dshImageHandlePath(msg) ??
@@ -475,12 +549,83 @@ function dshDurableToolPath(msg: CoreMessage): string | undefined {
     );
 }
 
+/** opencode plan-mode state identity (#5458): OpenCode v2 injects ONE-SHOT
+ *  state notices when the user switches between the plan and build agents —
+ *  exactly two templates, both \x3csystem-reminder\x3e-wrapped user-role
+ *  messages (source: extracted verbatim from the shipped OpenCode v2 CLI
+ *  bundle, the `opencode.plan` effect):
+ *    enter: "You are in Plan mode. Discuss the plan with the user directly
+ *            … Tell them they need to switch agents."
+ *    exit:  "You are NO LONGER in Plan mode. The previous Plan restrictions
+ *            no longer apply. Any Plan mode instructions from earlier in
+ *            this conversation are no longer active."
+ *  Each notice is emitted ONCE per switch and never re-emitted (one-shot
+ *  state semantics — unlike the per-turn UI-event reminders such as
+ *  "Note: the user opened the file …", which stay consumable), so one fold
+ *  of the LATEST notice silently reverts the session to the previous state
+ *  forever: #5458's incident kept the stale "in Plan mode" notice visible at
+ *  the head while the exit notice was folded, and the model obeyed plan-mode
+ *  restrictions for 20+ turns after switching to build. Both variants project
+ *  to the SAME identity on purpose — like the runtime-context populated/
+ *  cleared pair (#2481), every instance fully declares the current state of
+ *  the dimension, so under the default latest-per-identity policy exactly the
+ *  newest declaration stays pinned and superseded ones fold away: the visible
+ *  state converges to the current one instead of piling up contradictory
+ *  notices. Matching on the state sentences rather than the wrapper follows
+ *  the #2419 marker-over-wrapper rationale (a future wrapper change must not
+ *  silently disarm the classifier); the sentences are host-specific templates,
+ *  so a false positive only pins one tiny matching message. The exit sentence
+ *  is checked first: it is the more distinctive of the two, and the enter
+ *  marker is NOT a substring of it ("NO LONGER" sits between "are" and "in").
+ *  Enumerating the shipped build's whole \x3csystem-reminder\x3e template
+ *  family found no other one-shot state carrier, so this is the complete
+ *  class for this lane today. #2766: assistant-role messages are never
+ *  carriers (see dshSkillCatalogPath). */
+export function opencodePlanModePath(msg: CoreMessage): string | undefined {
+    return msg.role !== "assistant" && msg.contentType === "text" && typeof msg.text === "string" &&
+        (msg.text.includes("You are NO LONGER in Plan mode") || msg.text.includes("You are in Plan mode"))
+        ? "durable/plan-mode"
+        : undefined;
+}
+
+/** opencode lane classifier (#5458): the one-shot plan/build agent-switch
+ *  notices project to their durable identity. */
+function opencodeDurableToolPath(msg: CoreMessage): string | undefined {
+    return opencodePlanModePath(msg);
+}
+
 /** Lane → classifier registry. Only lanes with traffic evidence of the
  *  durable-user-message carrier belong here (KDD #9). Keyed by the value of
  *  the x-bili-plugin header / session.metadata.pluginAgent binding. */
 export const durableMessageToolPaths: Record<string, DurableMessageClassifier> = {
     dsh: dshDurableToolPath,
+    opencode: opencodeDurableToolPath,
 };
+
+/** #2555: injector-side self-declaration on the first line. This explicit
+ *  opt-in applies to every lane, independently of the host classifier registry.
+ *  kind is diagnostic only; attributed, self-closing and CRLF forms are valid.
+ *  Preserve #2766's role boundary so an assistant echo cannot become durable. */
+export function biliDurableMarkerGuard(msg: CoreMessage): boolean {
+    if (msg.role === "assistant" || msg.contentType !== "text" || typeof msg.text !== "string" || msg.text.length === 0) return false;
+    let firstLine = msg.text.split("\n", 1)[0] ?? "";
+    if (firstLine.endsWith("\r")) firstLine = firstLine.slice(0, -1);
+    if (!firstLine.startsWith("\x3cbili-durable")) return false;
+    const next = firstLine["\x3cbili-durable".length];
+    if (next !== "\x3e" && next !== "/" && next !== " " && next !== "\t") return false;
+    return firstLine.endsWith("\x3e");
+}
+
+/** Keep explicit lane-less declarations alongside existing user-pattern and
+ *  host protection. The function is attached after clone-safe config stamping. */
+export function withBiliDurableProtection(config: Config): Config {
+    const existing = config.isMessageProtected;
+    if (existing === biliDurableMarkerGuard) return config;
+    return {
+        ...config,
+        isMessageProtected: existing ? (msg) => existing(msg) || biliDurableMarkerGuard(msg) : biliDurableMarkerGuard,
+    };
+}
 
 /** True when a pattern list already classifies the durable identity space —
  *  i.e. the user has taken over the durable policy themselves (any pattern
@@ -520,32 +665,39 @@ export function withDurableProtection(config: Config, classifier: DurableMessage
 export const oneShotCarrierPaths: Record<string, DurableMessageClassifier> = {
     dsh: (msg) =>
         dshSkillCatalogPath(msg) ??
+        dshSkillLoadPath(msg) ??
         dshWorkspaceInstructionsPath(msg) ??
         dshRuntimeContextPath(msg) ??
         dshMcpCatalogPath(msg) ??
+        dshMnemonMemoryPath(msg) ??
         dshTimeContextPath(msg) ??
         dshPastedImagePath(msg) ??
         dshToolJobNoticePath(msg) ??
         dshMnemonPath(msg) ??
+        dshMemoryRecallPath(msg) ??
         dshSubagentSettledPath(msg) ??
         dshAgentRelayPath(msg) ??
         dshImageHandlePath(msg) ??
         dshImageOffloadPlaceholderPath(msg),
+    // #5458: OpenCode emits each plan-mode notice exactly once and never
+    // re-sends it — a folded SUPERSEDED instance (latest-per-identity
+    // demotion) leaves the resent history forever, exactly the retirement
+    // shape this accounting exists for (#5142). Without this entry the fix's
+    // own convergence fold would mint a permanent drift id on every later
+    // turn of the session.
+    opencode: opencodePlanModePath,
 };
 
 /** #5142: raw-content pre-filter markers for the stored-row backfill — the
- *  exact marker strings of the twelve dsh classifiers above (eighteen markers:
- *  the workspace-instructions family contributes four, the runtime-context
- *  family two — the pre-0.2.2-rc.3 "Current runtime context" literal and the
- *  0.2.2-rc.3 lead-in without its trailing colon, which both the
- *  first-snapshot and re-send intros share, #7085 — the mnemon family
- *  contributes two, the agent-relay family two, the image-offload family
- *  two), so a unified-store row can be screened with cheap substring checks
- *  BEFORE JSON.parse (rows may carry megabytes of base64 media). Lockstep
- *  with the classifiers is enforced in
- *  tests/issue5142-expected-rebase.test.ts. */
+ *  exact marker strings of the fifteen dsh classifiers above (twenty-one raw
+ *  markers, including workspace-instruction revisions, both runtime-context
+ *  lead-ins, the mnemon variants, and both image-offload variants). Screen
+ *  unified-store rows with cheap substring checks BEFORE JSON.parse (rows may
+ *  carry megabytes of base64 media). Lockstep with the classifiers is enforced
+ *  in tests/issue5142-expected-rebase.test.ts. */
 export const dshCarrierRawMarkers: readonly string[] = [
     "\x3cavailable_skills\x3e",
+    "\x3cskill_content name=",
     "Instructions from:",
     "Updated instructions from:",
     "Additional instructions from:",
@@ -558,6 +710,8 @@ export const dshCarrierRawMarkers: readonly string[] = [
     "background job",
     "[MNEMON] ",
     "[MNEMON RUNTIME MEMORY",
+    "\x3crelevant-memories\x3e",
+    "MNEMON RUNTIME MEMORY SNAPSHOT",
     "Background subagent ",
     " sent a message: ",
     "; request preview ",

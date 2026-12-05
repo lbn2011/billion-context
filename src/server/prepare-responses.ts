@@ -29,10 +29,10 @@ import { absorbAbortedTurnGrowth, applyCompactionArchive, coveredRealHistoryIds,
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
 import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
 import { recordConflict } from "../conflict-watch.js";
-import { ABSORB_TOOL_NAME, BILI_ACP_READONLY_TOOLS_RESPONSES, BILI_ACP_READONLY_TOOLS_RESPONSES_NO_RANGE, BILI_ACP_TOOLS_RESPONSES, BILI_ACP_TOOLS_RESPONSES_NO_RANGE, READ_ORIGINAL_IMAGE_TOOL_RESPONSES, RULE_TOOL_RESPONSES, absorbToolsFor, blockOpsTools, buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressHybridSystemPrompt, buildCompressSystemPrompt, retrieveToolsFor, withFirstSightDrain, withMarkerIntegrityNote, withMcpDialectNote, withSummaryBudgetNote, withProjectAttribution } from "../compress-tool.js";
+import { ABSORB_TOOL_NAME, BILI_ACP_READONLY_TOOLS_RESPONSES, BILI_ACP_TOOLS_RESPONSES, READ_ORIGINAL_IMAGE_TOOL_RESPONSES, RULE_TOOL_RESPONSES, absorbToolsFor, blockOpsTools, buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressHybridSystemPrompt, buildCompressSystemPrompt, withFirstSightDrain, withMarkerIntegrityNote, withMcpDialectNote, withSummaryBudgetNote, withProjectAttribution } from "../compress-tool.js";
 import { blockOpsEnabled, storeEffectiveBlockOps } from "../acp-block-ops.js";
 import { absorbToolName, applyAbsorbView, storeEffectiveAbsorb } from "../absorb.js";
-import { adoptContentStore, ccrEnabled, ccrLoopConfig, contentStoreOf, imageRescaleToolArmed, retrieveToolName } from "../store.js";
+import { imageRescaleToolArmed } from "../store.js";
 import { rulesEnabled, storeEffectiveRules } from "../rules-feature.js";
 import { autoFoldEngaged, autoFoldFloor, conversationPromptSections, externalSummaryEnabled, growthFoldingArmed, messageTimestampSections } from "../external-summary-surface.js";
 import { filterDeadRanges } from "../dead-ranges.js";
@@ -43,7 +43,7 @@ import { estimateCoreMessages, estimateCoreMessagesUpper } from "../preflight.js
 import { hoistTrappedToolItems } from "../tool-pair-order.js";
 import { isStrictReasoningEcho, modelIdOf, normalizeStrictEchoResponsesInput } from "../strict-echo.js";
 import { reconcileSystemAnchor } from "../system-anchor.js";
-import { buildPromptForgeBody, buildTriggerForgeBody, carriesCodexLocalCompactionSummary, codexCompactGate, codexCompactGatePre, codexCompactMode, hasCompactionPrompt, hasCompactionTrigger, isCodexClient, isCodexHost, mergeForgedSummaries, nativeCompactionKey, replaceBiliCompactionItems, stripBiliCompactionItems, CODEX_COMPACT_HEALTH_RATIO, CODEX_LOCAL_COMPACTION_MIN_MISSING } from "../codex-compact.js";
+import { buildPromptForgeBody, buildTriggerForgeBody, carriesCodexLocalCompactionSummary, carriesConversationTurns, codexCompactGate, codexCompactGatePre, codexCompactMode, hasCompactionPrompt, hasCompactionTrigger, isCodexClient, isCodexHost, mergeForgedSummaries, nativeCompactionKey, normalizeForgedEntries, pruneForgedEntries, replaceBiliCompactionItems, stripBiliCompactionItems, CODEX_COMPACT_HEALTH_RATIO, CODEX_LOCAL_COMPACTION_MIN_MISSING, FORGED_SUMMARY_INJECT_WARN_PCT } from "../codex-compact.js";
 import type { ConversationIdentity } from "../session-id.js";
 import { pckKeyAbated } from "../pck-probe.js";
 import { reconcilePluginFoldCallIds } from "../plugin.js";
@@ -287,7 +287,7 @@ export async function prepareResponses(
             log("info", `[${sessionId}] envelope: minimal body spliced (${env.cmd}, ${(parsed.input as unknown[]).length} wire element(s) from ${env.cmd === "create" ? "entries" : "ledger+tail"})`);
         }
         const projection = responsesToCore(parsed);
-        if (checkpoint && checkpoint !== session.metadata.codexNativeCompactionKey) {
+        if (checkpoint && checkpoint !== (session.metadata.codexNativeCompactionKey ?? session.metadata.codexCheckpointFp)) {
             const covered = coveredRealHistoryIds(session.state.blocks);
             const gap = foldCoverage(covered, projection.msgs.map(message => message.id));
             // A checkpoint may predate this process's first observation (for
@@ -295,10 +295,12 @@ export async function prepareResponses(
             // exists; only missing coverage or an empty substrate needs rebasing.
             const rebase = covered.size === 0 || gap !== null;
             if (rebase) {
+                recordConflict(session, "native-compaction", `codex native opaque checkpoint landed (${gap ? `${gap.matched}/${gap.expected}` : "0/0"} covered id(s) retained); rebasing ACP state (#4929)`);
                 markNativeCompactionBoundary(session);
                 reconcileNativeCompactionBoundary(session);
             }
             session.metadata.codexNativeCompactionKey = checkpoint;
+            session.metadata.codexCheckpointFp = checkpoint;
             markDirty(session);
             log("info", `[${sessionId}] native opaque Responses checkpoint observed; ACP state ${rebase ? "rebased" : "retained (coverage intact)"}`);
         }
@@ -429,7 +431,7 @@ export async function prepareResponses(
         const blockOps = blockOpsTools();
         const blockOpsActive = effectiveBlockOpsEnabled(pluginMode, config, opts.compress.blockOps) && shouldInject && !isCompactionTrigger;
         const rulesActive = rulesEnabled(config) && shouldInject && !isCompactionTrigger && !responsesTextProtocol;
-        const loopConfig = ccrLoopConfig(session, { ...config, absorb: absorbActive ? absorbBlock : undefined });
+        const loopConfig = { ...config, absorb: absorbActive ? absorbBlock : undefined };
         // #2372/#2432: LOCAL auto-compaction — the client compacts on its own
         // and the call never transits the proxy; the first the proxy hears of
         // it is this request replaying [compaction summary, retained tail…].
@@ -451,6 +453,7 @@ export async function prepareResponses(
         // #3686: host policy — a declared plugin host with a codex-shaped UA is not codex.
         const codexLane = !isCompactionTrigger && isCodexHost(req.headers);
         const dshLane = !isCompactionTrigger && laneDecisions.profile.compactsClientSide; // #3417 registry property (dsh native compaction, #2432)
+        let localCompactRebased = false;
         if ((codexLane || dshLane) && session.state.blocks.some((b) => b.active)) {
             const coveredBeforeLocalCompact = coveredRealHistoryIds(session.state.blocks);
             const localGap = foldCoverage(coveredBeforeLocalCompact, msgs.map((m) => m.id));
@@ -475,6 +478,7 @@ export async function prepareResponses(
                     }
                     markNativeCompactionBoundary(session);
                     reconcileNativeCompactionBoundary(session);
+                    localCompactRebased = true;
                 }
             }
         }
@@ -517,11 +521,10 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // nudge-carrying request rolls the cadence back to pre-turn (lane
         // mirror of the anthropic-lane fix).
         nudgeStampsBefore = nudgeStampsOf(session);
-        const turn = core.processTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, tokenCountSource, renderTags, contentStore: contentStoreOf(session) });
+        const turn = core.processTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, tokenCountSource, renderTags });
         session.state = turn.state;
         const nudgeHeldAfterReject = session.transient?.nudgeHeldAfterReject === true;
         if (nudgeHeldAfterReject) restoreNudgeStamps(session, nudgeStampsBefore);
-        adoptContentStore(session, turn.contentStore);
         // In-request ledger flush: the transcript up to THIS user message is
         // durable before the model call (#3397 durability-before-render) and
         // the stage-0 envelope / M2 evidence read a current ledger.
@@ -670,9 +673,35 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // message so the pre-compaction content is never lost. When the echo
         // DID come back, the replacement message carries the summaries and
         // the injection is suppressed to avoid duplicating them.
-        const forgedSummaries = echoReplaced
-            ? []
-            : (session.metadata.codexForgedSummaries as string[] | undefined) ?? [];
+        // #4600: the ledger is debt with a lifecycle — prune entries whose
+        // block's summary was folded into a represented newer block (provably
+        // redundant, persisted), and inject nothing into requests that replay
+        // no conversation (context-only probes/sidecars have no replayed
+        // history to protect and must not pay the accumulated tax, which used
+        // to fail them with 413 once the ledger exceeded the window).
+        let forgedSummaries: string[] = [];
+        if (!echoReplaced) {
+            const forgedEntries = normalizeForgedEntries(session.metadata.codexForgedSummaries);
+            if (forgedEntries.length > 0) {
+                if (carriesConversationTurns(parsed.input)) {
+                    const kept = pruneForgedEntries(forgedEntries, session.state.blocks);
+                    forgedSummaries = kept.map((e) => e.text);
+                    if (kept.length < forgedEntries.length) {
+                        session.metadata.codexForgedSummaries = kept;
+                        markDirty(session);
+                        log("info", `[${sessionId}] [inject] pruned ${forgedEntries.length - kept.length} superseded forged-summary entrie(s) from the handoff ledger (${kept.length} remain)`);
+                    }
+                } else {
+                    log("debug", `[${sessionId}] [inject] skipped ${forgedEntries.length} forged-summary entrie(s): request replays no conversation (auxiliary/probe traffic)`);
+                }
+            }
+        }
+        if (forgedSummaries.length > 0 && config.modelContextLimit > 0) {
+            const injectedTokens = defaultCountTokens(forgedSummaries.join("\n\n---\n\n"));
+            if (injectedTokens >= config.modelContextLimit * FORGED_SUMMARY_INJECT_WARN_PCT) {
+                log("warn", `[${sessionId}] [inject] large forged-summary re-injection: ${forgedSummaries.length} entrie(s) ≈ ${injectedTokens} tokens (${Math.round((injectedTokens / config.modelContextLimit) * 100)}% of the ${config.modelContextLimit}-token window)`);
+            }
+        }
         // #1881: the NEVER-echo prohibition follows the rendered tags, not the tool switch.
         const tagsOnlyPrompt = !compressSurfaceOn && !isCompactionTrigger && !knobNoCompressPrompt() && !knobRenderNone()
             ? buildAcpTagsOnlyPrompt(responsesTextProtocol ? "hybrid" : "function", prompts, messageTimestampSections(surface?.promptSections, responsesTextProtocol ? "hybrid" : "function"))
@@ -691,13 +720,10 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
             if (forgedSummaries.length > 0) log("debug", `[${sessionId}] [inject] ${forgedSummaries.length} captured summary block(s) re-injected into developer message`);
             rebuiltInput = injectResponsesDeveloperMessage(rebuiltInput, devContent, projection.headRole ?? "developer");
             if (!knobNoInjectTool() && injectTools) {
-                // #1712: decompress's startId/endId execute only on CCR-armed
-                // sessions (#1179) — serve the no-range schema otherwise.
-                const ccrOn = ccrEnabled(session);
-                const respExtra = [...(absorbActive ? [absorbTools.responses] : []), ...(rulesActive ? [RULE_TOOL_RESPONSES] : []), ...(ccrOn ? [retrieveToolsFor(retrieveToolName(session)).responses] : []), ...(imageRescaleToolArmed(session) ? [READ_ORIGINAL_IMAGE_TOOL_RESPONSES] : []), ...(blockOpsActive ? blockOps.responses : [])];
+                const respExtra = [...(absorbActive ? [absorbTools.responses] : []), ...(rulesActive ? [RULE_TOOL_RESPONSES] : []), ...(imageRescaleToolArmed(session) ? [READ_ORIGINAL_IMAGE_TOOL_RESPONSES] : []), ...(blockOpsActive ? blockOps.responses : [])];
                 toolsOut = responsesTextProtocol
-                    ? injectResponsesTool(parsed.tools, [...(ccrOn ? BILI_ACP_READONLY_TOOLS_RESPONSES : BILI_ACP_READONLY_TOOLS_RESPONSES_NO_RANGE), ...(blockOpsActive ? blockOps.responses : [])], surface?.toolPrompts, externalSummaryEnabled(config))
-                    : injectResponsesTool(parsed.tools, respExtra.length > 0 ? [...(ccrOn ? BILI_ACP_TOOLS_RESPONSES : BILI_ACP_TOOLS_RESPONSES_NO_RANGE), ...respExtra] : (ccrOn ? BILI_ACP_TOOLS_RESPONSES : BILI_ACP_TOOLS_RESPONSES_NO_RANGE), surface?.toolPrompts, externalSummaryEnabled(config));
+                    ? injectResponsesTool(parsed.tools, [...BILI_ACP_READONLY_TOOLS_RESPONSES, ...(blockOpsActive ? blockOps.responses : [])], surface?.toolPrompts, externalSummaryEnabled(config))
+                    : injectResponsesTool(parsed.tools, respExtra.length > 0 ? [...BILI_ACP_TOOLS_RESPONSES, ...respExtra] : BILI_ACP_TOOLS_RESPONSES, surface?.toolPrompts, externalSummaryEnabled(config));
             }
         } else if (tagsOnlyPrompt !== "" || projection.systemParts.length > 0 || forgedSummaries.length > 0) {
             const devContent = joinResponsesSystemSections([...projection.systemParts, ...forgedSummaries, ...(tagsOnlyPrompt !== "" ? [tagsOnlyPrompt] : []), ...(genBoundaryActive && !isCompactionTrigger ? [GENERATION_BOUNDARY_NOTE] : [])]);
@@ -832,9 +858,11 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         && isCodexHost(req.headers) // #3686: host policy, not wire profile
         && codexCompactGate(session, config.modelContextLimit, transformOk)) {
         const summaries = session.state.blocks.filter((b) => b.active).map((b) => b.summary);
-        const prevForged = session.metadata.codexForgedSummaries as string[] | undefined;
-        const captured = mergeForgedSummaries(prevForged, session.state.blocks);
-        if (captured.length !== (prevForged?.length ?? 0)) {
+        // #4600: capture + prune in one pass so the persisted ledger never
+        // keeps entries superseded by an already-represented newer block.
+        const prevEntries = normalizeForgedEntries(session.metadata.codexForgedSummaries);
+        const captured = pruneForgedEntries(mergeForgedSummaries(session.metadata.codexForgedSummaries, session.state.blocks), session.state.blocks);
+        if (captured.length !== prevEntries.length) {
             session.metadata.codexForgedSummaries = captured;
             markDirty(session);
         }
@@ -1051,8 +1079,6 @@ export function prepareResponsesCompact(
     // half-applied fold (the upstream's own compaction boundary is handled by
     // markNativeCompactionBoundary + rebase instead).
     const prevState = session.state;
-    const prevStore = session.contentStore;
-    const prevStoreDirty = session.contentStoreDirty === true;
     // E2 endpoint form: /responses/compact. When the gate passes, run the same
     // fold pipeline as a normal turn and forge the compacted history as
     // {"output": [...]} — a deterministic handoff to the ACP state instead of a
@@ -1063,15 +1089,12 @@ export function prepareResponsesCompact(
         // The forged handoff is one-shot with no tool channel: strip absorb so
         // no [ACP absorb] instruction bakes into the forged history, and run
         // the absorb view so absorbed pairs stay hidden in it (wire parity).
-        const compactConfig = ccrLoopConfig(session, { ...config, absorb: undefined });
-        const turn = core.processTurn({ messages: projection.msgs, state: session.state, config: compactConfig, tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-only", contentStore: contentStoreOf(session) });
+        const compactConfig = { ...config, absorb: undefined };
+        const turn = core.processTurn({ messages: projection.msgs, state: session.state, config: compactConfig, tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-only" });
         session.state = turn.state;
-        adoptContentStore(session, turn.contentStore);
         transformOk = true;
         if (!codexCompactGate(session, config.modelContextLimit, transformOk)) {
             session.state = prevState;
-            session.contentStore = prevStore;
-            session.contentStoreDirty = prevStoreDirty;
             return base;
         }
         const viewed = applyAbsorbView(turn.messages, turn.state, compactConfig, usageGradeInputBaseline(session));
@@ -1079,8 +1102,6 @@ export function prepareResponsesCompact(
         let output = patchResponsesInput(projection, processed);
         if (typeof output === "string") {
             session.state = prevState;
-            session.contentStore = prevStore;
-            session.contentStoreDirty = prevStoreDirty;
             return base;
         }
         output = mergeAdjacentConfigurationUpdates(hoistTrappedToolItems(output));
@@ -1090,8 +1111,6 @@ export function prepareResponsesCompact(
         return { ...base, codexForge: { kind: "endpoint", body: JSON.stringify({ output }), contentType: "application/json" } };
     } catch (err) {
         session.state = prevState;
-        session.contentStore = prevStore;
-        session.contentStoreDirty = prevStoreDirty;
         log("warn", `[${session.id}] codex compact forge failed (${String(err)}); passing through to upstream`);
         return base;
     }

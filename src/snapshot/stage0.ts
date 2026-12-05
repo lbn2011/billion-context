@@ -554,7 +554,7 @@ export function tryIncrementalPin(
     const out: BiliMessage[] = new Array(msgs.length);
     // #7836 Path A: the egress ledger stores a message's parts under ONE
     // element msgid ("no #pN in the log") while the kernel keeps per-core
-    // uniqueness (compression/CCR need per-core ids). A run of consecutive
+    // uniqueness (compression needs per-core ids). A run of consecutive
     // identical ledger rows is one split element — re-derive the parts' ids
     // with the SAME renderCoreId scheme as applyWireMsgIdPin and the
     // new-core loop below. Legacy ledgers never repeat an id → the restamp
@@ -601,8 +601,9 @@ export function tryIncrementalPin(
 function isEgressPinLedger(sessionId: string): boolean {
     if (!egressPlaneGateOn()) return false;
     try {
-        // Non-empty AFTER dropping the system row — a system-only view means
-        // snapPinLiveIds reads the empty (messages) ledger, so stay legacy.
+        // Non-empty AFTER dropping the system row — a system-only view leaves
+        // snapPinLiveIds with an empty id list (the egress view filters to
+        // nothing; the messages ledger is never read), so stay legacy.
         return (getStore()?.egressOpLogStore()?.egressStateView(sessionId) ?? []).some((r) => r.msgid !== EGRESS_SYSTEM_MSGID);
     } catch {
         return false; // corrupt view → the legacy messages ledger is in play

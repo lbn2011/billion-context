@@ -390,6 +390,7 @@ export const WEB_CLIENT = `(function () {
             case "codex": return t("conflict.hint.codex");
             case "pi": return t("conflict.hint.pi");
             case "omp": return t("conflict.hint.omp");
+            case "antigravity": return t("conflict.hint.antigravity");
             default: return t("conflict.hint.generic");
         }
     }
@@ -741,6 +742,7 @@ export const WEB_CLIENT = `(function () {
             + (s.parentSessionId ? ' <span class="badge proto" title="' + escapeHtml(t("ses.badge_child_tip")) + '">' + t("ses.badge_child") + "</span>" : "")
             + (s.selfHeal ? ' <span class="badge live" style="background:#8a6d3b" title="' + escapeHtml(t("det.self_heal_tip")) + '">' + t("det.self_heal_short") + "</span>" : "")
             + (s.autoModeForge ? ' <span class="badge live" style="background:#6d3b8a" title="' + escapeHtml(t("det.auto_mode_forge_tip")) + '">' + t("det.auto_mode_forge_short") + "</span>" : "")
+            + (s.sizePressure && s.sizePressure.warn ? ' <span class="badge warn" title="' + escapeHtml(t("det.size_pressure_tip", { r: s.sizePressure.ratio.toFixed(1) })) + '">' + t("det.size_pressure_short") + " " + Math.round(s.sizePressure.ratio) + "×</span>" : "")
 + (s.keepalive ? ' <span class="badge live" style="background:#3b6d8a" title="' + escapeHtml(t("det.keepalive_tip") + " · " + s.keepalive.tierLabel + " · " + (s.keepalive.cadenceMs >= 60_000 ? Math.round(s.keepalive.cadenceMs / 60_000) + "min" : Math.round(s.keepalive.cadenceMs / 1000) + "s") + (s.keepalive.lastHitAt ? " · " + t("det.keepalive_last_hit") + " " + timeAgo(new Date(s.keepalive.lastHitAt).toISOString()) : "")) + '">' + t("det.keepalive_short") + "×" + s.keepalive.pingCount + "</span>" : "")
             // #5796: long-running session — host-side history only grows, per-step cost climbs; badge points at the actionable exit.
             + (s.slowSession ? ' <span class="badge live" style="background:#8a3b3b" title="' + escapeHtml(t("ses.slow_tip", { n: fmtW(s.slowSession.requests) })) + '">' + t("ses.slow_short") + "</span>" : "")
@@ -1304,11 +1306,12 @@ function changelogCatOf(rawLine) {
             $("st-gross-sub").textContent = t("ov.gross_note") + ((o.savedEstimated || 0) > 0 ? " · " + t("ov.saved_from_legacy", { n: fmtW(o.savedEstimated) }) : "")
                 + (o.savedUsdGrossTotal
                     ? " · " + (mra ? t("ov.gross_formula", { f: o.foldsTotal, g: fmtW(o.grossSavedTotal), r: mra.r, n: fmtUsd(o.savedUsdGrossTotal) }) : t("ov.money_eq", { n: fmtUsd(o.savedUsdGrossTotal) }))
-                    : "");
+                    : "")
+                + (o.savingsEstimated ? " · " + t("ov.est_mark") : "");
             const netEl = $("st-netsaved");
             netEl.textContent = o.hasFoldData ? ((o.netSavedTotal || 0) < 0 ? "-" : "") + fmtW(Math.abs(o.netSavedTotal || 0)) : t("common.none");
             netEl.title = o.hasFoldData && o.netSavedTotal ? String(Math.round(Number(o.netSavedTotal))) : "";
-            $("st-net-sub").textContent = o.hasFoldData ? t("ov.sub_repay", { r: fmtW(o.repayTotal || 0), s: fmtW(o.summaryCostTotal || 0) }) + ((o.savedEstimated || 0) > 0 ? " · " + t("ov.net_excl") : "") + ((o.coverageLostFrozenTotal || 0) > 0 ? " · " + t("ov.covlost_note", { n: o.coverageLostFoldTotal || 0, x: fmtW(o.coverageLostFrozenTotal) }) : "") : "";
+            $("st-net-sub").textContent = o.hasFoldData ? t("ov.sub_repay", { r: fmtW(o.repayTotal || 0), s: fmtW(o.summaryCostTotal || 0) }) + ((o.savedEstimated || 0) > 0 ? " · " + t("ov.net_excl") : "") + ((o.coverageLostFrozenTotal || 0) > 0 ? " · " + t("ov.covlost_note", { n: o.coverageLostFoldTotal || 0, x: fmtW(o.coverageLostFrozenTotal) }) : "") + ((o.blockDeadFrozenTotal || 0) > 0 ? " · " + t("ov.blockdead_note", { n: o.blockDeadFoldTotal || 0, x: fmtW(o.blockDeadFrozenTotal) }) : "") : "";
             if (o.hasFoldData && o.savedUsdTotal) $("st-net-sub").textContent += " · " + t("ov.money_eq", { n: fmtUsd(o.savedUsdTotal) }) + (mra ? " " + t("ov.net_rates", mra) : "");
             $("st-hitpct").textContent = o.hitPct == null ? t("common.none") : o.hitPct.toFixed(1) + "%";
             // #4899: fleet money totals — only priced sessions contribute; no
@@ -1509,6 +1512,31 @@ function changelogCatOf(rawLine) {
                 attEl.innerHTML = "";
             }
         }
+        // #3714: direct-through-unrecognized-endpoint notice. Unlike the takeover
+        // banner above it is NOT gated on live===0: other channels may be compressing
+        // fine (live sessions) while these specific endpoints still go direct.
+        const urEl = $("unrouted-banner");
+        if (urEl) {
+            const ur = d.unrouted;
+            const flat = [];
+            if (ur && typeof ur === "object") {
+                for (const list of Object.values(ur)) {
+                    if (Array.isArray(list)) for (const p of list) if (typeof p === "string" && p.length > 0) flat.push(p);
+                }
+            }
+            const uniq = [...new Set(flat)];
+            const shown = uniq.slice(0, 3);
+            const more = uniq.length > 3 ? " (+more)" : "";
+            if (shown.length > 0) {
+                urEl.hidden = false;
+                urEl.classList.add("show");
+                urEl.innerHTML = "<strong>" + escapeHtml(t("sys.unrouted_direct", { list: shown.join(", ") + more })) + "</strong>";
+            } else {
+                urEl.hidden = true;
+                urEl.classList.remove("show");
+                urEl.innerHTML = "";
+            }
+        }
         const sb = $("storage-degraded-banner");
         if (sb) {
             const sg = d.storage;
@@ -1688,9 +1716,9 @@ function changelogCatOf(rawLine) {
                 ab.hidden = false;
                 ab.classList.add("show");
                 if (a.pendingRestart) {
-                    ab.innerHTML = '<strong>' + t("advisory.on") + '</strong> <span class="mono">[' + a.id + "]</span> " + t("advisory.restartDesc") + "<span>" + (a.reason || "") + "</span>" + t("advisory.restartHint");
+                    ab.innerHTML = '<strong>' + t("advisory.on") + '</strong> <span class="mono">[' + escapeHtml(a.id) + "]</span> " + t("advisory.restartDesc") + "<span>" + escapeHtml(a.reason || "") + "</span>" + t("advisory.restartHint");
                 } else {
-                    ab.innerHTML = '<strong>' + t("advisory.on") + '</strong> <span class="mono">[' + a.id + "]</span> " + t("advisory.desc") + "<span>" + (a.reason || "") + "</span>" + t("advisory.hint") + '<span class="mono">npm install -g billion-context@' + (a.targetFailed ? "latest" : a.target || "latest") + "</span>";
+                    ab.innerHTML = '<strong>' + t("advisory.on") + '</strong> <span class="mono">[' + escapeHtml(a.id) + "]</span> " + t("advisory.desc") + "<span>" + escapeHtml(a.reason || "") + "</span>" + t("advisory.hint") + '<span class="mono">npm install -g billion-context@' + escapeHtml(a.targetFailed ? "latest" : a.target || "latest") + "</span>";
                 }
             } else {
                 ab.hidden = true;
@@ -1706,7 +1734,8 @@ function changelogCatOf(rawLine) {
             if (w && w.tripped) {
                 wb.hidden = false;
                 wb.classList.add("show");
-                wb.innerHTML = '<strong>' + t("wedge.on") + '</strong> <span class="mono">' + w.hosts.join(", ") + '</span>' + t("wedge.desc") + t("wedge.hint");
+                const hint = (w.coldStartHosts && w.coldStartHosts.length > 0) ? t("wedge.hintColdStart") : t("wedge.hint");
+                wb.innerHTML = '<strong>' + t("wedge.on") + '</strong> <span class="mono">' + w.hosts.join(", ") + '</span>' + t("wedge.desc") + hint;
             } else {
                 wb.hidden = true;
                 wb.classList.remove("show");
@@ -2632,11 +2661,12 @@ function changelogCatOf(rawLine) {
             providerTtl: { count: (raw.providerTtl && Number(raw.providerTtl.count)) || 0, missed: (raw.providerTtl && Number(raw.providerTtl.missed)) || 0 },
             rewinds: { count: (raw.rewinds && Number(raw.rewinds.count)) || 0, missed: (raw.rewinds && Number(raw.rewinds.missed)) || 0 },
             client: { count: (raw.client && Number(raw.client.count)) || 0, missed: (raw.client && Number(raw.client.missed)) || 0 },
+            tools: { count: (raw.tools && Number(raw.tools.count)) || 0, missed: (raw.tools && Number(raw.tools.missed)) || 0 },
             abortCorrelated: Number(raw.abortCorrelated) || 0,
         };
     }
     function detailSeamActive(seam) {
-        return !!(seam && (seam.suspects > 0 || seam.missed > 0 || seam.events.length > 0 || seam.providerSide.count > 0 || seam.rewinds.count > 0 || seam.client.count > 0 || seam.abortCorrelated > 0));
+        return !!(seam && (seam.suspects > 0 || seam.missed > 0 || seam.events.length > 0 || seam.providerSide.count > 0 || seam.rewinds.count > 0 || seam.client.count > 0 || seam.tools.count > 0 || seam.abortCorrelated > 0));
     }
     // #2489/#3484: zoom-to-selection over the detail charts. The data is already
     // client-side, so zooming re-renders the SAME renderer over a filtered slice — no
@@ -2839,7 +2869,7 @@ function changelogCatOf(rawLine) {
     function toolChipCls(name) {
         if (name === "bash" || name === "shell" || name === "run_command") return "t-shell";
         if (name === "read" || name === "write" || name === "edit" || name === "ls" || name === "glob" || name === "note") return "t-file";
-        if (name === "grep" || name === "search_context" || name === "decompress" || name === "acp_retrieve") return "t-seek";
+        if (name === "grep" || name === "search_context" || name === "decompress" || name === "acp_rule") return "t-seek";
         if (name === "compress" || name === "acp_status" || name === "acp_cache" || name === "acp_retire" || name === "acp_restore" || name === "acp_rewrite") return "t-fold";
         return "";
     }
@@ -3350,11 +3380,13 @@ function changelogCatOf(rawLine) {
     }
 
 
-    function buildTreePane(blocks) {
+    function buildTreePane(blocks, authoredCheckpointLanded) {
         const parts = [];
         parts.push('<div class="card"><div class="card-h"><span>' + t("det.blocks_title") + '</span><span class="hint">' + t("det.blocks_count", { total: blocks.length, active: blocks.filter(function (b) { return b.active; }).length }) + '</span></div><div class="card-b">');
         if (!blocks.length) {
-            parts.push('<div class="dim small" style="padding:8px 0">' + t("det.blocks_empty") + "</div></div></div>");
+            // #7788: after an authored-checkpoint rebase the blocks are wiped by
+            // design — explain it instead of letting "0" read as data loss.
+            parts.push('<div class="dim small" style="padding:8px 0">' + t(authoredCheckpointLanded ? "det.blocks_empty_rebased" : "det.blocks_empty") + "</div></div></div>");
             return parts.join("");
         }
         window.__biliDetailBlocks = blocks; // consumed by bindTreeModeActions() after insertion
@@ -3549,9 +3581,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         } else {
             parts.push('<div class="dim small" style="margin-top:10px">' + t("common.context") + ctxMark + ": " + fmtW(ctxVal) + "</div>");
         }
-        if ((d.retrieveCalls || 0) > 0) parts.push('<div class="dim small" style="margin-top:10px">' + t("det.ccr") + ' · <span class="mono">' + t("det.ccr_detail", { calls: d.retrieveCalls, hits: d.retrieveHits || 0, misses: d.retrieveMisses || 0 }) + "</span></div>");
         if ((d.wholeBlockRestores || 0) > 0 || (d.rangeRestores || 0) > 0) parts.push('<div class="dim small" style="margin-top:4px">' + t("det.decompress") + ' · <span class="mono">' + t("det.decompress_detail", { blocks: d.wholeBlockRestores || 0, precise: d.wholeBlockRestoresPreciseAvailable || 0, ranges: d.rangeRestores || 0 }) + "</span></div>");
-        if ((d.storedBytes || 0) > 0) parts.push('<div class="dim small" style="margin-top:4px">' + t("det.store") + ' · <span class="mono">' + fmtB(d.storedBytes) + ((d.storeBytesSaved || 0) > 0 ? " / " + fmtB(d.storeBytesSaved) + " " + t("common.saved") : "") + "</span></div>");
         parts.push("</div></div>");
         const ledger = d.ledger || {};
         const lines = ledger.lines || [];
@@ -3585,6 +3615,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
                 if (seam.providerSide.count > 0) sub.push(legendItem("background:#f0883e", t("det.leg_pside")));
                 if (seam.rewinds.count > 0) sub.push(legendItem("background:#57606a", t("det.leg_rewind")));
                 if (seam.client.count > 0) sub.push(legendItem("background:#0969da", t("det.leg_client")));
+                if (seam.tools.count > 0) sub.push(legendItem("background:#0e7490", t("det.leg_tools")));
                 sub.push(legendItem("background:#9aa1a8", t("det.leg_rest")));
                 parts.push('<span style="display:inline-flex;align-items:center;gap:8px;border:1px solid #d0d7de;border-radius:6px;padding:2px 8px;margin:2px 0">'
                     + legendItem("background:#8250df", t("det.cause_unattrib"))
@@ -3748,15 +3779,16 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             // tile (label · value · then the parts, top to bottom) — containment
             // rendered as layout, not as a caption floating beside the tiles.
             const plainUnattrib = () => '<div class="stat"><div class="k">' + t("det.ce_ttl") + '</div><div class="v mono">' + fmtW(tot.ttlRepay || 0) + pctIn(tot.ttlRepay || 0) + "</div></div>";
-            if (seam && (seam.missed > 0 || seam.providerTtl.count > 0 || seam.providerSide.count > 0 || seam.rewinds.count > 0 || seam.client.count > 0)) {
+            if (seam && (seam.missed > 0 || seam.providerTtl.count > 0 || seam.providerSide.count > 0 || seam.rewinds.count > 0 || seam.client.count > 0 || seam.tools.count > 0)) {
                 var uChips = [];
                 if (seam.missed > 0 || seam.suspects > 0) uChips.push('<span style="color:#cf222e" title="' + escapeHtml(t("det.attr_seam_tip")) + '">' + t("det.attr_seam") + " " + fmtW(seam.missed) + (seam.suspects > 0 ? " ×" + seam.suspects : "") + pctU(seam.missed) + "</span>");
                 if (seam.providerTtl.missed > 0 || seam.providerTtl.count > 0) uChips.push('<span style="color:#1a7f37" title="' + escapeHtml(t("det.attr_ttl_tip")) + '">' + t("det.attr_ttl") + " " + fmtW(seam.providerTtl.missed) + (seam.providerTtl.count > 0 ? " ×" + seam.providerTtl.count : "") + pctU(seam.providerTtl.missed) + "</span>");
                 if (seam.providerSide.missed > 0 || seam.providerSide.count > 0) uChips.push('<span style="color:#f0883e" title="' + escapeHtml(t("det.attr_provider_tip")) + '">' + t("det.attr_provider") + " " + fmtW(seam.providerSide.missed) + (seam.providerSide.count > 0 ? " ×" + seam.providerSide.count : "") + pctU(seam.providerSide.missed) + "</span>");
                 if (seam.rewinds.missed > 0 || seam.rewinds.count > 0) uChips.push('<span style="color:#57606a" title="' + escapeHtml(t("det.attr_rewind_tip")) + '">' + t("det.attr_rewind") + " " + fmtW(seam.rewinds.missed) + (seam.rewinds.count > 0 ? " ×" + seam.rewinds.count : "") + pctU(seam.rewinds.missed) + "</span>");
                 if (seam.client.missed > 0 || seam.client.count > 0) uChips.push('<span style="color:#0969da" title="' + escapeHtml(t("det.attr_client_tip")) + '">' + t("det.attr_client") + " " + fmtW(seam.client.missed) + (seam.client.count > 0 ? " ×" + seam.client.count : "") + pctU(seam.client.missed) + "</span>");
+                if (seam.tools.missed > 0 || seam.tools.count > 0) uChips.push('<span style="color:#0e7490" title="' + escapeHtml(t("det.attr_tools_tip")) + '">' + t("det.attr_tools") + " " + fmtW(seam.tools.missed) + (seam.tools.count > 0 ? " ×" + seam.tools.count : "") + pctU(seam.tools.missed) + "</span>");
                 if (seam.abortCorrelated > 0) uChips.push('<span style="color:#d4a72c" title="' + escapeHtml(t("det.attr_abort_tip")) + '">' + t("det.attr_abort") + " ×" + seam.abortCorrelated + "</span>");
-                var uRest = Math.max(0, (tot.ttlRepay || 0) - seam.missed - seam.providerTtl.missed - seam.providerSide.missed - seam.rewinds.missed - seam.client.missed);
+                var uRest = Math.max(0, (tot.ttlRepay || 0) - seam.missed - seam.providerTtl.missed - seam.providerSide.missed - seam.rewinds.missed - seam.client.missed - seam.tools.missed);
                 if (uRest > 8192) uChips.push('<span style="color:#9aa1a8" title="' + escapeHtml(t("det.attr_rest_tip")) + '">' + t("det.attr_rest", { x: fmtW(uRest) }) + pctU(uRest) + "</span>");
                 if (uChips.length) {
                     parts.push('<div class="stat"><div class="k">' + t("det.ce_ttl") + '</div><div class="v mono">' + fmtW(tot.ttlRepay || 0) + pctIn(tot.ttlRepay || 0) + '</div>'
@@ -3815,7 +3847,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             parts.push("</div></div>");
         }
         parts.push("</div>");
-        parts.push('<div class="det-pane" data-pane="blocks" hidden>' + buildTreePane(blocks) + "</div>");
+        parts.push('<div class="det-pane" data-pane="blocks" hidden>' + buildTreePane(blocks, !!d.authoredCheckpointLanded) + "</div>");
         parts.push('<div class="det-pane" data-pane="handoff" hidden>');
         parts.push('<div class="card"><div class="card-h"><span>' + t("det.handoff") + '</span><span class="hint">' + t("det.handoff_hint") + '</span></div><div class="card-b">');
         // #1426: copy / download actions over the rendered handoff document
@@ -3960,12 +3992,63 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         d.blockDetails.forEach((b) => { L.push(""); L.push(buildBlockMd(b)); });
         return L.join("\\n");
     }
-    // #3057 report export: MD/SVG render server-side (/__bili/session-report); the browser downloads MD and rasterizes the closed-vector SVG to PNG.
-    function downloadUrl(url, name) {
-        var a = document.createElement("a");
-        a.href = url; a.download = name;
-        document.body.appendChild(a); a.click(); a.remove();
-        setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
+    // #7233: every web-panel export goes through this one saver. It prefers the
+    // File System Access API (Chromium on loopback is a secure context, so
+    // showSaveFilePicker is available) so the file lands where the user picks
+    // it; when the API is absent (Firefox/Safari, or a remote panel that is not
+    // a secure context) or the user closes the picker, it falls back to the
+    // plain blob download — byte-identical to the previous behavior.
+    async function saveBlob(blob, name) {
+        if (typeof window.showSaveFilePicker === "function") {
+            const opts = { suggestedName: name };
+            const dot = name.lastIndexOf(".");
+            if (dot > 0) {
+                const ext = "." + name.slice(dot + 1);
+                opts.types = [{ description: "File", accept: { [blob.type || "application/octet-stream"]: [ext] } }];
+            }
+            try {
+                const handle = await window.showSaveFilePicker(opts);
+                const writable = await handle.createWritable();
+                await writable.write(blob);
+                await writable.close();
+                return;
+            } catch (e) {
+                if (e && e.name === "AbortError") return; // user closed the picker - no download
+                // any other error (e.g. NotAllowedError after a fetch consumed the
+                // click's transient activation) falls through to the plain download
+            }
+        }
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = name;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 4000);
+    }
+    // #7233: session-scoped exports are named by title (what users search by) +
+    // an id prefix, not the bare UUID. The full id is dropped because the title
+    // + 8-hex prefix is what a human greps for; the picker treats it as a
+    // suggestion and the browser de-duplicates collisions on the fallback path.
+    // The slug is sanitized char-by-char (backslash-free) so it survives the
+    // WEB_CLIENT template-literal escaping: filesystem-unsafe and control chars
+    // become spaces, everything else (incl. non-ASCII titles) is kept.
+    function exportName(prefix, d) {
+        const id8 = String(d.id).slice(0, 8);
+        let slug = "";
+        if (d.title) {
+            for (const ch of String(d.title)) {
+                const code = ch.codePointAt(0);
+                const unsafe = (code === 92 || code === 47 || code === 58 || code === 42
+                    || code === 63 || code === 34 || code === 60 || code === 62 || code === 124
+                    || code < 32 || code === 127);
+                slug += unsafe ? " " : ch;
+            }
+            slug = slug.replace(/ +/g, " ").trim();
+            if (slug.length > 40) slug = slug.slice(0, 39).trimEnd() + "…";
+        }
+        return "billion-context-" + prefix + (slug ? "-" + slug : "") + "-" + id8 + ".md";
     }
     function svgToPngBlob(svgStr, w, h) {
         return new Promise(function (resolve, reject) {
@@ -4000,7 +4083,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             try {
                 var r = await json(API_ROOT + "/session-report?format=md&" + q);
                 if (!r || typeof r.md !== "string") throw new Error("no report");
-                downloadUrl(URL.createObjectURL(new Blob([r.md], { type: "text/markdown;charset=utf-8" })), base + ".md");
+                await saveBlob(new Blob([r.md], { type: "text/markdown;charset=utf-8" }), base + ".md");
             } catch (e) { toast(t("toast.failed", { msg: e.message }), "err"); } finally { busy(mdBtn, false); }
         });
         if (pngBtn) pngBtn.addEventListener("click", async function () {
@@ -4009,7 +4092,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
                 var r = await json(API_ROOT + "/session-report?format=svg&" + q);
                 if (!r || !r.svg) throw new Error("no report");
                 var blob = await svgToPngBlob(r.svg, r.w || 920, r.h || 800);
-                downloadUrl(URL.createObjectURL(blob), base + ".png");
+                await saveBlob(blob, base + ".png");
             } catch (e) { toast(t("toast.failed", { msg: e.message }), "err"); } finally { busy(pngBtn, false); }
         });
     }
@@ -4019,14 +4102,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         if (cp) cp.addEventListener("click", () => copyText(buildBlocksMd(d), cp));
         const dl = $("blocks-dl");
         if (dl) dl.addEventListener("click", () => {
-            const url = URL.createObjectURL(new Blob([buildBlocksMd(d)], { type: "text/markdown;charset=utf-8" }));
-            const a = document.createElement("a");
-            a.href = url;
-            a.download = "billion-context-blocks-" + String(d.id).replace(/[^A-Za-z0-9._-]/g, "_") + ".md";
-            document.body.appendChild(a);
-            a.click();
-            a.remove();
-            setTimeout(() => URL.revokeObjectURL(url), 4000);
+            saveBlob(new Blob([buildBlocksMd(d)], { type: "text/markdown;charset=utf-8" }), exportName("blocks", d));
         });
         // Per-block copy buttons live inside <summary>, so stop propagation/toggle.
         document.querySelectorAll(".blk-copy").forEach((btn) => {
@@ -4377,12 +4453,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             busy(dlB, true);
             try {
                 const md = await grab();
-                const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
-                const a = document.createElement("a");
-                a.href = URL.createObjectURL(blob);
-                a.download = "billion-context-cacherpt-" + String(d.id).replace(/[^A-Za-z0-9._-]/g, "_") + ".md";
-                document.body.appendChild(a); a.click(); a.remove();
-                setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+                await saveBlob(new Blob([md], { type: "text/markdown;charset=utf-8" }), exportName("cacherpt", d));
             } catch (e) { toast(t("toast.failed", { msg: e.message }), "err"); } finally { busy(dlB, false); }
         });
     }
@@ -4461,14 +4532,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") hideQTip(); });
         window.addEventListener("hashchange", hideQTip);
         if (dlBtn) dlBtn.addEventListener("click", () => {
-            const url = URL.createObjectURL(new Blob([md], { type: "text/markdown;charset=utf-8" }));
-            const a = document.createElement("a");
-            a.href = url;
-            a.download = "billion-context-handoff-" + String(d.id).replace(/[^A-Za-z0-9._-]/g, "_") + ".md";
-            document.body.appendChild(a);
-            a.click();
-            a.remove();
-            setTimeout(() => URL.revokeObjectURL(url), 4000);
+            saveBlob(new Blob([md], { type: "text/markdown;charset=utf-8" }), exportName("handoff", d));
         });
     }
 
@@ -5588,7 +5652,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             if (!isNaN(v) && v >= 0 && v !== SUMFLOOR_DEFAULT) d.compress.minSummaryLength = v;
             else { delete d.compress.minSummaryLength; sumfloor.value = String(SUMFLOOR_DEFAULT); }
         }));
-        const NEVER_DEFAULT = ["decompress", "search_context", "read", "bash"];
+        const NEVER_DEFAULT = ["decompress", "search_context", "read", "read_file", "bash"];
         const neInp = textRow("quick-never", t("cfg.q_never"), t("cfg.q_never_ph"));
         qCtrls.push(neInp);
         const neNote = document.createElement("div");
@@ -5946,13 +6010,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
                     const unreadable = response.headers.get("x-bili-log-incomplete");
                     if (unreadable) toast(t("logs.incomplete", { n: unreadable }), "err");
                     const blob = await response.blob();
-                    const a = document.createElement("a");
-                    a.href = URL.createObjectURL(blob);
-                    a.download = all ? "billion-context-full-log.txt" : "billion-context-log.txt";
-                    document.body.appendChild(a);
-                    a.click();
-                    a.remove();
-                    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+                    await saveBlob(blob, all ? "billion-context-full-log.txt" : "billion-context-log.txt");
                 } catch (e) {
                     toast(t("toast.failed", { msg: e.message }), "err");
                 } finally {

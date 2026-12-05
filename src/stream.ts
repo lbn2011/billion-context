@@ -1,7 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
-import { collectBlockContent, countMessageTokens, defaultCountTokens, formatRanges, formatTagTime, hideConsumedCompressCalls, indexToRef, parseBoundary, storeCoveredOriginals, viableRanges, type CompressionCore, type Config, type CompressionBlock, type CompressibleRange, type CoreMessage, type CompressionState, type NudgeDecision, type CompressParseDiagnostics, refToIndex } from "acp-kernel";
+import { collectBlockContent, countMessageTokens, defaultCountTokens, formatRanges, formatTagTime, hideConsumedCompressCalls, indexToRef, parseBoundary, viableRanges, type CompressionCore, type Config, type CompressionBlock, type CompressibleRange, type CoreMessage, type CompressionState, type NudgeDecision, type CompressParseDiagnostics, refToIndex } from "acp-kernel";
 import { loadConfigFile, resolveMessageTimestamps } from "./config.js";
 import { excludeDeadRefRanges, handleAcpStatus, liveCompressionRanges } from "./acp-status.js";
+import { filterDeadRanges } from "./dead-ranges.js";
 import { handleAcpCache, prefixTokensBeforeRef, recordCacheFoldsFromBlocks } from "./cache-ledger.js";
 import { type Session, cacheBlockContent, markDirty, residentPressure, scrubTurnSeparatorIds, statusInputBaseline, truncatedUpstreamOf, withoutTurnSeparators } from "./session.js";
 import { COMPRESS_TOOL_NAME, parseCompressInput, ABSORB_TOOL_NAME, type ParsedRange } from "./compress-tool.js";
@@ -9,7 +10,7 @@ import { effectiveAbsorbConfig, executeAbsorb, isProxyToolFor } from "./absorb.j
 import { recordCompressCommit } from "./context-analysis.js";
 import { executeSearchContextTarget, resolveDecompress } from "./decompress-shared.js";
 import { ONE_CALL_HINT } from "acp-kernel";
-import { adoptContentStore, contentStoreOf, ccrEnabled, drainPendingRetrievals, executeRetrieve, retrieveToolName } from "./store.js";
+import { drainPendingRetrievals } from "./store.js";
 import { recordThreadTail } from "./server/thread-tracking.js";
 import { peekStoredTailView } from "./persist.js";
 import { imagePlaceholdersForSummary } from "./image-note.js";
@@ -54,9 +55,9 @@ export function executeAnthropicProxyTool(toolName: string, args: Record<string,
     }
     if (toolName === "decompress") {
         const ack = resolveDecompress(args, ctx);
-        // #1179 CCR v2: range-restore rides the same ephemeral channel as
-        // acp_retrieve; this non-stream rewrite has no separate re-request, so
-        // drained injections ride inline right after the ack. Whole-block
+        // #1207 range-restore: a ranged decompress queues the restored text as a
+        // pending injection; this non-stream rewrite has no separate re-request,
+        // so drained injections ride inline right after the ack. Whole-block
         // decompress queues nothing — behavior unchanged.
         const injections = drainPendingRetrievals(ctx.session);
         if (injections.length === 0) return ack;
@@ -74,14 +75,6 @@ export function executeAnthropicProxyTool(toolName: string, args: Record<string,
     const absorb = effectiveAbsorbConfig(ctx.session, ctx.config);
     if (absorb?.enabled === true && toolName === (absorb.toolName ?? ABSORB_TOOL_NAME)) {
         return executeAbsorb(args, undefined, absorb, ctx);
-    }
-    if (ccrEnabled(ctx.session) && toolName === retrieveToolName(ctx.session)) {
-        // Non-stream rewrite has no re-request to ride, so the full text rides
-        // inline right after the ack inside the converted text block.
-        const ack = executeRetrieve(args, ctx.session);
-        const injections = drainPendingRetrievals(ctx.session);
-        if (injections.length === 0) return ack;
-        return { ...ack, text: injections.reduce((acc, inj) => `${acc}\n\n${inj.text}`, ack.text) };
     }
     return toolFail(`[Unknown proxy tool: ${toolName}]`);
 }
@@ -851,10 +844,9 @@ function postCompressTail(ctx: RewriteCtx, cleanSuccess: boolean, submitted: Arr
                 // markers must not endpoint ranges screened against the apply view.
                 messages: withoutTurnSeparators(ctx.messages),
                 state: ctx.session.state,
-                config: ccrEnabled(ctx.session) ? ctx.config : { ...ctx.config, ccr: undefined },
+                config: ctx.config,
                 tokenCount: statusInputBaseline(ctx.session),
                 renderTags: "none",
-                contentStore: contentStoreOf(ctx.session),
                 // #3236: screen advertised tail ranges on the apply class.
                 applyView: ctx.compressMessages,
             });
@@ -871,7 +863,8 @@ function postCompressTail(ctx: RewriteCtx, cleanSuccess: boolean, submitted: Arr
         // #1387 (pi #521) fixed. shouldInject=false ⇒ nothing actionable ⇒ fall
         // through to the stop-signal logic below (never list the ranges).
         if (nudge.shouldInject) {
-            base = excludeDeadRefRanges(viableRanges(nudge.compressibleRanges).filter(submitGate), ctx.session.state.deadRefs);
+            // #7852: same remember-dead parity as every other advertised surface.
+            base = filterDeadRanges(ctx.session, excludeDeadRefRanges(viableRanges(nudge.compressibleRanges).filter(submitGate), ctx.session.state.deadRefs));
         } else {
             base = [];
         }
@@ -916,9 +909,8 @@ function postCompressTail(ctx: RewriteCtx, cleanSuccess: boolean, submitted: Arr
             core: ctx.core,
             messages: ctx.messages,
             state: ctx.session.state,
-            config: ccrEnabled(ctx.session) ? ctx.config : { ...ctx.config, ccr: undefined },
+            config: ctx.config,
             tokenCount: statusInputBaseline(ctx.session),
-            contentStore: contentStoreOf(ctx.session),
             applyView: ctx.compressMessages,
             actionableSpans: remaining,
         });
@@ -1249,24 +1241,74 @@ function mergeIntervals(intervals: Array<[number, number]>): Array<[number, numb
     return out;
 }
 
-/** The recommended intervals for THIS call: this request's prepare-time offer
- *  when present (the exact list the nudge text / acp_status showed), else a
- *  live recompute (plugin-lane ctxs carry no prepare snapshot). Same filters as
- *  the advertised surfaces: viable + dead-ref exclusion + minCompressRange. */
-function recommendedIntervals(ctx: RewriteCtx): Array<[number, number]> {
-    let ranges: CompressibleRange[] | undefined;
-    if (ctx.lastNudge) {
-        ranges = excludeDeadRefRanges(viableRanges(ctx.lastNudge.compressibleRanges ?? []), ctx.session.state.deadRefs);
-    } else {
-        ranges = liveCompressionRanges(ctx)?.ranges;
+// #7816: position-based merge, mirroring the kernel's formatRanges (nudge-text.ts)
+// — sort by array position, merge positionally-adjacent ranges (gap ≤ 1 slot)
+// honoring noMergeBefore, extending the end ref/pos. The advertised list the
+// model reads is produced by THIS merge; the gate must merge in the same space,
+// or a positionally-merged line whose raw ranges are ref-number-disjoint (non-
+// monotonic refs) is advertised as one span while its ref-number union keeps a
+// hole — and the gate refuses the exact line formatRanges just printed.
+function mergeByPosition(ranges: CompressibleRange[]): Array<{ startRef: string; endRef: string }> {
+    if (ranges.length === 0) return [];
+    interface Entry {
+        startRef: string;
+        endRef: string;
+        startPos: number;
+        endPos: number;
+        noMergeBefore: boolean;
     }
+    const entries: Entry[] = ranges.map((r) => ({
+        startRef: r.startRef,
+        endRef: r.endRef,
+        startPos: r.startIndex ?? refNum(r.startRef),
+        endPos: r.endIndex ?? refNum(r.endRef),
+        noMergeBefore: r.noMergeBefore ?? false,
+    }));
+    entries.sort((a, b) => a.startPos - b.startPos || refNum(a.startRef) - refNum(b.startRef));
+    const merged: Entry[] = [];
+    for (const e of entries) {
+        const last = merged[merged.length - 1];
+        if (last && !e.noMergeBefore && e.startPos <= last.endPos + 1) {
+            last.endRef = e.endRef;
+            last.endPos = Math.max(last.endPos, e.endPos);
+        } else {
+            merged.push({ ...e });
+        }
+    }
+    return merged.map((e) => ({ startRef: e.startRef, endRef: e.endRef }));
+}
+
+function formatIntervals(intervals: Array<[number, number]>): string {
+    if (intervals.length === 0) return "(none)";
+    return intervals.map(([a, b]) => `${indexToRef(a)}–${indexToRef(b)}`).join(", ");
+}
+
+/** The recommended intervals for THIS call: the union of this request's
+ *  prepare-time offer (the exact list the nudge text showed) and a live
+ *  recompute (the exact list acp_status shows) — the model may have been
+ *  advertised by either, so the gate accepts spans from both. Same filters as
+ *  the advertised surfaces: viable + dead-ref exclusion + minCompressRange.
+ *  #7816: merged by POSITION (mirroring formatRanges) before converting to
+ *  ref-number spans, so a positionally-merged advertised line is accepted as a
+ *  whole even when its raw ranges are ref-number-disjoint (non-monotonic refs);
+ *  each merged entry contributes its [min,max] ref span, matching what the
+ *  display's orderedRefPair prints. */
+function recommendedIntervals(ctx: RewriteCtx): Array<[number, number]> {
+    const raw: CompressibleRange[] = [];
+    if (ctx.lastNudge) raw.push(...(ctx.lastNudge.compressibleRanges ?? []));
+    const live = liveCompressionRanges(ctx)?.ranges;
+    if (live) raw.push(...live);
     const minChars = ctx.config.compress.minCompressRange;
+    const filtered = excludeDeadRefRanges(
+        viableRanges(raw).filter((r) => minChars <= 0 || (r.chars ?? r.tokens * 4) >= minChars),
+        ctx.session.state.deadRefs,
+    );
     const out: Array<[number, number]> = [];
-    for (const r of ranges ?? []) {
-        if (minChars > 0 && (r.chars ?? r.tokens * 4) < minChars) continue;
-        const s = refToIndex(r.startRef);
-        const e = refToIndex(r.endRef);
-        if (s !== null && e !== null && s <= e) out.push([s, e]);
+    for (const r of mergeByPosition(filtered)) {
+        const a = refToIndex(r.startRef);
+        const b = refToIndex(r.endRef);
+        if (a === null || b === null) continue;
+        out.push([Math.min(a, b), Math.max(a, b)]);
     }
     return mergeIntervals(out);
 }
@@ -1295,10 +1337,15 @@ function coveredRefRuns(state: CompressionState): Array<[number, number]> {
 }
 
 /** Submitted ranges whose LIVE portion escapes the recommendation set. Empty
- *  array = every span stays within bounds (or is a pure refold). Unresolvable
- *  refs are skipped — the downstream gates own those receipts. */
-function outOfRecommendedRanges(ranges: ParsedRange[], ctx: RewriteCtx): string[] {
+ *  offending = every span stays within bounds (or is a pure refold). Unresolvable
+ *  refs are skipped — the downstream gates own those receipts. #7816: also
+ *  returns the resolved exempt set so a refusal is diagnosable from the lane log
+ *  without instrumentation. */
+function outOfRecommendedRanges(ranges: ParsedRange[], ctx: RewriteCtx): { offending: string[]; exempt: Array<[number, number]> } {
     const exempt = mergeIntervals([...recommendedIntervals(ctx), ...coveredRefRuns(ctx.session.state)]);
+    if (ctx.debug) {
+        ctx.log(`[acp-proxy: requireRecommendation gate — exempt: ${formatIntervals(exempt)}; requested: ${ranges.map((r) => `${r.startRef}–${r.endRef}`).join(", ")}]`);
+    }
     const offending: string[] = [];
     for (const range of ranges) {
         const s = refToIndex(range.startRef);
@@ -1314,7 +1361,7 @@ function outOfRecommendedRanges(ranges: ParsedRange[], ctx: RewriteCtx): string[
         }
         if (!within) offending.push(`${range.startRef}–${range.endRef}`);
     }
-    return offending;
+    return { offending, exempt };
 }
 
 export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: RewriteCtx, opts?: { loopTracking?: boolean }): ProxyToolResult {
@@ -1510,10 +1557,10 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
     // refs (post-#1001 order fix + post-#4316 superseded translation), so the
     // coverage judgment compares like-for-like against the advertised set.
     if (gate?.requireRecommendation) {
-        const offending = outOfRecommendedRanges(ranges, ctx);
+        const { offending, exempt } = outOfRecommendedRanges(ranges, ctx);
         if (offending.length > 0) {
             const listed = offending.slice(0, 3).join(", ") + (offending.length > 3 ? ` (+${offending.length - 3} more)` : "");
-            ctx.log(`[acp-proxy: refused out-of-recommendation compress — span(s) ${listed} outside the current recommendation set (compress.requireRecommendation)]`);
+            ctx.log(`[acp-proxy: refused out-of-recommendation compress — span(s) ${listed} outside the current recommendation set (compress.requireRecommendation); exempt: ${formatIntervals(exempt)}]`);
             // #6728: charge the SPEC-REPEAT ledger (recordCompressFailure) so
             // the repeat-collapse below fires on identical re-submission.
             // #7197: do NOT charge the session-level breaker
@@ -1540,15 +1587,21 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                 );
             }
             // #6728: when nothing is recommended at all — no prepare-time
-            // offer and no live ranges — "call acp_status and stay within
-            // them" is a dead end; the context is already at its minimum,
-            // so say so plainly (#4812-style terminal wording) instead.
+            // offer and no live ranges — "stay within them" is a dead end;
+            // the context is already at its minimum, so say so plainly
+            // (#4812-style terminal wording) instead.
+            // #7816: include the actual allowed ranges in the FIRST refusal
+            // receipt so the escalation receipt's claim ("the current
+            // compressible ranges are in the FIRST refused receipt above")
+            // is true — the model can see the allowed spans without calling
+            // acp_status.
+            const recIntervals = recommendedIntervals(ctx);
             const recommendedEmpty =
-                recommendedIntervals(ctx).length === 0 &&
+                recIntervals.length === 0 &&
                 (liveCompressionRanges(ctx)?.ranges.length ?? 0) === 0;
             const advice = recommendedEmpty
                 ? " No compressible ranges remain — the context is already at its minimum; continue the task without compressing. Compression happens again only when there is genuinely new content to fold."
-                : " Call acp_status for the current compressible ranges and stay within them: subdividing a listed span into smaller chunks is fine, and re-folding an already-compressed block to update its summary is fine.";
+                : ` The currently allowed compressible ranges are: ${formatIntervals(recIntervals)}. Stay within them: subdividing a listed span into smaller chunks is fine, and re-folding an already-compressed block to update its summary is fine.`;
             return compressResult(`[Compression REFUSED: out-of-bounds compression is disabled on this route (compress.requireRecommendation) — span(s) ${listed} contain content bili does not currently recommend folding.${advice}]`, "refused", 0, "out-of-recommendation");
         }
     }
@@ -1688,8 +1741,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // #2627 backstop: no committed state may carry outbound-only turn-
         // separator ids in coverage (a polluted child would otherwise re-
         // poison higher folds via effectiveMessageIds inheritance). Runs
-        // before CCR/storeCoveredOriginals and subagent mirroring below so
-        // they see clean coverage.
+        // before subagent mirroring below so it sees clean coverage.
         {
             const scrubbed = scrubTurnSeparatorIds(ctx.session.state.blocks);
             if (scrubbed > 0) ctx.log(`[acp-proxy: scrubbed ${scrubbed} turn-separator id(s) from fold coverage (#2627)]`);
@@ -1717,19 +1769,6 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                     one: sameView ? null : { text: one.text, count: one.count },
                     full: { text: full.text, count: full.count },
                 });
-            }
-        }
-        // #1179 CCR v2 (fold-time storing): the moment a fold lands, its covered
-        // originals are still in hand — persist them into the content store so
-        // retrieve-by-ref / range-restore work for FOLDED content, not just
-        // oversized tool results stored at arrival. First-write-wins keeps
-        // arrival-time entries authoritative; reasoning is skipped. Proxy mode
-        // only: plugin-mode agents own their folds, so bili never sees those
-        // originals.
-        if (ccrEnabled(ctx.session)) {
-            const newBlocks = res.state.blocks.filter((b) => !beforeIds.has(b.blockId));
-            if (newBlocks.length > 0) {
-                adoptContentStore(ctx.session, storeCoveredOriginals(contentStoreOf(ctx.session), ctx.compressMessages ?? ctx.messages, res.state, newBlocks.map((b) => b.blockId), defaultCountTokens));
             }
         }
         // #1995 review ④ host-side image-note footer + the #2748 net-benefit

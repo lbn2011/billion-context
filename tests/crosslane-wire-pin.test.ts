@@ -244,6 +244,7 @@ test("wire-granularity pin: agentic split + lane switch keeps ids and placement 
             for (const want of ["pi-u1", "pi-a1", "pi-u2"]) {
                 assert.ok(ids.includes(want), `egress_state must carry the declared host element id ${want} (ids: ${JSON.stringify(ids)})`);
             }
+            assert.ok(!ids.some((x) => x.includes("#p")), `egress_state stores element ids only (ids: ${JSON.stringify(ids)})`);
             assert.equal(new Set(coreIds).size, coreIds.length, `per-core ids stay unique under Path A element storage (cores: ${JSON.stringify(coreIds)})`);
             assert.ok(coreIds.includes("pi-a1#p1"), `the re-home keeps the split core's derived ordinal (cores: ${JSON.stringify(coreIds)})`);
             // The turn-1 response was minted by the server; turn 2's pin
