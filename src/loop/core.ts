@@ -49,6 +49,7 @@ import { promptInputTotal, type WireProtocol } from "../util.js";
 import { DEGENERATE_RETRY_NUDGE } from "../degenerate-retry.js";
 import { endsWithAnnouncement, endsWithDraftClose, lastUserSummaryInstruction, requestExpectsProseSummary } from "../degenerate-turn.js";
 import { safePrefix, safeSuffix, scrubLoneSurrogateEscapesOnJson } from "../text-safe.js";
+import type { VisibilityMode } from "../compress-settings.js";
 
 export const MAX_LOOP_ROUNDS = 10;
 
@@ -274,11 +275,16 @@ export interface LoopCtx {
     // compute the true context total correctly (Anthropic reports
     // input_tokens as NEW-only; OpenAI/Responses report the TOTAL).
     protocol?: WireProtocol;
-    /** #862: when `false`, suppress the 📦/❌ ACP visibility markers emitted
-     *  after proxy tool executions — both the marker line streamed to the
-     *  client (`emitMarker`) and the orphan marker message re-injected into
-     *  rebuilt history. Default (undefined) keeps markers on. Paired
-     *  tool-call/tool-result messages are unaffected. */
+    /** #862/#1701: visibility-marker delivery mode (resolved upstream via
+     *  resolveVisibilityMode; legacy booleans normalize there). `stream`
+     *  (default/undefined): the marker line is streamed to the client AND the
+     *  orphan marker message is re-injected into rebuilt history. `model-only`:
+     *  model-side injection on, client stream silent — a terminal compression
+     *  failure (retry exhaustion) still surfaces as one visible ❌ line.
+     *  `off`: both suppressed. Paired tool-call/tool-result messages are
+     *  unaffected in every mode. */
+    visibilityMode?: VisibilityMode;
+    /** Legacy direct loop callers: false maps to off. */
     visibilityMarkers?: boolean;
     /** #1455: tee loop-originated upstream responses (re-request and every
      *  retry fetch) to raw SSE files — the outer request's ACP_DUMP_SSE tee
@@ -579,6 +585,9 @@ export async function* runCompressLoop(
     // in client-stored history (incoming-history stripping removes it next turn,
     // but one copy per request is enough signal for humans).
     const seenMarkers = new Set<string>();
+    const visibilityMode = ctx.visibilityMode ?? (ctx.visibilityMarkers === false ? "off" : "stream");
+    const clientMarkers = visibilityMode === "stream";
+    const modelMarkers = visibilityMode !== "off";
 
     const fetchUpstream = async (body: Record<string, unknown>) => {
         // #1592-family seam forensics: remember the body actually sent so the
@@ -1435,7 +1444,7 @@ export async function* runCompressLoop(
                     }
                     const result = await withSessionLock(ctx.session, () => executeProxyToolAsync(call.name, parsedArgs, ctx, call.callId, rawArgs, signal));
                     proxyResults.push({ name: call.name, callId: call.callId, result: result.text, arguments: call.arguments, wireArguments: rawArgs === undefined ? call.arguments : MALFORMED_PROXY_TOOL_ARGS_REPLAY, signature: call.signature, ...(result.image ? { image: result.image } : {}) });
-                    if (ctx.visibilityMarkers !== false) {
+                    if (clientMarkers) {
                         const markerKey = `${call.name}\u0000${result.text}`;
                         if (seenMarkers.has(markerKey)) {
                             ctx.log(`[acp-loop] suppressed duplicate ${call.name} status marker (identical failure repeated this request)`);
@@ -1608,7 +1617,7 @@ export async function* runCompressLoop(
                             coreMessages.push(carrierMsg);
                             if (threadContinue) threadDelta.push(carrierMsg);
                         }
-                    } else if (ctx.visibilityMarkers !== false) {
+                    } else if (modelMarkers) {
                         coreMessages.push({
                             id: `acp_loop_r${round}_marker_${pr.callId}`,
                             role: "system",
@@ -1716,6 +1725,11 @@ export async function* runCompressLoop(
             if (round >= MAX_LOOP_ROUNDS) {
                 ctx.log(`[acp-loop] round ${round} hit MAX_LOOP_ROUNDS; completing gracefully`);
                 loggerLog("warn", `[acp-loop] loop limit (${MAX_LOOP_ROUNDS}) reached; completing gracefully`);
+                // #1701: in model-only mode every intermediate ❌ stayed client-silent, so a terminal failure would otherwise leave zero trace — surface exactly one.
+                if (visibilityMode === "model-only") {
+                    const terminal = [...proxyResults].reverse().find((pr) => (pr.name === "compress" || pr.name === "decompress") && pr.result.includes("FAILED"));
+                    if (terminal) yield adapter.emitMarker(terminal.name, terminal.result);
+                }
                 yield adapter.emitCompletion({ finishReason: "length", usage, terminalExtra });
                 return;
             }
@@ -1756,13 +1770,17 @@ export async function* runCompressLoop(
             if (reRequest && failedMutating.length > 0 && failedMutating.length === proxyResults.length) {
                 const sigs = failedMutating.map((pr) => failedCallSignature(pr.name, pr.arguments));
                 const stuck = sigs.every((s) => failedSigs.has(s));
-                const receiptable = !stuck && ctx.visibilityMarkers !== false && !threadContinue;
+                const receiptable = !stuck && clientMarkers && !threadContinue;
                 if (!receiptable) {
                     const why = stuck
                         ? "every failing signature already failed in an earlier round"
-                        : "receipt channel unavailable (" + ([threadContinue ? "threads-delta" : null, ctx.visibilityMarkers === false ? "visibility markers off" : null].filter(Boolean).join(", ")) + ")";
+                        : "receipt channel unavailable (" + ([threadContinue ? "threads-delta" : null, !clientMarkers ? "visibility markers off" : null].filter(Boolean).join(", ")) + ")";
                     ctx.log(`[acp-loop] round ${round}: failed-only mutating round (${why}); completing after ${round} round(s) instead of re-requesting (#156/#4186/#5220)`);
                     loggerLog("warn", `[acp-loop] failed compress/decompress round at round ${round}; breaking early (${why}) (#156/#4186/#5220)`);
+                    if (visibilityMode === "model-only") {
+                        const terminal = failedMutating[failedMutating.length - 1];
+                        yield adapter.emitMarker(terminal.name, terminal.result);
+                    }
                     yield adapter.emitCompletion({ finishReason: "length", usage, terminalExtra });
                     return;
                 }

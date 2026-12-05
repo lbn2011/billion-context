@@ -520,9 +520,10 @@ export type CompressSettings = {
     /** Emit 📦/❌ ACP visibility markers after proxy tool executions
      *  (compress / decompress / search_context / acp_status) — both the marker
      *  line streamed to the client and the marker message re-injected into
-     *  rebuilt history. `false` suppresses them entirely, for deployments where
-     *  models imitate or narrate around the markers (#862). Default `true`. */
-    visibilityMarkers?: boolean;
+     *  rebuilt history. `true`/"stream" is the default; "model-only" keeps
+     *  model injection but suppresses client receipts except terminal failure;
+     *  `false`/"off" suppresses both channels (#862/#1701). */
+    visibilityMarkers?: boolean | "stream" | "model-only" | "off";
     /** #4313 (PR #5236; default-on follow-up): stamp each message with its
      *  immutable local time-of-occurrence and render it in the <acp> tag
      *  (`time="..."`) — DEFAULT ON since the leak-audit follow-up: stamps are
@@ -3596,8 +3597,10 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
         else out.preserveRecentTools = (v as string[]).map((x) => x.trim());
     }
     if ("visibilityMarkers" in obj) {
-        if (typeof obj.visibilityMarkers !== "boolean") ok = false;
-        else out.visibilityMarkers = obj.visibilityMarkers;
+        const vm = obj.visibilityMarkers;
+        if (typeof vm === "boolean") out.visibilityMarkers = vm;
+        else if (vm === "stream" || vm === "model-only" || vm === "off") out.visibilityMarkers = vm;
+        else ok = false;
     }
     if ("messageTimestamps" in obj) {
         if (typeof obj.messageTimestamps !== "boolean") ok = false;
