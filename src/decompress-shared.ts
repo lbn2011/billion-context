@@ -1226,7 +1226,11 @@ export function executeSearchContext(
     // via their summary are not repeated. Exceptions degrade to nothing:
     // original-text hits are strictly additive.
     const origHits: Array<{ r: SearchResult; spanText: string | null; count: number }> = [];
-    let originalMatchCount = 0;
+    // #7951: count EVERY matching original, not just the displayed ones — a
+    // small `limit` used to make an available record look absent (the receipt
+    // reported the displayed count as the total, and the summary-side
+    // truncation check cannot see this second corpus).
+    let origMatchCount = 0;
     if (originals) {
         try {
             const shownSummaries = new Set(blocks.map((b) => b.blockId));
@@ -1246,9 +1250,10 @@ export function executeSearchContext(
                     if (!r.blockId) continue;
                     const block = blockById.get(r.blockId);
                     if (!block) continue;
+                    origMatchCount += 1;
+                    if (origHits.length >= limit) continue;
                     const span = coveredRefSpan(state, block);
-                    origHits.push({ blockId: r.blockId, preview: r.preview, spanText: span?.text ?? null, count: span?.count ?? 0 });
-                    if (origHits.length >= limit) break;
+                    origHits.push({ r, spanText: span?.text ?? null, count: span?.count ?? 0 });
                 }
             }
         } catch {
@@ -1318,18 +1323,17 @@ export function executeSearchContext(
         : "";
     const tip = narrowingHint(terms, blocks, ranked);
     const tipNote = tip ? `\n\n${tip}` : "";
-    const origCoverage = origHits.length < originalMatchCount
-        ? `[truncated: showing ${origHits.length} of ${originalMatchCount} additional matching block(s) — pass limit:${originalMatchCount} to see the rest]`
-        : `all ${originalMatchCount} additional matching block(s) shown`;
-    const restoreHint = foreignSessionId ? "" : "\nUse decompress for the full record.";
+    const origTruncNote = origMatchCount > origHits.length
+        ? `\n\n[truncated: showing ${origHits.length} of ${origMatchCount} folded original(s) — pass limit:${origMatchCount} to see the rest]`
+        : "";
     const origSection = origLines.length > 0
-        ? `\n\nOriginal-text hit(s) — ${origCoverage}${restoreHint}\n${origLines.join("\n")}`
+        ? `\n\nOriginal-text hit(s) — verbatim folded content that no summary mentions; decompress the block for the full record:\n${origLines.join("\n")}${origTruncNote}`
         : "";
     const note = foreignSessionId
         ? `\n\n[Read-only search of historical session ${foreignSessionId}. Block ids are per-session namespaces — decompress acts on the current session only. For bulk content use bili export ${foreignSessionId} [--full].]`
         : "";
     const header = blocks.length === 0
-        ? `Found 0 summary block(s) for "${query}"${scope} — but ${originalMatchCount} folded original(s) match:`
+        ? `Found 0 summary block(s) for "${query}"${scope} — but ${origMatchCount} folded original(s) match:`
         : `Found ${blocks.length} block(s) for "${query}"${scope}:`;
     return toolOk(`${header}\n\n${lines.join("\n\n")}${truncNote}${steering}${tipNote}${origSection}${note}`);
 }
