@@ -116,6 +116,7 @@ export const MESSAGES: Record<Locale, Record<string, string>> = {
         "common.price_est_note": "带 ≈ 的金额按当前模型列表价实时估算，只用于判断压缩是否回本，不是账单。",
         "ov.sub_repay": "已扣除折叠后重建 {r} 与摘要成本 {s}",
         "ov.covlost_note": "其中 {n} 个折叠覆盖丢失，冻结 {x}",
+        "ov.blockdead_note": "접기 {n}개의 블록이 무효 상태, {x}개 동결",
         "ov.blockdead_note": "其中 {n} 个折叠的块已失效，冻结 {x}",
         "ov.est_mark": "估算值（非计费实测）",
         "det.covlost_sub": "其中 {n} 个折叠覆盖丢失（冻结 {x}）：其覆盖的原始消息已离开重发历史，节省累计已停止",
