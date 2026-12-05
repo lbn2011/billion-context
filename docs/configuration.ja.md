@@ -519,6 +519,11 @@
 | `BILI_PF_RENDER_AUDIT_EVERY` | integer | 8 | — | 定期監査間隔 N（v6 レンダースナップショットプレーン、#5664）：有効なヒットターン N 回ごとに、1 回の完全なレガシーパスを強制実行し、そのキャプチャ差分により保存された送信行をエンドツーエンドで再検証する（messageRefs/rules のマージ遅延を N ラウンド以下に制限）。2 未満または数値でない値は 8 にフォールバックし、上限は 1024。いかなるレガシーラウンド（レッドゲートフォールバックを含む）もカウンターをリセットする — それ自体が監査である。rollout.features.watermarkV6Render が有効な場合のみ意味を持つ。 |
 | `BILI_PLUGIN_BYPASS` | string | auto (unset = the inbound header decides) | — | x-bili-plugin-bypass パススルー判定のオペレーターオーバーライド（#6220）、リクエストごとに読み取り（再起動不要）。3 状態：未設定（または auto）= 現状 — 受信ヘッダーがリクエストごとに判定（legacy opencode-acp セッションはバイパス、その他はフルパイプライン）；1/on/true = 強制バイパス — すべての受信リクエストをそのまま転送（ツール注入なし、nudge なし、セッションバインドなし）；0/off/false = 常にバイパスしない — 受信 x-bili-plugin-bypass ヘッダーをすべて無視し、legacy opencode-acp セッションもフルパイプラインを通過。識別できない値は auto（= 現状）として扱われます。#6220 の owner 承認デザインにより環境変数のみ（ヘッダーはホストがスタンプするワイヤー契約であり、オーバーライドはプロセス単位のオペレーター姿勢であり、ルート単位の設定フィールドではない）。 |
 | `BILI_REGISTRY_SNAPSHOT` | string | shipped dist/registry-snapshot.json | — | バンドル済みモデルレジストリスナップショットのファイルパスのオーバーライド（#8131/KDD#26 以降、スナップショットは起動時にディスクから読み込み、エントリー bundle へのインライン展開は廃止）。未設定時: 読み込む側のエントリーの深さに応じて dist/registry-snapshot.json（dist/agent/* エントリは 1 階層上）を解決。ファイル欠落/読み込み不能時は空のスナップショットにデグレード（zod/jimp と同じ規律）— ライブレジストリソースは引き続き有効。 |
+| `ACP_UPDATE_THROTTLE_FILE` | string | unset (throttle state kept in memory) | — | 更新チェックのスロットル状態を再起動後も保持するファイルのパス。未設定の場合はメモリ内のみに保持されます。 |
+| `BILI_AUDIT_OFFLINE_ENABLED` | boolean | false | — | オフライン監査モードのスイッチ (audit.offline): カウントのみで、アラートもモデル呼び出しも行いません。環境変数は設定ファイルより優先されます。 |
+| `BILI_CCR_RETRIEVAL_TTL_MS` | number | 600000 | — | CCR 検索キャッシュエントリの TTL (ミリ秒)。環境変数は ccrRetrievalTtlMs より優先され、不正な値は 10 分にフォールバックします。 |
+| `BILI_HANDOFF` | string | on | — | セッションハンドオフの kill-switch (リクエストごとに読み取り): BILI_HANDOFF=pass でハンドオフを無効化。その他の値または未設定では有効のままです。 |
+| `BILI_PI_INPROC` | boolean | true | — | pi の in-process ランタイム用 kill-switch: 0/false/off/no でサーバーベースの native 実装にフォールバックします。拡張のロード時に一度だけ読み取られます。 |
 
 <!-- /bili:gen -->
 

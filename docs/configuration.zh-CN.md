@@ -531,6 +531,11 @@ helper 只在启动时把配置文件读入进程内存一次，之后不会自�
 | `BILI_PF_RENDER_AUDIT_EVERY` | integer | 8 | — | v6 渲染快照平面（#5664）的计划审计周期 N：每 N 个命中轮强制跑一次全量 legacy pass，其捕获 diff 对已存出站行做端到端复验（把 messageRefs/rules 合并滞后钉在 ≤ N 轮内）。低于 2 或非数字的取值回退为 8，上限 1024。任何 legacy 轮（含红色门控回退）都会清零计数——它本身就是一次审计。仅在 rollout.features.watermarkV6Render 开启时有意义。 |
 | `BILI_PLUGIN_BYPASS` | string | auto (unset = the inbound header decides) | — | x-bili-plugin-bypass 透传判定的运维覆盖开关（#6220），逐请求读取（无需重启）。三态：未设置（或 auto）= 现状——由入站头逐请求决定（legacy opencode-acp 会话绕过，其余走完整管线）；1/on/true = 强制 bypass——所有入站请求原样透传（不注入工具、不注入 nudge、不绑定会话）；0/off/false = 永不 bypass——忽略任何入站 x-bili-plugin-bypass 头，即使 legacy opencode-acp 会话也走完整管线。无法识别的取值按 auto 处理（= 现状）。按 #6220 owner 拍板仅环境变量（该头是宿主盖戳的线路契约，覆盖是逐进程运维姿态，而非逐路由配置项）。 |
 | `BILI_REGISTRY_SNAPSHOT` | string | shipped dist/registry-snapshot.json | — | 内置模型快照文件的路径覆盖（#8131/KDD#26 起快照在运行时读盘、不再内联进每个入口 bundle）。缺省：按导入方入口深度解析 dist/registry-snapshot.json（dist/agent/* 入口取其上一级）。文件缺失/不可读时降级为空内置快照（同 zod/jimp 纪律），实时 registry 来源不受影响。 |
+| `ACP_UPDATE_THROTTLE_FILE` | string | unset (throttle state kept in memory) | — | 更新检查节流状态的持久化文件路径；不设则只保存在内存中。 |
+| `BILI_AUDIT_OFFLINE_ENABLED` | boolean | false | — | 离线审计模式开关（audit.offline）：只计数，不告警、不调用模型；env 优先于配置文件。 |
+| `BILI_CCR_RETRIEVAL_TTL_MS` | number | 600000 | — | CCR 检索缓存条目的 TTL（毫秒）；env 优先于 ccrRetrievalTtlMs，非法值回退到 10 分钟。 |
+| `BILI_HANDOFF` | string | on | — | 会话交接的 kill-switch，按请求读取：BILI_HANDOFF=pass 关闭交接；其他值或缺省则保持开启。 |
+| `BILI_PI_INPROC` | boolean | true | — | pi in-process 运行时的 kill-switch：0/false/off/no 回退到基于 server 的 native 实现；扩展加载时读取一次。 |
 
 <!-- /bili:gen -->
 

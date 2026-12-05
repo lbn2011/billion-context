@@ -361,7 +361,7 @@ export function resolveProxy(
     return resolveProxyDecision(routes, globalProxy, upstreamUrl, fallback).proxy;
 }
 
-export type EgressSummary = {
+type EgressSummary = {
     /** "proxied" when the request path would route through an upstream proxy, "direct" otherwise. */
     mode: "direct" | "proxied";
     /** The proxy address with credentials masked (redactProxyUrl) when proxied; null when direct. */

@@ -240,6 +240,23 @@
 | `BILI_DSH_CONTEXT_TAB` | dsh.contextTab 的 env 层（#4237）：`=0` 隐藏 DSH 顶栏「上下文」标签页（压缩及其余入口全部不受影响）；其他值强制开并覆盖文件层；缺省按文件层（默认 true）；下次页面加载 / dsh 重启生效 |
 | `BILI_DSH_MAX_TESTED_VERSION` | dsh native lane「高于已测最高版」启动提示的上限（#4545）：从注入包上方最近的 node_modules/@deepseek-ai/dsh/package.json 读运行中的构建，**严格高于**上限才弹一条启动提示，建议先回滚；默认 0.2.0-rc.2（CI e2e 锚点），新版本验证通过后抬高；空串 = 关闭检查；只提示不拦截；读不到宿主构建（布局探测不可见，如 asar 打包，#5302）弹显式「未能检测到」提示而非沉默 |
 
+### 2.9 合并期新增的常设面（integration branches）
+
+| 变量 | 一句话用途 |
+|------|-----------|
+| `BILI_CCR_RETRIEVAL_TTL_MS` | CCR 检索缓存条目的 TTL（毫秒） |
+| `BILI_DSH_AUTOREVIEW_BLOCK` | DSH 自动审查的阻断开关 |
+| `BILI_HANDOFF` | handoff 模式标志（交接/移交路径） |
+| `BILI_MEMORY_TOC` | 是否向系统上下文注入活动内存块的单行索引 |
+| `BILI_MEMORY_TOC_WINDOW` | 内存索引中渲染的最近活动块数量 |
+| `BILI_PI_INPROC` | pi 宿主走 in-process 运行时的开关 |
+| `BILI_STORAGE_EGRESS_CHECKPOINT_EVERY_OPS` | egress checkpoint 的触发间隔（操作数） |
+| `BILI_STORAGE_EGRESS_CHECKPOINT_KEEP` | 保留的 egress checkpoint 数量 |
+| `BILI_STORAGE_EGRESS_CHECKPOINT_ON_FOLD` | 折叠时是否写 egress checkpoint |
+| `BILI_WATCHDOG_FAILURE_LIMIT` | event-loop watchdog 连续失败上限 |
+| `BILI_WATCHDOG_INTERVAL_MS` | event-loop watchdog 采样间隔 |
+| `BILI_WS_IDLE_TIMEOUT_MS` | WebSocket 空闲超时 |
+
 ## 3. 非环境变量的 BILI_* 标识符（勿与上表混淆）
 
 以下共享 `BILI_` 前缀但是代码常量/工具表/错误码，不是环境变量，不在 CI 检查范围：

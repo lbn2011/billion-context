@@ -46,7 +46,6 @@ billion-context/
 │   │   ├── fastpath-scan.ts      #   Zero-decode structural span scan of chat-completions bodies (#5403)
 │   │   ├── fastpath-v6-render.ts #   #5664 fastpath v6 render-snapshot plane: steady rounds append one captured row per new element; any recast kills the plane for that sid
 │   │   ├── fastpath-v6.ts        #   #5643 fastpath v6: (sessionid,msgid) composite-identity incremental fast lane — hit turns transform only the new element spans
-│   │   ├── fold-summary-ccr.ts   #   Fold summaries out as CCR [acp-stored] placeholders, egress view only (POC, default-off, #6111)
 │   │   ├── lane-decisions.ts     #   Single resolver for per-lane gating decisions (#3417)
 │   │   ├── pi-subagent-channel.ts #   Channel fallback for pi-subagent children missing ACP tools (#2268)
 │   │   ├── snapshot-render.ts    #   Snapshot render: outbound prefix from server transcript (#3756) + egress stable-prefix cache splice/cut (#5874 v2)
@@ -442,3 +441,73 @@ When navigating this codebase, these are the load-bearing entry points:
 - **E2E regression** — `tests/e2e/` contains real-client suites (codex, opencode, pi, dsh) plus hermetic lanes (registry, advisory-rollback, release-canary, opencode WS, image billing); each carries its own skip gate — read the test header for the exact env var.
 - **Compression kernel** — `kernel/` (in-repo acp-kernel, #2092). Human-gated boundary; see `AGENTS.md` "Kernel Boundary".
 - **Pi sub-agent surface** — `pi-subagents/` (in-repo billion-context-pi-subagents, #2384); wired into the pi lane by `src/agent/pi-subagents.ts`. Lighter-gated boundary than the kernel; see `AGENTS.md` "Pi-Subagents Boundary".
+
+├── src/
+│   ├── adoption-guard.ts    # integration module
+│   ├── compress-loop-openai.ts    # integration module
+│   ├── concurrent-forwards.ts    # integration module
+│   ├── handoff.ts    # integration module
+│   ├── history-generations.ts    # integration module
+│   ├── hostid-channel.ts    # integration module
+│   ├── identity-codex.ts    # integration module
+│   ├── nudge-adaptive.ts    # integration module
+│   ├── overflow-arm.ts    # integration module
+│   ├── salvage.ts    # integration module
+│   ├── size-pressure.ts    # integration module
+│   ├── upstream-cert-probe.ts    # integration module
+│   ├── agent/
+│   │   ├── native-attach.ts    # integration module
+│   │   ├── pi-inprocess/
+│   │   │   ├── abort.ts    # integration module
+│   │   │   ├── cache-tool.ts    # integration module
+│   │   │   ├── commands.ts    # integration module
+│   │   │   ├── compat.ts    # integration module
+│   │   │   ├── compress-tool.ts    # integration module
+│   │   │   ├── config-dir.ts    # integration module
+│   │   │   ├── config.ts    # integration module
+│   │   │   ├── contract-entry.ts    # integration module
+│   │   │   ├── contract.ts    # integration module
+│   │   │   ├── decompress-tool.ts    # integration module
+│   │   │   ├── degeneration.ts    # integration module
+│   │   │   ├── export.ts    # integration module
+│   │   │   ├── floor-stale.ts    # integration module
+│   │   │   ├── host.ts    # integration module
+│   │   │   ├── index.ts    # integration module
+│   │   │   ├── live-only-tail.ts    # integration module
+│   │   │   ├── log.ts    # integration module
+│   │   │   ├── messages.ts    # integration module
+│   │   │   ├── omp.ts    # integration module
+│   │   │   ├── overflow-selfheal.ts    # integration module
+│   │   │   ├── prompt-pack.ts    # integration module
+│   │   │   ├── proxy-detect.ts    # integration module
+│   │   │   ├── reasoning-drop.ts    # integration module
+│   │   │   ├── rule-tool.ts    # integration module
+│   │   │   ├── runtime.ts    # integration module
+│   │   │   ├── search-index.ts    # integration module
+│   │   │   ├── search-tool.ts    # integration module
+│   │   │   ├── sequence-match.ts    # integration module
+│   │   │   ├── session-log.ts    # integration module
+│   │   │   ├── state-rebuild.ts    # integration module
+│   │   │   ├── state.ts    # integration module
+│   │   │   ├── status-tool.ts    # integration module
+│   │   │   ├── strip-images.ts    # integration module
+│   │   │   ├── summary-sanitize.ts    # integration module
+│   │   │   ├── surface.ts    # integration module
+│   │   │   ├── system-passthrough.ts    # integration module
+│   │   │   ├── system-prompt.ts    # integration module
+│   │   │   ├── tag-tokens.ts    # integration module
+│   │   │   ├── throttle-retry.ts    # integration module
+│   │   │   ├── tokens.ts    # integration module
+│   │   │   ├── tool-guardrails.ts    # integration module
+│   │   │   ├── tool-pair-sanitizer.ts    # integration module
+│   │   │   ├── turn-boundary.ts    # integration module
+│   │   │   ├── update.ts    # integration module
+│   │   │   ├── user-config.ts    # integration module
+│   │   │   ├── schema/
+│   │   │   │   ├── bcp-block-v1.json    # integration module
+│   ├── server/
+│   │   ├── google-sig-audit.ts    # integration module
+│   │   ├── native-compact-shape.ts    # integration module
+│   │   ├── openai-compact-forge.ts    # integration module
+│   │   ├── traecode-compact.ts    # integration module
+│   │   ├── unrouted-status.ts    # integration module

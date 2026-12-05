@@ -1,3 +1,4 @@
+// retired-module pin: contract-entry
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
