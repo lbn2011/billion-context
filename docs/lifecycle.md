@@ -149,6 +149,7 @@
 | `BILI_CACHE_LEDGER_LINES_MAX` | compress.cacheLedgerLinesMax，默认 0＝不限——metadata_json 内 cache-ledger `lines` 窗口上限；账本仍是完整诊断历史（#6256），需要限制单次保存体积时才开启 |
 | `BILI_MYSQL_DSN` | storage.mysql.dsn——mysql 引擎连接串（env > 文件 > ""；空 = mysql 不可用走 sqlite，#3388/#3931） |
 | `BILI_TEST_FORCE_FULL_DDL` | 测试专用逃生口（KDD #25，#7735）：`egressPlane` 开启时**新建**库默认只建 7 表（核心三件套 sessions/session_ext/kv_store + 四张 egress 表）、12 张 legacy 表不建；断言门禁前 legacy 表形状的测试套件设 `=1` 强制建全表、模拟门禁前的库；生产永不设置（读点 src/storage/shadow.ts:429 `UnifiedShadow.maybeOpen`） |
+| `BILI_PERF_TELEMETRY` | `=0/false` 关闭 #5460 实时性能采集（缺省开）。DB 存储模式（sqlite/mysql）下每请求一行 + 30s 内存采样 → sessions 目录旁 `perf.sqlite`；纯 JSON 存储模式冻结不采集；写失败一次性降级停采，绝不影响服务 |
 
 ### 2.5 诊断
 
