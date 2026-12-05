@@ -1375,9 +1375,12 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         const oversize = extractWsOversizeError(error);
         if (oversize === undefined) {
             releaseUpstreamThrottleProbe(throttleProbeToken);
-            recordUpstreamConnection(upstreamUrl, proxyUrl, error, skippedProxy);
+            // #5598: plumb the client-disconnect state into the classification —
+            // a user hitting stop must not surface as "check upstream health"
+            // on the status surface or in the egress line.
+            recordUpstreamConnection(upstreamUrl, proxyUrl, error, skippedProxy, clientAbort.signal.aborted);
             recordUpstreamAlert(upstreamUrl, error, proxyUrl !== undefined, skippedProxy);
-            const failure = describeUpstreamFailure(error, upstreamUrl, proxyUrl, skippedProxy);
+            const failure = describeUpstreamFailure(error, upstreamUrl, proxyUrl, skippedProxy, clientAbort.signal.aborted);
             recordUpstreamCircuitFailure(upstreamUrl, error, proxyUrl !== undefined, failure.message, skippedProxy);
             // #604: a network-level failure (socket reset, timeout abort) also never
             // reports usage — arm the emergency shrink like the 5xx branch below.
