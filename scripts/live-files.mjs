@@ -167,6 +167,13 @@ export const LIVE_FILES = [
     // the zone band is irrelevant; the entry is for the tripwire, like
     // #5046/#4612.
     "tests/storage-integrity-cache.test.ts",
+    // #5241 phase-0 startup-contract stakes: both spawn children — verify-attach
+    // drives one child per lane (sequential await), latches drives the stderr
+    // flip child. No shared ports (mock bili server + spawn stubs are listen(0)
+    // or unbound), so no real zone band is needed — the entries exist for the
+    // spawn tripwire alone, like #3890's
+    "tests/contract-v2-stake-latches.test.ts",
+    "tests/contract-v2-stake-verify-attach.test.ts",
     // #7156: the only child is spawnSync("true") in freshDeadPid() — a
     // guaranteed-dead pid for the stale-lock fixture; no ports, no servers,
     // mkdtemp-isolated per test, so the zone band is irrelevant; the entry is
@@ -177,6 +184,10 @@ export const LIVE_FILES = [
     // children SIGKILL'd in t.after, so the zone band is irrelevant — the
     // entry is for the SPAWN_RE tripwire alone, like #5046/#4612.
     "tests/issue8167-lock-lifecycle.test.ts",
+    // #5449: spawns one bare `node -e` child purely as a live/dead PID fixture
+    // (like #5046/B's) plus in-process eval workers (like #4762's); binds no
+    // ports — the entry is for the SPAWN_RE tripwire alone
+    "tests/issue5449-offloop-owner-reap.test.ts",
 ];
 
 /** Band width per live file: the zone ladder drifts +1 per EADDRINUSE retry;
