@@ -15,25 +15,21 @@ billion-context/
 │   │   ├── admin.ts              #   /__bili/* + /__acp/* admin route surface (stats/status/overview/sessions/detail/logs/config/plugin/watcher/upstream endpoints), loopback + trusted-origin gated (#1440)
 │   │   ├── budget.ts             #   chars/4 overhead measure outside the kernel fold space
 │   │   ├── chain-artifacts.ts    #   Allocation-free byte pre-filter for chain artifacts (#1421)
-│   │   ├── claude-compaction-guard.ts #   Claude Code native-compaction landing detector (anthropic lane) (#5767)
 │   │   ├── codex-catalog-cache.ts #   Same-credential, bounded offline model metadata for Codex discovery
 │   │   ├── context-window.ts     #   Context-window resolution (launcher model channel, beta headers)
-│   │   ├── dsh-auto-review-block.ts #   Local protocol-correct low-risk replies and counters for blocked dsh auto-review traffic (#4634)
 │   │   ├── dsh-compaction-guard.ts #   Rejects dsh whole-prefix compaction replays (#1729)
 │   │   ├── egress-lane-io.ts     #   Egress plane record/serve seam for the non-OpenAI lanes: serve rebuilds the recorded core view from the flow tables, record appends the turn's outbound core as sparse ops (#7398 ruling 7439-4)
 │   │   ├── envelope.ts           #   Plugin envelope (discussions/7978): the single id protocol — x_bili_env create/append parse, anchor lookup, replay fence, ack build; hard 400, never degrades
-│   │   ├── handle.ts             #   Proxy request pipeline (route triage, provenance parse/classify, compat relay, compress orchestration) (#1440 P2 cut 3)
+│   │   ├── handle.ts             #   Proxy request pipeline (route triage, compat relay, compress orchestration) (#1440 P2 cut 3)
 │   │   ├── handoff-response.ts   #   Retains parsed assistant output for handoff export without changing request snapshots; turn-final reply stashed in metadata.handoffReply for durable DB persistence (never lastMessages/messages table — the view is the ref-ledger's territory, #6947)
-│   │   ├── headers.ts            #   Client-provided id sanitization for dump filenames (#286) + upstream hop-header stripping (incl. x-bili-msg-provenance)
+│   │   ├── headers.ts            #   Client-provided id sanitization for dump filenames (#286)
 │   │   ├── inject.ts             #   Per-wire tool-injection wrappers + FORCE_TEXT_PROTOCOL switch (#1440)
-│   │   ├── native-identity-obs.ts       #   Native identity observation layer: live measurement of the #5571 collection table (default off) (#5571)
-│   │   ├── native-identity-profiles.ts #   Per-host native identity profiles feeding the observation layer (#5571)
 │   │   ├── observability.ts      #   Body dumps (dumps/req-*.json, raw/*), unrecognized-path stats
 │   │   ├── prepare-anthropic.ts  #   Anthropic request preparation (fold → rebuild → system/nudge injection) (#1440)
 │   │   ├── prepare-google.ts     #   Gemini request preparation incl. :countTokens twin (#1440)
 │   │   ├── prepare-openai.ts     #   OpenAI chat request preparation (#1440)
 │   │   ├── prepare-responses.ts  #   Responses request preparation + codex compact/prompt-cache helpers (#1440)
-│   │   ├── relay.ts             #   Upstream relay; classified recovery excludes terminal content rejection
+│   │   ├── relay.ts             #   Upstream relay zone: forward() + fake-completion recovery (#1440 P2 cut 4)
 │   │   ├── rejection-diagnostics.ts #   Bounded terminal-cause diagnostic for a relayed upstream rejection: one nested attempts[].details.error.message, scrubbed + bounded, appended to the relay log line (#4452)
 │   │   ├── request-cost.ts       #   Per-request local-cost line (outbound measured at the real wire body) + #5408 heartbeat + wall-clock slow-session advisory, facts only (#903/#4528/#5744)
 │   │   ├── responses-ordering.ts #   #564 Responses assistant-run ordering repair + producer-owned turn-separator provenance (#2627)
@@ -44,8 +40,6 @@ billion-context/
 │   │   ├── dsh-authored-compaction.ts #   Bili-authored dsh compaction: answers the summarize call locally (#3733)
 │   │   ├── fastpath.ts           #   Watermark fastpath: full-resend turns decode head + tail only (#5403)
 │   │   ├── fastpath-scan.ts      #   Zero-decode structural span scan of chat-completions bodies (#5403)
-│   │   ├── fastpath-v6-render.ts #   #5664 fastpath v6 render-snapshot plane: steady rounds append one captured row per new element; any recast kills the plane for that sid
-│   │   ├── fastpath-v6.ts        #   #5643 fastpath v6: (sessionid,msgid) composite-identity incremental fast lane — hit turns transform only the new element spans
 │   │   ├── lane-decisions.ts     #   Single resolver for per-lane gating decisions (#3417)
 │   │   ├── pi-subagent-channel.ts #   Channel fallback for pi-subagent children missing ACP tools (#2268)
 │   │   ├── snapshot-render.ts    #   Snapshot render: outbound prefix from server transcript (#3756) + egress stable-prefix cache splice/cut (#5874 v2)
@@ -60,7 +54,7 @@ billion-context/
 │   ├── responses-system-sections.ts #   Single source of truth for the Responses-wire developer-section join: steady prepare + proxy-loop round-2 rebuild share one separator (#6922/#6944)
 │   ├── instance.ts               # Live-instance registry record in the proxy-origin file (#394/#403/#417)
 │   ├── port-owner.ts             # Post-bind port-ownership verification + pointer-clobber guard (#2941) + EADDRINUSE holder diagnostics (#4762)
-│   ├── event-loop-watchdog.ts    # Worker-thread event-loop wedge detector: self-exit after 5 min of continuous main-loop silence (#4762) + off-loop owner-death reap when the loop is wedged (#5449)
+│   ├── event-loop-watchdog.ts    # Worker-thread event-loop wedge detector: self-exit after 5 min of continuous main-loop silence (#4762)
 │   ├── paths.ts                  # XDG paths (config/cache/state) + relocation env vars
 │   ├── logger.ts                 # Tee logger: state-dir file + stderr
 │   ├── kernel-warn-channel.ts    # Kernel diagnostic sink per lane: inline → bili.log, server → tee logger (#7791)
@@ -76,20 +70,18 @@ billion-context/
 │   ├── upstream-proxy.ts         # undici ProxyAgent routing (explicit-direct vs no-preference, SOCKS reject)
 │   ├── fetch-util.ts             # Capped body reads, timeout/replay helpers (knob-resolved)
 │   ├── request-body-budget.ts   # 接收、解压、发送字节预算与大请求名额
-│   ├── codex-ws-replay.ts        # conservative Codex Responses replay egress normalization
 │   ├── fetch-transport.ts        # AsyncLocalStorage fetch-transport override (withFetchTransport)
 │   ├── content-encoding.ts       # gzip/deflate decode + decompression-bomb guard (413)
 │   ├── wire-body.ts              # Trailing-user-turn append on assembled wire bodies
 │   ├── egress-transforms.ts      # User-registerable egress request-body rewrite pipeline (#6003)
 │   ├── wire-drop-warn.ts         # Warn when a wire codec drops non-text parts (#1205)
 │   ├── commandcode-wire.ts       # commandcode CLI envelope codec: nested openai-completions request unwrap + bare JSONL response handling (#1295)
-│   ├── trae-wire.ts              # TRAE SOLO wire codec: `event:`/`data:` SSE envelope unwrap + rewrap, image parts kept, cache directives round-tripped (#1295)
 │   ├── text-safe.ts              # Surrogate-safe string prefix helper
 │   ├── sse-util.ts               # SSE parsing / line-ending normalization
 │   ├── stream.ts                 # SSE stream utilities + tag patching
 │   ├── stream-openai.ts          # OpenAI-format stream processing
 │   ├── stream-responses.ts       # Responses-API stream + non-stream JSON rewriting
-│   ├── stream-google.ts          # Terminal Google JSON response rewriting
+│   ├── stream-google.ts          # Google native stream processing
 │   ├── stream-error.ts           # Minimal SSE error+finish sequence for failed streams
 │   ├── stream-terminal.ts        # Terminal-state observer for native-compaction responses (#321)
 │   ├── exit-matrix.ts            # Wire-exit × cross-cutting-concern enumeration matrix (#588)
@@ -100,7 +92,6 @@ billion-context/
 │   ├── fake-completion.ts        # Opt-in fake-completion retry hint (#371)
 │   ├── reasoning-drop.ts         # Drops oversized reasoning from closed-round compress calls (#651)
 │   ├── reasoning-guard.ts        # Live-fold guard for signed reasoning payloads
-│   ├── net-progress-guard.ts     # Net-progress guard: per-session nudge quiet-down when folds stop shrinking the resent context (#5058)
 │   ├── output-steering.ts        # Output-side compression: verbosity steering / effort routing (#1093)
 │   ├── image-tokens.ts           # Image token cost estimation (pixels/bytes modes, #767)
 │   ├── image-note.ts             # Image-block placeholder → rich note rendering
@@ -108,24 +99,19 @@ billion-context/
 │   ├── image-restore.ts          # Recovery channel for folded images by mNNNNN ref, file-first (#1995)
 │   ├── absorb.ts                 # absorb tool (kernel ACP_TOOL_NAMES extension)
 │   ├── compress-loop-anthropic.ts # Non-stream Anthropic proxy-tool loop (#5957)
-│   ├── compress-loop-google.ts   # Non-stream generateContent proxy-tool loop (#4019)
 │   ├── compress-loop-responses.ts # Compress loop for Responses API format
-│   ├── responses-system-sections.ts # Shared Responses developer-section join for steady + proxy-loop rebuild paths (#6922)
 │   ├── compress-settings.ts      # Three-level compress config merge (global→provider→model)
 │   ├── chat-pack.ts              # Bundled chat prompt pack: relationship-first compress philosophy (#5319)
-│   ├── compress-tool.ts          # ACP tool surface + host nudge rendering (standing-rule reuse / full fallback)
+│   ├── compress-tool.ts          # ACP tool surface — thin re-export from acp-kernel
 │   ├── decompress-shared.ts      # Shared decompress logic + large-decompress tmp retention cap
-│   ├── superseded-refs.ts        # Shared superseded-ref resolution ladder for compress/decompress (#5049 item 4)
 │   ├── fold-reconcile.ts         # Fold-anchor reconciliation for stable prefix cache
-│   ├── fold-taint.ts             # Per-range fold taint: gate-refused spans drop from the nudge menu (containment semantics, 10-min TTL, commit clears) (#7069)
 │   ├── generation-boundary.ts    # Standing generation-boundary note for post-switch stale-ref residue (#4305)
-│   ├── memory-toc.ts             # Windowed active compression-block index and env/file knob resolution (#5657)
 │   ├── orphan-gc.ts              # Orphan block garbage collection
 │   ├── foreign-block-sweep.ts    # Legacy cross-session fold-block sweep: covered-ids with zero transcript intersection → reversible archive (#5312)
 │   ├── fork-adoption.ts          # Fork block adoption on mid-history divergence (#629)
+│   ├── legacy-fork-adopt.ts      # Cold-load adoption of orphaned pre-#7525 |sub:<fp16>[:<fp16>] fork lanes (#8206)
 │   ├── prefix-affinity.ts        # Anonymous prefix-affinity session resolution (#309)
-│   ├── affinity-persist.ts       # Prefix-affinity persistence across proxy restarts (#499) — immutable journal, never rewrites the legacy file
-│   ├── snapshot-journal.ts       # Immutable-publication journal for the machine-global state snapshot (src/affinity-persist.ts — the second original consumer, src/order-persist.ts, was retired with the trust-stamped-id GA before this landed): a private staging dir is renamed onto a unique never-reused `pub-*` name (atomic, no overwrite, no hard links, no copy), corruption-preserving per-input census; reclamation is coverage-gated — a census leaf is unlinked only when the caller's `covers(output, input)` holds for that leaf's own privately parsed data, so a bounded/merged view keeps the leaves holding records its cap dropped (reported once as `PublishResult.uncovered`) — and durability-gated: a failed directory fsync (Windows, some network mounts) leaves the publication visible but reclaims NOTHING, reporting the same `uncovered` coverage it actually has and counting as `retained` only the census leaves still on disk
+│   ├── affinity-persist.ts       # Prefix-affinity persistence across proxy restarts (#499)
 │   ├── affinity-neutral.ts       # Wire-neutral affinity turn projection across protocol switches (#2791)
 │   ├── affinity-simhash.ts       # 64-bit simhash + Hamming chain alignment for rewritten histories (#2265)
 │   ├── cache-warn.ts             # Upstream prompt-cache collapse warning (#499)
@@ -133,7 +119,6 @@ billion-context/
 │   ├── billing.ts                # Per-model USD prices (#4899): billing.prices overrides > models.dev; stamps per request, bills session.stats.costUsd; panel $ faces derive live from the current price table incl. a compression payback view
 │   ├── acp-status.ts             # acp_status payload (ranges/nudge recomputed live)
 │   ├── acp-panel.ts              # Cache report wrapper for transcript display
-│   ├── audit-offline.ts          # Opt-in, counts-only offline scan of persisted session tails and folded originals (#2504)
 │   ├── acp-cache-diff.ts         # Offline prefix-diff attribution over dumps (#1266)
 │   ├── acp-block-ops.ts          # Block retirement + external rewrite host executors (acp_retire/acp_restore/acp_rewrite): arg parse, receipts, dirty mark (#5765)
 │   ├── marker/                   # Inbound marker stripping: one spec table + engine, four wires (#2811)
@@ -150,37 +135,22 @@ billion-context/
 │   ├── tool-ring.ts              # Zero-injection session identity witness ring (#1685)
 │   ├── tunnel-guard.ts           # Tunnel admission for /bili/<url> zero-config branch (#409)
 │   ├── mitm.ts                   # CONNECT MITM proxying (handshake timeout knob-resolved)
+│   ├── quiet-traffic.ts          # Rate-limited logging for Remote Control work polls and MITM tunnel setup
 │   ├── ca.ts                     # Lazy root CA generation + OS trust-bundle discovery
 │   ├── apig-resign.ts            # APIG SDK-HMAC-SHA256 re-signing after body rewrite (#1884)
 │   ├── compat-roles.ts           # Wire-compat role rewrite resolution (learn-on-failure)
 │   ├── compat-drop.ts            # compat.dropFields validation
-│   ├── codex-integration/         # Persistent native Codex integration with content-based ownership
-│   │   ├── cc-switch.ts          #   Read-only CC Switch mode detection and routing-compatibility evidence
-│   │   ├── chatgpt-capability.ts #   Declarative ChatGPT Desktop capability boundary without credential access
-│   │   ├── hooks.ts              #   Install/remove only bili-owned Codex SessionStart hooks and hook feature switch
-│   │   ├── route.ts              #   Plan and maintain bili-owned Codex model routes without overwriting foreign providers
-│   │   ├── skill.ts              #   Install/status/remove the ownership-marked ACP skill for native Codex
-│   │   ├── status.ts             #   Codex integration report from route ownership, proxy health and recent traffic evidence
-│   │   └── toml-field.ts         #   Targeted TOML scalar/table edits preserving unrelated user configuration
-│   ├── codex/                     # Native Codex hook entry
-│   │   └── bootstrap-hook.ts     #   Fail-open, attach-only SessionStart health probe and runtime-info report
-│   ├── proxy-service/             # Persistent per-user proxy service management
-│   │   ├── service.ts            #   Ownership-checked service lifecycle, rollback and status across Linux and Windows
-│   │   ├── systemd.ts            #   Pure systemd user-unit rendering and systemctl command plans
-│   │   └── task-scheduler.ts     #   Windows at-logon task XML, hidden launcher and schtasks command plans
 │   ├── codex-compact.ts          # Codex compact mode intercept/pass (knob-resolved)
-│   ├── codex-checkpoint.ts       # dsh-codex-subscription cloud-checkpoint header truth (parse/dedupe/record)
 │   ├── codex-models.ts           # Codex bundled model-table snapshot
 │   ├── codex-models-snapshot.json # Bundled codex model table data (openai/codex main snapshot)
 │   ├── registry.ts               # models.dev context-window registry (live-first, snapshot floor)
 │   ├── registry-snapshot.json    # Bundled full models.dev snapshot (offline floor)
-│   ├── session.ts                # Session model + in-memory store (bounded, MAX_SESSIONS) + transient pluginMessages provenance for tool/fork reads
+│   ├── session.ts                # Session model + in-memory store (bounded, MAX_SESSIONS)
 │   ├── session-id.ts             # Session identity: client value verbatim + persona fork fingerprint
 │   ├── session-title.ts          # Subagent dispatch prompt: prefix matcher + task strip for titles (#7590)
 │   ├── claude-lane-token.ts      # SubagentStart lane-token grammar (mint/extract, #5095)
 │   ├── session-resolve.ts        # #2944/#7525-GA order resolver: stamped id rides verbatim; #5095 lane-token fork
 │   ├── session-gc.ts             # Session-file GC, opt-in (sessions.gc.* / BILI_SESSION_GC*) (#1082)
-│   ├── session-delete.ts         # Co-delete a conversation's compression artifacts on host-side delete (#2935)
 │   ├── persist.ts                # On-disk session persistence (kernel StateStore)
 │   ├── persist-eperm.ts          # EPERM/EACCES write-failure alert layer (#362)
 │   ├── snapshot/                 # Stage-0 snapshot identity plane: world match, envelope codec, decision glue (#6181/#5874)
@@ -188,9 +158,6 @@ billion-context/
 │   │   ├── plane.ts              #   Stage-0 decision glue: R3 identity check, 400 fault breaker, lane decide (#6181)
 │   │   ├── stage0.ts             #   Lane-agnostic stage-0 entry: pin + R3 + stage-0 decision + assembly, shared by the openai and responses lanes (#6181)
 │   │   └── types.ts              #   Shared stage-0 types (type-only, kernel-public-types only) (#6181)
-│   ├── bench.ts                  # Performance noise-floor bench runner (record-only, #5460 P2)
-│   ├── perf-fixture.ts           # Deterministic fixture generator for the bench runner (#5460 P2)
-│   ├── perf-telemetry.ts         # Per-request perf telemetry: sqlite ring buffer + memory sampler (#5460 P1)
 │   ├── storage/                  # Unified storage layer (schema, SQLite engine ladder, backends) (#2671)
 │   │   ├── backend.ts            #   Storage backend contract: sqlite + mysql operation seam (#3931)
 │   │   ├── canonical.ts          #   Shared canonicalization for storage digests (#2671)
@@ -205,7 +172,6 @@ billion-context/
 │   │   ├── ingest.ts             #   Legacy → unified row mapping + legacy view rebuild (#2671)
 │   │   ├── integrity-check.ts    #   Cached + background quick_check off the boot critical path (#4609)
 │   │   ├── mysql.ts              #   MySQL 8.0 backend implementing the storage contract (#3388)
-│   │   ├── online-backup.ts      #   Online VACUUM INTO backup in a worker thread, off the event loop (#7561)
 │   │   ├── runtime-status.ts     #   Runtime storage degradation status for status surfaces (#3040)
 │   │   ├── schema.ts             #   Unified storage schema DDL + migrations (v12)
 │   │   ├── shadow.ts             #   Unified-storage sidecar: shadow double-write / full read flip
@@ -215,11 +181,9 @@ billion-context/
 │   │   ├── store.ts              #   UnifiedStore: index.db (WAL) + content blobs, one txn per mutation
 │   ├── encrypt.ts                # At-rest encoding: AES-256-GCM (#708) + zstd (#1080), independent
 │   ├── export.ts                 # Session export (block summaries + originals)
-│   ├── handoff-export.ts         # #7233: server-side handoff markdown export → Downloads + reveal in the OS file manager (POST /__bili/sessions/<id>/handoff/export)
 │   ├── preflight.ts              # Preflight compression gate (hold grace, dead-end cooldown)
 │   ├── external-summary.ts       # Isolated summary executor (ordered failover, deadlines, capacity)
 │   ├── external-summary-http.ts  # Internal single-attempt HTTP candidates using existing summary codecs
-│   ├── external-summary-quarantine.ts # Per-target deterministic-4xx quarantine (skip + 10 min cooldown)
 │   ├── external-summary-settings.ts # Global external-summary target and budget validation
 │   ├── external-summary-credentials.ts # Separate atomic credential store
 │   ├── external-summary-runtime.ts # Configured candidate plan and shared executor
@@ -227,7 +191,6 @@ billion-context/
 │   ├── external-summary-surface.ts # Tool/schema and client-facing summary contract
 │   ├── external-summary-marker.ts # Zero-import marker contract for externally summarized blocks
 │   ├── update.ts                 # Self-updater (load-bearing — no-op release protocol) + install lanes
-│   ├── release-maturity.ts       # pnpm minimumReleaseAge gate for the dsh desktop auto-refresh: host policy resolution (env > project > user > global), exclude matching, registry publish-time fetch + cache, fail-closed verdicts (#7139)
 │   ├── advisory.ts               # Critical-defect advisory watcher (#1481)
 │   ├── plugin-advisory.ts        # dsh cost-advisory detection + TTL cache (#2462)
 │   ├── host-plugin-notice.ts     # Known host-side metering plugin notice + dismiss state (#2861)
@@ -243,12 +206,10 @@ billion-context/
 │   ├── launcher.ts               # `bili <client>` launcher (auto-proxies both schemes)
 │   ├── client-config.ts          # Read-only discovery of each client's own upstream config
 │   ├── toml-integer.ts           # Shared strict TOML integer reader for model token limits
-│   ├── plugin.ts                 # Cooperative plugin protocol (x-bili-plugin lane, accepted pluginMessages snapshot + fork provenance clone, legacy marker #920)
+│   ├── plugin.ts                 # Cooperative protocol + verified durable-fork selection/revalidation
 │   ├── plugin-install.ts         # `bili plugin install` driving host channels
 │   ├── plugin-spec.ts            # `bili plugin install [spec]` version pinning: spec grammar (npm version / PR / branch / tag / sha), local copy materialization, --force/--home
 │   ├── dsh-channel.ts            # dsh profile bundle management (refreshDshProfileCopy, #1196)
-│   ├── dsh-message-times.ts      # bounded DSH session event times for pinned message ids
-│   ├── dsh-generation-reuse.ts   # Verify old folds against a new DSH generation before its first prepare
 │   ├── pi-channel.ts             # pi npm-copy self-refresh spec form
 │   ├── claude-native-bootstrap.ts # Claude native bootstrap hook entry
 │   ├── claude-subagent-hook.ts  # Claude SubagentStart hook: mint per-dispatch lane token (#5095)
@@ -258,7 +219,6 @@ billion-context/
 │   │   ├── core.ts               #   Protocol-neutral event model + tool adjudication
 │   │   ├── adapter-anthropic.ts  #   Anthropic wire adapter
 │   │   ├── adapter-commandcode.ts #   commandcode wire adapter: envelope unwrap/re-wrap over the OpenAI-family loop (#1295)
-│   │   ├── adapter-trae.ts       #   trae SOLO wire adapter: SSE dialect over the OpenAI-family loop, envelope restored at the wire boundary (#1295)
 │   │   ├── adapter-openai.ts     #   OpenAI chat adapter
 │   │   ├── adapter-responses.ts  #   Responses API adapter (+ over-long id healing)
 │   │   ├── adapter-google.ts     #   Google wire adapter
@@ -267,7 +227,6 @@ billion-context/
 │   ├── agent/                    # Thin agent-side plugins (per-host, each with a -native variant)
 │   │   ├── shared.ts             #   Host plan/bootstrap shared helpers (BILLION_CONTEXT_PLUGIN gate)
 │   │   ├── media-bytes.ts        #   Shared inline-media byte accounting for native direct-send refusal gates
-│   │   ├── body-encoding.ts      #   Content-encoding decode/re-encode for the degraded direct-send path (#7698)
 │   │   ├── native-bootstrap.ts   #   dist/agent/<entry>.js → dist/index.js resolution
 │   │   ├── native-intercept.ts   #   Model-API fetch routing, attribution and proxy recovery
 │   │   ├── prompt-mass.ts   #   Protocol-shaped prompt-mass pricing for the client-local doom gate (#7106)
@@ -285,14 +244,13 @@ billion-context/
 │   │   ├── pi-native.ts          #   pi native bootstrap gate
 │   │   ├── omp.ts                #   omp plugin = createBiliPlugin("omp") re-export of pi factory
 │   │   ├── omp-native.ts         #   omp native bootstrap gate
-│   │   ├── dsh-native.ts         #   dsh native bootstrap gate (+ persona fingerprint, #1916) + raw source.kind provenance header emission
+│   │   ├── dsh-native.ts         #   dsh native bootstrap gate (+ persona fingerprint, #1916)
 │   │   ├── dsh-acp.ts            #   dsh /acp command panel
 │   │   ├── dsh-native-client.ts  #   Poll host live-origin route until armed (#1809)
 │   │   ├── client-build-note.ts  #   Soft note when the in-process client build is newer than tested (#4545)
 │   │   ├── conversation-recall.ts #   Fallback identity when host attribution context is missing (#4082)
 │   │   ├── dsh-compaction-disable.ts #   Load-time overlay standing dsh basic compaction down (#3354)
 │   │   ├── dsh-compaction-gate.ts #   Always-on compaction gate entry, independent of bili-native (#3662)
-│   │   ├── dsh-native-compaction.ts #   Model ownership, bounded native handoff and durable generation isolation (#6121)
 │   │   ├── envelope-attach.ts    #   Envelope attach SDK (discussions/7978): the shared 4-lane wire-side attach — gate mirror, wire detect, per-wire vendor key/system carrier, entry zip, ack state machine, loud bail; pi/dsh host seams import it, never reimplement
 │   │   ├── envelope-client.ts    #   Envelope client SDK (discussions/7978): EnvelopeClientState — the ONLY sanctioned state machine for x_bili_env attach (create/append decision, ack memory, 400 recovery); integrators import it, never reimplement
 │   │   ├── fork-adopt.ts         #   Client half of fork adoption: prefix match + receipt (#2399, msgid track #6262)
@@ -333,7 +291,7 @@ billion-context/
 │   ├── dedupe-adjacent-output-config.ts # Collapses adjacent empty system output_config directives at egress (#5688)
 │   ├── dsh-ledger.ts             # dsh profile three ledgers (manifest/lockfile/copy) read + converged (#3496)
 │   ├── dump-banner.ts            # PLAINTEXT warning header for (and stripped from) body dumps (#4482)
-│   ├── durable-message-guards.ts # Parses host raw source.kind provenance + projects durable message carriers to virtual tool paths (#2446)
+│   ├── durable-message-guards.ts # Projects host durable-state message carriers to virtual tool paths (#2446)
 │   ├── duration.ts               # Duration string parsing (1d12h) for update-policy keys (#3619)
 │   ├── fold-decomposition-lookup.ts # Stored message decompositions for fold-anchor backfill (#3301)
 │   ├── host-profiles.ts          # Per-agent declared-defaults registry, import-free leaf (#3417)
@@ -344,10 +302,10 @@ billion-context/
 │   ├── identity-mcode.ts         # Identity harvest source: mcode (MiniMax Code) runtime sqlite (#5825)
 │   ├── identity-qwen.ts          # Identity harvest source: qwen-code transcript, opt-in join key (#5825)
 │   ├── identity-sources.ts       # Identity source registry barrel: one import registers every lane (#5825)
-│   ├── incremental-first-seen.ts # Incremental first-seen timestamp journal: ACK only after the save commits
 │   ├── incremental-lane.ts       # Incremental-turn server lane: delta acks via x-bili-applied-seq (#3248)
 │   ├── inline-engine.ts          # In-process compression engine behind the pseudo-origin (#3278)
 │   ├── inline-ws.ts              # Loopback-only WS bridge for the inline engine (#3278)
+│   ├── instructions-guard.ts     # OpenAI Responses instructions size guard: overflow detect + keep-latest dedup rescue (#6258)
 │   ├── integrity-label.ts        # NTFS mandatory integrity label check for EPERM startup failures (#5154)
 │   ├── install-ref.ts            # bili install <ref>: source build from a git ref (branch/tag/PR) + auto-pin (#7806)
 │   ├── invariant-judge.ts        # Outbound-invariant judge: did bili rewrite client history this request (#3842)
@@ -373,8 +331,6 @@ billion-context/
 │   ├── remote-notices.ts         # Remote announcement feed watcher: fail-open polling, last-known-good snapshot (#5548)
 │   ├── request-membership.ts     # Settle-side membership probe: is this usage report ours (#4805)
 │   ├── resolver-wedge.ts         # Persistent local DNS resolver wedge detector + alarm (#5221)
-│   ├── responses-input.ts        # Host-side Responses input transport: opaque item snapshots, delta plan, ack match (#6776)
-│   ├── responses-lane.ts         # Server lane re-entering the Responses pipeline with negotiated incremental input (#6776)
 │   ├── responses-tool-output.ts  # Responses tool-output image parts: projection + patch helpers
 │   ├── rollout.ts                # Feature rollout: per-install uuid, basis-point buckets, nested cohorts (#3062)
 │   ├── runaway-guard.ts          # Intrinsic stream terminator for runaway tag/codepoint enumeration (#2346)
@@ -431,83 +387,13 @@ billion-context/
 When navigating this codebase, these are the load-bearing entry points:
 
 - **Request pipeline** — `src/server.ts` is the single HTTP entry; everything flows through `createServer()` → route matching → `forward()`. The file is large by design (one pipeline, many wire shapes).
-- **Loop core** — `src/loop/core.ts` owns the protocol-neutral event model and all tool-call adjudication. Wire adapters (`adapter-*.ts`) translate between wire events and the core's event vocabulary. Terminal content rejections retain diagnostics and request IDs across tool and recovery continuations; measured attempts settle before recovery exits.
+- **Loop core** — `src/loop/core.ts` owns the protocol-neutral event model and all tool-call adjudication. Wire adapters (`adapter-*.ts`) translate between wire events and the core's event vocabulary.
 - **Knobs** — every behavior knob resolves through `src/knobs.ts` (env > config file > default, #2030). Never add a new `process.env` read in a leaf module — see AGENTS.md "Environment Variable Discipline".
 - **Update path** — `src/update.ts` is deliberately self-contained and conservative; it installs via tarball extraction (not `npm install`) to avoid lifecycle-script surprises on user machines. It is load-bearing infrastructure: changes require a no-op validation release first (§5).
 - **Agent plugins** — `src/agent/*.ts` are thin host-specific adapters; shared logic lives in `src/agent/shared.ts`. Each host has a `-native.ts` bootstrap gate variant.
-- **Persistence** — `src/persist.ts` wraps the acp-kernel `StateStore`; `src/session.ts` holds the in-memory session pool. Session identity rules: `src/session-id.ts`. Host-side deletion teardown (co-delete a conversation's artifacts): `src/session-delete.ts` (#2935).
+- **Persistence** — `src/persist.ts` wraps the acp-kernel `StateStore`; `src/session.ts` holds the in-memory session pool. Session identity rules: `src/session-id.ts`.
 - **会话派生缓存** — `Session.transient` 持有插件工具视图与诊断请求副本；随会话淘汰释放，也纳入会话对象图的字节计量。它不写入持久化记录或上游协议；诊断截段独立复制 UTF-16 内容，避免保留完整请求底层字符串（#2920）。
 - **Wire fidelity** — `src/stream-*.ts` files handle per-protocol streaming transformation. The invariant: never alter upstream protocol shape beyond intended injection (§7.3).
 - **E2E regression** — `tests/e2e/` contains real-client suites (codex, opencode, pi, dsh) plus hermetic lanes (registry, advisory-rollback, release-canary, opencode WS, image billing); each carries its own skip gate — read the test header for the exact env var.
 - **Compression kernel** — `kernel/` (in-repo acp-kernel, #2092). Human-gated boundary; see `AGENTS.md` "Kernel Boundary".
 - **Pi sub-agent surface** — `pi-subagents/` (in-repo billion-context-pi-subagents, #2384); wired into the pi lane by `src/agent/pi-subagents.ts`. Lighter-gated boundary than the kernel; see `AGENTS.md` "Pi-Subagents Boundary".
-
-├── src/
-│   ├── adoption-guard.ts    # integration module
-│   ├── compress-loop-openai.ts    # integration module
-│   ├── concurrent-forwards.ts    # integration module
-│   ├── handoff.ts    # integration module
-│   ├── history-generations.ts    # integration module
-│   ├── hostid-channel.ts    # integration module
-│   ├── identity-codex.ts    # integration module
-│   ├── nudge-adaptive.ts    # integration module
-│   ├── overflow-arm.ts    # integration module
-│   ├── salvage.ts    # integration module
-│   ├── size-pressure.ts    # integration module
-│   ├── upstream-cert-probe.ts    # integration module
-│   ├── agent/
-│   │   ├── native-attach.ts    # integration module
-│   │   ├── pi-inprocess/
-│   │   │   ├── abort.ts    # integration module
-│   │   │   ├── cache-tool.ts    # integration module
-│   │   │   ├── commands.ts    # integration module
-│   │   │   ├── compat.ts    # integration module
-│   │   │   ├── compress-tool.ts    # integration module
-│   │   │   ├── config-dir.ts    # integration module
-│   │   │   ├── config.ts    # integration module
-│   │   │   ├── contract-entry.ts    # integration module
-│   │   │   ├── contract.ts    # integration module
-│   │   │   ├── decompress-tool.ts    # integration module
-│   │   │   ├── degeneration.ts    # integration module
-│   │   │   ├── export.ts    # integration module
-│   │   │   ├── floor-stale.ts    # integration module
-│   │   │   ├── host.ts    # integration module
-│   │   │   ├── index.ts    # integration module
-│   │   │   ├── live-only-tail.ts    # integration module
-│   │   │   ├── log.ts    # integration module
-│   │   │   ├── messages.ts    # integration module
-│   │   │   ├── omp.ts    # integration module
-│   │   │   ├── overflow-selfheal.ts    # integration module
-│   │   │   ├── prompt-pack.ts    # integration module
-│   │   │   ├── proxy-detect.ts    # integration module
-│   │   │   ├── reasoning-drop.ts    # integration module
-│   │   │   ├── rule-tool.ts    # integration module
-│   │   │   ├── runtime.ts    # integration module
-│   │   │   ├── search-index.ts    # integration module
-│   │   │   ├── search-tool.ts    # integration module
-│   │   │   ├── sequence-match.ts    # integration module
-│   │   │   ├── session-log.ts    # integration module
-│   │   │   ├── state-rebuild.ts    # integration module
-│   │   │   ├── state.ts    # integration module
-│   │   │   ├── status-tool.ts    # integration module
-│   │   │   ├── strip-images.ts    # integration module
-│   │   │   ├── summary-sanitize.ts    # integration module
-│   │   │   ├── surface.ts    # integration module
-│   │   │   ├── system-passthrough.ts    # integration module
-│   │   │   ├── system-prompt.ts    # integration module
-│   │   │   ├── tag-tokens.ts    # integration module
-│   │   │   ├── throttle-retry.ts    # integration module
-│   │   │   ├── tokens.ts    # integration module
-│   │   │   ├── tool-guardrails.ts    # integration module
-│   │   │   ├── tool-pair-sanitizer.ts    # integration module
-│   │   │   ├── turn-boundary.ts    # integration module
-│   │   │   ├── update.ts    # integration module
-│   │   │   ├── user-config.ts    # integration module
-│   │   │   ├── schema/
-│   │   │   │   ├── bcp-block-v1.json    # integration module
-│   ├── server/
-│   │   ├── google-sig-audit.ts    # integration module
-│   │   ├── native-compact-shape.ts    # integration module
-│   │   ├── openai-compact-forge.ts    # integration module
-│   │   ├── traecode-compact.ts    # integration module
-│   │   ├── unrouted-status.ts    # integration module

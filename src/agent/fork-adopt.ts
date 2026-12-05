@@ -8,7 +8,7 @@ import { ACP_NAME_ALT } from "../loop/tag-echo-filter.js";
 
 /**
  * Agent-side fork adoption (#2399): a host extension reads its session header
- * (parent lineage marker — dsh stamps parentSession+isSeeded, pi/omp stamp
+ * (parent lineage marker — dsh stamps isSeeded plus forkSource or parentSession, pi/omp stamp
  * parentSession alone, opencode V2 derives it from session.created plus the
  * user-fork session.forked event, #5509), and before a fork child's first
  * model request replays into the proxy, adopts the parent conversation's
@@ -78,15 +78,13 @@ type SnapshotResponse = {
     orderHash?: string;
     orderedMessages?: ForkIdentity[];
     messages?: unknown;
+    comparison?: "raw";
+    durableFork?: boolean;
 };
 
 type ForkAdoptionResult =
     | { outcome: "adopted"; branchPoint: number; replayed: boolean }
-    // #3011: retryable carries the server's structured verdict (its error
-    // code / status class), NOT a re-parse of the reason string — the old
-    // regex /^(snapshot|fork) (error|http 5\d\d)/ missed the proxy's own
-    // documented-retryable 409 SNAPSHOT_UNAVAILABLE and gave up forever.
-    | { outcome: "degraded"; reason: string; retryable: boolean };
+    | { outcome: "degraded"; reason: string };
 
 function forkStableJson(value: unknown): string {
     if (Array.isArray(value)) return `[${value.map(forkStableJson).join(",")}]`;
@@ -101,30 +99,11 @@ function forkHash(value: unknown): string {
     return createHash("sha256").update(forkStableJson(value), "utf8").digest("hex");
 }
 
-// #5122/#5123: canonicalize the identity inputs so serialization/projection
-// noise cannot truncate fork prefix matching on either side of the wire. Two
-// relaxations vs the historical tuple, both owner-approved after forensics
-// showed every break on affected sessions was noise, not content loss (97.6%~
-// 99.8% of rows align once these two are applied): (1) contentType drops out
-// — a reasoning cell and a text cell with the same text ARE the same history
-// cell (hosts re-project reasoning↔text); signed-thinking cells stay
-// distinguished because their carrier rides thinkingSignature /
-// googleThoughtSignature below. (2) tool-call text is JSON-canonicalized —
-// re-stringified arguments differ only in whitespace. Must stay byte-identical
-// to src/plugin.ts forkCanonicalText + forkMessageIdentityHash.
-function forkCanonicalText(text: unknown, contentType: unknown): unknown {
-    if (contentType === "tool-call" && typeof text === "string") {
-        try { return JSON.stringify(JSON.parse(text)); } catch { return text; }
-    }
-    return text ?? null;
-}
-
-// Both-sides-only field set — byte-identical to what src/plugin.ts
-// forkMessageIdentityHash digests: thinkingTokens (host-projected metering
-// mass, never present in the client's bytes) is excluded; signed thinking
-// content rides thinkingSignature / googleThoughtSignature; the opaque
-// redacted_thinking payload digests itself (its projected text is a constant
-// label).
+/** Byte-identical to src/plugin.ts forkMessageIdentityHash: both-sides-only
+ *  field set — thinkingTokens (host-projected metering mass, never present in
+ *  the client's bytes) is excluded; signed thinking content rides
+ *  thinkingSignature / googleThoughtSignature; the opaque redacted_thinking
+ *  payload digests itself (its projected text is a constant label). */
 function redactedPayloadDigest(message: CoreMessage): string | null {
     const block = (message as CoreMessage & { rawAnthropicBlock?: { type?: unknown; data?: unknown } }).rawAnthropicBlock;
     if (!block || block.type !== "redacted_thinking" || typeof block.data !== "string") return null;
@@ -134,7 +113,107 @@ function redactedPayloadDigest(message: CoreMessage): string | null {
 export function forkIdentityHashOf(message: CoreMessage): string {
     const m = message as CoreMessage & { thinkingSignature?: string; googleThoughtSignature?: string; toolIsError?: boolean };
     const toolIsError = m.toolIsError === true;
-    return forkHash([m.role, forkCanonicalText(m.text, m.contentType), m.toolName ?? null, m.toolCallId ?? null, m.thinkingSignature ?? null, m.googleThoughtSignature ?? null, m.summaryOfBlockId ?? null, toolIsError, redactedPayloadDigest(m)]);
+    return forkHash([m.role, m.contentType, m.text ?? null, m.toolName ?? null, m.toolCallId ?? null, m.thinkingSignature ?? null, m.googleThoughtSignature ?? null, m.summaryOfBlockId ?? null, toolIsError, redactedPayloadDigest(m)]);
+}
+
+function durableResponsesPayload(message: CoreMessage & Record<string, unknown>): unknown {
+    const value = message.rawResponsesItem;
+    if (!value || typeof value !== "object" || Array.isArray(value)) return value ?? null;
+    const item = value as Record<string, unknown>;
+    const keysOnly = (keys: string[]) => Object.keys(item).every((key) => keys.includes(key));
+    if (item.type === "function_call" && message.contentType === "tool-call" && item.name === message.toolName && item.arguments === message.text && keysOnly(["type", "id", "status", "call_id", "name", "arguments"])) return null;
+    if (item.type === "function_call_output" && message.contentType === "tool-result" && typeof item.output === "string" && item.output === message.text && keysOnly(["type", "id", "status", "call_id", "output"])) return null;
+    if (item.type === "message" && item.role === message.role && message.contentType === "text" && keysOnly(["type", "id", "status", "phase", "role", "content"])) {
+        if (typeof item.content === "string" && item.content === message.text) return null;
+        if (Array.isArray(item.content) && item.content.every((part: unknown) => {
+            if (!part || typeof part !== "object" || Array.isArray(part)) return false;
+            const p = part as Record<string, unknown>;
+            return ["input_text", "output_text", "text"].includes(String(p.type)) && typeof p.text === "string" &&
+                Object.keys(p).every((key) => ["type", "text", "annotations"].includes(key)) &&
+                (p.annotations === undefined || (Array.isArray(p.annotations) && p.annotations.length === 0));
+        }) && item.content.map((part: { text: string }) => part.text).join("") === message.text) return null;
+    }
+    return item;
+}
+
+export function forkDurableIdentityHashOf(message: CoreMessage): string {
+    const m = message as CoreMessage & Record<string, unknown>;
+    return forkHash([
+        m.role, m.contentType, m.text ?? null, m.toolName ?? null,
+        m.contentType === "tool-call" || m.contentType === "tool-result" ? null : m.toolCallId ?? null,
+        m.thinkingSignature ?? null, m.googleThoughtSignature ?? null, m.summaryOfBlockId ?? null, m.toolIsError === true,
+        ...["rawAnthropicBlock", "rawAnthropicMessage", "rawOpenaiMessage", "rawOpenaiContent", "rawOpenaiContentParts", "rawGoogleParts", "imageBase64", "imageMediaType", "imagePart", "reasoningContent", "reasoningPresent", "originalRole"].map((key) => m[key] ?? null),
+        durableResponsesPayload(m),
+    ]);
+}
+
+function durablePairedPayload(message: CoreMessage): CoreMessage | null {
+    const m = message as CoreMessage & Record<string, unknown>;
+    const normalized = { ...m };
+    const isCall = m.contentType === "tool-call";
+    const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
+    const normalizeId = (value: Record<string, unknown>, key: string): Record<string, unknown> | null => {
+        if (value[key] === undefined) return value;
+        return value[key] === m.toolCallId ? { ...value, [key]: null } : null;
+    };
+    if (record(m.rawAnthropicBlock) && m.rawAnthropicBlock.type === (isCall ? "tool_use" : "tool_result")) {
+        normalized.rawAnthropicBlock = normalizeId(m.rawAnthropicBlock, isCall ? "id" : "tool_use_id");
+        if (normalized.rawAnthropicBlock === null) return null;
+    }
+    if (record(m.rawResponsesItem) && (isCall ? ["function_call", "custom_tool_call"] : ["function_call_output", "custom_tool_call_output"]).includes(String(m.rawResponsesItem.type))) {
+        normalized.rawResponsesItem = normalizeId(m.rawResponsesItem, "call_id");
+        if (normalized.rawResponsesItem === null) return null;
+    }
+    if (Array.isArray(m.rawGoogleParts)) {
+        const parts: unknown[] = [];
+        const key = isCall ? "functionCall" : "functionResponse";
+        for (const part of m.rawGoogleParts) {
+            if (!record(part) || !record(part[key])) { parts.push(part); continue; }
+            const value = normalizeId(part[key], "id");
+            if (value === null) return null;
+            parts.push({ ...part, [key]: value });
+        }
+        normalized.rawGoogleParts = parts;
+    }
+    return normalized;
+}
+
+/** Empty hashes are unprovable tool edges, never reusable evidence. Callers
+ * sending a fork receipt omit them; server mirrors must not match empty hashes. */
+export function forkDurableIdentitiesOf(messages: CoreMessage[]): Array<{ rawId: string; identityHash: string }> {
+    const byToolId = new Map<string, number[]>();
+    const rawIdCounts = new Map<string, number>();
+    const identities = messages.map((message, index) => {
+        rawIdCounts.set(message.id, (rawIdCounts.get(message.id) ?? 0) + 1);
+        if (typeof message.toolCallId === "string" && message.toolCallId.length > 0) {
+            const indices = byToolId.get(message.toolCallId) ?? [];
+            indices.push(index);
+            byToolId.set(message.toolCallId, indices);
+        }
+        return {
+            rawId: message.id,
+            identityHash: message.contentType === "tool-call" || message.contentType === "tool-result" ? "" : forkDurableIdentityHashOf(message),
+        };
+    });
+    for (const indices of byToolId.values()) {
+        if (indices.length !== 2) continue;
+        const [callIndex, resultIndex] = indices as [number, number];
+        const call = messages[callIndex]!;
+        const result = messages[resultIndex]!;
+        if (call.contentType !== "tool-call" || call.role !== "assistant" || result.contentType !== "tool-result" || result.role !== "tool" ||
+            typeof call.id !== "string" || call.id.length === 0 || typeof result.id !== "string" || result.id.length === 0 ||
+            rawIdCounts.get(call.id) !== 1 || rawIdCounts.get(result.id) !== 1 ||
+            typeof call.toolName !== "string" || call.toolName.length === 0 ||
+            (result.toolName !== undefined && result.toolName !== call.toolName)) continue;
+        const callPayload = durablePairedPayload(call);
+        const resultPayload = durablePairedPayload(result);
+        if (callPayload === null || resultPayload === null) continue;
+        const callHash = forkDurableIdentityHashOf(callPayload);
+        const resultHash = forkDurableIdentityHashOf(resultPayload);
+        identities[callIndex]!.identityHash = forkHash([callHash, ["paired-tool-result", result.id, resultHash]]);
+        identities[resultIndex]!.identityHash = forkHash([resultHash, ["paired-tool-call", call.id, callHash]]);
+    }
+    return identities;
 }
 
 /** Byte-identical to src/plugin.ts forkOrderHash (plain JSON.stringify over
@@ -191,7 +270,6 @@ const FORK_PROXY_MESSAGE_ID_PREFIX = "msg-proxy-";
 const FORK_LEGACY_MARKER_MESSAGE_ID_PREFIX = "marker-";
 const FORK_CODEX_COMPACT_ID_PREFIX = "fc_bili_";
 const FORK_CODEX_COMPACT_SENTINEL = "bili:acp:";
-const FORK_CODEX_COMPACT_BLOB_V2_PREFIX = `${FORK_CODEX_COMPACT_SENTINEL}v2:`;
 const FORK_CODEX_FORGED_HANDOFF_HEADER = "[bili] context summary after compaction:";
 const FORK_RENDER_TAG_RE = new RegExp("\x3c" + ACP_NAME_ALT + "\\s[^\x3e]*\x3e[^\x3c]*\x3c\\/" + ACP_NAME_ALT + "\x3e|\x3c" + ACP_NAME_ALT + "\\s[^\x3e]*\\/\x3e", "g");
 
@@ -302,78 +380,32 @@ function forkIsBiliCompactionItem(item: unknown): boolean {
     return false;
 }
 
-// Byte-for-byte replica of codex-compact extractBiliForge (#4035 v2 envelope:
-// summaries + uncovered tail; legacy plain-text blobs expand to summaries).
-function forkParseForgeV2Blob(blob: string): { v: 2; summaries: string[]; tail: unknown[] } | undefined {
-    try {
-        const parsed = JSON.parse(blob.slice(FORK_CODEX_COMPACT_BLOB_V2_PREFIX.length)) as Partial<{ v: unknown; summaries: unknown; tail: unknown }>;
-        if (parsed.v !== 2 || !Array.isArray(parsed.summaries) || !parsed.summaries.every((s) => typeof s === "string") || !Array.isArray(parsed.tail)) return undefined;
-        return { v: 2, summaries: parsed.summaries, tail: parsed.tail };
-    } catch {
-        return undefined;
-    }
-}
-
-function forkExtractBiliForge(item: unknown): { summaryText: string; tail: unknown[] } | undefined {
+/** Byte-for-byte replica of codex-compact extractBiliSummary. */
+function forkExtractBiliSummary(item: unknown): string | undefined {
     const it = item as { encrypted_content?: unknown } | null;
     if (!it || typeof it.encrypted_content !== "string") return undefined;
-    const blob = it.encrypted_content;
-    if (!blob.startsWith(FORK_CODEX_COMPACT_SENTINEL)) return undefined;
-    if (blob.startsWith(FORK_CODEX_COMPACT_BLOB_V2_PREFIX)) {
-        const payload = forkParseForgeV2Blob(blob);
-        if (!payload) return undefined;
-        return { summaryText: payload.summaries.join("\n\n"), tail: payload.tail };
-    }
-    const text = blob.slice(FORK_CODEX_COMPACT_SENTINEL.length);
-    return text.length > 0 ? { summaryText: text, tail: [] } : undefined;
+    if (!it.encrypted_content.startsWith(FORK_CODEX_COMPACT_SENTINEL)) return undefined;
+    const text = it.encrypted_content.slice(FORK_CODEX_COMPACT_SENTINEL.length);
+    return text.length > 0 ? text : undefined;
 }
 
-// Replica of codex-compact stableFingerprint (key-order-insensitive).
-function forkStableFingerprint(value: unknown): string | undefined {
-    try {
-        const walk = (v: unknown): unknown =>
-            Array.isArray(v) ? v.map(walk)
-                : v !== null && typeof v === "object"
-                    ? Object.fromEntries(Object.entries(v as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([k, val]) => [k, walk(val)]))
-                    : v;
-        return JSON.stringify(walk(value));
-    } catch {
-        return undefined;
-    }
-}
-
-// Byte-for-byte replica of codex-compact replaceBiliCompactionItems. An
-// echoed fc_bili_ compaction item is REPLACED (in place) by a plain user
-// message carrying the extracted summary — a history-borne handoff the kernel
-// can fold again — followed by the uncovered tail items the v2 blob carries
-// (#4035), skipping any tail item the rest of the input already carries
-// verbatim. Marker items without an extractable blob are dropped;
-// non-compaction items pass through untouched.
-function forkReplaceBiliCompactionItems<T>(input: T[]): { items: T[]; replaced: number; dropped: number; tailItems: number } {
-    const present = new Set<string>();
-    for (const item of input) {
-        if (forkIsBiliCompactionItem(item)) continue;
-        const fp = forkStableFingerprint(item);
-        if (fp !== undefined) present.add(fp);
-    }
+/** Byte-for-byte replica of codex-compact replaceBiliCompactionItems. An
+ *  echoed fc_bili_ compaction item is REPLACED (in place) by a plain user
+ *  message carrying the extracted summary — a history-borne handoff the
+ *  kernel can fold again. Marker items without an extractable blob are
+ *  dropped; non-compaction items pass through untouched. */
+function forkReplaceBiliCompactionItems<T>(input: T[]): { items: T[]; replaced: number; dropped: number } {
     const items: T[] = [];
     let replaced = 0;
     let dropped = 0;
-    let tailItems = 0;
     for (const item of input) {
         if (!forkIsBiliCompactionItem(item)) { items.push(item); continue; }
-        const handoff = forkExtractBiliForge(item);
-        if (handoff === undefined) { dropped++; continue; }
-        items.push({ type: "message", role: "user", content: [{ type: "input_text", text: `${FORK_CODEX_FORGED_HANDOFF_HEADER}\n${handoff.summaryText}` }] } as T);
-        for (const t of handoff.tail) {
-            const fp = forkStableFingerprint(t);
-            if (fp !== undefined && present.has(fp)) continue;
-            items.push(t as T);
-            tailItems++;
-        }
+        const summary = forkExtractBiliSummary(item);
+        if (summary === undefined) { dropped++; continue; }
+        items.push({ type: "message", role: "user", content: [{ type: "input_text", text: `${FORK_CODEX_FORGED_HANDOFF_HEADER}\n${summary}` }] } as T);
         replaced++;
     }
-    return { items, replaced, dropped, tailItems };
+    return { items, replaced, dropped };
 }
 
 /** Project an outgoing Responses body the same way (#2469 stage 2: pi on
@@ -468,7 +500,18 @@ export function resolveForkBranchPoint(
     return { count, via, cappedByBoundary };
 }
 
-function snapshotOf(raw: unknown): { parentRevision: string; orderHash: string; orderedMessages: ForkIdentity[]; messages?: SnapshotMessageRow[] } | null {
+/** Match an adoption-only fork coordinate by the durable raw message ids.
+ * DSH copies the inherited event objects, so these ids survive opaque/image
+ * content that cannot safely be compared by text. This is deliberately a
+ * separate mode: callers without explicit opaque permission keep the strict
+ * identity hash path above. */
+export function matchForkRawPrefix(core: CoreMessage[], identities: ForkIdentity[]): number {
+    let n = 0;
+    while (n < core.length && n < identities.length && typeof core[n]!.id === "string" && core[n]!.id === identities[n]!.rawId) n += 1;
+    return n;
+}
+
+function snapshotOf(raw: unknown): { parentRevision: string; orderHash: string; orderedMessages: ForkIdentity[]; messages?: SnapshotMessageRow[]; comparison: "text" | "raw"; durableFork: boolean } | null {
     if (raw === null || typeof raw !== "object") return null;
     const snap = raw as SnapshotResponse;
     if (typeof snap.parentRevision !== "string" || typeof snap.orderHash !== "string" || !Array.isArray(snap.orderedMessages)) return null;
@@ -493,7 +536,7 @@ function snapshotOf(raw: unknown): { parentRevision: string; orderHash: string; 
         }
         if (valid) messages = rows;
     }
-    return { parentRevision: snap.parentRevision, orderHash: snap.orderHash, orderedMessages: snap.orderedMessages, messages };
+    return { parentRevision: snap.parentRevision, orderHash: snap.orderHash, orderedMessages: snap.orderedMessages, messages, comparison: snap.comparison === "raw" ? "raw" : "text", durableFork: snap.durableFork === true };
 }
 
 // #2469: error bodies are read BOUNDED — a hostile or misconfigured upstream
@@ -559,12 +602,7 @@ async function readBoundedErrorBody(res: Response): Promise<{ code: string; erro
  * failure path returns { outcome: "degraded" } — the child then simply starts
  * a fresh conversation, exactly today's behavior; adoption is best effort.
  * A 409 PARENT_REVISION_CONFLICT (parent mutated between snapshot and fork)
- * is retried once with a fresh snapshot before degrading. Degraded results
- * carry `retryable` (#3011): whether a LATER attempt can succeed — network /
- * 5xx / 409 SNAPSHOT_UNAVAILABLE are states the parent can outlive (a fresh
- * parent request re-establishes its raw view); deterministic 4xx verdicts
- * (unknown parent, diverged prefix, conflicting child) cannot change in this
- * process. Consumers classify by the field, never by the reason text.
+ * is retried once with a fresh snapshot before degrading.
  */
 export async function tryForkAdoption(opts: {
     base: string;
@@ -578,6 +616,8 @@ export async function tryForkAdoption(opts: {
     boundary?: ForkBoundary;
     fetchImpl?: typeof fetch;
     log?: (line: string) => void;
+    allowOpaque?: boolean;
+    durableFork?: boolean;
 }): Promise<ForkAdoptionResult> {
     const doFetch = opts.fetchImpl ?? fetch;
     // #2469: deterministic protocol mismatch ends adoption BEFORE any network
@@ -586,44 +626,62 @@ export async function tryForkAdoption(opts: {
     // projected above with pinned parity (#2469 stage 2).
     const wire = detectWireFormat(opts.body);
     if (wire === "google") {
-        return { outcome: "degraded", reason: `wire unsupported (${wire})`, retryable: false };
+        return { outcome: "degraded", reason: `wire unsupported (${wire})` };
     }
     const core = chatBodyToCore(opts.body);
-    if (core === null || core.length === 0) return { outcome: "degraded", reason: "body unmappable", retryable: true };
+    if (core === null || core.length === 0) return { outcome: "degraded", reason: "body unmappable" };
     // #6262 principle 1: the only check this module performs on msgIds is the
     // core-alignment length lock — host-pinned parents expose the host ids as
     // snapshot rawIds, so a misaligned array can never match and the byte track
     // carries the fork (same outcome as absent).
     const msgIds = opts.msgIds !== undefined && opts.msgIds.length === core.length ? opts.msgIds : undefined;
     const snapshotUrl = `${opts.base}/__bili/plugin/snapshot?conversationId=${encodeURIComponent(opts.parentConversationId)}`;
+    let rawReferenceRequested = false;
     for (let attempt = 0; attempt < 2; attempt += 1) {
         let snapshot: Awaited<ReturnType<typeof snapshotOf>>;
         try {
-            const res = await doFetch(snapshotUrl, { signal: AbortSignal.timeout(SNAPSHOT_TIMEOUT_MS) });
+            const url = rawReferenceRequested ? `${snapshotUrl}&mode=raw` : snapshotUrl;
+            const res = await doFetch(url, { signal: AbortSignal.timeout(SNAPSHOT_TIMEOUT_MS) });
             if (!res.ok) {
                 // #2469: surface the proxy's bounded diagnostics (e.g. 409
                 // SNAPSHOT_UNAVAILABLE + why) instead of hiding them behind a
-                // bare status code.
+                // bare status code. Verified DSH seeded children may retry an
+                // opaque snapshot through the raw-id reference view; callers
+                // without opaque permission remain text-comparison-only.
                 const detail = await readBoundedErrorBody(res);
-                // #3011: classify by the proxy's structured verdict, not by
-                // re-parsing the reason string. 5xx and 409
-                // SNAPSHOT_UNAVAILABLE are conditions the parent can outlive
-                // (a fresh parent request re-establishes its raw view); every
-                // other 4xx names a state this process cannot fix.
-                const retryable = res.status >= 500 || (res.status === 409 && detail.code === "SNAPSHOT_UNAVAILABLE");
-                return { outcome: "degraded", reason: `snapshot http ${res.status}${detail.code ? ` ${detail.code}` : ""}${detail.error ? ` (${detail.error})` : ""}`, retryable };
+                if (!rawReferenceRequested && opts.allowOpaque === true && res.status === 409 && detail.code === "SNAPSHOT_UNAVAILABLE") {
+                    rawReferenceRequested = true;
+                    attempt -= 1;
+                    continue;
+                }
+                return { outcome: "degraded", reason: `snapshot http ${res.status}${detail.code ? ` ${detail.code}` : ""}${detail.error ? ` (${detail.error})` : ""}` };
             }
             snapshot = snapshotOf(await res.json());
         } catch (err) {
-            return { outcome: "degraded", reason: `snapshot error ${err instanceof Error ? err.message : String(err)}`, retryable: true };
+            return { outcome: "degraded", reason: `snapshot error ${err instanceof Error ? err.message : String(err)}` };
         }
-        if (snapshot === null) return { outcome: "degraded", reason: "snapshot malformed", retryable: false };
+        if (snapshot === null) return { outcome: "degraded", reason: "snapshot malformed" };
         // #5509: role+text-first so a folded parent ledger cannot collapse the
         // match to zero; the host-declared boundary caps the count when its
         // message is locatable. Both are pure functions of body+snapshot, so a
         // zero here is terminal by construction (retrying changes nothing).
         const resolved = resolveForkBranchPoint(core, snapshot, opts.boundary);
-        if (resolved.count === 0) return { outcome: "degraded", reason: opts.boundary !== undefined ? "boundary unresolved (child replay shares no prefix with the parent snapshot)" : "no prefix match", retryable: false };
+        if (snapshot.comparison === "raw") {
+            let count = matchForkRawPrefix(core, snapshot.orderedMessages);
+            const boundary = opts.boundary;
+            const index = boundary ? snapshot.messages?.findIndex((row) => row.rawId === boundary.messageID) : undefined;
+            if (boundary && index !== undefined && index >= 0 && (boundary.type === "before" || boundary.type === "through")) {
+                const cap = boundary.type === "through" ? index + 1 : index;
+                resolved.cappedByBoundary = count > cap;
+                count = Math.min(count, cap);
+            }
+            resolved.count = count;
+        }
+        const durableMessages = opts.durableFork === true && snapshot.durableFork && opts.boundary === undefined
+            ? forkDurableIdentitiesOf(core).filter((identity) => /^[a-f0-9]{64}$/.test(identity.identityHash))
+            : [];
+        const durableFork = durableMessages.length > 0;
+        if (resolved.count === 0 && !durableFork) return { outcome: "degraded", reason: opts.boundary !== undefined ? "boundary unresolved (child replay shares no prefix with the parent snapshot)" : "no prefix match" };
         // #6262 principle 1 (msgid identity track, discussion #6262): when the lane
         // hands us host-stable message ids, identity outranks bytes. A parent whose
         // messages were host-pinned carries the host ids AS its snapshot rawIds, so
@@ -650,7 +708,9 @@ export async function tryForkAdoption(opts: {
         const prefix = snapshot.orderedMessages.slice(0, branchPoint);
         const orderHash = branchPoint === snapshot.orderedMessages.length ? snapshot.orderHash : forkOrderHashOf(prefix);
         const payload: Record<string, unknown> = {
-            protocolVersion: 1,
+            protocolVersion: snapshot.comparison === "raw" || durableFork ? 2 : 1,
+            ...(snapshot.comparison === "raw" ? { comparison: "raw" as const } : {}),
+            ...(durableFork ? { durableFork: { messages: durableMessages } } : {}),
             parentConversationId: opts.parentConversationId,
             childConversationId: opts.childConversationId,
             parentRevision: snapshot.parentRevision,
@@ -675,31 +735,15 @@ export async function tryForkAdoption(opts: {
                 signal: AbortSignal.timeout(FORK_TIMEOUT_MS),
             });
         } catch (err) {
-            return { outcome: "degraded", reason: `fork error ${err instanceof Error ? err.message : String(err)}`, retryable: true };
+            return { outcome: "degraded", reason: `fork error ${err instanceof Error ? err.message : String(err)}` };
         }
         if (res.status === 201 || res.status === 200) {
             let replayed = false;
-            let degraded = false;
-            let inheritedBlocks = 0;
-            let parentBlocks: number | undefined;
             try {
-                const parsed = await res.json() as { replayed?: unknown; degraded?: unknown; inheritedBlocks?: unknown; parentBlocks?: unknown };
+                const parsed = await res.json() as { replayed?: unknown };
                 replayed = parsed.replayed === true;
-                degraded = parsed.degraded === true;
-                inheritedBlocks = Array.isArray(parsed.inheritedBlocks) ? parsed.inheritedBlocks.length : 0;
-                parentBlocks = typeof parsed.parentBlocks === "number" ? parsed.parentBlocks : undefined;
             } catch {
                 replayed = false;
-            }
-            // #5123: server-authoritative degenerate flag — zero inherited fold state while
-            // the parent held blocks (branch point collapsed below every block). Claiming
-            // "adopted" sets publicForkReceipt and skips resume-inheritance, so the child
-            // replays raw on its next turn. Degrade instead: the receipt stays unset, so
-            // the #1486 ref-overlap recovery runs. The server computes this from its own
-            // ledger, so no reliance on a count a mixed-version peer may lack (#5123).
-            if (degraded) {
-                opts.log?.(`fork child ${opts.childConversationId} from parent ${opts.parentConversationId} inherited 0 of ${parentBlocks ?? "?"} blocks (inherited ${inheritedBlocks}, branch point ${branchPoint}/${core.length}); degrading to resume-inheritance (#5123)`);
-                return { outcome: "degraded", reason: `fork inherited 0 of ${parentBlocks ?? "?"} parent blocks (branch point ${branchPoint}/${core.length})`, retryable: false };
             }
             opts.log?.(`fork child ${opts.childConversationId} adopted parent ${opts.parentConversationId} at branch point ${branchPoint} (${resolved.via}${resolved.cappedByBoundary ? ", boundary-capped" : ""})${replayed ? " (replayed)" : ""} (#2399/#5509)`);
             return { outcome: "adopted", branchPoint, replayed };
@@ -709,12 +753,9 @@ export async function tryForkAdoption(opts: {
             opts.log?.(`fork for ${opts.childConversationId} hit parent revision conflict, retrying once with a fresh snapshot (#2399)`);
             continue;
         }
-        // CHILD_CONFLICT / PARENT_STATE_INCOMPLETE / BRANCH_POINT_CONFLICT and
-        // friends are deterministic verdicts about THIS child's state — only
-        // 5xx can still change under a later attempt (#3011).
-        return { outcome: "degraded", reason: `fork http ${res.status}${code ? ` ${code}` : ""}`, retryable: res.status >= 500 };
+        return { outcome: "degraded", reason: `fork http ${res.status}${code ? ` ${code}` : ""}` };
     }
-    return { outcome: "degraded", reason: "parent revision conflict retry exhausted", retryable: false };
+    return { outcome: "degraded", reason: "parent revision conflict retry exhausted" };
 }
 
 const forkCapabilityCache = new Map<string, boolean>();
@@ -723,28 +764,16 @@ export function resetForkCapabilityCacheForTest(): void {
     forkCapabilityCache.clear();
 }
 
-/** Capability-probe result. `definitive` separates two DIFFERENT "not capable"
- *  outcomes that must drive different retry policy (#4266 item ⑨):
- *  - definitive=true  — the manifest was READ but does not advertise fork (an
- *    old proxy with no fork endpoints). Terminal: retrying can never change the
- *    answer, so adoption closes on the first probe (keeps such proxies off the
- *    request path and avoids repeated 404 noise).
- *  - definitive=false — the manifest could not be read RIGHT NOW (proxy still
- *    starting up / restarting / port changing: !res.ok, timeout, network error).
- *    Transient: the window stays open so a later request retries within the
- *    attempt budget instead of permanently retiring the child.
- *  Only definitive results are cached per base (register.base changes when the
- *  extension re-registers with a new proxy); a failed read is never cached, so a
- *  later probe re-hits the wire and self-heals once the proxy is reachable. */
-type ForkCapabilityProbe = { capable: boolean; definitive: boolean };
-
-export async function probeForkCapability(base: string, fetchImpl?: typeof fetch): Promise<ForkCapabilityProbe> {
+/** Old proxies have no fork endpoints at all; probing manifest keeps adoption
+ *  off their request path (and avoids harmless 404 noise). Cached per base —
+ *  register.base changes when the extension re-registers with a new proxy. */
+export async function manifestForkCapable(base: string, fetchImpl?: typeof fetch): Promise<boolean> {
     const cached = forkCapabilityCache.get(base);
-    if (cached !== undefined) return { capable: cached, definitive: true };
+    if (cached !== undefined) return cached;
     const doFetch = fetchImpl ?? fetch;
     try {
         const res = await doFetch(`${base}/__bili/plugin/manifest`, { signal: AbortSignal.timeout(5000) });
-        if (!res.ok) return { capable: false, definitive: false };
+        if (!res.ok) return false;
         const manifest = await res.json() as { capabilities?: { fork?: { protocolVersion?: unknown } } };
         // #2671 Phase 2b: fork protocol v2 proxies advertise protocolVersion 2;
         // v1 proxies advertise 1. The adoption payload stays v1 during the
@@ -752,16 +781,10 @@ export async function probeForkCapability(base: string, fetchImpl?: typeof fetch
         const version = manifest.capabilities?.fork?.protocolVersion;
         const capable = version === 1 || version === 2;
         forkCapabilityCache.set(base, capable);
-        return { capable, definitive: true };
+        return capable;
     } catch {
-        return { capable: false, definitive: false };
+        return false;
     }
-}
-
-/** Boolean convenience kept for direct callers/tests: true only when the probe
- *  is capable (a failed read reports false, matching the pre-#4266 contract). */
-export async function manifestForkCapable(base: string, fetchImpl?: typeof fetch): Promise<boolean> {
-    return (await probeForkCapability(base, fetchImpl)).capable;
 }
 
 export type ForkAdoptInput = {
@@ -773,6 +796,8 @@ export type ForkAdoptInput = {
     // absent → byte track (today's behavior). See tryForkAdoption.
     msgIds?: string[];
     boundary?: ForkBoundary;
+    allowOpaque?: boolean;
+    durableFork?: boolean;
 };
 
 /** Per-host fork-adoption coordinator (#2399 stage 2): absorbs the bookkeeping
@@ -819,22 +844,9 @@ export function createForkAdopter(log: (line: string) => void, opts?: { maxAttem
             done.add(input.child);
             return;
         }
-        const capability = await probeForkCapability(input.base, opts?.fetchImpl);
-        if (!capability.capable) {
-            if (capability.definitive) {
-                // Manifest read OK but fork not advertised (old proxy): terminal —
-                // retrying can never change the answer.
-                log(`fork adoption for ${input.child} skipped — the proxy does not advertise the fork capability (#2399)`);
-                done.add(input.child);
-            } else {
-                // Manifest unreadable right now (proxy starting/restarting/port
-                // changing) — transient. Leave the window open so a later request
-                // retries within the budget instead of permanently retiring the
-                // child (#4266 item ⑨).
-                const attempt = attempts.get(input.child) ?? 0;
-                log(`fork adoption for ${input.child} deferred — could not confirm fork capability yet (attempt ${attempt}/${maxAttempts}) (#2399/#4266)`);
-                if (attempt >= maxAttempts) done.add(input.child);
-            }
+        if (!(await manifestForkCapable(input.base, opts?.fetchImpl))) {
+            log(`fork adoption for ${input.child} skipped — the proxy does not advertise the fork capability (#2399)`);
+            done.add(input.child);
             return;
         }
         const result = await tryForkAdoption({
@@ -846,26 +858,22 @@ export function createForkAdopter(log: (line: string) => void, opts?: { maxAttem
             boundary: input.boundary,
             fetchImpl: opts?.fetchImpl,
             log,
+            allowOpaque: input.allowOpaque,
+            durableFork: input.durableFork,
         });
         if (result.outcome === "adopted") {
             done.add(input.child);
             return;
         }
-        // #3011: classify by the server's structured verdict on the result
-        // (retryable), never by re-parsing the reason string — the old regex
-        // missed 409 SNAPSHOT_UNAVAILABLE and gave up after one attempt.
-        // Transient outcomes leave the window open for later requests up to
-        // maxAttempts; every other outcome is terminal. Once this child's
-        // stamped request has landed, a retry can only ever meet
-        // CHILD_CONFLICT (the server registers the child conversation before
-        // any later fork POST), which latches here as non-retryable (#2403).
-        const exhausted = !result.retryable || (attempts.get(input.child) ?? 0) >= maxAttempts;
-        if (exhausted) {
-            log(`fork adoption for ${input.child} degraded (${result.reason}) — permanently disabled, no further retries in this process; the session continues without inherited compression state (#3011/#2399/#2469)`);
-            done.add(input.child);
-        } else {
-            log(`fork adoption for ${input.child} degraded (${result.reason}) — transient, will retry on a later request (attempt ${attempts.get(input.child)}/${maxAttempts}); the session continues without inherited compression state until adopted (#3011/#2399/#2469)`);
-        }
+        log(`fork adoption for ${input.child} degraded (${result.reason}) — the session continues without inherited compression state (#2399/#2469)`);
+        // Only transient failures (network / 5xx / unmappable body) leave the
+        // window open so a later request retries up to maxAttempts; every other
+        // outcome is terminal. Once this child's stamped request has landed, a
+        // retry can only ever meet CHILD_CONFLICT (the server registers the
+        // child conversation before any later fork POST), which latches here as
+        // a non-transient outcome (#2403 review).
+        const transient = /^(snapshot|fork) (error|http 5\d\d)/.test(result.reason) || result.reason === "body unmappable";
+        if (!transient || (attempts.get(input.child) ?? 0) >= maxAttempts) done.add(input.child);
     };
     return {
         async maybeAdopt(input): Promise<void> {

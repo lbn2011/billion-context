@@ -112,7 +112,7 @@ QQ群:
 | **gemini**(Gemini CLI) | `bili gemini`(启动器,`GOOGLE_GEMINI_BASE_URL` `/bili/` 改写)或 `/bili/` 前缀 —— 仅启动器(无环内工具注入接缝,#1043) |
 | **iflow**（iFlow CLI） | `bili iflow`（启动器，`IFLOW_BASE_URL` `/bili/` 改写）或 `/bili/` 前缀 |
 | **qwen**（Qwen Code） | `bili qwen`（启动器，cert-MITM）或 `/bili/` 前缀 |
-| **antigravity**（Antigravity CLI / agy + 桌面 IDE，Google） | `bili antigravity`（CLI；启动器，`CLOUD_CODE_URL` 对 `daily-cloudcode-pa.googleapis.com` 的 `/bili/` 改写 —— Antigravity 真实默认上游，#3129）或 `bili antigravity-desktop`（桌面 IDE；同一 `CLOUD_CODE_URL` lane，探测桌面安装路径，#4675）或 `/bili/` 前缀 —— 无插件接缝（闭源 Go language_server；其用户插件面仅可追加、不能拦截模型流，[#2115](https://github.com/ranxianglei/billion-context/issues/2115)）—— 细节见 [docs/clients.zh-CN.md](docs/clients.zh-CN.md) |
+| **antigravity**（Antigravity CLI / agy，Google） | `bili antigravity`（启动器，`CLOUD_CODE_URL` 对 `daily-cloudcode-pa.googleapis.com` 的 `/bili/` 改写 —— Antigravity 真实默认上游，#3129）或 `/bili/` 前缀 —— 无插件接缝（闭源 Go language_server；其用户插件面仅可追加、不能拦截模型流，[#2115](https://github.com/ranxianglei/billion-context/issues/2115)）—— 细节见 [docs/clients.zh-CN.md](docs/clients.zh-CN.md) |
 | **mcode**(MiniMax Code) | [`billion-context`](https://github.com/ranxianglei/billion-context),`bili mcode`(cert-MITM)或 `/bili/` 前缀 —— 无原生模式(纯声明式事件钩子,无模型请求接缝,[#1050](https://github.com/ranxianglei/billion-context/issues/1050)) |
 | **aider** | [`billion-context`](https://github.com/ranxianglei/billion-context),`bili aider`(cert-MITM)或 `/bili/` 前缀 —— 无原生模式(仅 shell 命令钩子,无工具注入接缝,[#1048](https://github.com/ranxianglei/billion-context/issues/1048)) |
 | **copilot**(GitHub Copilot CLI) | `bili copilot`(启动器,cert-MITM)—— 闭源 Go 二进制、无插件接缝(#1049) |
@@ -123,7 +123,7 @@ QQ群:
 | **goose**(Goose CLI) | `bili goose`(启动器)—— rustls 不信任任何 CA 文件,无法 cert-MITM:openai/anthropic 腿经 `OPENAI_HOST`/`ANTHROPIC_HOST`,自定义 provider 经重新生成的 `GOOSE_PATH_ROOT` overlay(#1049) |
 | **其余所有**（没有上下文 hook） | [`billion-context`](https://github.com/ranxianglei/billion-context) —— `bili <client>`（启动器，优先）或 `/bili/` 前缀 |
 
-**原生模式 vs 独立扩展。** 宿主原生插件(`bili plugin install …`)与独立进程内扩展(`billion-context-pi`、`opencode-acp`)**互斥** —— 两者同时生效意味着双重压缩。安装器负责切换:替换旧条目(裸名、`npm:` 别名、带版本号、路径形式都认,数组/对象两种形态都处理),原配置快照到 `.bili-bak`;**项目级**安装不会被碰 —— 需手动移除。作为手动安装的运行期安全网,原生入口在加载时同步设置 `BILLION_CONTEXT_NATIVE=<host>`,让独立扩展在动作时自动退出。对 pi 而言这基本已是历史:#1988 之后默认 pi 泳道就是 billion-context 自己的进程内入口(`dist/agent/pi-inprocess.js`,无 server),独立的 `billion-context-pi` 包已弃用、待下线 —— 它的状态文件(`.acp.json` sidecar)由新入口原样读取,≥ 0.1.72 的构建见到我们的标记会自动退出。更早的构建没有该标记,所以两个 pi 入口都会扫描全局 + 项目级 pi 配置,发现残留的旧 `billion-context-pi` 时大声告警 —— 若有一个残留,你看到的是告警而不是静默。
+**原生模式 vs 独立扩展。** 宿主原生插件(`bili plugin install …`)与独立进程内扩展(`billion-context-pi`、`opencode-acp`)**互斥** —— 两者同时生效意味着双重压缩。安装器负责切换:替换旧条目(裸名、`npm:` 别名、带版本号、路径形式都认,数组/对象两种形态都处理),原配置快照到 `.bili-bak`;**项目级**安装不会被碰 —— 需手动移除。作为手动安装的运行期安全网,原生入口在加载时同步设置 `BILLION_CONTEXT_NATIVE=<host>`,让独立扩展在动作时自动退出。pi 一侧该标记需要 `billion-context-pi` **0.1.72+**。
 
 
 ## 安装
@@ -139,6 +139,10 @@ npm install -g billion-context --prefix=~/.local
 这会安装 `bili` 命令(`bili-proxy` 保留为别名)。旧装的是 root 属主的 prefix、现在报 `EACCES`?用 `--prefix=~/.local` 重装即可根治(以后用 npm 重装 `bili` 时记得同样带上该参数)——不要用 `sudo`。
 
 想用容器?仓库根目录自带 `Dockerfile`——见下文[在 Docker 中运行](#在-docker-中运行)。
+
+## 桌面托盘(BiliTray)
+
+不想开浏览器标签页、想常驻桌面的实时状态?**BiliTray** 是独立的系统托盘指示器(macOS / Windows / Linux),轮询本机管理接口,在托盘悬停提示和菜单里显示实时会话数、上下文压力与缓存命中率。只通过 GitHub Releases 分发 —— 不进 npm 包、不进任何插件通道,安装体积与方式完全不变。文档:[tray/README.md](tray/README.md)。
 
 ## 快速上手
 
@@ -190,19 +194,18 @@ pi / omp / kimi / claude 没有客户端侧通道 —— 它们的配置条目�
 
 注意:
 
-- **pi 可选压缩入口(#1988):** 显式加载 `dist/agent/pi-inprocess.js`(也通过 `billion-context/pi` 导出),使用移入本仓库的压缩核心,流量直连上游、无 fetch patch。只加载一个 bili 扩展。此入口不提供原生车道的内置子代理及代理专属 Web UI/图片计费;`BILI_PI_INPROC=0/false/off/no` 委托给当前原生姿态(包括 `pi.inline`)。包的默认入口保持带内置子代理的原生车道。宿主适配导出见 [docs/host-adapter.md](docs/host-adapter.md)。
 - 原生模式与独立进程内扩展(`billion-context-pi`、`opencode-acp`)**互斥** —— 安装器负责换条目并把原配置快照(`.bili-bak`)。
 - **pi:** 原生安装默认自带子代理功能(`acp_delegate` / `acp_delegate_wait` / `acp_delegate_cancel`)—— 如何关闭它们并保留上下文压缩:[Pi 内置子代理](#pi-内置子代理)。
 - OpenCode 旧会话、V1/V2 插件形态与全部注意事项:[OpenCode](docs/clients.zh-CN.md#opencode)。
 - `kimi` 仅在自举时上报 runtime-info(静态头无法承载逐请求窗口/模型值);子代理工具调用由代理的出站 tool_use 见证环路由(#1685)——模型看不到任何会话 id。
 - `hermes` 的原生插件是 Python:健康检查通过后用环境变量把 hermes 的 httpx 栈指向代理,并经 `llm_request` 中间件打逐请求头。
-- `claude` 有**原生姿态**(#964):受管 settings 块 + `SessionStart` hook + MCP shell;hook 骑自管端口区(#1660),每会话把受管 URL 重钉到存活 origin,端口漂移自愈。#1821 起 MCP shell 还在会话内守护代理(默认 30s × 3 次失败——#4006 起两者经 `watchdog.*` / `BILI_WATCHDOG_*` 可配),代理死亡时自行重生,lane 内模型请求按默认节拍 ~90s 内恢复而无需新开会话(与 zcode 车道同语义)。`BILI_NATIVE_CLAUDE=0` 退出(passthrough)。机制:[docs/technical-notes.zh-CN.md](docs/technical-notes.zh-CN.md)。**已知限制(#2290):** Claude Desktop 应用的 Code 标签页(`CLAUDE_CODE_ENTRYPOINT=claude-desktop`)会为其内嵌的 Claude Code 设置自己的 `ANTHROPIC_BASE_URL`,覆盖受管值——桌面会话完全绕过代理,而受管块的 `DISABLE_AUTO_COMPACT=1` 仍然生效,因此既没有 bili 压缩、也没有原生自动压缩。hook 会在会话开始时大声警告并记录下来供 `bili doctor` 展示(检测到本机装有 Claude Desktop 时,该 lane 也会显示 ⚠️ 提示);终端会话不受影响。**真机验证(2026-10-06,#2290):** 把 `HTTPS_PROXY` 写进 settings 的 `env` 块后,在 Claude Desktop 2.19675.1 / 内嵌 CC 2.1.288(Windows 11)上对一台开启 MITM 的存活代理**零 CONNECT 流量**——该变量没有到达应用内任何网络栈,与该时期的 CLI 行为一致——注意新版构建(CC 2.1.301 起)在 CLI 上会遵守 `HTTPS_PROXY`,这正是 `bili claude` 走 `/bili/` base-URL 改写的原因——launcher 不再为该 lane 设置代理、也不再设置 CA,而自带代理的子进程会把 loopback 主机合并进 `NO_PROXY`/`no_proxy`,确保无论子进程的代理行为如何,这一腿都保持直连(#3446)。截至该版本,桌面 Code 标签页不存在可用的路由缝隙;该 lane 继续在 [#2290](https://github.com/ranxianglei/billion-context/issues/2290) 跟踪,若上游行为变化再议。**账号绑定功能(#4693):** 由于该车道经自定义 `ANTHROPIC_BASE_URL` 路由,Claude Code 会把会话当作第三方/API-key 模式,从而关闭绑定你 Anthropic 账号/云端的功能——**Remote Control**(`/remote-control`,从手机/桌面/网页接管本机会话)会在 bili 路由期间从命令列表消失。压缩本身不受影响;需要这些功能的会话请直接用不带 bili 的原生 `claude`(或 `bili plugin remove claude`)。这是 base-URL 路由缝隙的固有取舍——没有别的拦截点能绕过 CC 的 undici 栈(#2290)——而非配置被删。仅用桌面的用户可用 `bili plugin remove claude` 恢复原生自动压缩。#5095 起受管块还会安装一个 `SubagentStart` hook(`node <root>/dist/claude-subagent-hook.js`),给每次子代理派发铸一个随机 lane token 注入其上下文:骑着父会话 id 且无 agent-id 头的子代理(VS Code 扩展构建,#4352)按 `<id>|sub:…:t:<token>` 键控各自的压缩车道,并行同型派发不再合流(首条消息被折叠后 token 消失,后续请求回落到指纹车道)。卸载时随受管块一并移除。
+- `claude` 有**原生姿态**(#964):受管 settings 块 + `SessionStart` hook + MCP shell;hook 骑自管端口区(#1660),每会话把受管 URL 重钉到存活 origin,端口漂移自愈。#1821 起 MCP shell 还在会话内守护代理(30s × 3 次失败),代理死亡时自行重生,lane 内模型请求 ~90s 内恢复而无需新开会话(与 zcode 车道同语义)。`BILI_NATIVE_CLAUDE=0` 退出(passthrough)。机制:[docs/technical-notes.zh-CN.md](docs/technical-notes.zh-CN.md)。**已知限制(#2290):** Claude Desktop 应用的 Code 标签页(`CLAUDE_CODE_ENTRYPOINT=claude-desktop`)会为其内嵌的 Claude Code 设置自己的 `ANTHROPIC_BASE_URL`,覆盖受管值——桌面会话完全绕过代理,而受管块的 `DISABLE_AUTO_COMPACT=1` 仍然生效,因此既没有 bili 压缩、也没有原生自动压缩。hook 会在会话开始时大声警告并记录下来供 `bili doctor` 展示(检测到本机装有 Claude Desktop 时,该 lane 也会显示 ⚠️ 提示);终端会话不受影响。**真机验证(2026-10-06,#2290):** 把 `HTTPS_PROXY` 写进 settings 的 `env` 块后,在 Claude Desktop 2.19675.1 / 内嵌 CC 2.1.288(Windows 11)上对一台开启 MITM 的存活代理**零 CONNECT 流量**——该变量没有到达应用内任何网络栈,与该时期的 CLI 行为一致——注意新版构建(CC 2.1.301 起)在 CLI 上会遵守 `HTTPS_PROXY`,这正是 `bili claude` 走 `/bili/` base-URL 改写的原因——launcher 不再为该 lane 设置代理、也不再设置 CA,而自带代理的子进程会把 loopback 主机合并进 `NO_PROXY`/`no_proxy`,确保无论子进程的代理行为如何,这一腿都保持直连(#3446)。截至该版本,桌面 Code 标签页不存在可用的路由缝隙;该 lane 继续在 [#2290](https://github.com/ranxianglei/billion-context/issues/2290) 跟踪,若上游行为变化再议。**账号绑定功能(#4693):** 由于该车道经自定义 `ANTHROPIC_BASE_URL` 路由,Claude Code 会把会话当作第三方/API-key 模式,从而关闭绑定你 Anthropic 账号/云端的功能——**Remote Control**(`/remote-control`,从手机/桌面/网页接管本机会话)会在 bili 路由期间从命令列表消失。压缩本身不受影响;需要这些功能的会话请直接用不带 bili 的原生 `claude`(或 `bili plugin remove claude`)。这是 base-URL 路由缝隙的固有取舍——证书 MITM 姿态(新版构建遵循 `HTTPS_PROXY`,#5775 跟踪)可保留这些功能——而非配置被删。仅用桌面的用户可用 `bili plugin remove claude` 恢复原生自动压缩。#5095 起受管块还会安装一个 `SubagentStart` hook(`node <root>/dist/claude-subagent-hook.js`),给每次子代理派发铸一个随机 lane token 注入其上下文:骑着父会话 id 且无 agent-id 头的子代理(VS Code 扩展构建,#4352)按 `<id>|sub:…:t:<token>` 键控各自的压缩车道,并行同型派发不再合流(首条消息被折叠后 token 消失,后续请求回落到指纹车道)。卸载时随受管块一并移除。 **桌面端 Threads 暴露面(#3744,内嵌 CC 2.1.299 真机报告):** 应用仅在 `CLAUDE_CODE_TETHER_LIVE`(三态环境变量)未设置、`ANTHROPIC_BASE_URL` 未设置或 host 正是 `api.anthropic.com`、provider 为 firstParty、且 `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` 未开启时才启用 Anthropic 服务端 threads。因此走 bili 的终端会话永远不会开 threads(base URL ≠ 官方 → 全量历史请求走经典压缩路径);而桌面端在 cert-MITM 下被宿主强制 `ANTHROPIC_BASE_URL=https://api.anthropic.com` → CC 自认为直连官方 → 开启 threads(还带 global cache scope)——这正是 threads reforge(#2648/#2701/#3569)要对付的最难一条路。设 `CLAUDE_CODE_TETHER_LIVE=0` 能关 threads,但主对话仍带 `scope:"global"`,会被非 threads 放行规则(#2650)整条放行、照样不压缩(未实测)。
 - `zcode` 有**原生姿态**(#1145):受管 `~/.zcode/cli/config.json` 块 + 每会话 provider `baseURL` 改写。完整机制:[docs/clients.zh-CN.md](docs/clients.zh-CN.md)。
 - `omp` 是自拉起原生插件;`codex` 性质不同 —— 它是 MCP shell 工具面配套:codex 的模型流量只能经 env 路由(默认 ChatGPT-登录 provider 没有可改写的配置缝 —— managed `model_providers` 块会强制 API-key 认证、废掉订阅登录),而 MCP 子进程无法向父进程注入 env,所以插件安装既不拉代理、也永远路由不了 codex 本体流量。`bili plugin install codex` 在 `~/.codex/config.toml` 写入 `[mcp_servers.bili]`(command = node,args = dist/mcp.js)注册四个 ACP 工具,会话启动时解析代理:env `BILI_MCP_PROXY` > 活实例登记(任一 lane 的代理或 `bili start` 守护)> 8787 用户区默认(#1660 去掉了安装时烘焙 origin,#403)—— 全不可达则 `tools/list` 报 -32003。结论:**先起 bili**(`bili start` 或任一客户端的 lane 代理),想要压缩再自行导出 HTTPS_PROXY;零配置全功能用 `bili codex`。机制:[docs/clients.zh-CN.md](docs/clients.zh-CN.md#codexopenai-codex-cli)。
 - `jcode`、`aider` 无原生模式(无插件/MCP/工具注入接缝:#962、#1048)—— 用 `bili jcode` / `bili aider`。
 - `copilot`、`amp`、`crush`、`zed`、`goose` 仅启动器模式(#1049/#2340);goose 无法 cert-MITM(rustls 不信任任何 CA 文件),改走纯 HTTP base-URL 重定向。
 
-### 方式 2 —— 启动器(`bili pi` / `bili codex` / `bili claude` / `bili omp` / `bili opencode` / `bili hermes` / `bili dsh` / `bili codebuddy` / `bili qoder` / `bili trae` / `bili jcode` / `bili kimi` / `bili gemini` / `bili iflow` / `bili qwen` / `bili antigravity` / `bili antigravity-desktop` / `bili mcode` / `bili aider` / `bili copilot` / `bili amp` / `bili crush` / `bili zed` / `bili goose` / `bili kiro`)
+### 方式 2 —— 启动器(`bili pi` / `bili codex` / `bili claude` / `bili omp` / `bili opencode` / `bili hermes` / `bili dsh` / `bili codebuddy` / `bili qoder` / `bili trae` / `bili jcode` / `bili kimi` / `bili gemini` / `bili iflow` / `bili qwen` / `bili antigravity` / `bili mcode` / `bili aider` / `bili copilot` / `bili amp` / `bili crush` / `bili zed` / `bili goose` / `bili kiro`)
 
 启动器把客户端包进一条命令:在独立端口拉起一个代理(总是全新实例,绝不复用端口),再按客户端支持的机制把它指向代理 —— 能吃代理/CA 环境变量的走**证书 MITM**,不吃的走隔离的**`/bili/` 配置重写**。真实配置文件从不被修改;客户端自己的配置只被**读取**,用来发现它实际连接的 HTTPS 上游主机,把这些主机加入 MITM 白名单 —— 代理只 TLS 终结它们,其余流量盲透传。
 
@@ -213,7 +216,7 @@ bili claude                           # 拉起 claude
 bili omp                              # pi 同款,file-free(#535):环境变量 + 扩展 registerProvider + 压缩取消,真实 ~/.omp 不动
 bili opencode                         # OpenCode(1.x 与 2.x):完整指南见下文 [OpenCode](docs/clients.zh-CN.md#opencode) 一节
 bili hermes                           # file-free(#535):hermes 代理环境变量(HTTPS_PROXY + SSL_CERT_FILE 组合 CA bundle)—— https 走 CONNECT MITM,http 走绝对形式转发;真实 ~/.hermes 不动
-bili dsh                              # deepseek-harness:经 --patch 注入完整原生插件(#941) —— 真实 dsh 工具、会话绑定 /acp(plugin 模式);非回环上游走代理 env,回环保留 overlay DSH_HOME 改写(#535);dsh 自动压缩处处关闭(宿主平面经 bundle patch,web profile 的 preset 经 #3354 加载期 overlay,#1772/#2474/#3354)
+bili dsh                              # deepseek-harness:经 --patch 注入完整原生插件(#941) —— 真实 dsh 工具、会话绑定 /acp(plugin 模式);非回环上游走代理 env,回环保留 overlay DSH_HOME 改写(#535);dsh 自动压缩在 bili-native 持有泳道期间处处关闭(宿主平面经 bundle patch,web profile 的 preset 经 #3354 加载期 overlay,#5245 起禁用时还原出厂,#1772/#2474/#3354)
 bili codebuddy                        # Tencent CodeBuddy Code CLI:CODEBUDDY_BASE_URL /bili/ 重写(OpenAI chat completions wire),预算对齐走 CODEBUDDY_AUTO_COMPACT_WINDOW;真实 ~/.codebuddy 不动
 bili qoder                            # qoder CLI(`qoder`/`qodercli`):模型端点硬编码 https(无法 /bili/ 改写)—— 证书 MITM(HTTPS_PROXY + NODE_EXTRA_CA_CERTS),默认模型主机已加白名单(#653)。Qoder Desktop 是另一条 BYOK/自定义渠道,走 `/bili/` 前缀的明文 OpenAI wire —— 当作普通自定义 provider 指向 bili 即可(不走这条 MITM 车道);其官方订阅流量是加密的,不在范围内(#764)
 bili trae                             # Trae CLI(字节跳动,闭源 Go 二进制,无 base-URL 覆盖)—— 证书 MITM(HTTPS_PROXY + SSL_CERT_FILE),模型主机取 TRAE_CLI_API_HOST 或默认企业网关(#655)
@@ -223,7 +226,6 @@ bili gemini                           # Gemini CLI(Google):GOOGLE_GEMINI_BASE_UR
 bili iflow                            # iFlow CLI:IFLOW_BASE_URL /bili/ 改写到 apis.iflow.cn/v1(OpenAI chat-completions wire),真实 ~/.iflow 零改动
 bili qwen                             # Qwen Code(多协议 gemini-cli fork,无 base-URL 钩子):HTTPS_PROXY + NODE_EXTRA_CA_CERTS 证书 MITM,默认 DashScope/Qwen 模型主机加白,自建中转用 --mitm-domain 追加
 bili antigravity                      # Google Antigravity CLI(agy,Gemini CLI 继任者):CLOUD_CODE_URL 对 daily-cloudcode-pa.googleapis.com 的 /bili/ 改写 —— 真实默认上游(裸 cloudcode-pa 在 /v1internal:* 上 400,#3129),无需证书 MITM(#2115)
-bili antigravity-desktop              # Google Antigravity 桌面端(IDE):与 CLI 同一 CLOUD_CODE_URL lane,探测标准桌面安装路径,自定义位置用 --bin 覆盖(#4675)
 bili mcode                            # MiniMax Code CLI:与 kimi 同构(代理环境变量、无条件回环绕过、证书 MITM/绝对形式);会话经 X-Mavis-Session-Id 绑定(#1050)
 bili aider                            # Aider(Python pair programmer):HTTPS_PROXY + SSL_CERT_FILE/REQUESTS_CA_BUNDLE 证书 MITM;端点取自 OPENAI_API_BASE / ANTHROPIC_BASE_URL / --openai-api-base / .aider.conf.yml(#1048)
 bili copilot                          # Copilot CLI(GitHub,闭源 Go 二进制)—— 证书 MITM(HTTPS_PROXY + SSL_CERT_FILE),api.githubcopilot.com + 各套餐子域加白(#1049)
@@ -250,8 +252,6 @@ bili
 客户端 baseURL 之前:  https://api.openai.com/v1
 客户端 baseURL 之后:  http://localhost:8787/bili/https://api.openai.com/v1
 ```
-
-**适用范围:** `/bili/` 是给**客户端的 API/模型流量**用的隧道——把客户端 baseURL 指过来即可。它逐字节透明转发,**不是面向浏览器的 web 代理**:用浏览器经它打开任意网页(`…/bili/https://example.com/`)只能看到服务端渲染出的 HTML,交互功能不可用——页面自己对其他主机的请求由浏览器直连(根本不经过 bili),会被 CORS 拦下,也带不上那些站点的 cookie(#5241)。把它当数据抓取用(例如让模型读页面文本)则完全正常。
 
 更多客户端配置参考网页引导: [http://localhost:8787](http://localhost:8787) .
 
@@ -292,25 +292,27 @@ bili --version
 **怎么查缓存命中率？** 不用翻日志——`/acp-cache` 直接在客户端里打一份**文字总结报告**，顶部带一个可点击的 **Web UI 链接**，点进去是网页版会话页（**折线图 + 逐断点归因**）：
 
 ![网页会话页：缓存命中率折线图 + 归因（中文界面）](docs/cache-web-session.zh-CN.png)
-报告五块，一眼定位：**GRAND LEDGER**（总账：总输入/总命中/hit%，直接给出 `HEALTHY` 或异常判定；miss 拆解为 new content 新增内容 / compress re-pay 压缩重付 / upstream-ttl-or-client-rewrite 上游 TTL 或客户端重写）· **FOLD ECONOMICS**（每次折叠的经济账：净省多少、是否回本）· **PRICED ECONOMICS**（模型能匹配 models.dev 或配置了绝对单价时：按真实美元给出累计节省 / 一次性成本 / 净节省，每个 $ 数字都配上对应 token 数——压缩输出本身的花费也算进去；#2478）· **LINE ITEMS**（只列异常行：hit<85% 或 miss≥5000）。每行时间戳带日期（`MM-DD HH:MM:SS`），标题下的 `SESSION SPAN … (Nd)` 表示跨天跨度；`#N` 为会话全局序号。经验值：**压缩本身只吃掉 ≤2%**，健康会话稳在 **96–99%**；低于这个值时，归因按概率排序：①上游缓存 TTL 到期（报告里表现为 stable-prefix miss，top spikes 会点出闲置时长）②切换了模型 ③bili 的 bug（带报告页提 issue）④其他/未知。`/acp-cache [full]` 列每一折每一行；自 #2478 起各 Web 面一律以 TOKEN 为主显示（金额是估算，可能不准）：已计价会话（models.dev 行或配置的绝对单价）在总览卡片节省值下方、SAVED 列、详情卡各加一行小字 ≈$，未计价模型维持纯 token 显示，报告 JSON 带对应 `priced` 字段；HTTP 同款：`GET /__bili/cache-report`；每个请求的 `[acp-usage]` 行仍会落日志，供深挖。
+报告四块，一眼定位：**GRAND LEDGER**（总账：总输入/总命中/hit%，直接给出 `HEALTHY` 或异常判定；miss 拆解为 new content 新增内容 / compress re-pay 压缩重付 / upstream-ttl-or-client-rewrite 上游 TTL 或客户端重写）· **FOLD ECONOMICS**（每次折叠的经济账：净省多少、是否回本）· **LINE ITEMS**（只列异常行：hit<85% 或 miss≥5000）。经验值：**压缩本身只吃掉 ≤2%**，健康会话稳在 **96–99%**；低于这个值时，归因按概率排序：①上游缓存 TTL 到期（报告里表现为 stable-prefix miss，top spikes 会点出闲置时长）②切换了模型 ③bili 的 bug（带报告页提 issue）④其他/未知。`/acp-cache [full]` 列每一折每一行；HTTP 同款：`GET /__bili/cache-report`；每个请求的 `[acp-usage]` 行仍会落日志，供深挖。
 
 **`/acp` 显示什么?** 带原生插件的客户端(opencode、dsh)里,`/acp` 直接从代理取当前会话的 ACP 状态面板(会话、块、可压缩区间、用量);首个模型请求到来前显示空闲提示。`/acp-cache [full]` 打印上面的缓存报告。
 
 **能用网页查会话和配置吗?** 能 —— 打开 [http://localhost:8787](http://localhost:8787):总览仪表盘、会话列表(含逐会话详情)、实时日志、配置编辑器、上游连通性测试。「博客」页还在面板内直接渲染发布笔记与长文——随装内置,在线时后台自动从 GitHub master 拉取新文章(约 1 小时节流,离线时回退到内置旧内容),完整文库也在 GitHub Pages。其余功能同样以纯 JSON 提供(`/__bili/stats`、`/__bili/sessions`、`/__bili/config`、…),方便脚本化。
 
-**压缩什么时候发生?** 由模型驱动:注入的上下文工具由模型在上下文增长时自行调用,温和的增长 nudge(按设计固定约 50K token 步长,可用 `compress.nudgeGrowthTokens` 调整,或用 `compress.nudgeAdaptive` 做成完全吞吐自适应——批量读文件/日志时步长自动放宽、安静交互轮次自动收窄)沿途提醒它,仅输入就超窗时预检作为硬兜底触发(#470)。用 `/acp` 或网页界面实时观察。
+**压缩什么时候发生?** 由模型驱动:注入的上下文工具由模型在上下文增长时自行调用,温和的增长 nudge(按设计固定约 50K token 步长,可用 `compress.nudgeGrowthTokens` 调整)沿途提醒它,仅输入就超窗时预检作为硬兜底触发(#470)。用 `/acp` 或网页界面实时观察。
 
-**压缩会缩小客户端自己的对话文件吗?** 不会 —— 这是超长会话里最常见的意外(#5796)。压缩缩的是**发给模型的内容**:每个出站请求都由存活块加摘要重建,所以对话再长、线上体积也保持小。客户端自己存的对话历史是用户数据 —— bili 从不改写它。dsh 上宿主自带的自动压缩在 bili 激活时还会被一并关闭(两个压缩器不能抢同一份历史,#1772/#2474/#3354),因此宿主侧文件随每一轮增长:文件越大每轮越慢(实测约 3 万条消息时每轮几十秒,#5796),实际可行的收敛路径就是**重开一个新会话**。网页会话列表会对请求数达到 5000+ 的会话打上「长会话/slow」徽标作为提醒。如果你计划卸载 bili,见 [docs/clients.zh-CN.md](docs/clients.zh-CN.md) 的 dsh「卸载前必读」说明——已经长过模型窗口的 bili 时代会话在卸载后无法被 stock dsh 继续(#6972)。
+**压缩会缩小客户端自己的对话文件吗?** 不会 —— 这是超长会话里最常见的意外(#5796)。压缩缩的是**发给模型的内容**:每个出站请求都由存活块加摘要重建,所以对话再长、线上体积也保持小。客户端自己存的对话历史是用户数据 —— bili 从不改写它。dsh 上宿主自带的自动压缩在 bili 激活时还会被一并关闭(两个压缩器不能抢同一份历史,#1772/#2474/#3354),因此宿主侧文件随每一轮增长:文件越大每轮越慢(实测约 3 万条消息时每轮几十秒,#5796),实际可行的收敛路径就是**重开一个新会话**。网页会话列表会对请求数达到 5000+ 的会话打上「长会话/slow」徽标作为提醒。
+
+**nudge 频繁出现不等于上下文告急。** nudge 按可压缩内容的增长量触发(`compress.nudgeGrowthTokens`,默认每 50000 token 一步),与窗口占用率无关——长会话里反复出现是正常节奏,不是水位报警。真正的危险信号只有两个:使用率达到 `maxContextLimit`(默认 75%,作用在扣掉输出预留后的有效窗口上)的强制压缩线,以及单条输入就超窗时触发的预检。想确认当前真实余量,看 `/acp` 面板的 `Nudge:` 行——出现 `max compressible X < threshold 50000` 表示可压缩内容还没攒够一个增长步,随时可压但不必压。
 
 **为什么第一次压缩要到 ~200k 才触发?** 压缩触发不是按绝对窗口位置、而是按增长区间:默认在开机内容之上增长 50k token 才触发第一次软压缩(`compress.nudgeGrowthTokens` 恒定步长、与窗口无关)。开机 100k 左右、或把 `compress.nudgeGrowthTokens` 设到 100k 左右时,可能都要到 ~200k 才发生第一次压缩。想更早压缩省 token:1.删减系统提示词、关闭不需要的工具、精简 skill;2.把 nudge 调小到 50k 左右;3.开启 lean 功能。完整算例见 [docs/configuration.zh-CN.md](docs/configuration.zh-CN.md#为什么第一次压缩要到-200k-才触发)。
-
-**我的 omp 对话不压缩、又开着闲置 recap —— 为什么?** 原生插件模式(`bili plugin install omp`)下,omp 的闲置 **recap**(`recap.enabled` 默认开;闲置满 `recap.idleSeconds`,默认 240 秒后触发)以及其它临时旁路回合(`/btw`、IRC 自动回复)到达代理时都绑定在**主会话**上:OpenAI 线上它们携带的是父会话的 `prompt_cache_key`,而宿主侧的 `:side:` 子 id 不会序列化出线。由于这类回合带着完整工具表,bili 把它当主回合处理——于是若此刻恰好该发压缩提示(nudge),提示就落进这个一次性请求:它的回复永不进入历史、其中的工具调用永远不会被执行,这个提示名额被白白消耗且注定无果;反复的闲置回合还可能触发 nudge 自愈压制,把软压缩一直拖到硬限预检兜底(#4897/#4903)。这是已知限制,不是数据丢失。当前绕行:在 omp 配置里设 `"recap": { "enabled": false }`(或调小 `recap.idleSeconds`)以消除触发源;根治方案(宿主侧打标让旁路回合路由到自己的子会话)见 #4903。
 
 **bili 是透明的吗?怎么关掉?** 未识别端点原样转发([docs/clients.zh-CN.md](docs/clients.zh-CN.md)),且每种模式都能干净退出:原生安装用 `bili plugin remove <client>`,另两种模式停掉启动器命令 / 环境变量 / `/bili/` 前缀即可 —— 流量立刻恢复直连。
 
 **能配合模型路由网关(如 [magpie](https://github.com/yetone/magpie))用吗?** 能 —— 客户端指向 bili、bili 经 `/bili/` 前缀指向网关(前缀内嵌网关的绝对 URL):`http://localhost:8787/bili/http://127.0.0.1:3425…`。例:Claude Code → `ANTHROPIC_BASE_URL=http://localhost:8787/bili/http://127.0.0.1:3425` + `ANTHROPIC_API_KEY=magpie`;OpenAI 系客户端 → `OPENAI_BASE_URL=http://localhost:8787/bili/http://127.0.0.1:3425/v1`(+ `OPENAI_API_KEY=magpie`)。压缩发生在路由*之前*——到达网关节点里任何账号的请求都已是压缩后的。凭据留在网关内:客户端的假 key 原样穿过,真实 key 不接触 bili。注意:① 会话中途切换账号会使 provider 前缀缓存失效——多账号路由的固有代价,与 bili 无关(见 `/acp-cache` 的 KEY SWITCHES 段);② 路由后的模型名对 bili 的窗口查询不透明——需在 providers 键 `http://127.0.0.1:3425` 下用 `models.<name>.context` 声明其上下文窗口,否则按兜底窗口运行(route-miss 警告,#2317);③ 中继若拒绝 bili Anthropic 车道的 `cache_control` 标记,设 `compat.noCacheControl`;④ 回环网关开箱即用;网关在非回环私网地址时可能还需 `network.allowPrivateHttpProviders`(#2984);⑤ Claude Code 原生插件模式(`bili plugin install claude`)下,可在安装前设 `BILI_CLAUDE_UPSTREAM=http://127.0.0.1:3425`,受管配置块会自动将其包裹为代理 URL(或直接配置 `ANTHROPIC_BASE_URL=http://127.0.0.1:8787/bili/http://127.0.0.1:3425`;`localhost` 与 `127.0.0.1` 均被正确识别,#5369)。三条线(OpenAI Chat / Responses / Anthropic Messages,含跨协议转换)已端到端实测,#4433。
 
 **能配合 [opencodex](https://github.com/lidge-jun/opencodex)(`ocx`)用吗?——它是带 ChatGPT 账号池的本地 Codex/Claude Code 网关。** 同样的模式:客户端指向 bili、bili 经 `/bili/` 前缀指向 ocx —— OpenAI 系客户端(chat completions 与 Responses,如 Codex)→ `OPENAI_BASE_URL=http://localhost:8787/bili/http://127.0.0.1:10100/v1`;Anthropic 系客户端 → `ANTHROPIC_BASE_URL=http://localhost:8787/bili/http://127.0.0.1:10100`。要求 key 的客户端填个假值即可,原样穿过。bili 要放在 ocx *前面*而不是后面:provider 凭据与账号池都在 ocx 这一最终跳上,只有这个顺序才能让压缩与账号池同时生效。回环下两者之间不需要 key(ocx 默认回环绑定不读 token);非回环绑定按其文档设 `OPENCODEX_API_AUTH_TOKEN` + `x-opencodex-api-key` 头。请求模型时用 ocx 的 `provider/model` id 保证路由确定;和任何网关一样,路由后的 id 对 bili 的窗口查询不透明(用 `models.<name>.context` 声明),会话中途换账号会使前缀缓存失效(见 `/acp-cache` 的 KEY SWITCHES)。三条线(OpenAI Chat / Responses / Anthropic Messages)已端到端实测:bili 0.1.212 × ocx 2.97.0。
+
+**能配合 [qoder-trae-workbuddy-switch](https://github.com/NextAgentX/qoder-trae-workbuddy-switch) 的配额网关用吗?** 能 —— 同样的 `/bili/` 前缀接法:`http://localhost:8787/bili/http://127.0.0.1:5789x/v1`(OpenAI 线)或去掉 `/v1`(Anthropic 线)+ 网关的 sk-* key;端口 57891 WorkBuddy / 57892 统一 / 57894 Trae / 57895 Qoder。注意:① 该网关的账号粘性**只**读非标准 body 字段 `metadata.conversation_id`(不读任何请求头)——不写这个字段的客户端(Claude Code、Codex)每请求都在账号池里抽签换号,而各厂商账号各有自己的前缀缓存,跨轮 prefix cache 命中≈0;用会写字段的客户端(Cursor/Cline),或把网关选号模式设为 Sequential / allowlist 只留一个账号;② 统一网关要求命名空间模型名 `<ns>:<model>`(裸名直接 400)——需在 providers 键下用 `models.<name>.context` 声明其上下文窗口(#2317);③ Qoder 车道上游恒报 0 token → bili 用量统计在该车道退化(压缩不受影响——走本地 tokenize);④ 会话中途换号会使 provider 前缀缓存失效,且对 bili 的 KEY SWITCHES 归因不可见(出站 key 永远是稳定的 sk-* 网关 key)。完整分析:#5193。
 
 **日志和会话数据存在哪?** 日志:`~/.local/state/billion-context/bili.log`(同时镜像到 stderr);会话状态:`~/.local/share/billion-context/`(XDG 可覆盖;Windows 杀软排除 #362、可选清理 #1082)—— 完整路径见 [docs/configuration.zh-CN.md](docs/configuration.zh-CN.md)。
 
@@ -358,15 +360,6 @@ bili --no-auto-update        # 本次启动禁用自动更新
 
 参数优先级高于环境变量和配置文件。`bili --help` 列出全部。
 
-### 性能工具（`bili bench` / `bili fixture-gen`，#5460）
-
-只记录不评判的性能基准：`bili bench <scenario>` 把真实代理作为子进程拉起，对着一次性 XDG 目录里的进程内确定性假上游（随机端口、自动更新关闭）重放种子 fixture（顺序全量重发回合，即 dsh 插件车道的流量形状），再读子进程的 `perf.sqlite`（#5460 P1），输出 JSON 产物 —— `total_ms` p50/p95/max/min/mean、入站/出站字节总量、内存 HWM、逐回合错误。**它只记录、不评判**：指标慢照样 exit 0；只有 harness 故障（服务始终未就绪、全部回合失败、遥测未武装、运行中崩溃）才 exit 1。容差带 / 基线棘轮 / FULL+nightly CI 接线是后续工作（#5460 P3）。不带 scenario 的 `bili bench` 列出全部场景：`smoke-openai-tiny`、`proxy-append-openai-s-small`、`proxy-append-openai-s-med`、`proxy-append-anthropic-s-med`、`proxy-compress-openai-s-med`（声明 16K 窗口逼出折叠密度）、`proxy-append-openai-s-large`（约 80 MiB fixture，镜像 #5403 形状 —— nightly 档）。
-
-```bash
-bili bench proxy-append-openai-s-med --rounds 3 --out report.json  # --keep-workdir 保留一次性目录;--dist PATH 指定拉起哪个 dist/index.js
-bili fixture-gen --seed 42 --msgs 2000 --shape anthropic > fx.json # seed/msgs/shape 的纯函数:同输入 ⇒ 字节级一致;--out FILE 写文件而非 stdout
-```
-
 ### 远程 agent（`--host`）
 
 默认绑定 `127.0.0.1`,只接受本机连接。要给其他机器上的 agent 用:`bili --host 0.0.0.0`(或局域网 IP);远程 agent 把模型 `baseURL` 指向 `http://<本机>:<端口>/bili/…`。
@@ -382,7 +375,7 @@ bili fixture-gen --seed 42 --msgs 2000 --shape anthropic > fx.json # seed/msgs/s
 
 ### 日志文件
 
-所有日志**默认同时写入文件**:`~/.local/state/billion-context/bili.log`(XDG state 目录),同时仍打印到 stderr。覆盖用配置的 `"logFile"` 或 `ACP_LOG_FILE`(`off` 关闭文件)。超过 10 MB 自动轮转(较旧的内容封存到文件同目录下的 `bili.log.archive/`)。每个请求的缓存命中统计以 `[acp-usage] round N input=X cached=Y (cache hit Z%)` 打印,可直接从日志衡量前缀缓存健康度。
+所有日志**默认同时写入文件**:`~/.local/state/billion-context/bili.log`(XDG state 目录),同时仍打印到 stderr。覆盖用配置的 `"logFile"` 或 `ACP_LOG_FILE`(`off` 关闭文件)。超过 10 MB 自动轮转(`bili.log.old`)。每个请求的缓存命中统计以 `[acp-usage] round N input=X cached=Y (cache hit Z%)` 打印,可直接从日志衡量前缀缓存健康度。
 
 ### 连接生命周期调优（#1982）
 
@@ -392,9 +385,7 @@ bili fixture-gen --seed 42 --msgs 2000 --shape anthropic > fx.json # seed/msgs/s
 
 代理启动时和每 3 分钟检查 npm 是否有新版本。发现新版本就原位安装并打印通知 —— **重启 `bili` 才能生效**,除非启用可选自重启(`--auto-restart-on-update` 参数 / `ACP_AUTO_RESTART_ON_UPDATE=1` 环境变量 / 配置 `"autoRestartOnUpdate": true`,默认关闭):零在途请求时校验新安装、停止接收连接、排空、在同一端口拉起替代进程并在其开始接受连接后退出(客户端自动重连;会话状态在磁盘上保留)。安全门:排空窗口全程零在途、re-exec 前安装完整性检查、10 分钟冷却标记防止版本抖动循环重启;任何失败恢复原监听器并回落到普通提醒。运行进程落后于磁盘安装("stale")时,Web UI 显示横幅,`GET /__bili/status` 返回 `{version, diskVersion, stale, autoRestartOnUpdate, advisory, updatePolicy, inFlight}` 供脚本使用(`advisory` 为生效中的严重缺陷公告或 `null`,见下节;`updatePolicy` 上报 #3619 撒点状态——策略来源、`hold`/`pinned`/`blocked`、以及待执行的撒点升级及其到点时刻)。永久禁用:配置(`"autoUpdate": false`)或环境变量(`ACP_AUTO_UPDATE=0`)。
 
-若要完全不做无人值守安装（同时设置 `autoUpdate`、`advisoryCheck` 和 `storage.sqliteAutoDownload`），见[受控更新](docs/configuration.zh-CN.md#受控更新不做无人值守安装)。
-
-**升级撒点(#3619):** 发现新版本后,自动更新不再立即应用。每台实例在延迟窗口内随机抽取**一个**时刻(内置默认 **15 分钟 – 7 天**),到点再升;抽中的时刻落盘持久化,重启不重摇。全量升级因此摊开在整个窗口内,而不是发版后十几分钟内全体升完,给坏发版留出中途拦截的响应窗(#3401/#3600/#3394)。窗口与紧急控制放在一个公开的策略文件里(本仓库的 `auto-update-policy.json`,匿名 GET + ETag 缓存):`hold` 全局冻结自动升级、`blocked` 跳过指定版本、`pinned` 设置升级天花板。按设计 fail-open——文件不可达或格式非法时直接回退本地默认;而且它只能调节奏/跳过/钉住,**永远控制不了装什么**。本机退出方式:手动 `bili update` 绕过 `hold`/撒点(但仍遵守 `blocked`/`pinned`)、`"staggerMinDelayMs": 0` + `"staggerMaxDelayMs": 0`(或 `BILI_UPDATE_STAGGER_MIN_MS`/`BILI_UPDATE_STAGGER_MAX_MS`)恢复旧版立即升级、`ACP_AUTO_UPDATE=0` 完全停用自动更新。本地版本固定(#6804):`bili pin [duration]`(或面板 Updates 页)固定已装版本——检测继续报告 tag 通道的更新版本,但固定到期/解除前绝不自动安装;从预发布/临时构建(CI 的 `pr.N` tag 之类)装的版本同样只报告——自动升级只跟 tag 通道,只在通道内推进临时构建。显式安装(`bili update [version]`)与 advisory 修复永远优先。完整格式与语义见 [docs/configuration.zh-CN.md → `update`](docs/configuration.zh-CN.md#update)。
+**升级撒点(#3619):** 发现新版本后,自动更新不再立即应用。每台实例在延迟窗口内随机抽取**一个**时刻(内置默认 **15 分钟 – 48 小时**),到点再升;抽中的时刻落盘持久化,重启不重摇。全量升级因此摊开在整个窗口内,而不是发版后十几分钟内全体升完,给坏发版留出中途拦截的响应窗(#3401/#3600/#3394)。窗口与紧急控制放在一个公开的策略文件里(本仓库的 `auto-update-policy.json`,匿名 GET + ETag 缓存):`hold` 全局冻结自动升级、`blocked` 跳过指定版本、`pinned` 设置升级天花板。按设计 fail-open——文件不可达或格式非法时直接回退本地默认;而且它只能调节奏/跳过/钉住,**永远控制不了装什么**。本机退出方式:手动 `bili update` 绕过 `hold`/撒点(但仍遵守 `blocked`/`pinned`)、`"staggerMinDelayMs": 0` + `"staggerMaxDelayMs": 0`(或 `BILI_UPDATE_STAGGER_MIN_MS`/`BILI_UPDATE_STAGGER_MAX_MS`)恢复旧版立即升级、`ACP_AUTO_UPDATE=0` 完全停用自动更新。本地版本固定(#6804):`bili pin [duration]`(或面板 Updates 页)固定已装版本——检测继续报告 tag 通道的更新版本,但固定到期/解除前绝不自动安装;从预发布/临时构建(CI 的 `pr.N` tag 之类)装的版本同样只报告——自动升级只跟 tag 通道,只在通道内推进临时构建。显式安装(`bili update [version]`)与 advisory 修复永远优先。完整格式与语义见 [docs/configuration.zh-CN.md → `update`](docs/configuration.zh-CN.md#update)。
 
 **插件模式**(`bili opencode` / `bili pi` / `bili dsh` —— 代理内嵌在长驻宿主里运行时),"重启 bili"指的是重启**宿主**:内嵌进程无法自行退出,所以一直开着的宿主会持续运行它启动时的那份代码,默默地错过自动更新报告为"已安装"的每一处修复(#1603)。启用 `--auto-restart-on-update` 可让它在安全点自重启;或运行 `/acp`(当前仅 OpenCode 宿主,pi/dsh 覆盖见 #2084)—— 当磁盘安装领先于运行进程时,状态面板会追加一行过期警告(运行版本 vs 已安装版本)。若注入代码在运行期损坏(如 agent scope 被销毁),模型流量会静默直连(不压缩),直到宿主重启;自 #3581 起该状态可见:无会话运行时插件上报归属闸门降级,Web UI 显示「接管已失效」横幅,`GET /__bili/status` / `/__bili/overview` 暴露每代理的 `attribution` 状态。**按设计无归属**的后台车道(如 dsh 标题生成 sidecar)本身不携带 initiator,其小体量一次性请求按定义直连——按 #3651 契约这类正常拦截**永不报告**,因此永远不会触发横幅。横幅只在归属查询本身抛错(宿主内部错误,如 agent scope 被销毁)时出现,并给出可诊断信息:抛出的错误文本、脱敏后的端点、起始时间、已直连的请求数、解决方法(重启宿主进程),以及复制/提交诊断按钮(预填 GitHub issue)。
 
@@ -419,8 +410,6 @@ bili fixture-gen --seed 42 --msgs 2000 --shape anthropic > fx.json # seed/msgs/s
 - `GET /__bili/status` 在 `advisory` 字段返回生效中的公告。
 
 该检查默认 fail-open:公告源不可达或格式错误只产生警告,绝不阻断模型流量。禁用方式:配置(`"advisoryCheck": false`)或环境变量(`BILI_ADVISORY_CHECK=0`);可用 `"advisoryUrl"` / `BILI_ADVISORY_URL` 指向自定义文档。**公告（Announcements）**（#5548）——与上面的关键缺陷公告是两回事：三个来源给 Web UI 提供横幅，相同 id 的覆盖顺序为**本地文件 > 远程源 > 内置**：(1)*内置*——一次性提示，直接走界面内置文案；(2)*本地*——把 JSON 文件放进配置目录的 `announcements/*.json`（默认 `~/.config/billion-context/announcements/`）即自动渲染：双语记录、按 kind 定色、npm 风格 `versions` 版本定向（`>=a.b.c`、`^`、`~`、`[lo hi]`、`||` 列表）、`percent` 灰度、时间窗、按类型排优先级——一个坏文件只废掉它自己；(3)*远程*——本仓库 master 分支的 [`announcements/remote.json`](announcements/remote.json)（每个 PR 都过 CI 校验），约每 3 分钟拉取一次，上一份有效公告的快照可跨重启/断网存活，坏推送会被拒绝；无法直连的环境用 `"remoteAnnouncementsUrl"` / `BILI_ANNOUNCEMENTS_URL` 指向同一文档的中继镜像。关闭行为按每条记录声明的模式：`persistent`（默认，按内容寻址——公告内容改动后会再提示一次）、`instance`（仅本进程）或 `always`（不显示关闭按钮）。关闭内置提示的记录按安装持久化在统一存储里（默认 SQLite，MySQL 后端同样可用），重启后不复发；旧的 `upgrade-notices.json` 状态文件只作为无统一存储边车（如显式加密 opt-out）的旧式安装的回退。官方源当前发布的是空条目列表。
-
-关闭 `advisoryCheck` 同时也会失去紧急回滚；之后需要自己负责的事项见[受控更新](docs/configuration.zh-CN.md#受控更新不做无人值守安装)。
 
 
 
@@ -455,7 +444,7 @@ bili fixture-gen --seed 42 --msgs 2000 --shape anthropic > fx.json # seed/msgs/s
 
 - **上游代理(防火墙/GFW)**—— 让代理自身出站流量走 v2rayA/clash:完整解析顺序、空字符串 = 显式直连、SOCKS5 拒绝、两条出站路径都覆盖,以及 `mitm://` vs `https://` 键 scheme 区分,都在 [docs/configuration.zh-CN.md](docs/configuration.zh-CN.md)(服务端设置 → `proxy`;Providers → key schemes)。
 - **线上兼容角色改写(`compat.roles`)**—— 上游拒绝 `developer` 角色?[docs/configuration.zh-CN.md](docs/configuration.zh-CN.md)(服务端设置 → `compat`)已覆盖 —— 包括零配置即用的失败自学习修复。
-- **签名上游(body 级签名)**—— 请求携带 body 级签名的网关(CodeArts APIG 的 `SDK-HMAC-SHA256`,或 `x-ofm-signature` 一类网关自造头):内置方案在 dsh 上透明重签;其他被形状检测识别出的方案**一律本地拒收** —— 签名请求要么重签+压缩、要么拒绝,绝不无签名放行 —— bili 在补上对应重签器前每次启动与 web UI 持续提醒(#1884/#2090)—— 唯一永久例外:`x-ofm-signature`(dsh 免费模型插件的 EAC 渠道)是**按策略拒收**而非等待中 —— 其服务方屏蔽经 bili 路由的流量且条款禁止第三方拦截/重签,bili 不会为其提供重签器;那里的提醒携带的是说明与你的选项(留 bili / 移除插件后只把其余模型经 `/bili/` base URL 前缀路由、让该渠道保持直连且签名有效 / 等官方兼容模式)而非承诺(#4632)。检测规则、按方案覆盖、`BILI_RESIGN` / `BILI_RESIGN_PASSTHROUGH` / `BILI_CODEARTS_REF` 见 [docs/configuration.zh-CN.md](docs/configuration.zh-CN.md)(服务端设置 → `resign`)。
+- **签名上游(body 级签名)**—— 请求携带 body 级签名的网关(CodeArts APIG 的 `SDK-HMAC-SHA256`,或 `x-ofm-signature` 一类网关自造头):内置方案在 dsh 上透明重签;其他被形状检测识别出的方案**一律本地拒收** —— 签名请求要么重签+压缩、要么拒绝,绝不无签名放行 —— bili 在补上对应重签器前每次启动与 web UI 持续提醒(#1884/#2090)。检测规则、按方案覆盖、`BILI_RESIGN` / `BILI_RESIGN_PASSTHROUGH` / `BILI_CODEARTS_REF` 见 [docs/configuration.zh-CN.md](docs/configuration.zh-CN.md)(服务端设置 → `resign`)。
 
 ### Pi 内置子代理
 
@@ -479,7 +468,7 @@ bili fixture-gen --seed 42 --msgs 2000 --shape anthropic > fx.json # seed/msgs/s
 
 代理以**客户端自己提供的会话值(原样照搬)**为键隔离压缩状态(`src/session-id.ts`)—— 不哈希、不含协议/上游/API key 维度(它们会在会话中途变化,拿它们做 key 恰好在用户继续对话时把状态弄丢,#280/#286)。该 id 只在代理内部使用(状态存储、持久化、UI 标签),绝不上送。
 
-取值来源(按顺序取第一个命中的):插件的 `x-bili-plugin-conversation`(仅当同时带 `x-bili-plugin` 标记 header)、客户端专属 header(`x-claude-code-session-id`、`x-grok-session-id`/`x-grok-conv-id`、`x-mavis-session-id`、`agent-session-id`、`x-opencode-session-id`)、通用 header(`x-session-affinity`、`x-acp-session`、`x-conversation-id`、`x-session-id`、`x-opencode-session`、`session-id`/`session_id`)、或 body 字段:Responses wire 的 `session_id`/`metadata.session_id`,以及 Responses/OpenAI/Anthropic wire 上提升替代内容指纹回退的 `prompt_cache_key`。
+取值来源(按顺序取第一个命中的):插件的 `x-bili-plugin-conversation`(仅当同时带 `x-bili-plugin` 标记 header)、客户端专属 header(`x-claude-code-session-id`、`x-grok-session-id`/`x-grok-conv-id`、`x-mavis-session-id`、`x-opencode-session-id`)、通用 header(`x-session-affinity`、`x-acp-session`、`x-session-id`、`x-opencode-session`、`session-id`/`session_id`)、或 body 字段:Responses wire 的 `session_id`/`metadata.session_id`,以及 Responses/OpenAI/Anthropic wire 上提升替代内容指纹回退的 `prompt_cache_key`。
 
 | 客户端 | 发会话 id 吗? | 来源 |
 |---|---|---|
@@ -503,7 +492,7 @@ bili fixture-gen --seed 42 --msgs 2000 --shape anthropic > fx.json # seed/msgs/s
 
 ### 派生(子)会话继承父会话的压缩上下文(#1333、#1362)
 
-当 agent 派生子会话(subagent 或 fork,从空历史起步、不重发父会话内容)时,它会在出生时上报这条血缘:身份注册携带父会话 id(`parentConversationId`),代理在子会话上记录一条只读链接(`derivedFrom`)。此后 `decompress` / `search_context` 对子会话自己从未见过的内容沿父链回退(带环检测、深度上限 8);任何东西都不复制进子会话,父会话也绝不被修改;父会话未知时子会话就按全新起步。各 lane 的父信号(pi/omp `parentSession` header、OpenCode V1/V2 `parentID`):[docs/session-identity.zh-CN.md](docs/session-identity.zh-CN.md#派生子会话出生时携带血统1333-1362)。claude/codex/dsh 在这里不需要任何信号:它们的子 agent 共享同一个会话 id,或根本没有子会话概念。
+当 agent 派生子会话(subagent 或 fork,从空历史起步、不重发父会话内容)时,它会在出生时上报这条血缘:身份注册携带父会话 id(`parentConversationId`),代理在子会话上记录一条只读链接(`derivedFrom`)。此后 `decompress` / `search_context` 对子会话自己从未见过的内容沿父链回退(带环检测、深度上限 8);任何东西都不复制进子会话,父会话也绝不被修改;父会话未知时子会话就按全新起步。各 lane 的父信号(pi/omp `parentSession` header、OpenCode V1/V2 `parentID`):[docs/session-identity.zh-CN.md](docs/session-identity.zh-CN.md#派生子会话出生时携带血统1333-1362)。claude/codex 在这里不需要任何信号:它们的子 agent 也打主会话的 id(代理用其他信号分隔这些车道)。dsh 每次 spawn 子代理都铸一个新的会话 id(已对照 deepseek-harness @ 0.2.2-alpha.3 源码核实,#5630),其子会话天然按 id 隔离。
 
 ### Windows：把会话目录加入杀软排除项（#362）
 
@@ -526,13 +515,11 @@ bili sessions ls                 # id、label、解码后大小、最后更新�
 bili sessions rm <id>            # 完整删除(释放内容引用计数,含媒体);随后收缩 index.db(--no-vacuum 跳过)
 bili sessions archive <id>       # 导出到 archive/archive.jsonl + 清行;tombstone 保留 label 与身份
 bili sessions restore <id>       # 从日志行恢复已归档的会话
-bili sessions foreign-blocks     # (#5312) 列出折叠块覆盖的消息从未属于本会话的记录 —— dry-run;--apply 可逆地归档它们,--restore <sid>:<bid> 找回其中一条
 bili storage gc [--days N] [--vacuum full|incremental] [--dry-run]
                                  # 先打印清扫计划(超期会话、零引用内容行、可回收页数估算),再执行与 HTTP 端点相同的 gc();--dry-run 只打印计划
-bili storage migrate [--dry-run]  # (#5599) 一次性把全部 legacy JSON 会话批量导入统一 SQLite 索引,逐会话做摘要对账(imported / indexed / drifted / failed);对 JSON 文件只读 —— 报告干净后归档/删除由你自己决定;--dry-run 只打印计划不写入
 ```
 
-`archive`/`restore`/`gc`/`migrate` 需要统一存储(`BILI_STORAGE_UNIFIED=sqlite|shadow|full` 或配置文件里的 `storage.unified` —— 缺省现在就是纯 sqlite)—— legacy-only 安装会拒绝并给出提示。`--days` 默认取 `storage.archiveAfterDays`(365)。没有调度器:全部按需运行。所有命令都支持 `--json`。
+`archive`/`restore`/`gc` 需要统一存储(`BILI_STORAGE_UNIFIED=sqlite|shadow|full` 或配置文件里的 `storage.unified` —— 缺省现在就是纯 sqlite)—— legacy-only 安装会拒绝并给出提示。`--days` 默认取 `storage.archiveAfterDays`(365)。没有调度器:全部按需运行。所有命令都支持 `--json`。
 
 **大库上 full vacuum 是离线操作(#4612)。** `--vacuum full`(默认)会在独占写锁下重写整个 index.db —— O(库大小),多 GB 的库要几分钟到几十分钟,且没有中间进度(SQLite 的 VACUUM 是原子操作,拆不开)。在有代理正从同一会话目录服务时跑它,会把那个代理的写入饿死到其存储层降级为止,所以 `storage gc --vacuum full` **在另一个存活进程持有该数据库时会拒绝启动**(`index.db.lock` pid 纪律,#4175):CLI 以退出码 1 给出可操作提示,面板端点返回 HTTP 409。先停掉另一个实例(或等它退出)再重试;要在线安全地缩库用 `--vacuum incremental`,它以短事务回收空闲页、不拿独占锁(在线缩库只适用于未转换的旧 `auto_vacuum=INCREMENTAL` 布局文件;`auto_vacuum=0` 文件上它不回收任何页——见下方 #8215)。零引用删除清扫无论哪种模式都分批执行并逐批打印进度。
 
@@ -542,7 +529,7 @@ bili storage migrate [--dry-run]  # (#5599) 一次性把全部 legacy JSON 会�
 
 早期。协议处理和压缩已通过 mock 测试(500+ 项通过)。真实模型集成测试是下一里程碑。预期会有粗糙的地方。
 
-针对 pi / omp / opencode 的客户端入口随 `billion-context` 一起发布(`dist/agent/*.js`):pi 同时拥有进程内引擎(默认,#1988)与 server 版原生(`BILI_PI_INPROC=0`),omp / opencode 走协作代理路径。`billion-context`、独立的 `opencode-acp` 与已弃用的 `billion-context-pi` 如何取舍,见上文「该选哪个?」一节。
+针对 pi / omp / opencode 的客户端插件随 `billion-context` 一起发布(`dist/agent/*.js`),用于协作代理路径。三者(`billion-context`、独立的 `billion-context-pi`、`opencode-acp`)如何取舍,见上文「该选哪个?」一节。
 
 ## 额外署名要求（在 MIT 之上的一条附加条款）
 

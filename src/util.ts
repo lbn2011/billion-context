@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { AnthropicRequestBody, ResponseInputItem } from "acp-kernel/wire";
+import type { AnthropicRequestBody } from "acp-kernel/wire";
 
 // #920: stamped per request by the opencode thin plugin for LEGACY
 // opencode-acp sessions (acp state on disk). The proxy (server.ts) forwards
@@ -33,32 +33,6 @@ export const BILI_HOST_RECOVERY_OWNER_OMP = "omp";
 // window pass (preflight + calibration own that range); only bodies no
 // 1M-token window could hold are stopped.
 export const MIN_ASSUMED_WINDOW_TOKENS = 1_000_000;
-
-/** Resolve a raw `contextLimit` value to an absolute token count.
- *  - `number` → used as-is (absolute window).
- *  - `string` ending in `%` (e.g. `"70%"`) → that fraction of `nativeLimit`.
- *  - any other `string` → parsed as a number (absolute window).
- *  - `undefined` → `nativeLimit` (the model's full window).
- *
- *  `contextLimit` is the **window size** the kernel uses as the denominator for
- *  its usage ratio (`usage = tokens / contextLimit`) — it is NOT a truncation
- *  cap. All ratio-based thresholds (`emergencyThreshold`, truncate) scale off
- *  it, so shrinking it pulls every threshold down proportionally. To leave
- *  headroom, raise/lower `emergencyThreshold` instead. Always returns int ≥ 1.
- *
- *  Lives here (not compress-settings.ts) because host-injected agent bundles
- *  (#5937: dsh-native's oversize gate) must share this exact resolution without
- *  pulling the kernel pack machinery into the host process. */
-export function resolveContextLimitValue(raw: number | string | undefined, nativeLimit: number): number {
-    if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) return Math.max(1, Math.floor(raw));
-    if (typeof raw === "string") {
-        const pct = /^(\d+(?:\.\d+)?)\s*%$/.exec(raw.trim());
-        if (pct) return Math.max(1, Math.floor((nativeLimit * Number(pct[1])) / 100));
-        const n = Number(raw);
-        if (Number.isFinite(n) && n > 0) return Math.floor(n);
-    }
-    return Math.max(1, Math.floor(nativeLimit));
-}
 
 // Session-ledger measurement (#5613): the wire bodies this host family sends
 // are billed upstream ~14% ABOVE the optimistic bytes/4 token FLOOR — the
@@ -185,70 +159,6 @@ export function currentCalibrationFactor(stats: { calibratedEstimate?: number; c
     if (stats.calibratedEstimateProvenance !== CALIBRATION_PROVENANCE_TEXT_ONLY) return undefined;
     if (stats.calibratedEstimateModel !== undefined && typeof lastModel === "string" && lastModel !== "" && stats.calibratedEstimateModel !== lastModel) return undefined;
     return k;
-}
-
-/** #5370: clamp band for estimator scale factors — the ring-published k̂ and
- *  the provisional overflow bias alike. A factor outside [0.25, 4] describes
- *  a different billing substrate, not a scale drift, and must not steer local
- *  judgments. Single home for the band: learning (cache-ledger ingest), read
- *  (effectiveCalibration) and persistence validation (persist restore). */
-export const CALIBRATION_CLAMP_MIN = 0.25;
-export const CALIBRATION_CLAMP_MAX = 4;
-
-/** #5370: does a factor recorded on `kOrigin` apply to a request now routing
- *  to `origin`? Both origins known and equal → yes; either unknown or the
- *  routes differ → no (raw estimate, legacy behavior). The same gate
- *  applyEstimateCalibration enforces at scale time, extracted so
- *  effectiveCalibration can pick the right provenance BEFORE scaling. */
-export function calibrationOriginApplies(kOrigin: string | undefined, origin: string | undefined): boolean {
-    const a = normalizeUpstreamOrigin(origin);
-    const b = normalizeUpstreamOrigin(kOrigin);
-    return a !== undefined && b !== undefined && a === b;
-}
-
-// #5370: model-compatibility gate shared by the ring factor and the
-// provisional overflow bias — mirrors currentCalibrationFactor's rule: both
-// models known (non-empty strings) and different → absent; missing
-// information on either side never invalidates the evidence.
-function calibrationModelCompatible(recorded: string | undefined, lastModel?: unknown): boolean {
-    if (recorded === undefined) return true;
-    if (typeof lastModel === "string" && lastModel !== "" && recorded !== lastModel) return false;
-    return true;
-}
-
-/** #5370: pick the estimator scale factor allowed to steer local judgments
- *  on THIS route, with its provenance origin for applyEstimateCalibration.
- *  A ring-published k̂ applicable to the route wins (unchanged semantics);
- *  otherwise the provisional overflow bias retained at arm time — on a fresh
- *  overflow-only session the ring's ≥2-sample publication can never happen
- *  while every forward keeps overflowing (#5370 permanent 400 loop), so the
- *  first overflow's stated counts must steer immediately; otherwise absent
- *  (raw estimate, today's behavior). */
-export function effectiveCalibration(
-    stats: {
-        calibratedEstimate?: number;
-        calibratedEstimateOrigin?: string;
-        calibratedEstimateModel?: string;
-        calibratedEstimateProvenance?: string;
-        overflowBias?: { ratio: number; origin: string; model?: string; mismatched?: boolean };
-    },
-    lastModel?: unknown,
-    origin?: string,
-): { k: number | undefined; origin: string | undefined } {
-    const ringK = currentCalibrationFactor(stats, lastModel);
-    if (ringK !== undefined && calibrationOriginApplies(stats.calibratedEstimateOrigin, origin)) {
-        return { k: ringK, origin: stats.calibratedEstimateOrigin };
-    }
-    const bias = stats.overflowBias;
-    // A band-clamped ratio means the stated count described ≥4× / ≤¼ of bili's
-    // own view of the payload — content bili does not hold (#3450's declared-
-    // 1M/stated-904k shape): steering folds off it would skip the burn-and-net
-    // that at least nets local savings out of the arm, so treat it as absent.
-    if (bias && bias.mismatched !== true && typeof bias.ratio === "number" && Number.isFinite(bias.ratio) && bias.ratio > 0
-        && calibrationOriginApplies(bias.origin, origin) && calibrationModelCompatible(bias.model, lastModel)) {
-        return { k: Math.min(CALIBRATION_CLAMP_MAX, Math.max(CALIBRATION_CLAMP_MIN, bias.ratio)), origin: bias.origin };
-    }
-    return { k: undefined, origin: undefined };
 }
 
 export type WireProtocol = "anthropic" | "openai" | "responses" | "google";
@@ -516,26 +426,10 @@ const CONTEXT_OVERFLOW_PATTERNS: RegExp[] = [
     /输入[^。；;！!\n]{0,12}(?:超出|超过|超限)/,
     // (f) #3240/#3246 consolidation: mixed-language gateways write "prompt 过长".
     /prompt[^。；;！!\n]{0,6}(?:过长|太长|超长)/i,
-    // #7709: OpenAI-compatible self-hosted / gateway upstreams (e.g. a MaaS
-    // relay) meter a per-CHANNEL ceiling and phrase the rejection as
-    // "prompt tokens (N) exceeds channel max limit (W)" — no context / model /
-    // length keyword at all, so none of the patterns above match and the
-    // overflow self-heal (#1195 refold, armOverflowShrink) never arms. Anchored
-    // on the token subject so a channel-level RATE / concurrency limit phrased
-    // in the same family stays dark (no spurious token-space shrink).
-    /tokens?[^.]{0,40}channel max(?:imum)? limit/i,
     // DashScope compatible-mode states the ceiling as an input-length RANGE
     // ("Range of input length should be [1, 1000000]"), with no token or length
     // subject phrase: unlisted here, the 400 is not an overflow and nothing arms.
     /range of input length should be \[/i,
-    // #7709: self-hosted OpenAI-compatible gateways (new-api/one-api family)
-    // reject an over-limit request with a "channel max limit" phrasing — the
-    // per-channel INPUT ceiling configured on the gateway. "max" must sit
-    // between the channel subject and the limit word inside one clause, so
-    // throttle phrasings ("channel rate limit", "channel frequency limit")
-    // stay dark. A body number is optional: when absent, the emergency shrink
-    // arms at the rejected payload's own estimate (the #3787 path).
-    /channel['’]?s?['’]?\s*max(?:imum)?\b[^。；;！!\n]{0,16}(?:limit|tokens?)/i,
 ];
 
 function toTokenNumber(s: string): number | undefined {
@@ -566,12 +460,6 @@ function parseOverflowWindow(text: string): number | undefined {
     // bound is the input ceiling; the lower bound is not a window.
     m = text.match(/range of input length should be \[\s*\d[\d,]*\s*,\s*(\d[\d,]*)\s*\]/i);
     if (m) return toTokenNumber(m[1]);
-    // #7709: "exceeds the channel max limit of 1000000" / "channel max input
-    // tokens (100000)" — the number ATTACHED TO the channel ceiling word is the
-    // limit; a payload size quoted elsewhere in the sentence must not be used
-    // (a wrong guess arms the shrink at the wrong wall).
-    m = text.match(/channel['’]?s?['’]?\s*max(?:imum)?\b[^。；;！!\n]{0,16}(?:limit|tokens?)\s*(?:of|is|:|：)?\s*\(?(\d[\d,]*)/i);
-    if (m) return toTokenNumber(m[1]);
     m =
         text.match(/maximum context length is (\d[\d,]*)/i) ??
         text.match(/maximum context length of (\d[\d,]*)/i) ??
@@ -592,11 +480,6 @@ function parseOverflowWindow(text: string): number | undefined {
     m =
         text.match(/(\d[\d,]*)\s*(?:个\s*)?tokens?\s*(?:的)?(?:上限|最大|限制)/i) ??
         text.match(/(?:上限|最大(?:值|限制)?|限制)[^。；;！!\n]{0,20}?(\d[\d,]*)\s*(?:个\s*)?tokens?/i);
-    if (m) return toTokenNumber(m[1]);
-    // #7709: "…exceeds channel max limit (512000)" — the parenthesized number
-    // AFTER the limit phrase is the ceiling; the token-side count is the
-    // rejected payload (parseOverflowCounts), never the window.
-    m = text.match(/channel max(?:imum)? limit *[(]([0-9][0-9,]*)[)]/i);
     if (m) return toTokenNumber(m[1]);
     return undefined;
 }
@@ -633,18 +516,6 @@ function parseOverflowCounts(text: string): { total?: number; messages?: number;
         const n = toTokenNumber(mm[2]);
         if (n !== undefined && !/(?:支持|最大|上限|限制|允许)/.test(mm[1])) return { total: n, messages: n };
     }
-    // #7709: the rejected payload's own count, adjacent to the overflow
-    // predicate: "the input tokens (123456) exceeds the channel max limit",
-    // "prompt tokens 123456 exceeds channel max input tokens". The number sits
-    // right after an input-side unit word (tokens/length/count) and before the
-    // exceed verb — the span between subject and number is a fixed unit word,
-    // so no limit-vocabulary guard is needed (a number attached to limit
-    // vocabulary is a CEILING: parseOverflowWindow's half). A rejection bills
-    // input only, so total and messages carry the same number (#3450).
-    for (const mm of text.matchAll(/(?:input|prompt|request|total)\s+(?:tokens?|length|count)\s*\(?(\d[\d,]*)\s*\)?\s*(?:个\s*)?(?:tokens?\s*)?[，,]?\s*exceeds/gi)) {
-        const n = toTokenNumber(mm[1]);
-        if (n !== undefined) return { total: n, messages: n };
-    }
     return {};
 }
 
@@ -656,7 +527,6 @@ function parseOverflowCounts(text: string): { total?: number; messages?: number;
  *  rejection under 502/503 rather than 400 (#2484). */
 export function inspectContextOverflow(status: number, bodyText: string): ContextOverflowInfo {
     const message = (bodyText ?? "").slice(0, 300);
-    if (parseContentRejection(status, bodyText)) return { isOverflow: false, message };
     const plausible = status === 400 || status === 413 || status >= 500;
     if (!plausible) return { isOverflow: false, message };
     if (!bodyText) return { isOverflow: false, message };
@@ -673,97 +543,6 @@ export function inspectContextOverflow(status: number, bodyText: string): Contex
                 ...(counts.completion !== undefined ? { requestedCompletion: counts.completion } : {}),
             }
             : {}),
-        message,
-    };
-}
-
-export interface ContentRejection {
-    code?: string;
-    type?: string;
-    message: string;
-}
-
-/** A structured content rejection is not evidence of a bad cache key or context size.
- *  Match the provider's explicit identity, never words quoted inside its message. */
-export function parseContentRejection(status: number, bodyText: string, requestId?: string): ContentRejection | null {
-    if (status !== 400) return null;
-    try {
-        const body: unknown = JSON.parse(bodyText);
-        if (typeof body !== "object" || body === null || !("error" in body)) return null;
-        const error = body.error;
-        if (typeof error !== "object" || error === null) return null;
-        const code = "code" in error && typeof error.code === "string" ? error.code : undefined;
-        const type = "type" in error && typeof error.type === "string" ? error.type : undefined;
-        if (code !== "content-blocked" && type !== "agent_router_content_blocked") return null;
-        let message = "message" in error && typeof error.message === "string" ? error.message : bodyText;
-        const requestIds = [requestId];
-        for (const envelope of [body, error]) {
-            if ("request_id" in envelope && typeof envelope.request_id === "string") requestIds.push(envelope.request_id);
-        }
-        for (const id of requestIds) {
-            if (id && !message.includes(id)) message += `\nRequest ID: ${id}`;
-        }
-        return { code, type, message };
-    } catch {
-        return null;
-    }
-}
-
-/** #4950: extract the structured error fields from an in-stream SSE error
- *  frame. Providers report rejections INSIDE an HTTP-200 stream in several
- *  shapes; every one of them carries its verdict in `code`/`type` + `message`
- *  fields, never in prose elsewhere:
- *  - OpenAI-relay / Gemini top-level: `{ "error": { "code"|"type", "message" } }`
- *  - Anthropic: `{ "type": "error", "error": { "type", "message" } }`
- *  - Responses wire: `{ "type": "response.failed", "response": { "error": {...} } }`
- *  - generic relay frames: `{ "type": "error", "code", "message" }`.
- *  Returns null when the frame carries no recognizable error object — callers
- *  must then treat it as non-overflow (never guess from raw bytes). */
-export function structuredErrorFields(ev: Record<string, unknown>): { code?: string; message?: string } | null {
-    const pick = (o: unknown): { code?: string; message?: string } | null => {
-        if (!o || typeof o !== "object") return null;
-        const r = o as Record<string, unknown>;
-        // Numeric codes (Gemini `"code": 400`) carry no vocabulary — the
-        // message alone decides; only STRING code/type join the match text.
-        const code = typeof r["code"] === "string" ? r["code"] : typeof r["type"] === "string" ? r["type"] : undefined;
-        const message = typeof r["message"] === "string" ? r["message"] : undefined;
-        return code !== undefined || message !== undefined ? { code, message } : null;
-    };
-    const nested = pick(ev["error"]);
-    if (nested) return nested;
-    const response = ev["response"];
-    if (response && typeof response === "object") {
-        const inside = pick((response as Record<string, unknown>)["error"]);
-        if (inside) return inside;
-    }
-    if (ev["type"] === "error") {
-        const code = typeof ev["code"] === "string" ? ev["code"] : undefined;
-        const message = typeof ev["message"] === "string" ? ev["message"] : undefined;
-        if (code !== undefined || message !== undefined) return { code, message };
-    }
-    return null;
-}
-
-/** #4950: classify an EXPLICIT structured error frame (see
- *  structuredErrorFields) as a context overflow. Unlike inspectContextOverflow
- *  there is NO status gate — the frame arrived inside an HTTP-200 stream, so
- *  the structured code+message IS the evidence. Deliberately token/context-only:
- *  the image-count wall (#4124) arrives as an HTTP error body, never as an
- *  in-stream frame, so guessing counts here would open a mis-learning surface
- *  with zero field evidence (#570 discipline). */
-export function classifyStructuredOverflow(fields: { code?: string; message?: string } | null): ContextOverflowInfo {
-    if (!fields) return { isOverflow: false, message: "" };
-    const message = [fields.code, fields.message].filter(Boolean).join(" ").slice(0, 300);
-    if (!message) return { isOverflow: false, message };
-    const isOverflow = CONTEXT_OVERFLOW_PATTERNS.some((p) => p.test(message));
-    if (!isOverflow) return { isOverflow: false, message };
-    const counts = parseOverflowCounts(message);
-    return {
-        isOverflow,
-        window: parseOverflowWindow(message),
-        ...(counts.total !== undefined ? { requestedTotal: counts.total } : {}),
-        ...(counts.messages !== undefined ? { requestedMessages: counts.messages } : {}),
-        ...(counts.completion !== undefined ? { requestedCompletion: counts.completion } : {}),
         message,
     };
 }
@@ -918,84 +697,46 @@ export function hardenOpenaiAssistantContent<T extends { role: string }>(message
     });
 }
 
-/** #5534: strict-JSON upstreams (e.g. infernix-serve) JSON-parse EVERY history
- *  `tool_calls[*].function.arguments` and reject the whole request on the first
- *  unparseable payload (500 parse_error.101). bili's own egress can produce such
- *  payloads: the emergency-truncate / view latches replay clipped text keyed by
- *  REF alone (kernel/src/compress.ts emergencyTruncateNode, kernel/src/view-latch.ts),
- *  and a ref renumbered under a live entry (cold-load ledger restamp,
- *  src/persist.ts maybeRestampToLedger) lands the clip onto whatever message now
- *  holds the number — including an assistant tool-call core whose `text` IS the
- *  arguments JSON. This guard is the last line of defense at egress: it replaces
- *  an already-invalid arguments string with a valid placeholder so strict-JSON
- *  upstreams accept the request and the session can heal forward. It fires ONLY
- *  on non-empty strings that fail JSON.parse — valid payloads pass byte-exact
- *  (#1039 discipline: never rewrite what may be user intent; this rewrites bytes
- *  no executor could ever use). Precedents: src/loop/adapter-google.ts (google
- *  wire), src/loop/core.ts MALFORMED_PROXY_TOOL_ARGS_REPLAY (model-side variant).
- */
-export const NON_JSON_TOOL_ARGS_PLACEHOLDER = '{"_bili":"outbound tool-call arguments were not valid JSON (poisoned by an earlier bili egress fault); replaced with this valid placeholder so strict-JSON upstreams accept the request"}';
-
-function isValidJsonPayload(args: string): boolean {
+// #5595: a fork child whose parent held multimodal/thinking content cannot be
+// textually compared, so adoption degrades to a full raw-history rebuild whose
+// unrecovered tool-call cores serialize as empty `function.arguments` — a hard
+// provider 400 that compaction/preflight cannot rescue (it is a VALIDATION
+// failure, not a size failure), bricking the child forever. Enforce the
+// provider contract at the outbound boundary we own, mirroring
+// MALFORMED_PROXY_TOOL_ARGS_REPLAY (src/loop/core.ts, the model-produced case).
+// Wire fidelity holds: valid arguments pass byte-exact; only empty/non-object
+// JSON is swapped for a parseable placeholder.
+export function isValidToolCallArguments(value: unknown): boolean {
+    if (typeof value !== "string") return false;
     try {
-        JSON.parse(args);
-        return true;
+        const parsed: unknown = JSON.parse(value);
+        return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed);
     } catch {
         return false;
     }
 }
 
-function previewBytes(s: string): string {
-    const p = s.slice(0, 64);
-    return p.length < s.length ? `${p}…` : p;
-}
+export const EMPTY_TOOL_CALLS_ARGUMENTS_PLACEHOLDER = '{"_bili":"tool-call arguments were empty or unrecoverable on the wire; replaced with a valid placeholder so the request stays parseable — see the tool result for the original call"}';
 
-/** OpenAI chat wire: repair non-JSON `tool_calls[*].function.arguments`.
- *  No-op (returns the same array) when every payload is already valid. */
-export function hardenOpenaiToolCallArguments<T extends { role: string }>(
-    messages: T[],
-    log: (level: string, msg: string) => void,
-    sessionId: string,
-): T[] {
-    let repaired = 0;
+/** #5595 OpenAI chat wire: replace only invalid tool_calls[].function.arguments; returns the count. */
+export function hardenOpenaiToolCallArguments<T extends { role: string }>(messages: T[]): { messages: T[]; replaced: number } {
+    let replaced = 0;
     const out = messages.map((m) => {
-        if (m.role !== "assistant") return m;
         const tcs = (m as { tool_calls?: unknown }).tool_calls;
         if (!Array.isArray(tcs)) return m;
-        let touched = false;
-        const nextTcs = tcs.map((tc) => {
-            const fn = (tc as { function?: { name?: unknown; arguments?: unknown } }).function;
-            const args = fn ? fn.arguments : undefined;
-            if (typeof args !== "string" || args.length === 0 || isValidJsonPayload(args)) return tc;
-            touched = true;
-            repaired += 1;
-            log("warn", `[${sessionId}] [wire-guard] outbound tool-call arguments failed JSON validation (tool=${String(fn?.name ?? "?")}, first bytes: ${JSON.stringify(previewBytes(args))}) — replacing with placeholder (#5534)`);
-            return { ...tc, function: { ...fn, arguments: NON_JSON_TOOL_ARGS_PLACEHOLDER } };
+        let changed = false;
+        const next = tcs.map((tc) => {
+            const fn = (tc as { function?: { arguments?: unknown } }).function;
+            if (!fn || typeof fn !== "object") return tc;
+            if (isValidToolCallArguments(fn.arguments)) return tc;
+            changed = true;
+            replaced += 1;
+            return { ...tc, function: { ...fn, arguments: EMPTY_TOOL_CALLS_ARGUMENTS_PLACEHOLDER } };
         });
-        if (!touched) return m;
-        return { ...m, tool_calls: nextTcs } as T;
+        if (!changed) return m;
+        return { ...m, tool_calls: next };
     });
-    return repaired > 0 ? out : messages;
-}
-
-/** Responses wire: repair non-JSON `function_call` items' `arguments`.
- *  `custom_tool_call.input` is free-form (not JSON by contract) and untouched.
- *  No-op (returns the same array) when every payload is already valid. */
-export function hardenResponsesFunctionCallArguments(
-    items: ResponseInputItem[],
-    log: (level: string, msg: string) => void,
-    sessionId: string,
-): ResponseInputItem[] {
-    let repaired = 0;
-    const out = items.map((item) => {
-        if (item.type !== "function_call") return item;
-        const args = item.arguments;
-        if (typeof args !== "string" || args.length === 0 || isValidJsonPayload(args)) return item;
-        repaired += 1;
-        log("warn", `[${sessionId}] [wire-guard] outbound Responses function_call arguments failed JSON validation (name=${String(item.name)}, first bytes: ${JSON.stringify(previewBytes(args))}) — replacing with placeholder (#5534)`);
-        return { ...item, arguments: NON_JSON_TOOL_ARGS_PLACEHOLDER };
-    });
-    return repaired > 0 ? out : items;
+    return { messages: out, replaced };
 }
 
 // #1876: rebuild the outbound Anthropic `system` by APPENDING bili's added

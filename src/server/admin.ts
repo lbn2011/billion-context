@@ -1,50 +1,44 @@
-import type http from "node:http";
+import http from "node:http";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import v8 from "node:v8";
 import type { CompressionCore, Config } from "acp-kernel";
-import { getAuditOfflineReport } from "../audit-offline.js";
 import { APIG_RESIGN_SCHEME, KNOWN_SIGNATURE_SCHEMES, readPendingRefusals, unresolvedRefusals } from "../apig-resign.js";
 import { handleAcpCache, readKeySwitchStats, readModelSwitchStats, readProjSwitchStats, readPromptSwitchStats } from "../cache-ledger.js";
 import type { ProxyOptions } from "../config.js";
-import { loadConfigFile, loadNamedProviders, loadOptions, loadRoutes, pendingCompressValidationError, resolveResignSettings } from "../config.js";
+import { loadConfigFile, loadNamedProviders, loadOptions, loadRoutes, resolveResignSettings } from "../config.js";
 import { resetEgressModuleCache } from "../egress-transforms.js";
 import { applyCompressSettings, listResolvedPacks, resolveCompressSurfaceDetailed } from "../compress-settings.js";
-import { externalSummaryMaxToolDurationMsAcross } from "../external-summary-surface.js";
 import { clearConflictEvents, summarizeConflicts } from "../conflict-watch.js";
 import { cannotResolveTarget, getAdvisoryState } from "../advisory.js";
 import { getResolverWedgeState } from "../resolver-wedge.js";
 import { detectCostAdvisories } from "../plugin-advisory.js";
-import { autoReviewBlockStats } from "./dsh-auto-review-block.js";
-import { dshAutoReviewBlockEnabled } from "../knobs.js";
 import { fetchWithTimeout } from "../fetch-util.js";
+import { throttle429Enabled, throttle429Source } from "../knobs.js";
 import { log as loggerLog, getLogPath, logRetentionStatus } from "../logger.js";
 import { logGenerations } from "../log-retention.js";
-import { getBlindTunnelStats } from "../mitm.js";
-import { handlePluginAttribution, handlePluginCompact, handlePluginDelete, handlePluginFork, handlePluginManifest, handlePluginRegister, handlePluginRuntimeInfo, handlePluginSessionName, handlePluginSnapshot, handlePluginStatus, handlePluginTool } from "../plugin.js";
+import { getBlindTunnelStats, getMitmHandshakeRejectStats } from "../mitm.js";
+import { handlePluginAttribution, handlePluginCompact, handlePluginFork, handlePluginManifest, handlePluginRegister, handlePluginRuntimeInfo, handlePluginSessionName, handlePluginSnapshot, handlePluginStatus, handlePluginTool } from "../plugin.js";
 import { parseAgentProviderReport, recordAgentProviders, agentProviderRecipes, sanitizeAgentProviderField } from "../agent-providers.js";
 import { configDir, defaultLogFile } from "../paths.js";
 import { getUpdateVisibility, updateBannerPayload } from "../update-notes.js";
 import { clearPinAction, installVersionAction, pinCurrentAction, triggerManualCheck, updateActionsAvailable, updateStateSnapshot } from "./update-actions.js";
-import { getRefusedForeignPathStats, getUnrecognizedPathStats } from "./observability.js";
+import { getUnrecognizedPathStats } from "./observability.js";
 import { getStore } from "../persist.js";
 import { r3FaultTracker } from "../snapshot/plane.js";
-import { isCodexClient } from "../codex-compact.js";
 import { BodyTooLargeError, headerValue, readBody } from "../server.js";
 import { dismissHostPlugin, visibleHostPluginNotices } from "../host-plugin-notice.js";
 import { dismissUpgradeNotice } from "../pck-notice.js";
 import { mergedNotices, localDismissKey, localDismissMode, markInstanceDismissal } from "../announcements.js";
 import { remoteAnnouncementPayloads, remoteDismissKey, remoteDismissMode } from "../remote-notices.js";
-import { isCompressionDisabled, listSessions, markDirty, memoryReport, peekSession, splitSessionWarnings, totalInFlight } from "../session.js";
-import { BILI_TUNNEL_HEADER, getDnsResolveStats } from "../tunnel-guard.js";
+import { anonymousIdentitySummary, listSessions, memoryReport, peekSession, splitSessionWarnings, totalInFlight } from "../session.js";
+import { BILI_TUNNEL_HEADER } from "../tunnel-guard.js";
 import { isLoopbackAddress } from "../util.js";
 import { clearUpstreamAlertsForHost, getUpstreamAlerts, getUpstreamHealthReport } from "../upstream-alerts.js";
 import { pckAblations } from "../pck-probe.js";
-import { egressSummary, formatUpstreamError, getUpstreamConnectionStatus, proxyDispatcher, recordUpstreamConnection, resetProxyCache, resolveProxyDecision } from "../upstream-proxy.js";
+import { formatUpstreamError, getUpstreamConnectionStatus, proxyDispatcher, recordUpstreamConnection, resetProxyCache, resolveProxyDecision } from "../upstream-proxy.js";
 import { detectStaleInstall, getLastInstall } from "../update.js";
 import { getPlannedUpgrade, getUpdatePolicyState } from "../update-policy.js";
-import { PACKAGE_NAME, VERSION, BUILD_COMMIT, INSTALL_PATH } from "../version.js";
+import { PACKAGE_NAME, VERSION, BUILD_COMMIT } from "../version.js";
 import { buildBlockContent, buildMessageContent, buildOverview, buildSessionDetail, buildSessionList, buildSessionPage, buildSessionTree, handleConfigGet, handleConfigPut, handlePackTemplatesGet, handlePricingGet, handleUserPackDelete, handleUserPackGet, handleUserPackPut, hiddenEmptyCount, renderUI, type BlockContentView } from "../web/index.js";
 import { handleChangelogGet } from "../web/changelog.js";
 import { kickBlogRefresh } from "../web/blog-refresh.js";
@@ -59,7 +53,6 @@ import { attributionStatusWire } from "./attribution-status.js";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { readLogFileLines, readLogLines } from "../log-file-lines.js";
-import { revealInFileManager, writeHandoffExport } from "../handoff-export.js";
 
 interface AdminCtx {
     opts: ProxyOptions;
@@ -68,10 +61,6 @@ interface AdminCtx {
     log: (level: string, msg: string) => void;
     instanceId: string;
     instanceStartedAt: number;
-    /** #4705: boot-time config-file content epoch (optional — absent on contexts
-     *  built before #4705); served on /__bili/health for the launcher's attach-time
-     *  stale-config check. */
-    startupConfigEpoch?: string;
     proxyWatchers: Set<number>;
     initialWatcherPid: number | null;
     /** #3544: last-heartbeat timestamps for hb-opted watchers (optional —
@@ -133,13 +122,7 @@ function isTrustedAdminOrigin(origin: string | undefined, host: string | undefin
         // rebinding attacks arrive with http/https attacker hostnames and
         // still fail the hostname check below. Any other custom scheme or a
         // different dsh-app hostname stays rejected.
-        // #5201: DSH Desktop 0.13.0 moved its renderer to the dsh-desktop
-        // scheme (--standard-schemes/--cors-schemes/--fetch-schemes), so the
-        // settings pane probe arrives as Origin: dsh-desktop://app. Admit it
-        // exactly like dsh-app://app above — same argument holds (only the
-        // Electron app can mint that scheme, and the loopback Host check is
-        // the real boundary).
-        if (parsed.protocol === "dsh-app:" || parsed.protocol === "dsh-desktop:") {
+        if (parsed.protocol === "dsh-app:") {
             return normalizeAdminHostname(parsed.hostname) === "app";
         }
         if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
@@ -218,30 +201,8 @@ function auxProxyShot(opts: ProxyOptions): { proxy: string | null; source: strin
     }
 }
 
-// #5300: parse /__bili/session/<id>/compress → decoded id, or undefined when
-// the shape doesn't match (method is judged by the caller; query strings are
-// tolerated and stripped). Exact-match discipline: ids never contain "/",
-// overlong or malformed encodings are rejected rather than guessed.
-const SESSION_COMPRESS_PREFIX = "/__bili/session/";
-const SESSION_COMPRESS_SUFFIX = "/compress";
-function sessionCompressIdFromUrl(url: string | undefined): string | undefined {
-    if (!url || !url.startsWith(SESSION_COMPRESS_PREFIX)) return undefined;
-    const rest = url.slice(SESSION_COMPRESS_PREFIX.length);
-    const q = rest.indexOf("?");
-    const pathPart = q === -1 ? rest : rest.slice(0, q);
-    if (!pathPart.endsWith(SESSION_COMPRESS_SUFFIX) || pathPart.length <= SESSION_COMPRESS_SUFFIX.length) return undefined;
-    let id: string;
-    try {
-        id = decodeURIComponent(pathPart.slice(0, pathPart.length - SESSION_COMPRESS_SUFFIX.length));
-    } catch {
-        return undefined;
-    }
-    if (id.length === 0 || id.length > 512 || id.includes("/")) return undefined;
-    return id;
-}
-
 export async function handleAdminRoute(req: http.IncomingMessage, res: http.ServerResponse, ctx: AdminCtx): Promise<void> {
-    const { opts, core, config, log, instanceId, instanceStartedAt, startupConfigEpoch, proxyWatchers, initialWatcherPid, watcherLastSeen } = ctx;
+    const { opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, watcherLastSeen } = ctx;
     // SECURITY: the /__bili/ management endpoints (config read/write, reload,
     // session stats) are privileged — a remote caller who can reach them can
     // rewrite upstream routing to exfiltrate API keys (MITM). Restrict them
@@ -298,35 +259,19 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         res.end(JSON.stringify(getUpstreamHealthReport()));
         return;
     }
-    if (req.method === "GET" && req.url === "/__bili/audit/offline") return sendAuditOffline(res);
     if (req.method === "GET" && (req.url === "/__bili/sessions" || req.url?.startsWith("/__bili/sessions?"))) return sendWebSessions(res, req);
     if (req.method === "GET" && req.url?.startsWith("/__bili/logs")) return sendWebLogs(res, req);
     if (req.method === "GET" && req.url?.startsWith("/__bili/diagnostics")) return await sendDiagnostics(res, req.url);
     if (req.method === "GET" && req.url?.startsWith("/__bili/sessions/") && req.url.endsWith("/detail")) return sendWebSessionDetail(res, req.url);
     // #4173: compact fold-edge feed for the live tree thumbnail (5s client poll).
     if (req.method === "GET" && req.url?.startsWith("/__bili/sessions/") && req.url.endsWith("/tree")) return sendWebSessionTree(res, req.url);
-    // #7233: the existing handoff download button writes through the server
-    // so the file can land in Downloads and get revealed in the OS file manager.
-    if (req.method === "POST" && req.url !== undefined && isHandoffExportPath(req.url)) return await sendHandoffExport(res, req.url);
     // #3917: one block's original text for the 压缩结构 tree — lazy per click, so
     // the detail payload never carries whole originals.
     if (req.method === "GET" && req.url !== undefined && isBlockContentPath(req.url)) return sendWebBlockContent(res, req.url);
     // #3917: one folded message's text, addressed by its mNNNNN ref — the leaf
     // rows of the tier tree fetch their bytes one click at a time.
     if (req.method === "GET" && req.url !== undefined && isSessionMessagePath(req.url)) return sendWebSessionMessage(res, req.url);
-    // #5024: the local convenience routes below (welcome page + favicon) must
-    // only answer requests addressed to THIS gateway. In MITM mode a decrypted
-    // vhost request (e.g. GET https://chatgpt.com/) re-enters this same handler
-    // carrying the UPSTREAM vhost's Host header; matching on path alone 302'd
-    // real browser navigation onto the local admin UI, answered the JSON health
-    // fallback instead of forwarding, and served bili's own icon for the
-    // vhost's favicon probe. Foreign-Host requests fall through to the normal
-    // forward path, exactly like every other path. The trusted-hostname gate
-    // is the same identity judgment the /__bili/ origin check uses (#1537):
-    // loopback names (+ concrete bind host), port-insensitive so SSH forwards
-    // keep working.
-    const addressedToGateway = isTrustedAdminOrigin(req.headers.origin, req.headers.host, adminTrustedHostnames(opts.host));
-    if (req.method === "GET" && req.url === "/" && addressedToGateway) {
+    if (req.method === "GET" && req.url === "/") {
         // Browser visits root → redirect to the web UI. curl / health probes
         // (Accept: */* or no Accept) still get the JSON health check so
         // existing scripts and Docker-style health probes keep working.
@@ -348,10 +293,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     // client ever asks for. The panel page declares the bundled icon (page.ts)
     // so well-behaved browsers fetch it once and cache it; this route is what
     // serves those bytes (plus the backstop for probes that skip the page).
-    // #5024: same addressed-to-gateway gate as the welcome route above — a
-    // MITM vhost's own favicon probe (Host: <vhost>) must forward, not get
-    // answered with bili's icon bytes.
-    if (req.method === "GET" && req.url?.split("?", 2)[0] === "/favicon.ico" && addressedToGateway) {
+    if (req.method === "GET" && req.url?.split("?", 2)[0] === "/favicon.ico") {
         res.writeHead(200, { "content-type": "image/x-icon", "cache-control": "no-cache" });
         res.end(Buffer.from(FAVICON_ICO_BASE64, "base64"));
         return;
@@ -371,7 +313,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         // operators can see whether this proxy dies with its sessions (armed)
         // or outlives them all (daemon squatting a stable port).
         const aux = auxProxyShot(opts);
-        res.end(JSON.stringify({ ok: true, upstream: opts.upstream, version: VERSION, commit: BUILD_COMMIT, installPath: INSTALL_PATH, instanceId, pid: process.pid, startedAt: instanceStartedAt, blindTunnels: getBlindTunnelStats(), auxProxy: aux.proxy, auxProxySource: aux.source, watchdog: { armed: initialWatcherPid !== null, parentPid: initialWatcherPid ?? undefined, watchers: [...proxyWatchers] } }));
+        res.end(JSON.stringify({ ok: true, upstream: opts.upstream, version: VERSION, commit: BUILD_COMMIT, instanceId, pid: process.pid, startedAt: instanceStartedAt, blindTunnels: getBlindTunnelStats(), mitmHandshakeRejects: getMitmHandshakeRejectStats(), auxProxy: aux.proxy, auxProxySource: aux.source, watchdog: { armed: initialWatcherPid !== null, parentPid: initialWatcherPid ?? undefined, watchers: [...proxyWatchers] } }));
         return;
     }
     // Web config UI (served as HTML, separate from the JSON health check above).
@@ -490,12 +432,14 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             opts.auxProxyFallback = fresh.auxProxyFallback;
             opts.compress = fresh.compress;
             opts.compat = fresh.compat;
-            // #5930: the applied file generation travels with the options it was read from.
-            opts.configSourceEpoch = fresh.configSourceEpoch;
             // #5079: routing must hot-apply too — the web switch changes it live.
             opts.promptCache = fresh.promptCache;
             resetProxyCache();
-            applyRouteTables(opts);
+            for (const k of Object.keys(opts.routes)) delete opts.routes[k];
+            Object.assign(opts.routes, loadRoutes());
+            opts.namedProviders ??= {};
+            for (const k of Object.keys(opts.namedProviders)) delete opts.namedProviders[k];
+            Object.assign(opts.namedProviders, loadNamedProviders());
         }, opts.port);
     }
     if (req.method === "POST" && req.url === "/__bili/config/reload") return handleConfigReload(opts, res, log);
@@ -561,7 +505,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             // they are user-initiated diagnostics, not live-traffic evidence.
             recordUpstreamConnection(targetUrl, proxyUrl, error, decision.skippedProxy);
             res.writeHead(502, { "content-type": "application/json" });
-            res.end(JSON.stringify({ error: formatUpstreamError(error, targetUrl, proxyUrl, decision.skippedProxy, decision.source, decision.routeKey) }));
+            res.end(JSON.stringify({ error: formatUpstreamError(error, targetUrl, proxyUrl, decision.skippedProxy) }));
         }
         return;
     }
@@ -574,9 +518,9 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     if (req.method === "GET" && req.url === "/__bili/plugin/manifest") {
         // [#1271/#1278] kernelConfig carries no file/global compress settings; resolve the
         // GLOBAL view exactly like the request path does (applyCompressSettings) so every
-        // opt-in tool — absorb (#1278) — is advertised exactly when the
+        // opt-in tool — acp_retrieve (#1271), absorb (#1278) — is advertised exactly when the
         // operator enabled it at the global level. Unset fields floor to kernel defaults
-        // (applyCompressSettings); per-request/route overrides
+        // (DEFAULT_CCR_CONFIG et al. inside applyCompressSettings); per-request/route overrides
         // are still enforced at execution time, so the manifest stays conservative as #1192
         // requires. Do not "simplify" this back to `config`.
         // #3243: pass the pack surface's tool descriptions too — resolved from the SAME
@@ -584,16 +528,11 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         // tool descriptions follow the top-level promptPack while per-request system prompts
         // may still honor deeper provider/model levels.
         const packSurface = resolveCompressSurfaceDetailed(opts.compress ?? {});
-        // #8156: the manifest is static (served before any request), so it must
-        // advertise an upper bound over EVERY statically-known external-summary
-        // chain — global + every provider/model — not just the global one. The
-        // executor honours the per-request cascade, so a deeper chain with a
-        // longer budget would otherwise leave the caller on the 60s floor.
-        const maxToolDurationMs = externalSummaryMaxToolDurationMsAcross(opts.compress, opts.routes);
-        return handlePluginManifest(res, applyCompressSettings(config, opts.modelContextLimit, opts.compress, { ...agentProviderRecipes(), ...opts.namedProviders ?? {} }), packSurface.surface.toolPrompts, maxToolDurationMs);
+        return handlePluginManifest(res, applyCompressSettings(config, opts.modelContextLimit, opts.compress, { ...agentProviderRecipes(), ...opts.namedProviders ?? {} }), packSurface.surface.toolPrompts);
     }
     if (req.method === "GET" && req.url?.split("?")[0] === "/__bili/plugin/snapshot") {
-        return await handlePluginSnapshot(new URL(req.url, "http://localhost").searchParams.get("conversationId") ?? "", res);
+        const query = new URL(req.url, "http://localhost").searchParams;
+        return await handlePluginSnapshot(query.get("conversationId") ?? "", res, query.get("mode") === "raw" ? "raw" : undefined);
     }
     if (req.method === "POST" && req.url === "/__bili/plugin/fork") {
         try {
@@ -638,10 +577,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 1 || pid === process.pid) {
                 res.writeHead(400, { "content-type": "application/json" });
                 res.end(JSON.stringify({ ok: false, error: "expected { pid: <integer>, hb?: true }" }));
-            } else if (initialWatcherPid === null && process.env.BILI_LAUNCHER_LANE === undefined) {
-                // #7482: a lane proxy started without a parent pid (walk miss)
-                // still takes watchers — it relies on the MCP child to detect
-                // session end. Daemons (no BILI_LAUNCHER_LANE) stay daemons.
+            } else if (initialWatcherPid === null) {
                 res.writeHead(409, { "content-type": "application/json" });
                 res.end(JSON.stringify({ ok: false, error: "watchdog not armed (no parent pid) — this proxy does not take watchers" }));
             } else {
@@ -706,7 +642,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
                 res.end(JSON.stringify({ ok: false, error: "unified store unavailable mid-call" }));
                 return;
             }
-            log("info", `[admin] POST /__bili/storage/gc — archived=${result.archived} skipped=${result.skipped} contentRowsDeleted=${result.contentRowsDeleted} vacuum=${vacuum ?? "none"}`);
+            log("info", `[admin] POST /__bili/storage/gc — archived=${result.archived} contentRowsDeleted=${result.contentRowsDeleted} vacuum=${vacuum ?? "none"}`);
             res.writeHead(200, { "content-type": "application/json" });
             res.end(JSON.stringify({ ok: true, ...result }));
             return;
@@ -728,9 +664,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
                 return;
             }
             const dst = typeof parsed.dst === "string" && parsed.dst.length > 0 ? parsed.dst : undefined;
-            // #7561: async — VACUUM INTO runs in a worker thread, so the proxy
-            // (and /__bili/health) keep answering for the whole copy.
-            const result = await store.unifiedBackup(dst);
+            const result = store.unifiedBackup(dst);
             log("info", `[admin] POST /__bili/storage/backup — ok=${result.ok} path=${result.path ?? "-"} bytes=${result.bytes ?? 0}`);
             res.writeHead(result.ok ? 200 : 409, { "content-type": "application/json" });
             res.end(JSON.stringify(result));
@@ -759,62 +693,6 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             log("info", `[admin] POST /__bili/storage/restore ${parsed.sessionId} → ${JSON.stringify(result)}`);
             res.writeHead(result?.ok ? 200 : 404, { "content-type": "application/json" });
             res.end(JSON.stringify({ ok: result?.ok === true, error: result?.reason ?? (result ? undefined : "unified store unavailable") }));
-            return;
-        } catch (err) {
-            res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: String(err) }));
-            return;
-        }
-    }
-    // #5300: per-session compression opt-out — the scope between the
-    // global/provider/model compress merge and all-or-nothing route
-    // passthrough. Flag lives in session.metadata (persisted with the record,
-    // survives restarts); EXACT id match only — a silent prefix/label mis-hit
-    // would defeat the feature's purpose (no silent folding). Excluded
-    // sessions take the pipeline's verbatim-forward tail (handle.ts): no fold,
-    // no nudge, no injection, no preflight, no marker; window overflow surfaces
-    // as an explicit upstream error instead of a quiet fold. Loopback-gated
-    // like every /__bili/ route.
-    const sessionCompressId = req.method === "GET" || req.method === "POST" ? sessionCompressIdFromUrl(req.url) : undefined;
-    if (req.method === "GET" && sessionCompressId !== undefined) {
-        const id = sessionCompressId;
-        const resident = peekSession(id);
-        if (resident) {
-            res.writeHead(200, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: true, sessionId: id, compression: { enabled: !isCompressionDisabled(resident) }, resident: true }));
-            return;
-        }
-        const loaded = await getStore().loadAsync(id);
-        if (!loaded) {
-            res.writeHead(404, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: `unknown session "${id}" — no such record in this proxy instance` }));
-            return;
-        }
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: true, sessionId: id, compression: { enabled: !isCompressionDisabled(loaded) }, resident: false }));
-        return;
-    }
-    if (req.method === "POST" && sessionCompressId !== undefined) {
-        const id = sessionCompressId;
-        try {
-            const parsed = JSON.parse((await readBody(req)).toString("utf8")) as { enabled?: unknown };
-            if (typeof parsed.enabled !== "boolean") {
-                res.writeHead(400, { "content-type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: 'expected { "enabled": true|false }' }));
-                return;
-            }
-            const session = peekSession(id);
-            if (!session) {
-                res.writeHead(404, { "content-type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: `unknown session "${id}" — not resident in this proxy instance; a model request under its id re-binds it` }));
-                return;
-            }
-            if (parsed.enabled) delete session.metadata.compressionDisabled;
-            else session.metadata.compressionDisabled = true;
-            markDirty(session);
-            log("info", `[admin] POST /__bili/session/${id}/compress — compression ${parsed.enabled ? "re-enabled" : "disabled"} (#5300)`);
-            res.writeHead(200, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: true, sessionId: id, compression: { enabled: parsed.enabled } }));
             return;
         } catch (err) {
             res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
@@ -927,41 +805,6 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             return;
         }
     }
-    // #7912: egress checkpoint rollback — roll the session's egress plane back
-    // to a surviving checkpoint floor (materialize both state replicas from
-    // the checkpoint rings + truncate both flows + the usage stream to the
-    // boundary, in ONE transaction). Loopback-gated like every /__bili/ route;
-    // 501 in legacy mode.
-    if (req.method === "POST" && req.url === "/__bili/admin/egress/rollback") {
-        try {
-            const parsed = JSON.parse((await readBody(req)).toString("utf8")) as { sessionId?: unknown; ckptSeq?: unknown };
-            if (typeof parsed.sessionId !== "string" || parsed.sessionId.length === 0) {
-                res.writeHead(400, { "content-type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: "expected { sessionId: string, ckptSeq: number }" }));
-                return;
-            }
-            if (typeof parsed.ckptSeq !== "number" || !Number.isInteger(parsed.ckptSeq) || parsed.ckptSeq < 1) {
-                res.writeHead(400, { "content-type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: "expected { sessionId: string, ckptSeq: number } — ckptSeq must be a positive integer" }));
-                return;
-            }
-            const store = getStore()?.egressOpLogStore() ?? null;
-            if (!store) {
-                res.writeHead(501, { "content-type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: "requires the unified store — start this instance with BILI_STORAGE_UNIFIED=shadow|full (or storage.unified in the config file)" }));
-                return;
-            }
-            const { opSeq, blockOpSeq } = store.egressRollback(parsed.sessionId, parsed.ckptSeq);
-            log("info", `[admin] POST /__bili/admin/egress/rollback session=${parsed.sessionId.slice(0, 12)}… ckptSeq=${parsed.ckptSeq} opSeq=${opSeq} blockOpSeq=${blockOpSeq}`);
-            res.writeHead(200, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: true, opSeq, blockOpSeq }));
-            return;
-        } catch (err) {
-            res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: String(err) }));
-            return;
-        }
-    }
     // #2671 Phase 2: replica/checkpoint management over the unified store.
     // Loopback-gated like every /__bili/ route; 501 in legacy mode so the
     // operator knows the knob, not the URL, is what is missing.
@@ -994,7 +837,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             // kernel-state-at-now, which is inconsistent).
             if (resident && resident.metadata["egressAuthority"] === true) {
                 // #7577 (dual clocks, owner ruling 2026-11-24): the point-fork
-                // watermark is the FLOW clock — egressStateMaxSeq (eg_flow's
+                // watermark is the FLOW clock — egressStateMaxSeq (egress_flow's
                 // own MAX). Block rows carry their own op_seq clock plus a
                 // flow_op_seq pointer, so they align to this watermark with no
                 // separate high-water to chase.
@@ -1152,8 +995,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             const report = parseAgentProviderReport(JSON.parse(body.toString("utf8")));
             recordAgentProviders(report.agent, report.registered);
             const names = Object.keys(report.registered).sort();
-            if (report.clear) log("info", `[agent-providers] ${report.agent} explicitly cleared its provider layer (clear: true) (#7037)`);
-            else log("info", `[agent-providers] ${report.agent} registered: ${names.join(", ") || "(none)"} (#2336)`);
+            log("info", `[agent-providers] ${report.agent} registered: ${names.join(", ") || "(none)"} (#2336)`);
             for (const s of report.skipped) log("warn", `[agent-providers] ${report.agent} skipped ${s.name}: ${s.reason} (this provider stays unresolved) (#2585)`);
             res.writeHead(200, { "content-type": "application/json" });
             res.end(JSON.stringify({ ok: true, agent: report.agent, registered: names, skipped: report.skipped }));
@@ -1190,50 +1032,10 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             return;
         }
     }
-    if (req.method === "POST" && req.url === "/__bili/plugin/unrouted") {
-        // #3714: direct-through-unrecognized-endpoint report from a host plugin —
-        // first-sighting of each distinct endpoint only; healthy/routed traffic
-        // never hits this route.
-        try {
-            const body = await readBody(req);
-            handlePluginUnrouted(body.toString("utf8"), res);
-            return;
-        } catch (err) {
-            res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: String(err) }));
-            return;
-        }
-    }
-    if (req.method === "POST" && req.url === "/__bili/plugin/bypass") {
-        // #6641: client-side bypass report from a host plugin (dsh lane) — a
-        // model request whose URL is not a recognized model endpoint was sent
-        // DIRECT (uncompressed), so the proxy never saw it.
-        try {
-            const body = await readBody(req);
-            handlePluginBypass(body.toString("utf8"), res);
-            return;
-        } catch (err) {
-            res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: String(err) }));
-            return;
-        }
-    }
     if (req.method === "POST" && req.url === "/__bili/plugin/compact") {
         try {
             const body = await readBody(req);
             handlePluginCompact(body.toString("utf8"), res);
-            return;
-        } catch (err) {
-            res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: String(err) }));
-            return;
-        }
-    }
-    if (req.method === "POST" && req.url === "/__bili/plugin/compress") {
-        // #6199: fold before the host's own auto-compaction (pi session_before_compact).
-        try {
-            const body = await readBody(req);
-            await handlePluginCompress(body.toString("utf8"), res);
             return;
         } catch (err) {
             res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
@@ -1247,20 +1049,6 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         try {
             const body = await readBody(req);
             handlePluginSessionName(body.toString("utf8"), res);
-            return;
-        } catch (err) {
-            res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: String(err) }));
-            return;
-        }
-    }
-    if (req.method === "POST" && req.url === "/__bili/plugin/delete") {
-        // #2935: host-side conversation deletion co-deletes this conversation's
-        // compression artifacts. Inherits the /__bili/ loopback + trusted-origin
-        // gate above — no web-UI surface is exposed for it (anti-misfire).
-        try {
-            const body = await readBody(req);
-            handlePluginDelete(body.toString("utf8"), res);
             return;
         } catch (err) {
             res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
@@ -1282,15 +1070,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         } catch {
             // fs hiccup: report the running version only, never fail the 404
         }
-        // #7057: a browser probe (the dsh context tab) sends an Origin header;
-        // without an echo the browser refuses to surface this 404 body and the
-        // panel reports "Failed to fetch" instead of the readable error. The
-        // request already passed the trusted-origin gate above, so echoing is
-        // purely about making the error legible — no new origin is admitted.
-        const notFoundHeaders: Record<string, string> = { "content-type": "application/json" };
-        const probeOrigin = req.headers.origin;
-        if (typeof probeOrigin === "string" && probeOrigin.length > 0) notFoundHeaders["access-control-allow-origin"] = probeOrigin;
-        res.writeHead(404, notFoundHeaders);
+        res.writeHead(404, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: { type: "not_found", message: "no such management endpoint", version: VERSION, commit: BUILD_COMMIT, diskVersion, stale } }));
         return;
     }
@@ -1300,15 +1080,19 @@ function handleConfigReload(opts: ProxyOptions, res: http.ServerResponse, log: (
     // Hot-reload routes from the config file into the running process — no
     // restart needed. Routes and the global compress block are re-read;
     // port/host/upstream stay as-is (the listen socket is already bound).
-    // Shared helper (config.ts applyRouteTables): re-reads the route/proxy tables
-    // from the file and swaps them into opts in place (same object reference the
-    // in-flight handle() closures captured), stamping the #6644 change tracker.
-    const names = applyRouteTables(opts);
+    // Mutates opts.routes in place so all in-flight handle() closures that
+    // captured `opts` see the new routes.
+    const fresh = loadRoutes();
+    // Clear and refill the SAME object reference so resolveUpstream/resolveContextLimit
+    // (which read opts.routes) pick up the new entries without needing reassignment.
+    for (const k of Object.keys(opts.routes)) delete opts.routes[k];
+    Object.assign(opts.routes, fresh);
+    opts.namedProviders ??= {};
+    for (const k of Object.keys(opts.namedProviders)) delete opts.namedProviders[k];
+    Object.assign(opts.namedProviders, loadNamedProviders());
     const reloaded = loadOptions();
     opts.compress = reloaded.compress;
     opts.compat = reloaded.compat;
-    // #5930: the reloaded file generation travels with the options it was read from.
-    opts.configSourceEpoch = reloaded.configSourceEpoch;
     opts.imageBilling = reloaded.imageBilling;
     opts.imageTokenCap = reloaded.imageTokenCap;
     // #6003 phase 2: egress transforms are file-only, so pull them off the fresh
@@ -1320,6 +1104,7 @@ function handleConfigReload(opts: ProxyOptions, res: http.ServerResponse, log: (
     // removed/changed don't leak for the process lifetime. The next request
     // re-creates the needed agent lazily via proxyDispatcher().
     resetProxyCache();
+    const names = Object.keys(fresh);
     log("info", `[acp-web] routes hot-reloaded (${names.length} providers): ${names.join(", ") || "(none)"}`);
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({ ok: true, count: names.length, routes: names }));
@@ -1554,10 +1339,7 @@ function replicaIdFromUrl(url: string, suffix = ""): string | null {
 /** GET /__bili/memory — resident-pool diagnostics (#R3): process numbers plus
  * the per-session resident breakdown (lastMessages / pluginSnapshot /
  * blockContents / contentStore / state / other). Read-only, loopback-gated
- * with the rest of /__bili. Top 25 sessions by bytes.
- * #3437: cpuUserNs/cpuSystemNs are cumulative since process start — samplers
- * take deltas between polls. Normalization: core-equivalents = Δns / Δwall_ns
- * (1.0 = one core fully busy); Task-Manager-style percent = Δns / (Δwall_ns × cpus). */
+ * with the rest of /__bili. Top 25 sessions by bytes. */
 async function sendMemoryReport(res: http.ServerResponse): Promise<void> {
     let peakRssBytes: number | null = null;
     try {
@@ -1568,12 +1350,11 @@ async function sendMemoryReport(res: http.ServerResponse): Promise<void> {
         // non-linux: peak stays null
     }
     const mu = process.memoryUsage();
-    const cu = process.cpuUsage();
     const report = memoryReport();
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({
         ok: true,
-        process: { rssBytes: mu.rss, heapUsedBytes: mu.heapUsed, heapTotalBytes: mu.heapTotal, externalBytes: mu.external, peakRssBytes, cpuUserNs: cu.user, cpuSystemNs: cu.system, cpus: os.cpus().length },
+        process: { rssBytes: mu.rss, heapUsedBytes: mu.heapUsed, heapTotalBytes: mu.heapTotal, externalBytes: mu.external, peakRssBytes },
         pool: report.pool,
         breakdown: report.breakdown,
         sessions: report.sessions.slice(0, 25),
@@ -1631,9 +1412,6 @@ function sendStats(res: http.ServerResponse): void {
         const js = readProjSwitchStats(s);
         return {
             id: s.id,
-            codexClient:
-                typeof s.metadata.clientHint === "string" &&
-                isCodexClient({ "user-agent": s.metadata.clientHint }),
             protocol: s.meta.protocol,
             upstream: s.meta.upstreamOrigin,
             label: s.meta.label,
@@ -1641,11 +1419,6 @@ function sendStats(res: http.ServerResponse): void {
             requests: s.stats.requests,
             contextTokens: s.stats.contextTokens,
             contextTokensSource: s.stats.contextTokensSource,
-            // #5928: nudge meter has nothing to read on this key yet (no usage
-            // report, no prior-turn estimate) — decideNudge is structurally
-            // idle here until the next measured turn; pair with the warn-level
-            // nudge line in bili.log.
-            nudgeBaselineUnknown: s.stats.lastInputTokens <= 0 && (s.stats.localInputEstimate ?? 0) <= 0,
             inputTokens: s.stats.inputTokens,
             cachedTokens: s.stats.cachedTokens,
             outputTokens: s.stats.outputTokens,
@@ -1677,7 +1450,7 @@ function sendStats(res: http.ServerResponse): void {
         };
     });
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ sessions, blindTunnels: getBlindTunnelStats(), unrecognizedPaths: getUnrecognizedPathStats(), refusedForeignPaths: getRefusedForeignPathStats(), conflicts: summarizeConflicts(all) }, null, 2));
+    res.end(JSON.stringify({ sessions, blindTunnels: getBlindTunnelStats(), mitmHandshakeRejects: getMitmHandshakeRejectStats(), unrecognizedPaths: getUnrecognizedPathStats(), conflicts: summarizeConflicts(all) }, null, 2));
 }
 
 /** #2152: the `advisory` field exposed by BOTH /__bili/status and /__bili/overview —
@@ -1741,14 +1514,17 @@ async function sendStatus(res: http.ServerResponse, opts: ProxyOptions, laneHost
         // fs hiccup: report running state only, never fail the status endpoint
     }
     res.writeHead(200, { "content-type": "application/json" });
-    const splitWarnings = splitSessionWarnings(listSessions());
+    const statusSessions = listSessions();
+    const splitWarnings = splitSessionWarnings(statusSessions);
     for (const w of splitWarnings) {
         if (!splitWarnedBases.has(w.base)) {
             splitWarnedBases.add(w.base);
             loggerLog("warn", `split-session canary (#2170): conversation ${w.base} has live traffic under multiple session keys (design persona forks are excluded): ${w.sessions.map((s) => `${s.id} (requests=${s.requests})`).join("; ")}. For a non-persona host this is the #2165 failure shape (stolen anchor / never-compressing split) — investigate if unexpected.`);
         }
     }
-    res.end(JSON.stringify({ version: VERSION, commit: BUILD_COMMIT, origin: laneHost ?? null, diskVersion, stale, lastInstall, updateReady: updateReadyPayload(), autoRestartOnUpdate: opts.autoRestartOnUpdate, advisory: currentAdvisoryPayload(), resolverWedge: getResolverWedgeState(), updatePolicy: updatePolicyPayload(), pluginAdvisories: detectCostAdvisories(process.env), inFlight: totalInFlight(), splitSessions: splitWarnings, conflicts: summarizeConflicts(listSessions()), storage: storageStatusWire(), snapshotShadow: snapshotShadowStatusWire(), attribution: attributionStatusWire(), compressConfigError: pendingCompressValidationError() ?? null }, null, 2));
+    // #4776: count anonymous births separately from the shared-base split canary.
+    const anonymousIdentity = anonymousIdentitySummary(statusSessions);
+    res.end(JSON.stringify({ version: VERSION, commit: BUILD_COMMIT, origin: laneHost ?? null, diskVersion, stale, lastInstall, updateReady: updateReadyPayload(), autoRestartOnUpdate: opts.autoRestartOnUpdate, advisory: currentAdvisoryPayload(), resolverWedge: getResolverWedgeState(), updatePolicy: updatePolicyPayload(), pluginAdvisories: detectCostAdvisories(process.env), inFlight: totalInFlight(), splitSessions: splitWarnings, anonymousIdentity, conflicts: summarizeConflicts(statusSessions), storage: storageStatusWire(), snapshotShadow: snapshotShadowStatusWire(), attribution: attributionStatusWire(), throttle429: { enabled: throttle429Enabled(), source: throttle429Source() } }, null, 2));
 }
 
 // #2090 plan A — read-only view backing the web UI's "Signed upstreams" card:
@@ -1756,7 +1532,7 @@ async function sendStatus(res: http.ServerResponse, opts: ProxyOptions, laneHost
 // plus the remembered refusals and which of them are still unresolved.
 function sendResignStatus(res: http.ServerResponse): void {
     const names = new Set<string>([...Object.keys(KNOWN_SIGNATURE_SCHEMES), ...Object.keys(readPendingRefusals())]);
-    const schemes: Record<string, { known?: { label: string; source: string; builtIn?: boolean; note?: string; noteZh?: string }; builtIn: boolean; enabled: boolean; passthrough: boolean; passthroughApplies: boolean }> = {};
+    const schemes: Record<string, { known?: { label: string; source: string; builtIn?: boolean }; builtIn: boolean; enabled: boolean; passthrough: boolean; passthroughApplies: boolean }> = {};
     for (const name of [...names].sort()) {
         const st = resolveResignSettings(process.env, undefined, name);
         schemes[name] = { known: KNOWN_SIGNATURE_SCHEMES[name], builtIn: name === APIG_RESIGN_SCHEME, enabled: st.enabled, passthrough: st.passthrough, passthroughApplies: name === APIG_RESIGN_SCHEME };
@@ -1770,20 +1546,6 @@ function sendResignStatus(res: http.ServerResponse): void {
         pending: readPendingRefusals(),
         unresolved: Object.keys(unresolvedRefusals()),
     }, null, 2));
-}
-
-// #2504 switch A — counts-only readout for the offline audit lane. Inherits
-// every gate above (loopback + trusted origin + tunnel marker); content never
-// leaves the sessions dir — only token/file counts are reported here.
-function sendAuditOffline(res: http.ServerResponse): void {
-    const report = getAuditOfflineReport();
-    if (report === null) {
-        res.writeHead(202, { "content-type": "application/json" });
-        res.end(JSON.stringify({ status: "pending", note: "offline audit scan not completed yet for this process (audit.offline.enabled off, or scan still running)" }, null, 2));
-        return;
-    }
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify(report, null, 2));
 }
 
 async function sendOverview(res: http.ServerResponse, opts: ProxyOptions, laneHost?: string): Promise<void> {
@@ -1819,21 +1581,19 @@ async function sendOverview(res: http.ServerResponse, opts: ProxyOptions, laneHo
         autoRestartOnUpdate: opts.autoRestartOnUpdate,
         advisory: currentAdvisoryPayload(),
         resolverWedge: getResolverWedgeState(),
-        egress: egressSummary(opts.routes, opts.proxy, opts.upstream, opts.proxyFallback),
         updatePolicy: updatePolicyPayload(),
         pluginAdvisories: detectCostAdvisories(process.env),
         hostPluginNotices: visibleHostPluginNotices(process.env),
         notices: mergedNotices(process.env, remoteAnnouncementPayloads()),
         inFlight: totalInFlight(),
         blindTunnels: getBlindTunnelStats(),
+        mitmHandshakeRejects: getMitmHandshakeRejectStats(),
         conflicts: summarizeConflicts(listSessions()),
         passthrough: { enabled: !!opts.passthrough, source: opts.passthroughSource },
         alerts: getUpstreamAlerts(),
         pckSuppressions: pckAblations(),
         storage: storageStatusWire(),
         attribution: attributionStatusWire(),
-        unrouted: unroutedStatusWire(),
-        autoReviewBlock: { enabled: dshAutoReviewBlockEnabled(), ...autoReviewBlockStats() },
     }, null, 2));
 }
 
@@ -1850,7 +1610,7 @@ async function sendDiagnostics(res: http.ServerResponse, url: string | null): Pr
     res.end(JSON.stringify(await buildDiagnostics(topic), null, 2));
 }
 
-/** #1937：携带搜索、协议、客户端、状态、层级、side/sub 开关或分页参数时，启用服务端筛选分页。
+/** #1937：携带搜索、协议、客户端、状态或分页参数时，启用服务端筛选分页。
  *  无参数时保留原响应结构，兼容旧界面；每页最多返回 200 条。 */
 async function sendWebSessions(res: http.ServerResponse, req: http.IncomingMessage): Promise<void> {
     const u = new URL(req.url ?? "/__bili/sessions", "http://localhost");
@@ -1863,8 +1623,7 @@ async function sendWebSessions(res: http.ServerResponse, req: http.IncomingMessa
             u.searchParams.has("protocol") ||
             u.searchParams.has("client") ||
             u.searchParams.has("state") ||
-            u.searchParams.has("kind") ||
-            u.searchParams.has("children");
+            u.searchParams.has("kind");
         if (paged) {
             const rawSize = Number(u.searchParams.get("pageSize"));
             const pageSize = Number.isFinite(rawSize) && rawSize > 0 ? Math.min(Math.floor(rawSize), 200) : 50;
@@ -1881,7 +1640,6 @@ async function sendWebSessions(res: http.ServerResponse, req: http.IncomingMessa
                     client: u.searchParams.get("client") ?? undefined,
                     state,
                     kind,
-                    showChildren: u.searchParams.get("children") === "1",
                     page,
                     pageSize,
                 })),
@@ -2033,47 +1791,6 @@ async function sendWebSessionTree(res: http.ServerResponse, url: string): Promis
     }
     res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
     res.end(JSON.stringify(tree));
-}
-
-// #7233: `/__bili/sessions/<id>/handoff/export` — write the same Markdown the
-// browser used to download, then best-effort reveal it in the OS file manager.
-const HANDOFF_EXPORT_PATH = "/handoff/export";
-
-function isHandoffExportPath(url: string): boolean {
-    const q = url.indexOf("?");
-    const pathname = q === -1 ? url : url.slice(0, q);
-    return pathname.startsWith("/__bili/sessions/") && pathname.endsWith(HANDOFF_EXPORT_PATH);
-}
-
-async function sendHandoffExport(res: http.ServerResponse, url: string): Promise<void> {
-    const prefix = "/__bili/sessions/";
-    const pathname = url.split("?", 1)[0];
-    let id = "";
-    try {
-        id = decodeURIComponent(pathname.slice(prefix.length, -HANDOFF_EXPORT_PATH.length));
-    } catch {
-        // malformed percent-encoding → unknown session (404 below)
-    }
-    const detail = await buildSessionDetail(id);
-    if (!detail) {
-        res.writeHead(404, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: `unknown session: ${id}` }));
-        return;
-    }
-    if (!detail.handoffMd) {
-        res.writeHead(409, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: "session has no handoff markdown" }));
-        return;
-    }
-    try {
-        const filePath = writeHandoffExport(id, detail.handoffMd);
-        const revealed = handoffRevealEnabled() && await revealInFileManager(filePath);
-        res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
-        res.end(JSON.stringify({ ok: true, path: filePath, revealed }));
-    } catch (error) {
-        res.writeHead(500, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: `could not write handoff: ${String(error)}` }));
-    }
 }
 
 // #3917: `/__bili/sessions/<id>/block-content?blockId=bN&view=one|full`.

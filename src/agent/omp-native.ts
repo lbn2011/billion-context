@@ -21,15 +21,14 @@
 // /bili/ rewrite launch (BILI_PROVIDER_REWRITES) or an opt-out
 // (BILLION_CONTEXT_PLUGIN=0 / BILI_NATIVE_OMP=0).
 
-import { ensureProxyRunning, LAUNCHER_DEFAULT_HOST } from "../launcher.js";
-import { createBiliPlugin, createOmpDirectSendGuard, piDeclaredWindowForDirect } from "./pi.js";
+import { ensureProxyRunning, LAUNCHER_DEFAULT_HOST, SPAWN_BUDGET_MS } from "../launcher.js";
+import { createBiliPlugin, createOmpDirectSendGuard } from "./pi.js";
 import { applyOmpFirstEventTimeout, applyOmpMessageThreadsOff, markNativeHost, nativeAttachOrigin, nativeBootstrapGate, nativeProxyScriptPath, proxyEnvOrigin, setNativeOriginWaiter, singleFlight } from "./native-bootstrap.js";
 import { installNativeFetchIntercept, noteRoutedOrigin, observeRoutedOrigin, readyOrigin, setDeclaredModelEndpoints, type NativeInterceptState } from "./native-intercept.js";
 import { loadDeclaredModelEndpoints } from "../model-endpoints.js";
-import { armNativeLane, verifyAttachAndRecover as verifyAttachAndRecoverShared, type NativeLaneSpec } from "./native-attach.js";
 import { clearIncrementalProbe, hostMsgIdHintFor, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_ID_HEADER, newIncrementalTurnId, noteIncrementalAck, noteIncrementalRejection, planIncrementalTurn, probeIncrementalTurns, rememberOriginalBody, sweepStale, wireMessagesLookAnthropic, type IncrementalWireMessage } from "./incremental-client.js";
 import * as pfChannel from "./pf-channel.js";
-import { fetchProxyVersion } from "./shared.js";
+import { fetchProxyVersion, waitForProxyVersion } from "./shared.js";
 import { logHostEvent } from "./host-log.js";
 import { BILI_HOST_RECOVERY_OWNER_HEADER, BILI_HOST_RECOVERY_OWNER_OMP } from "../util.js";
 
@@ -76,10 +75,15 @@ const state: NativeInterceptState = {
     headersFor: () => ({ [BILI_HOST_RECOVERY_OWNER_HEADER]: BILI_HOST_RECOVERY_OWNER_OMP }),
 };
 
-// OMP's provider hook stamps the per-request host session in the body. Use
-// that same owner for the converted Anthropic turn as for a full resend.
-// A provider cache key may name the parent or be shared by many sessions.
-// #3329: each planned turn is keyed by a fresh
+// #3248 phase 2: incremental-turn divert for omp. omp never emits header
+// events, so the ONLY identity signal at the fetch layer is the
+// `prompt_cache_key` body field the omp extension stamps (pi.ts
+// stampPromptCacheKey — present exactly when the plugin is active). The
+// beforeSend hook reads it as the conversation id, plans the incremental
+// body, swaps init.body and stamps the plugin headers DIRECTLY ON init —
+// plugin mode is safe here: x-bili-plugin-conversation gets the same value
+// wire mode already resolves to via preferPromptCacheKeyIdentity, so the
+// session id does not fork. #3329: each planned turn is keyed by a fresh
 // per-request turn id stamped onto init's headers (x-bili-turn-id) —
 // several sessions share one provider URL, and keying the pending table by
 // URL mis-attributes a late response to whichever session planned last on
@@ -160,9 +164,9 @@ export async function ompIncrementalBeforeSend(url: string, init: RequestInit | 
             return;
         }
         if (parsed === null || typeof parsed !== "object") return;
-        const b = parsed as { messages?: unknown; model?: unknown; system?: unknown; biliOmpSessionId?: unknown };
+        const b = parsed as { messages?: unknown; model?: unknown; system?: unknown; prompt_cache_key?: unknown };
         if (typeof b.model !== "string" || !Array.isArray(b.messages)) { return; }
-        const sid = typeof b.biliOmpSessionId === "string" ? b.biliOmpSessionId.trim() : "";
+        const sid = typeof b.prompt_cache_key === "string" ? b.prompt_cache_key.trim() : "";
         if (sid.length === 0) { return; }
         // #5403/#5418: feed the SAME proven id list into the shared watermark
         // channel (the fetch chokepoint emits x-bili-pf-count + tail-ids; core
@@ -214,10 +218,6 @@ state.beforeSend = ompIncrementalBeforeSend;
 // direct send also drops the prompt_cache_key the plugin stamped (no proxy
 // strips it on that path).
 state.prepareDirectSend = createOmpDirectSendGuard();
-// #5032: arm the guard's second window source — omp never stamps a
-// context-window header (no before_provider_headers), so without this arm
-// the reader was always empty and oversized history egressed on outage.
-state.declaredWindowForDirect = piDeclaredWindowForDirect;
 
 export function ompIncrementalOnResponse(_url: string, response: Response, headers?: Record<string, string>): void {
     const turnId = headers?.[INCREMENTAL_TURN_ID_HEADER];
@@ -283,29 +283,74 @@ export function _setSpawnForTest(fn?: () => Promise<string | undefined>): void {
     _spawnForTest = fn;
 }
 
-/** #1135/#1365: shared since #5241 phase 1 — the lifecycle itself lives in
- *  native-attach.ts (one implementation for all lanes, behavior frozen by
- *  tests/contract-v2-stake-verify-attach.test.ts). This lane spec is the
- *  omp-specific surface: every origin write funnels through publishOrigin()
- *  so a test-pinned probe base (_setOmpOriginForTest) survives attach
- *  verify / respawn landing mid-suite; clearOrigin routes the fallback's
- *  state clear through the same guard. */
-const laneSpec: NativeLaneSpec = {
-    lane: "omp",
-    state,
-    spawnForTest: () => _spawnForTest,
-    bootstrap,
-    publish: (origin) => publishOrigin(origin),
-    unpublish: () => {
-        delete process.env.BILLION_CONTEXT_PROXY;
-    },
-    clearOrigin: () => publishOrigin(undefined, false),
-    onEvent: (level, message) => logHostEvent(level, "[native-client]", message),
-};
-
-/** Doc comment moved to native-attach.ts#verifyAttachAndRecover. */
+/** #1135/#1365: the attached origin can go stale — at startup (the owning
+ *  launcher exited before this process started) or at runtime (it exits while
+ *  this session still rides the shared proxy, #1130). Probe before trusting
+ *  it: healthy → keep attaching (a transient blip costs nothing — the session
+ *  never migrates). DEAD + routed-channel evidence (#1365: /bili/-baked model
+ *  traffic was observed at some origin) → the session's context lives at THAT
+ *  origin, so wait for the pinned target to come back (bounded by
+ *  BILI_ATTACH_HEALTH_DEADLINE_MS) instead of spawning — a second instance
+ *  would serve tools while the model channel stays pinned elsewhere and every
+ *  bili tool call 404s against it (unrecoverable split); the env is preserved
+ *  so the user's target stays declared. DEAD with no evidence after the grace
+ *  window (BILI_ATTACH_EVIDENCE_GRACE_MS) → unfreeze the preset env and fall
+ *  back to spawning our own proxy, re-arming respawn as a pure spawn. Resolves
+ *  to the origin the client should use — the (recovered) attach origin, the
+ *  fallback origin, or undefined when nothing came up. */
 export async function verifyAttachAndRecover(attachOrigin: string): Promise<string | undefined> {
-    return verifyAttachAndRecoverShared(laneSpec, attachOrigin);
+    // #1365: routed evidence outranks the planned origin — probe where the
+    // model channel actually points, not where the env says it should. An
+    // EXPLICIT BILLION_CONTEXT_ATTACH outranks both: it names the plugin API
+    // endpoint directly, and a routed model origin may be a plain model-only
+    // path (e.g. an admin-gated port) that never exposes the plugin manifest.
+    const explicitAttachOrigin = nativeAttachOrigin(process.env);
+    const home = explicitAttachOrigin ?? state.routedOrigin ?? attachOrigin;
+    const version = await fetchProxyVersion(home).catch(() => undefined);
+    if (version !== undefined) {
+        // Restore the readyOrigin short-circuit — a runtime recovery clears
+        // state.origin before re-probing, and a transient blip must not leave
+        // it dangling.
+        publishOrigin(home);
+        return home;
+    }
+    const pinned = explicitAttachOrigin ?? state.routedOrigin ?? (await observeRoutedOrigin(state));
+    if (pinned !== undefined) {
+        const back = await waitForProxyVersion(pinned);
+        if (back !== undefined) {
+            publishOrigin(back);
+            logHostEvent("info", "[native-client]", `bili-native(omp): attach target ${pinned} is healthy again — attached, no second instance spawned`);
+            return back;
+        }
+        logHostEvent(
+            "error",
+            "[native-client]",
+            explicitAttachOrigin !== undefined
+                ? `bili-native(omp): explicit attach target ${pinned} unreachable within the health deadline — refusing to spawn a second instance (your declared endpoint stays authoritative). Start your proxy at ${pinned} or unset BILLION_CONTEXT_ATTACH; bili keeps re-checking and self-heals when it comes back.`
+                : `bili-native(omp): attach target ${pinned} is down and this process's model channel is pinned to it — refusing to spawn a second instance (bili tools would 404 against the other one). Start your proxy at ${pinned} or unset BILLION_CONTEXT_PROXY; bili keeps re-checking and self-heals when it comes back.`,
+        );
+        state.origin = undefined;
+        return undefined;
+    }
+    logHostEvent("error", "[native-client]", `bili-native(omp): attach target ${attachOrigin} is not healthy — falling back to a spawned proxy`);
+    delete process.env.BILLION_CONTEXT_PROXY;
+    state.attach = false;
+    publishOrigin(undefined, false); // env already cleared above
+
+    const start = singleFlight(_spawnForTest ?? bootstrap);
+    state.respawn = start;
+    // #5507: requests racing THIS in-flight launcher spawn hold under the
+    // launcher's own bring-up budget too (rationale at the plan-time arm).
+    state.spawnWaitMs = SPAWN_BUDGET_MS + 10_000;
+    // Publish whatever origin lands on BOTH the shared state and the env —
+    // env readers (compaction reporter, /acp status) must never disagree with
+    // what the route resolves, whoever produced the origin.
+    const landed = start().then((o) => {
+        if (o !== undefined) publishOrigin(o);
+        return o;
+    });
+    state.ready = landed;
+    return landed;
 }
 
 const plan = planNativeOmp(process.env);
@@ -316,10 +361,6 @@ const plan = planNativeOmp(process.env);
  *  spawn mode stays test-guarded because bootstrap forks a real proxy. */
 export function armNativeOmp(p: typeof plan): void {
     if (p.mode === "off") return;
-    // #5241 phase 1: one native lane per process — a second, different lane
-    // would overwrite this lane's BILLION_CONTEXT_PROXY and fetch intercept
-    // (see native-attach.ts).
-    armNativeLane("omp");
     markNativeHost(process.env, "omp");
     if (p.mode === "attach") {
         state.attach = true;
@@ -357,6 +398,13 @@ export function armNativeOmp(p: typeof plan): void {
     } else if (process.env.NODE_TEST_CONTEXT === undefined) {
         const start = singleFlight(bootstrap);
         state.respawn = start;
+        // #5507: a request may hold out for an IN-FLIGHT spawn under the
+        // launcher's own bring-up budget (+margin for health settle) instead of
+        // degrading at the generic 15s readiness cap — same seam pi carries since
+        // #4516 (its #4515 report); this lane previously held only the 15s cap
+        // while its spawn budget was 60s. The attach-mode fallback above arms
+        // the same hold.
+        state.spawnWaitMs = SPAWN_BUDGET_MS + 10_000;
         // #1531: pi-native's #1243 pattern — before_provider_request reads the
         // proxy base from BILLION_CONTEXT_PROXY, which bootstrap() writes
         // asynchronously. Publish the ready promise so the awaited runtime-info
@@ -423,14 +471,21 @@ export function _stateRespawnForTest(): (() => Promise<string | undefined>) | un
     return state.respawn;
 }
 
-/** Test hook (#5032): expose the armed direct-send window reader. */
-export function _declaredWindowHookForTest(): (() => number | undefined) | undefined {
-    return state.declaredWindowForDirect;
-}
-
 /** Test hook: inspect the owner marker installed by the native OMP host. */
 export function _headersForTest(url: string): Record<string, string> | undefined {
     return state.headersFor?.(url);
+}
+
+/** Test hook (#5507): expose the in-flight-respawn hold budget armed by the
+ *  launcher-spawn transitions (undefined = generic readiness cap applies). */
+export function _spawnWaitMsForTest(): number | undefined {
+    return state.spawnWaitMs;
+}
+
+/** Test hook (#5507): expose the shared intercept state so a suite can await
+ *  readiness and observe which origin attached. */
+export function _nativeStateForTest(): NativeInterceptState {
+    return state;
 }
 
 /** Test hook (#1365): record routed-channel evidence without the fetch patch. */
@@ -447,6 +502,7 @@ export function _resetNativeStateForTest(): void {
     state.onRoutedOriginObserved = undefined;
     state.respawn = undefined;
     state.onGiveUp = undefined;
+    state.spawnWaitMs = undefined;
     state.ready = Promise.resolve(undefined);
     _spawnForTest = undefined;
     delete process.env.BILLION_CONTEXT_PROXY;

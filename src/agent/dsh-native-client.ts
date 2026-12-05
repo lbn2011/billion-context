@@ -56,14 +56,8 @@ import { createElement, useEffect, useLayoutEffect, useRef, useState } from "rea
 
 type Dict = Record<string, string>;
 
-// #5274: every slot `label` must be a plain STRING resolved at registration,
-// never a function — the dsh host measures tab width by iterating the label's
-// glyphs (labelNeedsTooltip's `for (const glyph of label)`), so a function
-// throws "label is not iterable" and the slot error boundary blanks the whole
-// conversation.session.header subtree. Resolve lazily inside the inject callback
-// (host calls it after locale dicts are registered) but hand back a string.
 type SlotOptions =
-    | { name: string; id: string; order: number; label: string; locale: string; inject?: (sessionId: string) => Record<string, unknown> }
+    | { name: string; id: string; order: number; label: () => string; locale: string }
     | { name: string; key: string; locale: string };
 
 type ClientContext = {
@@ -211,11 +205,7 @@ function parseCtxStatus(raw: unknown): CtxStatus | undefined {
         panelPresent: o.panel !== undefined,
         sessionId: typeof o.sessionId === "string" && o.sessionId.length > 0 ? o.sessionId : null,
         conversationId: typeof o.conversationId === "string" && o.conversationId.length > 0 ? o.conversationId : null,
-        // #6534: the server emits `fallback` (plugin.ts handlePluginStatus),
-        // not `viaFallback` — read the real field, keep the legacy name as a
-        // defensive alias so an older/foreign build answering the URL still
-        // degrades correctly instead of silently passing the ownership gate.
-        viaFallback: o.fallback === true || o.viaFallback === true,
+        viaFallback: o.viaFallback === true,
     };
 }
 
@@ -516,12 +506,12 @@ function detectHostTheme(): "light" | "dark" | undefined {
 }
 
 const zh: Dict = {
-    "native_compaction": "当前模型使用 DSH 原生压缩，bili 未参与本轮上下文处理。",
     "nav": "bili设置",
     "title": "billion-context 压缩代理",
     "open": "打开 Web UI",
     "hint": "查看压缩状态、会话与上下文窗口。",
     "degraded": "当前 dsh 进程未绑定 bili 代理（未经 bili dsh 启动，或代理尚未就绪）——先运行 /acp，或改用 bili dsh 启动。",
+    "degraded_node22": "本机的 Node.js 版本低于 22，压缩代理无法启动——bili 压缩需要 Node.js 22 或更高（使用其内置 SQLite 引擎）。请把 Node.js 升级到 v22+ 后重启 dsh；升级前会话照常工作，只是暂时没有上下文压缩。",
     "connecting": "正在连接 bili 代理…",
     "stale": "运行中的 bili 代理比已安装的配置文件旧：本页面已加载新版界面，但代理进程仍在提供旧版服务，暂时无法打开内嵌页面。若本应用已运行新版本，启动一个新会话即会自动换上新代理（也可手动结束旧代理进程立即生效）；若应用本身还是旧版本，请完全退出并重新启动 dsh。恢复前可点下方按钮直接打开 Web UI。",
     "remote_blocked": "本页面通过远程地址访问，而 bili 面板运行在服务器本机的回环地址（127.0.0.1）上——你的浏览器无法直连它（直连会指向你自己的电脑）。要远程打开面板：在服务器上编辑 ~/.config/billion-context/billion-context.json，向顶层对象加入下方字段并保存——本页会在数秒内自动生效（无需重启 dsh，刷新页面同样可以）；若你能直接访问该面板地址，也可点下方按钮在配置页开启。",
@@ -532,6 +522,7 @@ const zh: Dict = {
     "tab_logs": "日志",
     "tab_updates": "版本",
     "tab_blog": "博客",
+    "tab_ctx": "上下文",
     "ctx_waiting": "等待首个模型请求…",
     "ctx_nodata": "暂无上下文数据——完成一次模型请求后自动刷新。",
     "ctx_refresh": "刷新",
@@ -539,20 +530,19 @@ const zh: Dict = {
     "upstreams_down_one": "1 个上游不可用",
     "upstreams_down_many": "{n} 个上游不可用",
     "upstream_retry_hint": "约 {s}s 后重试",
-    "upstreams_ok": "上游已恢复",
-    "upstream_dismiss": "关闭上游告警",
+    "upstreams_dismiss": "关闭横幅（故障集合变化时重新出现）",
     "probe_error": "连接 bili 代理失败——最近一次探测报出的错误（可复制，便于反馈）：",
     "copy": "复制",
     "copied": "已复制",
 };
 
 const en: Dict = {
-    "native_compaction": "This model uses DSH native compaction. bili is inactive for its current requests.",
     "nav": "bili",
     "title": "billion-context compression proxy",
     "open": "Open Web UI",
     "hint": "Inspect compression status, sessions and context windows.",
     "degraded": "This dsh process is not bound to a bili proxy (not launched via bili dsh, or the proxy is not up yet) — run /acp first, or launch through bili dsh.",
+    "degraded_node22": "This machine's Node.js is older than 22, so the compression proxy cannot start — bili compression needs Node.js 22 or newer (it uses the built-in SQLite engine). Please upgrade Node.js to v22+ and restart dsh; until then your sessions keep working, just without context compression.",
     "connecting": "Connecting to the bili proxy…",
     "stale": "The running bili proxy is older than the installed profile: this page already runs the new face, but the proxy process still serves the old build, so the embedded page cannot be opened yet. If this app itself runs the new version, starting a new session swaps in the new proxy automatically (or kill the old proxy process manually for an immediate switch); if the app itself is still on the old version, fully quit and relaunch dsh. Until then, use the button below to open the Web UI directly.",
     "remote_blocked": "This page is reached through a remote address, but the bili panel runs on the server's own loopback address (127.0.0.1) — your browser cannot reach it directly (it would point at your own machine). To open the panel remotely: edit ~/.config/billion-context/billion-context.json on the server and add the field below to the top-level object — this page picks it up within seconds (no dsh restart needed; reloading works too); if you CAN reach that panel address directly, use the button below to enable it from the config page.",
@@ -563,6 +553,7 @@ const en: Dict = {
     "tab_logs": "Logs",
     "tab_updates": "Versions",
     "tab_blog": "Blog",
+    "tab_ctx": "Context",
     "ctx_waiting": "Waiting for the first model request…",
     "ctx_nodata": "No context data yet — refreshes automatically after the first model request.",
     "ctx_refresh": "Refresh",
@@ -570,12 +561,23 @@ const en: Dict = {
     "upstreams_down_one": "1 upstream unavailable",
     "upstreams_down_many": "{n} upstreams unavailable",
     "upstream_retry_hint": "~{s}s until retry",
-    "upstreams_ok": "Upstreams recovered",
-    "upstream_dismiss": "Dismiss upstream alert",
+    "upstreams_dismiss": "Dismiss banner (reappears when the failing set changes)",
     "probe_error": "Failed to reach the bili proxy — last probe error (copyable for reporting):",
     "copy": "Copy",
     "copied": "Copied",
 };
+
+// owner 2026-10-31: WHY no proxy is bound — published by the host half on the
+// __BILI__ snapshot while origin-less. kind "no-engine" gets its own
+// actionable page text (upgrade Node.js to v22+); anything else keeps today's
+// generic degraded hint. Absent/garbage fields fail open (legacy hosts).
+function readBootstrapFailureKind(): string | undefined {
+    const g = globalThis as { __BILI__?: { bootstrapFailure?: unknown } };
+    const bf = g.__BILI__?.bootstrapFailure;
+    if (bf === null || typeof bf !== "object") return undefined;
+    const kind = (bf as { kind?: unknown }).kind;
+    return typeof kind === "string" && kind.length > 0 ? kind : undefined;
+}
 
 function readOrigin(): string | undefined {
     const g = globalThis as { __BILI__?: { origin?: unknown; relay?: unknown } };
@@ -591,8 +593,8 @@ function readOrigin(): string | undefined {
 /** #4237: Context-tab face flags from the __BILI__ snapshot (host half,
  *  dsh.contextTab / dsh.contextTabLabel): `hidden` drops the conversation.view
  *  registration entirely (the top-bar entry only — compression is untouched),
- *  `label` overrides the default name "billion-context" for machines where
- *  another plugin occupies the same name. Both fail open: absent fields (legacy host,
+ *  `label` overrides the built-in "上下文"/"Context" for machines where another
+ *  plugin occupies the same name. Both fail open: absent fields (legacy host,
  *  pre-bootstrap page load) keep today's behavior byte-identical. */
 function readCtxTabFace(): { hidden: boolean; label: string | undefined } {
     const g = globalThis as { __BILI__?: { contextTab?: unknown; contextTabLabel?: unknown } };
@@ -601,18 +603,6 @@ function readCtxTabFace(): { hidden: boolean; label: string | undefined } {
     const raw = snap?.contextTabLabel;
     const label = typeof raw === "string" && raw.trim().length > 0 ? raw : undefined;
     return { hidden, label };
-}
-
-/** #6436: settings-section face flag from the __BILI__ snapshot (host half,
- *  dsh.settingsTab). `hidden` skips the settings.section registration — only
- *  the DSH settings navigation entry goes away; the panel stays mounted at
- *  plugins.bundle.config and reachable through the Web UI. Fails open: an
- *  absent field (legacy host, pre-bootstrap page load) keeps today's
- *  registration byte-identical. */
-function readSettingsTabFace(): { hidden: boolean } {
-    const g = globalThis as { __BILI__?: { settingsTab?: unknown } };
-    const snap = g.__BILI__;
-    return { hidden: snap !== undefined && snap.settingsTab === false };
 }
 
 function openExternal(url: string): void {
@@ -802,20 +792,13 @@ export function apply(ctx: ClientContext): void {
             };
         }, []);
         // The host names this conversation to every conversation.view entry
-        // via the slot inject callback (props.hostSessionId — the same id the
-        // dsh lane stamps on x-bili-plugin-conversation), so the poll targets
-        // OUR session. #6534: newer DSH builds no longer put the id in the
-        // standard kit, so props.sessionId is undefined there — inject is the
-        // documented, version-stable carrier (the official trajectory plugin
-        // uses it too). Older hosts that still expose it in the standard kit
-        // are covered by the props.sessionId fallback; hosts that pass
-        // nothing ⇒ the legacy literal path (unchanged).
+        // (props.sessionId — the same id the dsh lane stamps on
+        // x-bili-plugin-conversation), so the poll targets OUR session. Old
+        // hosts pass nothing ⇒ the legacy literal path (unchanged).
         const hostSessionId =
-            props !== undefined && typeof props.hostSessionId === "string" && props.hostSessionId.length > 0
-                ? props.hostSessionId
-                : props !== undefined && typeof props.sessionId === "string" && props.sessionId.length > 0
-                    ? props.sessionId
-                    : undefined;
+            props !== undefined && typeof props.sessionId === "string" && props.sessionId.length > 0
+                ? props.sessionId
+                : undefined;
         const statusPath = ctxStatusPathFor(hostSessionId);
         const [origin, setOrigin] = useState<string | undefined>(readOrigin());
         // #2559: pin the frame palette to the host ground, same discipline as
@@ -849,17 +832,7 @@ export function apply(ctx: ClientContext): void {
             if (origin === undefined) return;
             let cancelled = false;
             const load = (): void => {
-                const loadStatus = async (): Promise<Response> => {
-                    const selective = (globalThis as { __BILI__?: { selectiveCompaction?: boolean } }).__BILI__?.selectiveCompaction;
-                    if (!selective || hostSessionId === undefined) return fetch(`${origin}${statusPath}`);
-                    const response = await fetch(`${winningProbeForm ?? ORIGIN_PATH}?sessionId=${encodeURIComponent(hostSessionId)}`);
-                    if (!response.ok) throw new Error(`Policy HTTP ${response.status}`);
-                    const policy = await response.json() as { conversationId?: string; nativeCompaction?: boolean };
-                    if (policy.nativeCompaction) return new Response(JSON.stringify({ ok: true, phase: "native-compaction", conversationId: hostSessionId }));
-                    if (!policy.conversationId) throw new Error("Session compaction policy is not available yet");
-                    return fetch(`${origin}/__bili/plugin/status?conversationId=${encodeURIComponent(policy.conversationId)}`);
-                };
-                void loadStatus()
+                void fetch(`${origin}${statusPath}`)
                     .then((res) => {
                         // #3693: a non-ok answer carries no contract body —
                         // surface its status code instead of parsing it blind.
@@ -900,18 +873,15 @@ export function apply(ctx: ClientContext): void {
         const lang = t("nav") === zhDict.nav ? "zh" : "en";
         // Ownership gate: a fallback-resolved row describes whatever ran LAST
         // globally — possibly a sibling conversation or a delegate sub-agent.
-        // With a KNOWN host identity such a row is not ours ⇒ fall through to
+        // With a known host identity such a row is not ours ⇒ fall through to
         // the not-yet hint instead of framing someone else's session page.
-        // #6534: an UNKNOWN host identity likewise refuses — the old
-        // `hostSessionId === undefined` clause short-circuited the whole gate
-        // to true, so a host that passed no identity framed whatever the
-        // fallback=latest pool resolved (the reported "always the recent
-        // session" bug). Unknown id ⇒ hint, never a guess. Exact hits (our
-        // conversation id, not a fallback) are the only rows we frame; legacy
-        // responses (field absent) keep the historical render.
+        // Exact hits are trusted unconditionally; legacy responses (field
+        // absent) behave exactly as before.
         const sessionOurs =
-            hostSessionId !== undefined &&
-            (status === undefined || (status.conversationId === hostSessionId && status.viaFallback !== true));
+            hostSessionId === undefined ||
+            status === undefined ||
+            status.viaFallback !== true ||
+            status.conversationId === hostSessionId;
         // #4281: framed ⇒ fill the whole conversation view (full-height
         // column, no outer padding, borderless frame on flex:1, slim top
         // action row); every hint state keeps its own breathing room.
@@ -931,10 +901,8 @@ export function apply(ctx: ClientContext): void {
                 ? null
                 : renderProbeError(t, error, copied, () => startCopy(error));
         let middle: unknown;
-        if (status?.phase === "native-compaction") {
-            middle = hintP("native_compaction");
-        } else if (origin === undefined) {
-            middle = hintP("degraded");
+        if (origin === undefined) {
+            middle = hintP(readBootstrapFailureKind() === "no-engine" ? "degraded_node22" : "degraded");
         } else if (remoteBlocked) {
             middle = renderRemoteBlock(t, origin, errorBox(liveEmbedError));
         } else if (liveEmbed === "stale") {
@@ -1066,7 +1034,7 @@ export function apply(ctx: ClientContext): void {
                 : renderProbeError(t, error, copied, () => startCopy(error));
         let middle: unknown;
         if (origin === undefined) {
-            middle = createElement("p", { style: { margin: 0, opacity: 0.7, lineHeight: 1.6 } }, t("degraded"));
+            middle = createElement("p", { style: { margin: 0, opacity: 0.7, lineHeight: 1.6 } }, t(readBootstrapFailureKind() === "no-engine" ? "degraded_node22" : "degraded"));
         } else if (remoteBlocked && origin !== undefined) {
             // The jump button targets the panel's config page (#/config) in a
             // fresh tab. For a purely remote browser that address is still
@@ -1149,153 +1117,69 @@ export function apply(ctx: ClientContext): void {
             ),
         );
     };
-    // #4254 defect ② / #5701: frame-level upstream notice (shell.overlay slot).
+    // #4254 defect ②: frame-level upstream-unavailable pill (shell.overlay slot).
     // Polls the loopback-gated GET /__bili/upstreams read surface (#4257) and
-    // raises ONE host-style toast whenever the set of unreachable upstreams
-    // changes — never a persistent banner that sits over host UI. A clean report
-    // after a failure raises the recovery toast. Presentation follows the host
-    // Toast primitive: same theme tokens, box metrics, 6s hold and 1s fade; no
-    // literal colors and no portal (shell.overlay is already a frame-wide layer).
+    // renders one row per unreachable upstream; returns null while every upstream
+    // is reachable, so the banner auto-dismisses when circuits close + alerts clear.
     // Purely additive UI — no request path changes. Display identity is the
     // forwarded host:port (bili is a transparent pipe); provider/model reverse
     // lookup stays host-side.
-    const BILI_TOAST_HOLD_MS = 6_000;
-    const BILI_TOAST_FADE_MS = 1_000;
-
-    type ToastTone = "warning" | "success";
-    type ToastNotice = { seq: number; tone: ToastTone; text: string };
-
-    const biliToastIcon = (tone: ToastTone): unknown =>
-        createElement(
-            "span",
-            {
-                "aria-hidden": true,
-                style: {
-                    display: "grid",
-                    placeItems: "center",
-                    flex: "none",
-                    color: tone === "success" ? "var(--dsw-alias-state-success-primary)" : "var(--dsw-alias-state-warn-label)",
-                },
-            },
-            tone === "success"
-                ? createElement(
-                    "svg",
-                    { width: 16, height: 16, viewBox: "0 0 16 16", fill: "none" },
-                    createElement("path", { d: "M3 8.4 6.4 11.8 13 4.6", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round", strokeLinejoin: "round" }),
-                )
-                : createElement(
-                    "svg",
-                    { width: 16, height: 16, viewBox: "0 0 16 16", fill: "none" },
-                    createElement("path", { d: "M8 1.8 15 14H1L8 1.8Z", stroke: "currentColor", strokeWidth: 1.4, strokeLinejoin: "round" }),
-                    createElement("path", { d: "M8 6v3.4", stroke: "currentColor", strokeWidth: 1.4, strokeLinecap: "round" }),
-                    createElement("circle", { cx: 8, cy: 11.7, r: 0.8, fill: "currentColor" }),
-                ),
-        );
-
-    const biliToastStyle = (phase: "in" | "shown" | "out"): Record<string, unknown> => ({
-        position: "fixed",
-        top: 40,
-        left: "50%",
-        zIndex: 1100,
-        pointerEvents: "none",
-        display: "flex",
-        alignItems: "center",
-        gap: 10,
-        width: "max-content",
-        maxWidth: "min(640px, 100vw - 48px)",
-        padding: "12px 16px",
-        borderRadius: "var(--dsw-radius-lg)",
-        background: "var(--dsw-alias-toast-bg)",
-        color: "var(--dsw-alias-toast-label)",
-        boxShadow: "var(--dsw-shadow-lv3)",
-        fontSize: 14,
-        lineHeight: "22px",
-        opacity: phase === "shown" ? 1 : 0,
-        transform: phase === "in" ? "translate(-50%, -6px)" : "translate(-50%, 0)",
-        transition: phase === "out" ? "opacity 1s ease, transform 1s ease" : "opacity .16s ease-out, transform .16s ease-out",
-    });
-
-    const upstreamToast = (): ((props?: Record<string, unknown>) => unknown) => () => {
+    // #5701: the ✕ dismisses until the FAILING SET changes (host+kind+code per
+    // row). Count ticks and retry-ETA churn of the same set do NOT re-show it,
+    // so an acknowledged ongoing outage stays quiet while any new or changed
+    // failure surfaces again. The chrome is deliberately low-saturation and the
+    // text keeps inheriting the host's own color tokens.
+    const upstreamBanner = (): ((props?: Record<string, unknown>) => unknown) => () => {
         const [origin, setOrigin] = useState<string | undefined>(readOrigin());
-        const [notice, setNotice] = useState<ToastNotice | null>(null);
-        const [phase, setPhase] = useState<"in" | "shown" | "out">("in");
-        const lastSig = useRef<string | undefined>(undefined);
-        const seqRef = useRef(0);
+        const [rows, setRows] = useState<UpstreamRow[]>([]);
+        const [dismissedSig, setDismissedSig] = useState<string | undefined>(undefined);
         useEffect(() => probeOrigin((o) => setOrigin(o)), []);
-        useEffect(() => {
-            // Mount paints at opacity 0; the effect commits the visible state so
-            // the browser has a frame to transition from (same 160ms ease-out as
-            // the host toast), then fades out after the hold.
-            if (notice === null) return;
-            setPhase("shown");
-            const hold = setTimeout(() => setPhase("out"), BILI_TOAST_HOLD_MS);
-            const done = setTimeout(() => setNotice(null), BILI_TOAST_HOLD_MS + BILI_TOAST_FADE_MS);
-            return () => {
-                clearTimeout(hold);
-                clearTimeout(done);
-            };
-        }, [notice?.seq]);
         useEffect(() => {
             if (origin === undefined) return;
             let cancelled = false;
             const load = (): void => {
                 void fetch(`${origin}/__bili/upstreams`)
                     .then((res) => res.json() as Promise<unknown>)
-                    .then((raw) => {
-                        if (cancelled) return;
-                        const rows = parseUpstreamHealth(raw);
-                        const sig = rows.map((r) => `${r.host}|${r.kind}|${r.code ?? ""}`).sort().join(",");
-                        if (lastSig.current === sig) return;
-                        const prev = lastSig.current;
-                        lastSig.current = sig;
-                        if (sig === "") {
-                            if (prev !== undefined) {
-                                seqRef.current += 1;
-                                setNotice({ seq: seqRef.current, tone: "success", text: t("upstreams_ok") });
-                            }
-                            return;
-                        }
-                        const header = rows.length === 1 ? t("upstreams_down_one") : t("upstreams_down_many").replace("{n}", String(rows.length));
-                        const detail = rows
-                            .map((r) => {
-                                const code = r.code !== undefined ? ` ${r.code}` : "";
-                                return `${r.host} · ${r.kind}${code} ×${r.count}`;
-                            })
-                            .join("；");
-                        seqRef.current += 1;
-                        setNotice({ seq: seqRef.current, tone: "warning", text: `${header}：${detail}` });
-                    })
-                    .catch(() => {
-                        // A failed poll is not a state change: keep the last known notice.
-                    });
+                    .then((raw) => { if (!cancelled) setRows(parseUpstreamHealth(raw)); })
+                    .catch(() => { if (!cancelled) setRows([]); });
             };
             load();
             const timer: ReturnType<typeof setInterval> = setInterval(load, UPSTREAM_POLL_MS);
-            return () => {
-                cancelled = true;
-                clearInterval(timer);
-            };
+            return () => { cancelled = true; clearInterval(timer); };
         }, [origin]);
-        if (notice === null) return null;
+        if (rows.length === 0) return null;
+        const sig = rows.map((r) => `${r.host}\u0000${r.kind}\u0000${r.code ?? ""}`).sort().join("\u0001");
+        if (dismissedSig === sig) return null;
+        const header = rows.length === 1 ? t("upstreams_down_one") : t("upstreams_down_many").replace("{n}", String(rows.length));
         return createElement(
             "div",
-            { role: "alert", style: biliToastStyle(phase) },
-            biliToastIcon(notice.tone),
-            createElement("span", { style: { minWidth: 0 } }, notice.text),
-            createElement("button", { type: "button", "aria-label": t("upstream_dismiss"), onClick: () => setNotice(null), style: { pointerEvents: "auto", border: 0, background: "transparent", color: "inherit", cursor: "pointer", fontSize: 14, lineHeight: 1, padding: "0 2px" } }, "×"),
+            // #5701: the overlay slot sits above host chrome; the banner body must stay
+            // click-through (pointerEvents none) or it blocks the controls underneath —
+            // only the ✕ button re-enables pointer events for itself.
+            // #5701 positioning: the shell.overlay layer is position:absolute;inset:0
+            // with no layout, so an in-flow child lands at the layer's (0,0) — top-left,
+            // over the sidebar logo / New-session. The banner positions itself fixed and
+            // top-center (mirroring the host Toast) so it clears the sidebar chrome
+            // without a host-side slot move.
+            { role: "status", style: { position: "fixed", top: 40, left: "50%", transform: "translateX(-50%)", display: "flex", flexDirection: "column", gap: 4, maxWidth: 520, padding: "10px 14px", borderRadius: 10, border: "1px solid rgba(217,63,11,0.35)", background: "rgba(217,63,11,0.08)", boxShadow: "0 2px 8px rgba(0,0,0,0.15)", pointerEvents: "none" } },
+            createElement("div", { style: { display: "flex", alignItems: "center", gap: 8 } },
+                createElement("div", { style: { flex: 1, fontSize: 13, fontWeight: 600 } }, header),
+                createElement("button", { type: "button", title: t("upstreams_dismiss"), "aria-label": t("upstreams_dismiss"), onClick: () => setDismissedSig(sig), style: { cursor: "pointer", border: "none", background: "transparent", color: "inherit", fontFamily: "inherit", fontSize: 14, lineHeight: 1, padding: 0, opacity: 0.6, pointerEvents: "auto" } }, "✕"),
+            ),
+            ...rows.map((r) => {
+                const code = r.code !== undefined ? ` ${r.code}` : "";
+                // #6026: 0 means fail-fast already lifted (probe-eligible, and probes are
+                // request-driven — bili never auto-retries), so a countdown would be a lie.
+                const s = r.nextProbeInMs !== undefined && r.nextProbeInMs > 0 ? Math.ceil(r.nextProbeInMs / 1000) : undefined;
+                const eta = s !== undefined ? ` · ${t("upstream_retry_hint").replace("{s}", String(s))}` : "";
+                return createElement("div", { key: r.host, style: { fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: 12, lineHeight: 1.5 } }, `${r.host} · ${r.kind}${code} ×${r.count}${eta}`);
+            }),
         );
     };
-    // #6436: dsh.settingsTab=false (config file / web settings) skips the
-    // settings.section registration — only the DSH settings navigation entry
-    // goes away; the ledger stays reachable through the plugin bundle config
-    // face and the Web UI. Fail-open on an absent flag.
-    const settingsGate = readSettingsTabFace();
-    if (!settingsGate.hidden) {
-        ctx.slots.inject(
-            "settings.section",
-            () => ctx.slots.register({ name: "settings.section", id: "bili", order: 100, label: t("nav"), locale: NS }, panel(true)),
-        );
-    }
+    ctx.slots.inject(
+        "settings.section",
+        () => ctx.slots.register({ name: "settings.section", id: "bili", order: 100, label: () => t("nav"), locale: NS }, panel(true)),
+    );
     ctx.slots.inject(
         "plugins.bundle.config",
         () => ctx.slots.register({ name: "plugins.bundle.config", key: "billion-context", locale: NS }, panel(false)),
@@ -1306,40 +1190,21 @@ export function apply(ctx: ClientContext): void {
     // build lacks the slot. #4237: dsh.contextTab=false (web settings / config
     // file / BILI_DSH_CONTEXT_TAB=0) skips this slot entirely — hiding removes
     // only the top-bar entry; the ledger stays reachable through the settings
-    // section, the plugin bundle config face, the Web UI and /acp. The tab's
-    // default name is the product name "billion-context" (deliberately not
-    // localized — a name, not a word); a custom label (dsh.contextTabLabel)
-    // replaces it where another plugin occupies the preferred name.
+    // section, the plugin bundle config face, the Web UI and /acp. A custom
+    // label (dsh.contextTabLabel) replaces the built-in name where another
+    // plugin occupies it.
     const ctxGate = readCtxTabFace();
     if (!ctxGate.hidden) {
         ctx.slots.inject(
             "conversation.view",
-            () => ctx.slots.register(
-                {
-                    name: "conversation.view",
-                    id: "bili-context",
-                    order: 30,
-                    label: ctxGate.label ?? "billion-context",
-                    locale: NS,
-                    // #6534: the host hands us the CURRENT conversation id
-                    // (api-contracts v3 §8 — the same id the lane stamps on
-                    // x-bili-plugin-conversation) as the inject callback's
-                    // first arg. A TOP-LEVEL key (not under `hooks`, which the
-                    // renderer converts into a use<Name>() hook) so it lands
-                    // on props.hostSessionId. This is the version-stable
-                    // carrier: newer DSH builds stopped putting the id in the
-                    // standard kit, so props.sessionId is no longer reliable.
-                    inject: (sessionId: string) => ({ hostSessionId: sessionId }),
-                },
-                contextPanel(),
-            ),
+            () => ctx.slots.register({ name: "conversation.view", id: "bili-context", order: 30, label: () => ctxGate.label ?? t("tab_ctx"), locale: NS }, contextPanel()),
         );
     }
-    // #4254 defect ②: frame-level upstream toast. Deferred injection is
-    // fail-open on hosts whose build lacks the shell.overlay slot (same
+    // #4254 defect ②: frame-level upstream-unavailable pill. Deferred injection
+    // is fail-open on hosts whose build lacks the shell.overlay slot (same
     // discipline as the session Context tab above).
     ctx.slots.inject(
         "shell.overlay",
-        () => ctx.slots.register({ name: "shell.overlay", id: "bili-upstreams", order: 100, label: t("upstreams_label"), locale: NS }, upstreamToast()),
+        () => ctx.slots.register({ name: "shell.overlay", id: "bili-upstreams", order: 100, label: () => t("upstreams_label"), locale: NS }, upstreamBanner()),
     );
 }

@@ -13,7 +13,6 @@ import { parseCompressInput } from "../src/compress-tool.ts";
 import { storeUnpromptedGate } from "../src/unprompted-gate.ts";
 import { resolveDecompress } from "../src/decompress-shared.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
-import type { ResolvedKernelConfig } from "../src/compress-settings.ts";
 
 type Ctx = Omit<RewriteCtx, "log"> & { log: (m: string) => void; logs: string[] };
 
@@ -21,12 +20,12 @@ function makeCtx(): Ctx {
     const logs: string[] = [];
     const ctx: Ctx = {
         core: createCore(),
-        config: { ...defaultConfig(200000), minFoldBenefitTokens: 0 } as ResolvedKernelConfig,
+        config: defaultConfig(200000),
         messages: [] as CoreMessage[],
         session: {
             id: `fpr-${Math.random().toString(36).slice(2)}`,
             meta: {},
-            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, rangeRestores: 0 },
+            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
             metadata: {},
             state: createInitialState(),
             createdAt: Date.now(),
@@ -119,8 +118,8 @@ test("#1294 P1: long two-section summary yields an exact fingerprint line", () =
     // clean success carries exactly the stop signal.
     assert.deepEqual(
         out.split("\n").slice(2),
-        [STEERING_2544, RECEIPT_TASK_NOTE_3538, "", "All compressible ranges offered this turn are folded — continue the task and do not re-issue compress(). This covers only the ranges you were offered, not a verdict that the session is at its minimum: the proxy's preflight pass keeps auto-compressing any residual overflow."],
-        "header + fingerprint + #2544 steering + #3538 task note + #1387 stop tail only",
+        [STEERING_2544, HISTORICAL_REFS_5186, "", "No compressible ranges remain — the context is already at its minimum; continue the task without compressing."],
+        "header + fingerprint + #2544 steering + #5186 historical-refs note + #1387 stop tail only",
     );
 });
 
@@ -319,8 +318,9 @@ test("#1615: lone surrogates in the input summary get scrubbed from both excerpt
 });
 
 const STEERING_2544 = "Every summary is stored in full — to retrieve a specific detail from a new block, call search_context({ query }) first; decompress only if that doesn't answer it.";
-// #3538: static task-state reminder appended to every successful receipt.
-const RECEIPT_TASK_NOTE_3538 = "Compression only folds history — it completes no task. Before declaring done, re-check every still-unmet acceptance criterion in your `Open objectives:` entries.";
+// #5186: rides its own line directly after the #2544 steering on every
+// fingerprinted success receipt (proxy lane).
+const HISTORICAL_REFS_5186 = "Refs quoted in stored summaries are historical snapshots: after a session reset (model/upstream switch or native compaction) this session's refs restart from m00001, so an old quote may no longer resolve. Compose ranges only from acp_status output or the live ranges listed in this receipt.";
 
 test("#2544: receipt states summaries are stored in full and steers to search_context before decompress", () => {
     _setStoreForTest(new SessionStore({ enabled: false }));
@@ -340,10 +340,12 @@ test("#2544: receipt states summaries are stored in full and steers to search_co
     }
     assert.ok(lastFp > 0, `fingerprint lines present: ${out}`);
     assert.equal(lines[lastFp + 1], STEERING_2544, "steering directly after the last fingerprint, nothing between");
-    // A no-op re-compress (#4521) has no fingerprints and must not carry the note.
+    assert.equal(lines[lastFp + 2], HISTORICAL_REFS_5186, "#5186 note rides its own line after the steering");
+    // A no-op re-compress (#4521) has no fingerprints and must not carry the notes.
     const again = applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: "m00002", summary: "two" }] }), ctx).text;
     assert.ok(again.startsWith("[Compression no-op"), again.split("\n")[0]);
     assert.ok(!again.includes(STEERING_2544), "no steering without fingerprints");
+    assert.ok(!again.includes(HISTORICAL_REFS_5186), "no historical-refs note without fingerprints");
     // The log copy diverges by design (#1718): length-only fingerprints, no note.
     const logLine = ctx.logs.find((l) => l.startsWith("[acp-proxy: [Compressed")) ?? "";
     assert.ok(logLine, ctx.logs.join("\n"));

@@ -808,6 +808,19 @@ def mitm_domains_from_config() -> List[str]:
             if data.get(key):
                 add(data[key])
                 break
+        # The `model:` block nests the active endpoint under model: (Hermes 0.23+ shape, #7063):
+        #   model:
+        #     provider: Deepseek
+        #     base_url: https://api.deepseek.com/v1
+        # Same additive rule as the top-level shape — a host missing here blind-tunnels, so read the
+        # block's endpoint even when a providers map also exists. A scalar `model:` (a bare model
+        # name) is not a block and is skipped by the dict guard.
+        model_block = data.get("model")
+        if isinstance(model_block, dict):
+            for key in ("base_url", "url", "api"):
+                if model_block.get(key):
+                    add(model_block[key])
+                    break
     return hosts
 
 
@@ -861,6 +874,20 @@ def _provider_base_url(provider: Any) -> Optional[str]:
                     found = pick(entry)
                     if found:
                         return found
+    # The `model:` block nests the active endpoint under model: (Hermes 0.23+ shape, #7063):
+    #   model:
+    #     provider: Deepseek
+    #     base_url: https://api.deepseek.com/v1
+    # It answers the model's provider's request — an unnamed one included, since the hook surface
+    # often carries no provider kwarg — and never some other named provider's. It precedes the
+    # top-level shape: the block is the newer, more specific active-endpoint declaration.
+    model_block = data.get("model")
+    if isinstance(model_block, dict):
+        model_active = str(model_block.get("provider") or "").strip()
+        if not name or name == model_active:
+            found = pick(model_block)
+            if found:
+                return found
     # Top-level base_url/url/api overrides the ACTIVE provider's endpoint (#6022). It answers the
     # active provider's request — an unnamed one included, since the hook surface often carries no
     # provider kwarg — and never some other named provider's.
@@ -1367,10 +1394,15 @@ def apply_env(origin: str, sidecar: Optional[Dict[str, str]] = None, ctx: Any = 
             os.environ["HERMES_CA_BUNDLE"] = str(root)
         combined = ca_dir / "combined-ca.pem"
         if combined.is_file():
-            # Current hermes' main client ignores HERMES_CA_BUNDLE (agent/ssl_verify.py: platform
-            # store + per-provider ssl_ca_cert); ambient trust rides SSL_CERT_FILE — OpenSSL
-            # REPLACE semantics, so it must be the COMBINED bundle (MITM root + public roots) to
-            # keep blind-tunnelled hosts validating (#1375).
+            # Current hermes' main client ignores HERMES_CA_BUNDLE (agent/ssl_verify.py:
+            # platform store + per-provider ssl_ca_cert); ambient trust rides SSL_CERT_FILE —
+            # OpenSSL REPLACE semantics, so it must be the COMBINED bundle (MITM root + public
+            # roots) to keep blind-tunnelled hosts validating (#1375). That only holds for
+            # builds whose resolver unions SSL_CERT_FILE into the platform context: hermes
+            # <=0.22.5 and builds carrying NousResearch/hermes-agent#148241 (bb19d8f). Stable
+            # 0.22.6-0.23.3 (at least on macOS) drops the bundle, so MITM'd hosts hard-fail there
+            # — the lane surfaces it as a HANDSHAKE REJECT warning (mitmHandshakeRejects in
+            # GET /__bili/stats); the operator opt-out is a host NO_PROXY entry (docs/clients.md).
             os.environ["SSL_CERT_FILE"] = str(combined)
         _state["env_applied"] = True
     _ensure_watchdog(sidecar, ctx)

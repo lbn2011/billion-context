@@ -25,10 +25,6 @@ export const LIVE_FILES = [
     "tests/issue1958-routed-warn.test.ts",
     "tests/issue2752-forward-partial-outcome.test.ts",
     "tests/issue3472-mcp-structured-text.test.ts",
-    // #3978: spawns one short-lived child proxy (SIGKILL mid-test); all ports
-    // are listen(0)-dynamic, store dirs are per-test mkdtemp, so it runs clean
-    // at shard concurrency 4 like its neighbors.
-    "tests/issue3978-preflight-abort-persistence.test.ts",
     "tests/issue4341-early-twin-adoption.test.ts",
     "tests/issue760-percall-conversation.test.ts",
     "tests/issue927-opencode-install.test.ts",
@@ -47,7 +43,6 @@ export const LIVE_FILES = [
     "tests/port-zone-live.test.ts",
     "tests/port-zone.test.ts",
     "tests/release-ci-gate.test.ts",
-    "tests/storage-durability.test.ts",
     "tests/test-suite-lock.test.ts",
     "tests/text-safe.test.ts",
     "tests/watchdog-health-daemon.test.ts",
@@ -76,10 +71,6 @@ export const LIVE_FILES = [
     // servers; every socket is listen(0), spawns are mocked, so the zone band
     // is belt-and-braces like #3890's — the entry is for the tripwire
     "tests/issue4811-dsh-busy-drop-selfheal.test.ts",
-    // #4936: spawns one-shot migrate-storage.ts children (no listening
-    // sockets — the unreachable-DSN gate tests never connect); tripwire-only
-    // entry like #3890's
-    "tests/storage-migrate-script.test.ts",
     // #4977: spawns real CLI children against listen(0) ports (zombie holds
     // the port; the ghost row binds it); zone band is belt-and-braces like
     // #4341's — the entry is for the SPAWN_RE tripwire
@@ -119,21 +110,6 @@ export const LIVE_FILES = [
     // #4612: spawns an idle node child as the "other live process" fixture;
     // binds no ports, mkdtemp-isolated per test
     "tests/issue4612-gc-online-guard.test.ts",
-    // #1724/#3397/#4125: spawns `node --import tsx` writer children (one per
-    // simulated instance), a four-writer IPC read-barrier fan-out, and
-    // store-resolver children. Their sockets are stdio/IPC only — the journal
-    // is a filesystem protocol, so no zone band is needed; the entry exists for
-    // the spawn tripwire alone, like #3890. Concurrency reviewed: each test owns
-    // a `freshDir` mkdtemp state dir (the fan-out writers deliberately SHARE
-    // one journal dir — that is the race under test), the barrier is explicit
-    // IPC rather than sleeps, and nothing binds a port, so in-file tests are
-    // parallel-safe and the suite needs no serialization.
-    "tests/snapshot-journal.test.ts",
-    // #4566 part 2: settleZonePort/ensureProxyRunning rows drive a fully
-    // simulated world (mocked SpawnFn, temp zone file, squatted-port set);
-    // the only real spawn is spawnSync(node -e "") for a pid probe, so no
-    // zone band is needed — the entry is for the tripwire
-    "tests/issue4566-lane-port-sticky.test.ts",
     // #5487: spawns a one-shot sealer child (process.execPath) against its own
     // mkdtemp dir to exercise concurrent sealing; no sockets are bound, so no
     // zone port band is needed — the entry is for the SPAWN_RE tripwire alone
@@ -161,9 +137,6 @@ export const LIVE_FILES = [
     // child binds no port and does no network I/O, so no zone band is needed —
     // the entry is for the tripwire alone, like #3890/#5114
     "tests/integrity-worker-stderr.test.ts",
-    // Routing parity forks an isolated proxy per arm; all sockets use listen(0),
-    // state uses the test sandbox, and each child exits before the next arm.
-    "tests/dsh-llm-stream-attribution.test.ts",
     // Real npm pack/install children use mkdtemp package fixtures and the
     // preload's per-process XDG roots; they bind no listener ports.
     "tests/pack-install.test.ts",
@@ -180,9 +153,6 @@ export const LIVE_FILES = [
     // mkdtemp dirs (shimmed global root, fixture source tree); no network,
     // no ports, no credentials, safe under --test-concurrency.
     "tests/install-ref.test.ts",
-    // #4661: spawns real MCP shim children over stdio; the canned mock proxy
-    // is listen(0), so no zone band is needed — the entry is for the tripwire
-    "tests/issue4661-stale-binding.test.ts",
     // Heap-bounded log readers in isolated children; private files, no sockets.
     "tests/web-logs-query.test.ts",
     // Native-zstd absence is simulated in an isolated Node child; it binds
@@ -191,63 +161,29 @@ export const LIVE_FILES = [
     // One Linux-only Node child reads fixture system CAs and exits within 10s;
     // no child ports or network I/O. In-process HTTPS fixtures use listen(0).
     "tests/upstream-ca-default-trust.test.ts",
-    // #5236: spawns one bare `node -e` dummy child purely as a live PID holder
-    // for the <db>.lock fixtures — no ports, no servers, no network I/O,
-    // mkdtemp-isolated per test; the entry is for the SPAWN_RE tripwire alone,
-    // like #4612/#5046/B
-    "tests/issue5236-rm-vacuum-writer-guard.test.ts",
-    // #7176: the pinned-attach decision test. Every origin is a listen(0)
-    // pick (the dead arm binds :0, reads the port, closes it and requires
-    // ECONNREFUSED there), so no fixed port and no zone band is involved; no
-    // child process is spawned either — the entry is for the SPAWN_RE
-    // tripwire alone (its hit is the identifier "spawn-fallback" wording plus
-    // _setSpawnForTest). Both arms reset the module-level origin plane in
-    // `finally`, so rows cannot leak into each other.
-    "tests/issue7176-dead-attach-origin-release.test.ts",
     // #7156: the close-time cache-refresh gate test spawns ONE bare `node -e`
     // dummy child purely as a live PID holder for the <db>.lock fixture — no
     // ports, no servers, mkdtemp-isolated per test, SIGKILL'd in t.after, so
     // the zone band is irrelevant; the entry is for the tripwire, like
     // #5046/#4612.
     "tests/storage-integrity-cache.test.ts",
-    // #5241 phase-0 startup-contract stakes: both spawn children — verify-attach
-    // drives one child per lane (sequential await), latches drives the stderr
-    // flip child. No shared ports (mock bili server + spawn stubs are listen(0)
-    // or unbound), so no real zone band is needed — the entries exist for the
-    // spawn tripwire alone, like #3890's
-    "tests/contract-v2-stake-latches.test.ts",
-    "tests/contract-v2-stake-verify-attach.test.ts",
     // #7156: the only child is spawnSync("true") in freshDeadPid() — a
     // guaranteed-dead pid for the stale-lock fixture; no ports, no servers,
     // mkdtemp-isolated per test, so the zone band is irrelevant; the entry is
     // for the tripwire, like #5046/#4612.
     "tests/storage-backup-repair.test.ts",
-    // #7176: the pinned-attach decision test. Every origin is a listen(0)
-    // pick (the dead arm binds :0, reads the port, closes it and requires
-    // ECONNREFUSED there), so no fixed port and no zone band is involved; no
-    // child process is spawned either — the entry is for the SPAWN_RE
-    // tripwire alone (its hit is the identifier "spawn-fallback" wording plus
-    // _setSpawnForTest). Both arms reset the module-level origin plane in
-    // `finally`, so rows cannot leak into each other.
-    "tests/issue7176-dead-attach-origin-release.test.ts",
-    // #7680: spawns one bare `node -e` dummy child purely as a live PID holder
-    // for the <db>.lock foreign-writer fixture — no ports, no servers,
-    // mkdtemp-isolated per test, SIGTERM'd in the finally block, so the zone
-    // band is irrelevant; the entry is for the tripwire, like #5046/#4612/#7156.
-    "tests/issue7680-wal-reclaim-guard.test.ts",
-    // #7540: the kernel-guard declaration gate test spawns ONE bare
-    // `node scripts/kernel-guard-declare.mjs` child via execFileSync —
-    // synchronous, binds no port, does no network I/O, so no zone band is
-    // needed — the entry is for the SPAWN_RE tripwire alone, like #3890/#5114
-    "tests/kernel-guard-declare.test.ts",
     // #8167: two real `node --import tsx` store children on one mkdtemp
     // index.db (cross-process lock ownership); binds no ports, no servers,
     // children SIGKILL'd in t.after, so the zone band is irrelevant — the
     // entry is for the SPAWN_RE tripwire alone, like #5046/#4612.
     "tests/issue8167-lock-lifecycle.test.ts",
-    // #7680: idle node children prove foreign-writer liveness for private
-    // mkdtemp databases; no ports or production storage, children reaped.
-    "tests/issue7680-wal-reclaim-guard.test.ts",
+    // #5625: opencode V2 hook-payload pins — three rows are in-process with a
+    // fake fetch sink (no sockets bound), the setup-gate row starts a listen(0)
+    // probe server and spawns `node --import tsx -e` children against it
+    // (BILLION_CONTEXT_PROXY=probe origin, XDG_STATE_HOME=per-run mkdtemp).
+    // Everything is ephemeral — like #3890/#5114 no zone band is needed, the
+    // entry is for the SPAWN_RE tripwire
+    "tests/issue5625-opencode-v2-hook-payload.test.ts",
 ];
 
 /** Band width per live file: the zone ladder drifts +1 per EADDRINUSE retry;

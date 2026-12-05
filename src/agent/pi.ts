@@ -16,8 +16,7 @@ import { onNudgeInjected, type NudgeDebugEvent } from "../nudge-debug.js";
 import { createEnvelopeAttach, zipWireEntries, type EnvelopeEntry } from "./envelope-attach.js";
 import { awaitNativeProxyOrigin } from "./native-bootstrap.js";
 import { disposeSubagentSelfReg, selfRegisterForSession, type SubagentSelfRegState } from "./pi-subagent-registry.js";
-import { isModelApiUrl, nativeInterceptInstalled, outgoingHeadersOf } from "./native-intercept.js";
-import { bodyContentEncodingOf, encodeBodyBytes, restoredBodyText } from "./body-encoding.js";
+import { isModelApiUrl, nativeInterceptInstalled } from "./native-intercept.js";
 import { wirePiSubagents, piCommandsEnabled } from "./pi-subagents.js";
 import { wireToolGuardrails } from "./tool-guardrails.js";
 import { clearIncrementalProbe, createPrepareDirectSend, noteHostMsgIdHint, INCREMENTAL_TURN_MARKER_HEADER, incrementalEnvelopeConversationId, incrementalWireHash, noteIncrementalRejection, noteIncrementalAck, planIncrementalTurn, probeIncrementalTurns, pullIncrementalReceipt, sweepStale, wireMessagesLookAnthropic, type HostMsgIdHintEntry, type IncrementalWireMessage } from "./incremental-client.js";
@@ -26,7 +25,7 @@ import { detectWireFormat } from "acp-kernel/wire";
 import * as pfChannel from "./pf-channel.js";
 import { validateMsgIds } from "../msgid-pin.js";
 import type { DirectSendPrep } from "./native-intercept.js";
-import { asciiHeaderValue, detectProxyBase, destinationRoutedThroughProxy, fetchManifest, forwardTool, fetchStatus, fetchProxyVersion, postIdentityRegister, requestPreCompactFold, reportRuntimeInfoOnChange, armedIdleNotice, noSessionWarning, nonHttpProvidersFromEnv, PI_CLAUDE_CODE_PROVIDER, piClaudeCodeRoutedTo, isTransientConnectionError, PROXY_TRANSIENT_UNREACHABLE_TEXT, withConnectionRetry, type ForwardedToolResult, type ManifestTool } from "./shared.js";
+import { asciiHeaderValue, detectProxyBase, destinationRoutedThroughProxy, fetchManifest, forwardTool, fetchStatus, fetchProxyVersion, postIdentityRegister, reportRuntimeInfoOnChange, armedIdleNotice, noSessionWarning, nonHttpProvidersFromEnv, type ForwardedToolResult, type ManifestTool } from "./shared.js";
 import { createForkAdopter } from "./fork-adopt.js";
 import { logHostEvent } from "./host-log.js";
 import { plainHttpTrusted } from "../private-host.js";
@@ -37,14 +36,8 @@ export type Ctx = {
     sessionManager?: { getSessionId?: () => string; getHeader?: () => unknown; getBranch?: () => unknown } | undefined;
     model?: { contextWindow?: number; baseUrl?: string; provider?: string; id?: string; api?: string; [key: string]: unknown } | undefined;
     // #2186: acp_delegate surface notifies stand-downs through the host toast
-    // when present (same channel CommandCtx already declares). #3912: the
-    // keyed footer status slot (pi 0.83+ ExtensionUIContext.setStatus, verified
-    // against pi-coding-agent dist types.d.ts) — optional because older hosts
-    // lack it; only the pi lane uses it here.
-    ui?: { notify?: (message: string, type?: string) => void; setStatus?: (key: string, text: string | undefined) => void } | undefined;
-    // #3912: pi's own projection estimate (ExtensionContext.getContextUsage — a
-    // pure read of the local session view). Optional because older hosts lack it.
-    getContextUsage?: () => { tokens?: number | null; contextWindow?: number; percent?: number | null } | undefined;
+    // when present (same channel CommandCtx already declares).
+    ui?: { notify?: (message: string, type?: string) => void } | undefined;
     // #1961: pi 0.99+ exposes the live model catalog on the extension ctx;
     // optional because older hosts lack it. The real ModelRegistry surface is
     // find(provider, modelId) — there is no getModel (verified against pi
@@ -53,16 +46,12 @@ export type Ctx = {
         find?: (provider: string, modelId: string) => { baseUrl?: unknown } | undefined;
         // #2336 agent-registry fallback: the fuller surface (verified against
         // pi v0.99.1 model-registry.d.ts) — all optional, older hosts lack them.
-        getError?: () => string | undefined;
         getAll?: () => Array<{ id: string; provider: string; api?: unknown; contextWindow?: unknown; maxTokens?: unknown }>;
         getProvider?: (provider: string) => { baseUrl?: unknown; auth?: { oauth?: unknown; apiKey?: unknown } | undefined } | undefined;
         getProviderAuthStatus?: (provider: string) => { configured?: unknown; source?: unknown } | undefined;
         getApiKeyForProvider?: (provider: string) => Promise<string | undefined> | undefined;
     } | undefined;
     cwd?: string;
-    // #2529: pi's project-trust decision; optional because older hosts lack it.
-    // Absent / non-true fails closed (project packs skipped) — see projectTrustedOf.
-    isProjectTrusted?: () => boolean | Promise<boolean>;
 };
 
 type TextBlock = { type: "text"; text: string };
@@ -135,20 +124,6 @@ function agentName(override: string | undefined): string {
     return process.env.BILLION_CONTEXT_PLUGIN_AGENT === "omp" ? "omp" : "pi";
 }
 
-// #2529: read pi's project-trust decision, failing closed. The trust signal is
-// the only gate for whether an untrusted repo's `.billion-context/packs` may be
-// injected into ACP prompts, so anything other than an explicit `true`
-// (missing method, throw, non-boolean) counts as UNTRUSTED.
-export async function projectTrustedOf(ctx: Ctx): Promise<boolean> {
-    const fn = ctx.isProjectTrusted;
-    if (typeof fn !== "function") return false;
-    try {
-        return (await fn.call(ctx)) === true;
-    } catch {
-        return false;
-    }
-}
-
 // pi 0.99+ virtual models (`pi.registerVirtualModel`, e.g. router/auto): the
 // selection names a ROUTER, not a destination — its baseUrl is "" and it never
 // reaches a provider, so detectProxyBase(ctx.model.baseUrl) has nothing to read
@@ -197,15 +172,12 @@ const AGENT_PROVIDER_API: Record<string, "anthropic" | "openai" | "responses" | 
  *  collected by design), unmappable apis, baseUrls that point back at this
  *  proxy, and plain-HTTP non-loopback baseUrls (#2585 — the server would
  *  refuse them). Returns true when done (or permanently unavailable) so the
- *  caller can stop retrying; returns false for incomplete collections and
- *  throws on transport failures. The model catalogue does not enumerate
- *  configured providers, so an empty result never authorizes `clear: true`. */
+ *  caller can stop retrying; throws on transient failures. */
 export async function reportAgentProviders(ctx: Ctx, agent: string): Promise<boolean> {
     const proxyBase = proxyBaseForCtx(ctx);
     if (proxyBase === undefined) return false;
     const registry = ctx.modelRegistry;
     if (registry?.getAll === undefined || registry.getProvider === undefined || registry.getProviderAuthStatus === undefined || registry.getApiKeyForProvider === undefined) return true;
-    if (registry.getError?.()) return false;
     type ProviderAcc = { api: "anthropic" | "openai" | "responses" | "google"; models: Array<{ id: string; contextWindow?: number; outputTokens?: number }> };
     const byProvider = new Map<string, ProviderAcc>();
     for (const model of registry.getAll()) {
@@ -229,7 +201,6 @@ export async function reportAgentProviders(ctx: Ctx, agent: string): Promise<boo
     for (const [id, entry] of byProvider) {
         if (entry.models.length === 0) continue;
         const provider = registry.getProvider(id);
-        if (provider === undefined) return false;
         const baseUrl = provider?.baseUrl;
         if (typeof baseUrl !== "string" || !(baseUrl.startsWith("https://") || baseUrl.startsWith("http://"))) continue;
         // Self-loop guard: skip providers whose endpoint IS this proxy — in
@@ -254,16 +225,15 @@ export async function reportAgentProviders(ctx: Ctx, agent: string): Promise<boo
         } catch { selfLoop = true; }
         if (selfLoop) continue;
         const status = registry.getProviderAuthStatus(id);
-        if (status === undefined) return false;
-        if (status.configured !== true || status.source === "stored") continue;
+        if (status?.configured !== true || status.source === "stored") continue;
         if (provider?.auth?.oauth !== undefined) continue;
         let apiKey: string | undefined;
         try {
             apiKey = await registry.getApiKeyForProvider(id);
         } catch {
-            return false;
+            continue;
         }
-        if (typeof apiKey !== "string" || apiKey.length === 0) return false;
+        if (typeof apiKey !== "string" || apiKey.length === 0) continue;
         const models: Record<string, { contextWindow?: number; outputTokens?: number }> = {};
         for (const model of entry.models) {
             models[model.id] = {
@@ -273,7 +243,7 @@ export async function reportAgentProviders(ctx: Ctx, agent: string): Promise<boo
         }
         providers[id] = { baseUrl, api: entry.api, apiKey, models };
     }
-    if (Object.keys(providers).length === 0) return false;
+    if (Object.keys(providers).length === 0) return true;
     const res = await fetch(`${proxyBase}/__bili/agent-providers`, {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -323,9 +293,9 @@ function proxyBaseForCtx(ctx: Ctx | undefined, branchEntries?: unknown): string 
     return detectProxyBase(ctx?.model?.baseUrl);
 }
 
-function sessionIdOf(ctx: Ctx): string | undefined {
+function sessionIdOf(ctx: Ctx | undefined): string | undefined {
     try {
-        const sid = ctx.sessionManager?.getSessionId?.();
+        const sid = ctx?.sessionManager?.getSessionId?.();
         return typeof sid === "string" ? sid : undefined;
     } catch {
         return undefined;
@@ -372,9 +342,9 @@ function reportSessionName(ctx: Ctx | undefined, name: string): void {
  *  an ambiguous alias resolves to nothing rather than guessing). Returns
  *  undefined for root sessions, unreadable parents, or hosts without getHeader
  *  — derivation reporting is strictly best-effort and never blocks registration. */
-export function parentConversationIdOf(ctx: Ctx): string | undefined {
+export function parentConversationIdOf(ctx: Ctx | undefined): string | undefined {
     try {
-        const header = ctx.sessionManager?.getHeader?.() as { parentSession?: unknown } | null | undefined;
+        const header = ctx?.sessionManager?.getHeader?.() as { parentSession?: unknown } | null | undefined;
         const ref = typeof header?.parentSession === "string" ? header.parentSession.trim() : "";
         if (!ref) return undefined;
         // omp fork records the parent session id verbatim; pi records a path.
@@ -505,13 +475,35 @@ function noteOmpCoworkBypass(modelId: string): void {
     logHostEvent("warn", "[native-client]", `bili-plugin(omp): ${key} leaves this host through the host-native direct TLS transport (OMP Cowork transport, #2583) — those requests bypass bili's fetch interception and go DIRECT (uncompressed, invisible to the proxy). The prompt_cache_key identity stamp is withheld so the field can never leak into the upstream body.`);
 }
 
-// OMP's onPayload hook replaces the outgoing object. Stamp its host session
-// on this request: forks can share the provider's cache key. Keep the legacy
-// synthetic key on chat wires without a provider key, and mark its provenance
-// on the request so a direct fallback can remove only the key we added.
-export function stampPromptCacheKey(event: unknown, ctx: Ctx, agent: string, sid: string | null | undefined = sessionIdOf(ctx)): Record<string, unknown> | undefined {
-    // OMP returns the stamped body through before_provider_request. Pi
-    // announces its conversation in before_provider_headers instead.
+// omp's chat-completions payloads carry NO conversation signal (no
+// prompt_cache_key / session / user, and no session header — verified by dump),
+// so the proxy's openai identity falls to a content fingerprint that never
+// matches the session id this plugin registered (the identity register is keyed
+// by the omp session uuid). The before_provider_request return value REPLACES
+// the whole outgoing payload (omp onPayload chain, verified in the omp 17.3.8
+// dist), so stamp prompt_cache_key with the omp session id: the proxy binds
+// pluginMode by that identity and /acp finds the session by it.
+// Chat shape = messages array, no responses `input`, no native prompt_cache_key.
+// max_tokens is NOT a discriminator: omp's openai-compat providers send it in
+// every chat-completions body (maxTokensField:"max_tokens") exactly like the
+// anthropic wire — excluding it meant the target shape was never stamped
+// (#268). The anthropic wire gets stamped too: the proxy records the mapping
+// from the body pck there as well and strips the field before forwarding to
+// the real Anthropic. pi is untouched (it stamps x-bili-plugin-conversation in
+// before_provider_headers, which outranks the body field).
+// #1403: stamp ONLY when the destination will actually be seen by the proxy —
+// the pck's sole consumer is the proxy itself (identity bind + strip-before-
+// forward). A destination the proxy blind-tunnels never sees the field, so the
+// stamp rides verbatim into the upstream body, where strict-schema upstreams
+// (opencode zen's anthropic endpoint: "prompt_cache_key: Extra inputs are not
+// permitted") 400 the whole request. Unrouted destinations degrade to the
+// proxy's anonymous prefix-affinity sessions (#309): compression still works,
+// /acp lookup by session id does not — acceptable vs a guaranteed 400.
+export function stampPromptCacheKey(event: unknown, ctx: Ctx, agent: string): Record<string, unknown> | undefined {
+    // #3482 site 3: the identity-stamp CHANNEL is a registry property — omp
+    // stamps the body pck, pi stamps x-bili-plugin-conversation in
+    // before_provider_headers (which outranks the body field). No adapter-side
+    // name gate.
     const profile = hostProfileFor(agent);
     if (!profile.stampsBodyPromptCacheKey) return undefined;
     // #2583 (hoisted): the Cowork withhold must gate EVERY stamp path, not
@@ -535,19 +527,13 @@ export function stampPromptCacheKey(event: unknown, ctx: Ctx, agent: string, sid
     const payload = (event as { payload?: unknown } | undefined)?.payload;
     if (payload === null || typeof payload !== "object" || Array.isArray(payload)) return undefined;
     const p = payload as Record<string, unknown>;
-    const api = ctx.model?.api;
-    const responses = Array.isArray(p.input) || typeof p.input === "string" || typeof p.previous_response_id === "string"
-        || (api === "openai-responses" && p.conversation !== undefined);
-    // Codex Responses can use a WebSocket transport outside the fetch hook.
-    if (api === "openai-codex-responses") return undefined;
-    if (!responses && !Array.isArray(p.messages)) return undefined;
-    if (!sid?.trim()) return undefined;
-    const synthesizeKey = !responses && p.prompt_cache_key === undefined;
-    return {
-        ...p,
-        ...(synthesizeKey ? { prompt_cache_key: sid, biliOmpSyntheticPck: true } : {}),
-        biliOmpSessionId: sid,
-    };
+    if (!Array.isArray(p.messages)) return undefined;
+    if (p.input !== undefined) return undefined;
+    if (typeof p.prompt_cache_key === "string" && p.prompt_cache_key.trim().length > 0) return undefined;
+    const sid = sessionIdOf(ctx);
+    if (sid === undefined || sid.length === 0) return undefined;
+    rememberStampedPromptCacheKey(sid);
+    return { ...p, prompt_cache_key: sid };
 }
 
 // #6525: single source of truth for "the proxy will see this request's
@@ -585,16 +571,10 @@ function bodyProxyVisible(ctx: Ctx, agent: string): boolean {
     // strict schema (#1403). The one-time diagnostic note stays at the pck
     // site; this is the pure predicate.
     if (profile.coworkTransportPossible && ompCoworkTransportBypassesFetch(ctx.model, process.env)) return false;
-    if (agent === "omp" && ctx.model?.api === "openai-codex-responses") return false;
     if (destinationRoutedThroughProxy(ctx.model?.baseUrl)) return true;
     if (!nativeInterceptInstalled()) return false;
     if (detectProxyBase(ctx.model?.baseUrl) === undefined) return false;
     const base = ctx.model?.baseUrl ?? "";
-    if (agent === "omp" && ctx.model?.api === "openai-responses") {
-        // The HTTP Responses SDK appends /responses to the configured
-        // provider base, which need not end in /v1 (e.g. a custom relay).
-        return isModelApiUrl(base) || isModelApiUrl(`${base.replace(/\/+$/, "")}/responses`);
-    }
     const expanded = /\/v\d+\/?$/.test(base) ? `${base.replace(/\/+$/, "")}/chat/completions` : base;
     return isModelApiUrl(base) || isModelApiUrl(expanded);
 }
@@ -820,7 +800,24 @@ function stampMsgIdEnvelope(
     return { ...base, biliMsgIds: ids };
 }
 
-/** Strip OMP's private fields before a degraded request goes directly upstream. */
+// Values this process stamped as prompt_cache_key. The proxy strips the field
+// before it forwards; a request that degrades to a direct send never reaches
+// the proxy, so the omp direct-send guard drops the stamp itself — only a
+// value recorded here, never a key the host set. Bounded, oldest first out.
+const STAMPED_PROMPT_CACHE_KEYS_MAX = 1024;
+const stampedPromptCacheKeys = new Set<string>();
+
+function rememberStampedPromptCacheKey(sid: string): void {
+    stampedPromptCacheKeys.delete(sid);
+    stampedPromptCacheKeys.add(sid);
+    if (stampedPromptCacheKeys.size > STAMPED_PROMPT_CACHE_KEYS_MAX) {
+        const oldest = stampedPromptCacheKeys.values().next().value;
+        if (oldest !== undefined) stampedPromptCacheKeys.delete(oldest);
+    }
+}
+
+/** The JSON body without the prompt_cache_key this process stamped, or
+ *  undefined when the body carries no such stamp (unchanged, send as-is). */
 function withoutStampedPromptCacheKey(text: string): string | undefined {
     let parsed: unknown;
     try {
@@ -829,15 +826,9 @@ function withoutStampedPromptCacheKey(text: string): string | undefined {
         return undefined;
     }
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-    const body = parsed as Record<string, unknown>;
-    if (!("biliOmpSessionId" in body) && !("biliOmpSyntheticPck" in body)
-        && !("biliMsgIds" in body) && !("biliLedgerSeqs" in body)) return undefined;
-    if (body.biliOmpSyntheticPck === true && body.prompt_cache_key === body.biliOmpSessionId) delete body.prompt_cache_key;
-    delete body.biliOmpSyntheticPck;
-    delete body.biliOmpSessionId;
-    delete body.biliMsgIds;
-    delete body.biliLedgerSeqs;
-    return JSON.stringify(body);
+    const { prompt_cache_key: key, ...rest } = parsed as Record<string, unknown>;
+    if (typeof key !== "string" || !stampedPromptCacheKeys.has(key)) return undefined;
+    return JSON.stringify(rest);
 }
 
 function fmtTok(n: number): string {
@@ -873,55 +864,6 @@ function renderAcpStatus(s: Record<string, unknown>): string {
     return lines.join("\n");
 }
 
-// #3912: pi's native footer percent comes from PI'S OWN projection estimator:
-// once any recovery omission (a failed attempt re-sent without the failed
-// turn) lands after the last provider-usage anchor, pi distrusts that anchor
-// and falls back to a chars/4 count over its FULL local history. bili keeps
-// that history unfolded on purpose (the wire carries the folded view; pi's
-// disk copy stays raw for decompress fidelity), so a healthy folded session
-// can read 500%+ in the native footer while the effective request is ~20% of
-// the window. This line shows the PROXY's effective-request observation with
-// an honest grade label ("usage" = provider-measured input of the last
-// settled request; "est" = bili's calibrated estimate of the current payload,
-// which is what a failed request leaves behind — stamped fresh at prepare
-// time), a staleness marker once no newer observation lands, and an explicit
-// reconciliation note when pi's own estimate diverges far enough that the two
-// numbers need explaining side by side. Rendered into pi's keyed status slot
-// only (additive — never replaces the native footer); wiring in
-// createBiliPlugin.
-const CONTEXT_LINE_REFRESH_THROTTLE_MS = 2000;
-const CONTEXT_LINE_STALE_SOFT_MS = 5 * 60 * 1000;
-const CONTEXT_LINE_STALE_HARD_MS = 60 * 60 * 1000;
-const CONTEXT_LINE_DIVERGE_POINTS = 25;
-export const BILI_CONTEXT_STATUS_KEY = "billion-context";
-
-export function renderBiliContextLine(
-    status: Record<string, unknown> | undefined,
-    hostPercent: number | null | undefined,
-    now: number,
-): string | undefined {
-    if (status === undefined) return undefined;
-    const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
-    const tokens = num(status.contextTokens);
-    if (tokens === null || tokens <= 0) return undefined;
-    const source = typeof status.contextTokensSource === "string" ? status.contextTokensSource : "unavailable";
-    if (source !== "usage" && source !== "estimate") return undefined;
-    const limit = num(status.contextLimit);
-    const pct = limit !== null && limit > 0 ? (tokens / limit) * 100 : null;
-    let line = `bili ${pct !== null ? `${pct.toFixed(1)}% ` : ""}${fmtTok(tokens)}${limit !== null && limit > 0 ? `/${fmtTok(limit)}` : ""}`;
-    line += source === "usage" ? " · usage" : " · est";
-    const at = num(status.contextTokensAt);
-    if (at !== null) {
-        const ageMs = now - at;
-        if (ageMs >= CONTEXT_LINE_STALE_HARD_MS) line += " · stale";
-        else if (ageMs >= CONTEXT_LINE_STALE_SOFT_MS) line += ` · ${Math.floor(ageMs / 60_000)}m`;
-    }
-    if (pct !== null && hostPercent !== undefined && hostPercent !== null && Number.isFinite(hostPercent) && Math.abs(hostPercent - pct) >= CONTEXT_LINE_DIVERGE_POINTS) {
-        line += ` · host est ${hostPercent.toFixed(1)}%`;
-    }
-    return line;
-}
-
 function outcomeDetailsOf(output: ForwardedToolResult): Record<string, unknown> | undefined {
     if (output.outcome === undefined && output.blocksCreated === undefined) return undefined;
     const details: Record<string, unknown> = {};
@@ -930,73 +872,13 @@ function outcomeDetailsOf(output: ForwardedToolResult): Record<string, unknown> 
     return details;
 }
 
-const PARALLEL_COMPRESS_GUARD_PREFIX = "[Compression refused";
-const COMPRESS_SOLO_TURN_NOTE =
-    " NEVER call compress in parallel with any other tool call in the same assistant turn — always invoke compress alone in its own dedicated turn.";
-
-function withPiCompressSoloTurnNote(description: string | undefined): string {
-    const base = description ?? "";
-    if (base.includes("NEVER call compress in parallel")) return base;
-    if (base.length === 0) return COMPRESS_SOLO_TURN_NOTE.trimStart();
-    const attributionAnchor = " Context management is provided by billion-context";
-    const idx = base.indexOf(attributionAnchor);
-    if (idx >= 0) {
-        return base.slice(0, idx) + COMPRESS_SOLO_TURN_NOTE + base.slice(idx);
-    }
-    return base + COMPRESS_SOLO_TURN_NOTE;
-}
-
-function findSiblingToolCallsInTurn(branchEntries: unknown, toolCallId: string): string[] {
-    if (!Array.isArray(branchEntries) || toolCallId.length === 0) return [];
-    for (let i = branchEntries.length - 1; i >= 0; i--) {
-        const entry = branchEntries[i];
-        if (!entry || typeof entry !== "object") continue;
-        const rec = entry as Record<string, unknown>;
-        if (rec["type"] !== "message") continue;
-        const msg = rec["message"];
-        if (!msg || typeof msg !== "object") continue;
-        const msgRec = msg as Record<string, unknown>;
-        if (msgRec["role"] !== "assistant" || !Array.isArray(msgRec["content"])) continue;
-        const calls = (msgRec["content"] as unknown[]).filter((part): part is Record<string, unknown> => {
-            if (!part || typeof part !== "object") return false;
-            return (part as Record<string, unknown>)["type"] === "toolCall";
-        });
-        if (!calls.some((c) => c["id"] === toolCallId)) return [];
-        return calls
-            .filter((c) => c["id"] !== toolCallId)
-            .map((c) => (typeof c["name"] === "string" && c["name"].length > 0 ? c["name"] : "tool"));
-    }
-    return [];
-}
-
 function manifestToTool(proxyBase: string, tool: ManifestTool, agent: string): ToolDefinition {
     return {
         name: tool.name,
-        description: tool.name === "compress" ? withPiCompressSoloTurnNote(tool.description) : tool.description,
+        description: tool.description,
         parameters: tool.inputSchema,
         loadMode: "essential",
         execute: async (toolCallId, params, signal, _onUpdate, ctx) => {
-            if (tool.name === "compress") {
-                // A throwing getBranch cannot vouch siblings — degrade to no
-                // refusal (fail toward capability), matching the other
-                // getBranch readers in this file.
-                let siblings: string[] = [];
-                try {
-                    siblings = findSiblingToolCallsInTurn(ctx.sessionManager?.getBranch?.(), toolCallId);
-                } catch {
-                    siblings = [];
-                }
-                if (siblings.length > 0) {
-                    return {
-                        content: [{
-                            type: "text",
-                            text: `${PARALLEL_COMPRESS_GUARD_PREFIX}: compress cannot run in parallel with ${siblings.length} other tool call(s) (${siblings.join(", ")}) in the same assistant turn. Other tools ran normally and nothing was folded; retry compress alone in its own dedicated turn with no sibling tool calls.]`,
-                        }],
-                        isError: true,
-                        details: { outcome: "refused" },
-                    };
-                }
-            }
             const conversationId = sessionIdOf(ctx) ?? "unknown";
             try {
                 // #2416: read the LIVE base — a native respawn after a proxy
@@ -1065,38 +947,17 @@ function noProxyWarning(agent: string): string {
 }
 
 const RETRY_INTERVAL_MS = 10000;
+// #6080: cadence for re-attempting a re-registration that did NOT stick. If the writes
+// land in an instance map the host's current registry no longer reads (pi's
+// runner/instance generation drift after a mid-session mode switch/reload), retrying on
+// every per-turn hook call turns the self-heal into a permanent churn: up to
+// (tools × 2 hooks) synchronous full-registry rebuilds per turn, each re-running the
+// host's prepareLoadout hooks and recomputing its hidden-declaration projection — the
+// perturbation that leaves the host's loadout stale (#6080). Cap attempts to one per
+// window; probes keep running throughout so a natural heal is picked up immediately.
+const REASSERT_BACKOFF_MS = 10 * 60_000;
 
-/** #7060: is bili's OWN view of this conversation already over the window?
- *
- * The compaction takeover (the `session_before_compact` cancel) is only
- * sound while bili's compression actually keeps the session inside the
- * window. The proxy reports that state on the status route: `contextTokens`
- * is the effective (post-fold) context it is serving and `contextLimit` the
- * effective limit it resolved for the session. When the effective context
- * reaches the limit, bili's fold is NOT holding the session — the wire the
- * host measures is already over budget — and a cancel would leave the host
- * with no compaction path at all: its history grows past the window and the
- * session becomes unusable (the omp overflow of #7060: 500366/500000).
- *
- * The same principle the ownership gate states: "a surviving
- * native pass is safe (#395), a wrong cancel overflows the session". This
- * helper is the omp lane's evidence of a WRONG cancel; the pi lane does not
- * use it (pi's fold is delivered through the ACP tool round-trip, so its
- * host-visible context follows the proxy's view).
- *
- * Missing numbers are NOT over budget: an unmeasured session (no usage
- * report yet, no resolved limit) keeps today's behaviour — the takeover
- * stands on the ownership evidence alone, exactly as before. */
-function takeoverOverBudget(status: Record<string, unknown> | undefined): boolean {
-    if (status === undefined) return false;
-    const tokens = status.contextTokens;
-    const limit = status.contextLimit;
-    if (typeof tokens !== "number" || !Number.isFinite(tokens)) return false;
-    if (typeof limit !== "number" || !Number.isFinite(limit) || limit <= 0) return false;
-    return tokens >= limit;
-}
-
-type RegisterState = { sid?: string; toolsFor?: string; toolsReady?: boolean; pending?: Promise<void>; retryAt?: number; identityAt?: string; carriedSids?: Set<string>; retryIntervalMs: number; manifestPrime?: { base: string; tools: Promise<ManifestTool[] | undefined> }; registeredTools?: ManifestTool[]; observedActiveBili?: string[]; compatThreadsDisabledSids?: Set<string> };
+type RegisterState = { sid?: string; toolsFor?: string; toolsReady?: boolean; pending?: Promise<void>; retryAt?: number; identityAt?: string; carriedSids?: Set<string>; retryIntervalMs: number; reassertBackoffMs: number; reassertBackoffUntil?: number; manifestPrime?: { base: string; tools: Promise<ManifestTool[] | undefined> }; registeredTools?: ManifestTool[] };
 
 // #2708: pi rebuilds its executable tool list per request — _refreshToolRegistry() walks
 // the live extension instances' tool maps into _toolRegistry, and setActiveToolsByName()
@@ -1108,46 +969,44 @@ type RegisterState = { sid?: string; toolsFor?: string; toolsReady?: boolean; pe
 // host's real registry and re-asserting vanished tools: registerTool is idempotent (dedup by
 // name) and post-bind triggers a registry refresh, so a per-request re-assert is cheap and
 // safe. No registry query (older pi / omp) or a throwing query → no-op, never a blind re-register.
+// #6080: the re-assert verifies its own effect and converges. A transient drop heals in the
+// very turn it is detected (behavior unchanged since #2708). If the re-registration does NOT
+// stick — the writes land in an instance map the host no longer reads — retrying on every
+// per-turn hook call would churn forever (observed: paired warns + re-registers on EVERY
+// turn for 82 minutes), and each re-register synchronously rebuilds the host's whole
+// registry/loadout mid-turn-prep, which is what left the host's hiddenDeclarations stale.
+// So an ineffective attempt enters a backoff window: probes keep running (cheap, so a
+// natural heal is picked up on the next turn), but no further registerTool churn until the
+// window expires or the scenario changes (a fresh registration for a new sid, or a tree
+// navigation — both clear the backoff).
 function reassertDroppedTools(pi: ExtensionAPI, state: RegisterState, agent: string, proxyBase: string): void {
     const tools = state.registeredTools;
     if (tools === undefined || tools.length === 0) return;
     const probe = (pi as { getAllTools?: () => Array<{ name?: unknown }> }).getAllTools;
     if (typeof probe !== "function") return;
-    let present: Set<string>;
-    try {
-        present = new Set(probe.call(pi).map((t) => (typeof t?.name === "string" ? t.name : "")).filter((n): n is string => n.length > 0));
-    } catch {
-        return; // query rejected (e.g. stale ctx) — never re-register blindly
-    }
+    const readPresent = (): Set<string> | undefined => {
+        try {
+            return new Set(probe.call(pi).map((t) => (typeof t?.name === "string" ? t.name : "")).filter((n): n is string => n.length > 0));
+        } catch {
+            return undefined; // query rejected (e.g. stale ctx) — never re-register blindly
+        }
+    };
+    const present = readPresent();
+    if (present === undefined) return;
     const missing = tools.map((t) => t.name).filter((name) => !present.has(name));
     if (missing.length === 0) return;
+    const now = Date.now();
+    if (state.reassertBackoffUntil !== undefined && now < state.reassertBackoffUntil) return;
     logHostEvent("warn", "[native-client]", `bili-plugin(${agent}): ${missing.length} bili tool(s) dropped from the host registry (${missing.join(", ")}) — re-registering (#2708)`);
     for (const t of tools) pi.registerTool(manifestToTool(proxyBase, t, agent));
-}
-
-// #4988: remember which of our registered tools the host currently has ACTIVE.
-// An external loadout manager (pi-loadout) or a manual toggle may deliberately
-// keep a registered bili tool OUT of the loadout, and #3542's recovery must not
-// resurrect those — only tools that were active before the navigation and are
-// gone after it were actually lost to the rewind. session_before_tree fires
-// inside navigateTree BEFORE the leaf switch and the _restoreToolsFromTranscript
-// reset, so a sample taken there IS the pre-navigation loadout; per-request
-// sampling covers hosts without the event. undefined = never sampled → the
-// caller falls back to the original all-registered recovery.
-function sampleActiveBili(pi: ExtensionAPI, state: RegisterState): void {
-    const tools = state.registeredTools;
-    if (tools === undefined || tools.length === 0) return; // nothing registered yet — stay unobserved
-    const getActive = pi.getActiveTools;
-    if (typeof getActive !== "function") return;
-    let names: unknown;
-    try {
-        names = getActive.call(pi);
-        if (!Array.isArray(names)) return;
-    } catch {
-        return; // stale ctx — never guess
+    const after = readPresent();
+    const stillMissing = after === undefined ? missing : tools.map((t) => t.name).filter((name) => !after.has(name));
+    if (stillMissing.length === 0) {
+        state.reassertBackoffUntil = undefined;
+        return;
     }
-    const present = new Set(names.filter((n): n is string => typeof n === "string"));
-    state.observedActiveBili = tools.map((t) => t.name).filter((name) => present.has(name));
+    state.reassertBackoffUntil = now + state.reassertBackoffMs;
+    logHostEvent("warn", "[native-client]", `bili-plugin(${agent}): re-registration did not take effect (${stillMissing.length} tool(s) still absent: ${stillMissing.join(", ")}) — backing off ${Math.round(state.reassertBackoffMs / 60_000)} min before the next attempt; probing continues in between (#6080)`);
 }
 
 // #3542: a pi /tree rewind (navigateTree) resets the ACTIVE tool loadout to what
@@ -1161,16 +1020,6 @@ function sampleActiveBili(pi: ExtensionAPI, state: RegisterState): void {
 // the host currently holds are never removed), mirroring pi's own reload()
 // precedent of re-activating all extension tools. No loadout query/setter (older
 // pi / omp) or a throwing query → no-op, never a blind set.
- // #4988: "missing" is judged against the PRE-navigation observation, not against
- // everything we ever registered — a tool deliberately kept off by an external
- // loadout manager (or a manual toggle) was inactive before the navigation too, so
- // it is not among the candidates and its off state survives in either handler
- // order. Never sampled (host without session_before_tree) → the original
- // all-registered recovery stands. Known boundary: when SOURCE and TARGET branches
- // carry DIFFERENT selections (active on source, deliberately off on target), the
- // post-nav absence looks exactly like a rewind drop from bili's local view — bili
- // running LAST resurrects it, only the manager-last order keeps the target
- // selection; closing that needs a coordination signal, not a better local guess.
 function reassertLoadoutAfterTree(pi: ExtensionAPI, state: RegisterState, agent: string): void {
     const tools = state.registeredTools;
     if (tools === undefined || tools.length === 0) return;
@@ -1186,20 +1035,17 @@ function reassertLoadoutAfterTree(pi: ExtensionAPI, state: RegisterState, agent:
         return; // stale ctx — same guard as reassertDroppedTools
     }
     const present = new Set(active);
-    const registeredNames = tools.map((t) => t.name);
-    const observed = state.observedActiveBili;
-    const candidates = observed === undefined ? registeredNames : registeredNames.filter((name) => observed.includes(name));
-    const missing = candidates.filter((name) => !present.has(name));
+    const missing = tools.map((t) => t.name).filter((name) => !present.has(name));
     if (missing.length === 0) return;
     try {
         setActive.call(pi, [...active, ...missing]);
     } catch {
         return; // setter rejected — never break the navigation
     }
-    logHostEvent("warn", "[native-client]", `bili-plugin(${agent}): ${missing.length} bili tool(s) dropped from the active loadout by a tree navigation (${missing.join(", ")}) — re-asserting (#3542/#4988)`);
+    logHostEvent("warn", "[native-client]", `bili-plugin(${agent}): ${missing.length} bili tool(s) dropped from the active loadout by a tree navigation (${missing.join(", ")}) — re-asserting (#3542)`);
 }
 
-async function registerTools(pi: ExtensionAPI, ctx: Ctx, state: RegisterState, agent: string, awaitNativeOrigin = true): Promise<void> {
+async function registerTools(pi: ExtensionAPI, ctx: Ctx | undefined, state: RegisterState, agent: string, awaitNativeOrigin = true): Promise<void> {
     let proxyBase = proxyBaseForCtx(ctx);
     if (proxyBase === undefined && awaitNativeOrigin) proxyBase = await awaitNativeProxyOrigin();
     if (proxyBase === undefined) return;
@@ -1211,9 +1057,6 @@ async function registerTools(pi: ExtensionAPI, ctx: Ctx, state: RegisterState, a
         // #2708: already registered for this sid — but pi may have rebuilt its
         // registry since and dropped our tools. Re-assert if they vanished.
         reassertDroppedTools(pi, state, agent, proxyBase);
-        // #4988: keep the pre-navigation observation fresh on hosts whose
-        // session_tree is not preceded by a usable session_before_tree sample.
-        sampleActiveBili(pi, state);
         return;
     }
     if (state.pending !== undefined) return state.pending;
@@ -1247,6 +1090,9 @@ async function registerTools(pi: ExtensionAPI, ctx: Ctx, state: RegisterState, a
                 // #2708: remember what we put in the host registry so the
                 // per-request re-assert can detect a later drop.
                 state.registeredTools = tools;
+                // #6080: a fresh registration is a scenario change — allow an
+                // immediate re-assert even if an earlier episode is in backoff.
+                state.reassertBackoffUntil = undefined;
             }
             state.toolsReady = true;
             state.retryAt = undefined;
@@ -1257,8 +1103,9 @@ async function registerTools(pi: ExtensionAPI, ctx: Ctx, state: RegisterState, a
             // no state is copied). Plain pi sessions never identity-register:
             // their plugin-mode binding rides the x-bili-plugin-conversation
             // header stamped per request below, so the extra register only
-            // fires when derivation is actually declared. OMP also registers
-            // its host id for tool lookup and reports any declared parent.
+            // fires when derivation is actually declared. omp ALWAYS registers
+            // (its wire carries no other conversation signal), so it reports
+            // the parent whenever the header declares one.
             const parent = agent === "pi" || agent === "omp" ? parentConversationIdOf(ctx) : undefined;
             if ((agent === "omp" || (agent === "pi" && parent !== undefined)) && sid !== "" && state.identityAt !== sid) {
                 try {
@@ -1405,47 +1252,17 @@ export function createOmpDirectSendGuard(): (url: string, input: string | URL | 
     return async (url, input, init) => {
         const prep = await shared(url, input, init);
         if (prep.outcome === "unrestorable") return prep;
-        // #7698: the wire body may be content-encoded (omp's Anthropic client
-        // sends the model body as a gzip Uint8Array). Decode it BEFORE stripping
-        // the stamped prompt_cache_key — a TextDecoder over the compressed bytes
-        // is garbage, so JSON.parse failed and the key survived into a strict
-        // upstream (400 "prompt_cache_key: Extra inputs are not permitted").
-        // `encodedWire` is set only when the body actually rode a content
-        // encoding, so the stripped body is re-encoded to the SAME coding (the
-        // content-encoding header stays valid — no request-shape change).
-        const encoding = bodyContentEncodingOf(outgoingHeadersOf(input, init));
-        let text: string | undefined;
-        let encodedWire: Uint8Array | undefined;
-        if (prep.outcome === "restored") {
-            if (typeof prep.body === "string") {
-                text = prep.body;
-            } else {
-                encodedWire = prep.body;
-                text = restoredBodyText(prep.body, encoding);
-            }
-        } else {
+        let text: string | undefined = prep.outcome === "restored" ? prep.body : undefined;
+        if (text === undefined) {
             try {
                 if (typeof init?.body === "string") text = init.body;
-                else if (init?.body instanceof Uint8Array) encodedWire = init.body;
-                else if (init?.body instanceof ArrayBuffer) encodedWire = new Uint8Array(init.body);
-                else if (input instanceof Request) encodedWire = new Uint8Array(await input.clone().arrayBuffer());
+                else if (input instanceof Request) text = await input.clone().text();
             } catch {
-                encodedWire = undefined; // unreadable body — send as the shared guard decided
+                text = undefined; // unreadable body — send as the shared guard decided
             }
-            if (encodedWire !== undefined) text = restoredBodyText(encodedWire, encoding);
         }
-        if (text === undefined) return prep;
-        const cleaned = withoutStampedPromptCacheKey(text);
-        if (cleaned === undefined) return prep;
-        if (encodedWire !== undefined && encoding !== undefined) {
-            const reencoded = encodeBodyBytes(new TextEncoder().encode(cleaned), encoding);
-            if (reencoded !== undefined) return { outcome: "restored", body: reencoded };
-            // Re-encode unsupported on this runtime — sending the decoded body
-            // under the declared content-encoding would be garbage upstream, so
-            // fail open: send the original encoded body unchanged (#4912/#2496).
-            return prep;
-        }
-        return { outcome: "restored", body: cleaned };
+        const cleaned = text === undefined ? undefined : withoutStampedPromptCacheKey(text);
+        return cleaned === undefined ? prep : { outcome: "restored", body: cleaned };
     };
 }
 
@@ -1459,10 +1276,10 @@ export function nudgeNotifyText(pending: Pick<NudgeDebugEvent, "emergency" | "te
     return `[ACP nudge → context]${pending.emergency ? " [EMERGENCY]" : ""}\n${pending.text}`;
 }
 
-export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalMs?: number }): (pi: ExtensionAPI) => void {
+export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalMs?: number; reassertBackoffMs?: number }): (pi: ExtensionAPI) => void {
     return function biliPlugin(pi: ExtensionAPI): void {
         const agent = agentName(agentOverride);
-        const state: RegisterState = { retryIntervalMs: opts?.retryIntervalMs ?? RETRY_INTERVAL_MS };
+        const state: RegisterState = { retryIntervalMs: opts?.retryIntervalMs ?? RETRY_INTERVAL_MS, reassertBackoffMs: opts?.reassertBackoffMs ?? REASSERT_BACKOFF_MS };
         // #3066/#3516: tool-output guardrails (output cap / bash timeout /
         // repetition loop-break); knobs resolve env > file > default so the
         // documented BILI_GUARDRAIL_* / guardrails.* switches work end-to-end.
@@ -1475,7 +1292,7 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
         });
         // #2336: one successful agent-providers report per plugin instance;
         // retried on later session_starts while the proxy base is unknown
-        // or provider collection is incomplete.
+        // (native mode resolves it asynchronously).
         let agentProvidersDone = false;
         // #2185 方案 A: this bundle's own file path, registered per session so
         // pi-subagents children load it deterministically (see module header).
@@ -1497,9 +1314,39 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
         // — ahead of round 1. Native mode (#519) sets BILLION_CONTEXT_PROXY
         // only after async bootstrap, so no prime exists there and round 1
         // stays on wire mode (residual; the host would have to await us).
+        // #5459/#4998: pi snapshots each round's payload (tools array + system
+        // prompt) BEFORE its provider hooks run, so registration that waits for
+        // round 1's awaited hooks lands too late: request 1 goes out without
+        // bili's tools while already stamped x-bili-plugin (plugin mode never
+        // injects server-side), and request 2's gained tools + rebuilt system
+        // prompt break the provider prefix cache for the rest of the session.
+        // Register as soon as the manifest source exists instead. The guard
+        // skips once any registration landed (a faster first request may have
+        // claimed it with a real sid — never clobber that); concurrent entries
+        // dedupe through state.pending inside registerTools.
+        const armEarlyRegistration = (tools: Promise<ManifestTool[] | undefined>): void => {
+            void tools.then((t) => {
+                if (t !== undefined && state.toolsFor === undefined) {
+                    void registerTools(pi, undefined, state, agent).catch((err: unknown) => logHostEvent("error", "[native-client]", `bili-plugin(${agent}): early tool registration failed (${err instanceof Error ? err.message : String(err)})`));
+                }
+            });
+        };
         const primeBase = detectProxyBase(undefined);
         if (primeBase !== undefined) {
             state.manifestPrime = { base: primeBase, tools: fetchManifest(primeBase).then((t) => t, () => undefined) };
+            armEarlyRegistration(state.manifestPrime.tools);
+        } else {
+            // Native mode (#519): no env base at load — bootstrap publishes the
+            // origin asynchronously; arm registration at publication so round 1
+            // is ready without any request having fired yet. No waiter outside
+            // native entries → resolves undefined immediately → no-op.
+            void awaitNativeProxyOrigin().then(
+                (base) => {
+                    if (base === undefined || state.toolsFor !== undefined) return;
+                    void registerTools(pi, undefined, state, agent).catch((err: unknown) => logHostEvent("error", "[native-client]", `bili-plugin(${agent}): ${err instanceof Error ? err.message : String(err)}`));
+                },
+                (err: unknown) => logHostEvent("warn", "[native-client]", `bili-plugin(${agent}): native-origin wait failed (${err instanceof Error ? err.message : String(err)}) — tools register on first request as before`),
+            );
         }
         // #535: file-free routing — override provider baseUrls at load from
         // the launcher-passed manifest (see buildPiEnv). registerProvider is
@@ -1553,16 +1400,9 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
         // never runs once an earlier handler returned cancel. Accepted
         // evidence, in order: (1) local — we stamped
         // x-bili-plugin-conversation for this session id (tools registered
-        // AND a request routed through the proxy) [pi only]; (2) remote — the
-        // proxy confirms it carries the conversation id (/__bili/plugin/status
-        // reports a LIVE session, sessionId non-null) [pi and omp]. omp's
-        // identity register is NOT carriage evidence (#7060: registration
-        // populates registeredIds without creating a tracked session, so a
-        // stamp-only claim cancels native compaction for a conversation the
-        // proxy never sees → overflow). A 200 WITHOUT a session (pre-first-
-        // request / chain-advisory, sessionId: null) is likewise NOT carriage:
-        // the proxy knows the id from registration/runtime-info but has never
-        // folded it. A non-http(s) baseUrl
+        // AND a request routed through the proxy), or omp's identity register
+        // succeeded; (2) remote — the proxy confirms it carries the
+        // conversation id (/__bili/plugin/status ok). A non-http(s) baseUrl
         // vetoes by default (opt-in via BILI_NON_HTTP_PROVIDERS below only
         // widens the candidate set; carriage evidence still decides). Hosts
         // exposing no stable session id keep the
@@ -1583,69 +1423,25 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
                 // BILI_NON_HTTP_PROVIDERS. Opt-in only widens the candidate set — the carriage
                 // evidence below (carriedSids / status probe) still decides, so unrouted traffic
                 // never cancels and #1382 cannot recur for a newly-opted-in provider class.
-                // pi-claude-code (`process://claude-code`) counts as opted in when its turn
-                // relay's upstream override points at this proxy (piClaudeCodeRoutedTo).
                 const provider = ctx?.model?.provider;
-                const optedIn = typeof provider === "string" && provider.length > 0
-                    && (nonHttpProvidersFromEnv().has(provider) || (provider === PI_CLAUDE_CODE_PROVIDER && piClaudeCodeRoutedTo(proxyBase)));
-                if (!optedIn) return false;
+                if (!(typeof provider === "string" && provider.length > 0 && nonHttpProvidersFromEnv().has(provider))) return false;
             }
             const sid = ctx === undefined ? undefined : sessionIdOf(ctx);
             if (sid === undefined || sid.length === 0) return true;
-            if (agent === "pi" && state.carriedSids?.has(sid) === true) return true;
+            if (agent === "pi" ? state.carriedSids?.has(sid) === true : state.identityAt === sid) return true;
             try {
-                const status = await fetchStatus(proxyBase, sid);
-                // 200 is NOT carriage evidence by itself: the status endpoint
-                // answers 200 for conversations it has NOT tracked —
-                // pre-first-request (runtime-info registered, no session yet)
-                // and chain-advisory (content verdict only) both carry
-                // sessionId: null. Carriage is a LIVE tracked session, i.e. a
-                // non-null session id. Claiming on the no-session 200s re-opens
-                // the #7060 bypass (cancel native compaction for a
-                // conversation the proxy never folds → overflow).
-                return status !== undefined && typeof status.sessionId === "string" && status.sessionId.length > 0;
+                return (await fetchStatus(proxyBase, sid)) !== undefined;
             } catch (err) {
                 logHostEvent("error", "[native-client]", `bili-plugin(${agent}): compaction ownership probe failed (${err instanceof Error ? err.message : String(err)}) — leaving native compaction enabled`);
                 return false;
             }
         };
-        /** #7060: the budget evidence for the omp takeover — the status
-         * payload that carries bili's own view of this conversation
-         * (`contextTokens` / `contextLimit`). Read fresh on every omp pass —
-         * it is never shared between calls: two passes on different
-         * conversations in flight at once would otherwise be able to read
-         * each other's payload and decide on the wrong one (the very failure
-         * this gate exists to prevent). Never throws — a failed read is "no
-         * evidence", never a release. */
-        const ompBudgetEvidence = async (ctx: Ctx | undefined): Promise<Record<string, unknown> | undefined> => {
-            const proxyBase = proxyBaseForCtx(ctx);
-            const sid = ctx === undefined ? undefined : sessionIdOf(ctx);
-            if (proxyBase === undefined || sid === undefined || sid.length === 0) return undefined;
-            try {
-                return await fetchStatus(proxyBase, sid);
-            } catch {
-                return undefined;
-            }
-        };
         if (agent === "pi" || agent === "omp") {
             if (agent === "pi") {
                 pi.on("session_before_compact", async (event, ctx) => {
-                    const ev = event as unknown as { reason?: unknown; branchEntries?: unknown; signal?: unknown };
+                    const ev = event as unknown as { reason?: unknown; branchEntries?: unknown };
                     if (ev.reason !== "threshold" && ev.reason !== "overflow") return undefined;
                     if (!(await ownsCompaction(ctx, ev.branchEntries))) return undefined;
-                    // #6199: pi's own compaction is cancelled below, and the proxy
-                    // folds only on the next request — ask it to fold now, while
-                    // pi shows its compaction indicator (Escape aborts via signal).
-                    const proxyBase = proxyBaseForCtx(ctx, ev.branchEntries);
-                    const sid = ctx === undefined ? undefined : sessionIdOf(ctx);
-                    if (proxyBase !== undefined && sid !== undefined && sid.length > 0) {
-                        try {
-                            const answer = await requestPreCompactFold(proxyBase, sid, ev.signal instanceof AbortSignal ? ev.signal : undefined);
-                            logHostEvent("info", "[native-client]", `bili-plugin(pi): ${ev.reason} compaction cancelled; proxy fold ${answer === undefined ? "not answered ok" : answer.skipped !== undefined ? `skipped (${answer.skipped})` : answer.folded === true ? "folded" : "had nothing to fold"}`);
-                        } catch (err) {
-                            logHostEvent("warn", "[native-client]", `bili-plugin(pi): ${ev.reason} compaction cancelled; proxy fold failed (${err instanceof Error ? err.message : String(err)})`);
-                        }
-                    }
                     return { cancel: true };
                 });
             } else {
@@ -1659,27 +1455,6 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
                 pi.on("session_before_compact", async (event, ctx) => {
                     if (!autoPending) return undefined;
                     if (!(await ownsCompaction(ctx))) return undefined;
-                    // #7060: the omp lane's takeover is only sound while
-                    // bili's fold is holding the session inside the window.
-                    // On this lane the host's own compaction is the ONLY
-                    // thing that rewrites the host's message array — bili
-                    // folds the outbound wire view — so a cancel taken while
-                    // the proxy's own view is already over budget leaves the
-                    // host with no compaction path at all and the session
-                    // overflows (the 500366/500000 case). Release the pass in
-                    // that state: the host owns this fold, the proxy
-                    // reconciles the boundary on session_compact (#395), and
-                    // a surviving native pass is safe where a wrong cancel
-                    // is not. The pi lane is untouched — its fold rides the
-                    // ACP tool round-trip, so its host-visible context
-                    // follows the proxy's view.
-                    const budget = await ompBudgetEvidence(ctx);
-                    if (takeoverOverBudget(budget)) {
-                        const tokens = budget?.contextTokens;
-                        const limit = budget?.contextLimit;
-                        logHostEvent("warn", "[native-client]", `bili-plugin(omp): native compaction released — bili's own view of this session is over budget (contextTokens ${String(tokens)} >= contextLimit ${String(limit)}), so its fold is not holding the window; the host owns this fold (#7060)`);
-                        return undefined;
-                    }
                     autoPending = false;
                     return { cancel: true };
                 });
@@ -1799,15 +1574,8 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
                     const conversationId = sessionIdOf(ctx) ?? "unknown";
                     let status: Record<string, unknown> | undefined;
                     try {
-                        // #7758: a fast proxy respawn opens a ~1.4s window where the port is
-                        // momentarily dead — retry briefly, then a friendly "temporarily
-                        // unreachable" notice instead of a bare `fetch failed`.
-                        status = await withConnectionRetry(() => fetchStatus(proxyBase, conversationId));
+                        status = await fetchStatus(proxyBase, conversationId);
                     } catch (err) {
-                        if (isTransientConnectionError(err)) {
-                            notify(PROXY_TRANSIENT_UNREACHABLE_TEXT, "warning");
-                            return;
-                        }
                         notify(`bili: status fetch failed: ${err instanceof Error ? err.message : String(err)}`, "error");
                         return;
                     }
@@ -1872,19 +1640,13 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
                     const toolArgs = /(^|\s)(--)?full(\s|$)/.test(args ?? "") ? { detail: "full" as const } : {};
                     let text: string;
                     try {
-                        // #7758: same fast-respawn retry as /acp — a momentarily-dead port
-                        // should not surface as a bare `fetch failed`.
-                        const out = await withConnectionRetry(() => forwardTool(proxyBase, conversationId, "acp_cache", toolArgs, undefined, conversationId !== "unknown"));
+                        const out = await forwardTool(proxyBase, conversationId, "acp_cache", toolArgs, undefined, conversationId !== "unknown");
                         if (out.failed) {
                             notify(`bili: cache report failed: ${out.text}`, "error");
                             return;
                         }
                         text = out.text;
                     } catch (err) {
-                        if (isTransientConnectionError(err)) {
-                            notify(PROXY_TRANSIENT_UNREACHABLE_TEXT, "warning");
-                            return;
-                        }
                         notify(`bili: cache report failed: ${err instanceof Error ? err.message : String(err)}`, "error");
                         return;
                     }
@@ -2099,9 +1861,6 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
                     if (agent === "pi" && proxyBase !== undefined && await probeIncrementalTurns(proxyBase)) {
                         headers[INCREMENTAL_TURN_MARKER_HEADER] = "1";
                     }
-                    headers["x-bili-plugin-cwd"] = process.cwd();
-                    // #2529: trust signal for the proxy's project-pack gate — pi only (other lanes have no such header).
-                    if (agent === "pi") headers["x-bili-project-trusted"] = (await projectTrustedOf(ctx)) ? "1" : "0";
                     const window = ctx.model?.contextWindow;
                     if (typeof window === "number" && Number.isFinite(window) && window > 0) {
                         headers["x-bili-plugin-context-window"] = String(Math.floor(window));
@@ -2129,8 +1888,8 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
         // claim = ACP tools registered; round 1 rides wire mode). #1531: the
         // report carries the session id as conversationId and is AWAITED
         // before the request dispatches — omp sends no x-bili-plugin header,
-        // so the proxy resolves this report by the host id stamped in the
-        // request body, and the first request must not outrun its own
+        // so the proxy resolves this report by the prompt_cache_key identity
+        // stamped below, and the first request must not outrun its own
         // report. Worst hold = native-origin wait (bounded by the bootstrap
         // readyTimeoutMs) + one POST (STATUS_TIMEOUT_MS) — well inside omp's
         // handler timeout guardrail.
@@ -2277,24 +2036,13 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
             await forkAdopter.maybeAdopt({ base: proxyBase, parent, child: sid, body: payload, msgIds: forkMsgIds });
         }
         pi.on("before_provider_request", async (event, ctx) => {
-            // #5032 (the #5025 family): omp never fires before_provider_headers,
-            // so this is its ONLY per-request seam — record the window FIRST,
-            // before any await below, because the proxy-readiness returns deeper
-            // in the chain are precisely the degraded direct-send path the
-            // shared guard measures against (#4894). Same client-declared value
-            // reportOmpRuntimeInfo already ships server-side as "client-config"
-            // (#955/#1531), so the guard measures what the proxy enforces.
-            if (agent === "omp") {
-                const liveWindow = ctx.model?.contextWindow;
-                piDeclaredWindow = typeof liveWindow === "number" && Number.isFinite(liveWindow) && liveWindow > 0 ? Math.floor(liveWindow) : undefined;
-            }
             // #5403/#5418 unified watermark channel: capture THIS request's
             // host msgids per family for the ONE chokepoint emitter. Runs on
             // EVERY model request — including the OpenAI-family turns the
             // incremental divert shape-gates away (#3433). A failed resolution
             // CLEARS the previous list; a stale anchor is worse than no field.
             {
-                const pfSid = requestSid;
+                const pfSid = sessionIdOf(ctx);
                 if (pfSid !== undefined && pfSid.length > 0) {
                     const payload = (event as { payload?: unknown } | undefined)?.payload;
                     const msgs = payload === null || typeof payload !== "object" ? undefined : (payload as { messages?: unknown }).messages;
@@ -2325,62 +2073,12 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
             // #4491 omp msgids: snapshot the branch's stable entry ids BEFORE
             // any await below — the hint must be the generation of THIS
             // payload. The fetch-layer planner (omp-native) reads it back by
-            // the request's host session id and carries `msgIds` only
+            // the prompt_cache_key conversation id and carries `msgIds` only
             // when the ids align 1:1 with the actually-sent messages; any
             // mismatch degrades to no field, never a misaligned array.
             if (agent === "omp") {
-                const hintSid = requestSid;
+                const hintSid = sessionIdOf(ctx);
                 if (hintSid !== undefined && hintSid.length > 0) noteHostMsgIdHint(hintSid, ompBranchMsgIdEntries(ctx));
-            }
-            // #6796: Pi native Anthropic continuations are rewritten after
-            // fingerprinting and can return generic 429. The pi host's
-            // prepareThreadRequest fingerprints the full original request and
-            // creates a native delta (threads continue + previous_message_id).
-            // Bili's inline transport processes that delta afterward, and in
-            // pluginMode the byte-faithful threads branch is skipped (guarded
-            // by !pluginMode in prepare-anthropic.ts), so the wire payload no
-            // longer matches the host's thread assumptions → generic 429.
-            //
-            // Fix: negotiate session-local compat.supportsMessageThreads=false
-            // for Anthropic Messages models actually routed through bili,
-            // using Pi's official model API (setModel). Pi then sends full
-            // requests through the existing compression pipeline, without
-            // requiring a user models.json edit, disabling bili, filtering
-            // payloads, or retrying deterministic failures.
-            //
-            // The latch is per-SESSION, not per-process: `state` is one plugin
-            // instance shared across every session in the host process (see
-            // lastReportedNames / carriedSids), so a process-global boolean
-            // would latch on the first anthropic session and leave every later
-            // session still on native threads → 429. Key by sid; a missing sid
-            // degrades to the process-global key "" (one setModel for the
-            // whole no-sid process, same as before).
-            if (agent === "pi" && typeof pi.setModel === "function") {
-                const model = ctx.model;
-                if (model && model.provider === "anthropic" && model.api === "anthropic-messages") {
-                    const proxyBase = proxyBaseForCtx(ctx);
-                    if (proxyBase !== undefined) {
-                        const key = sessionIdOf(ctx) ?? "";
-                        const latched = state.compatThreadsDisabledSids ?? (state.compatThreadsDisabledSids = new Set<string>());
-                        if (!latched.has(key)) {
-                            latched.add(key);
-                            try {
-                                const m = model as unknown as Record<string, unknown>;
-                                const compat = (m.compat ?? {}) as Record<string, unknown>;
-                                await pi.setModel({
-                                    ...m,
-                                    compat: {
-                                        ...compat,
-                                        supportsMessageThreads: false,
-                                    },
-                                });
-                            } catch (err) {
-                                latched.delete(key);
-                                logHostEvent("warn", "[native-client]", `bili-plugin(pi): failed to disable native threads for Anthropic Messages model (${err instanceof Error ? err.message : String(err)}) — continuing with native threads`);
-                            }
-                        }
-                    }
-                }
             }
             // omp emits this per model request (but never before_provider_headers);
             // it doubles as the retry driver when the session_start manifest
@@ -2415,7 +2113,7 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
             // the window), so it rides the same awaited pre-send slot — after
             // registerTools (plugin claim) but before the payload returns.
             try {
-                if (agent !== "omp" || requestSid === sessionIdOf(ctx)) await maybeAdoptForkChild(event, ctx);
+                await maybeAdoptForkChild(event, ctx);
             } catch (err) {
                 logHostEvent("error", "[native-client]", `bili-plugin(${agent}): fork adoption failed (${err instanceof Error ? err.message : String(err)}) — starting the session fresh (#2399)`);
             }
@@ -2438,20 +2136,8 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
             // the pck stamp when it fired (base = pck-stamped payload for
             // omp, original payload for pi) and returns undefined to leave
             // the request byte-identical when the envelope can't be stamped.
-            let out: Record<string, unknown> | undefined;
-            if (agent !== "omp") {
-                const pck = stampPromptCacheKey(event, ctx, agent);
-                out = stampMsgIdEnvelope(event, ctx, agent, pck) ?? pck;
-            } else {
-                // OMP fork session separation (#7651): pin the fork's own
-                // session id (captured at request start) for the pck + msgid
-                // envelope so a fork sharing a provider cache key keeps its
-                // own ledger; bail to pck-only if the session was rebound.
-                const requestCtx = { model: requestModel, sessionManager: ctx.sessionManager };
-                const pck = requestSid ? stampPromptCacheKey(event, requestCtx, agent, requestSid) : undefined;
-                if (sessionIdOf(ctx) !== requestSid) return pck;
-                out = stampMsgIdEnvelope(event, requestCtx, agent, pck) ?? pck;
-            }
+            const pck = stampPromptCacheKey(event, ctx, agent);
+            const out = stampMsgIdEnvelope(event, ctx, agent, pck) ?? pck;
             // Plugin envelope (discussions/7978): ride the same outgoing
             // body the msgid stamp chose — the server strips the field
             // unconditionally and acts on it only under its egress gate.
@@ -2531,7 +2217,7 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
                 agentProvidersDone = true;
                 reportAgentProviders(ctx, agent).then((done) => {
                     if (done) return;
-                    // Proxy or provider collection not ready — retry next session.
+                    // Proxy base not resolvable yet — retry on the next session.
                     agentProvidersDone = false;
                 }).catch((err: unknown) => {
                     agentProvidersDone = false;
@@ -2551,8 +2237,6 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
                 }
             }
             state.sid = undefined;
-            // #4988: a new session has no pre-navigation observation yet.
-            state.observedActiveBili = undefined;
             // #1586 review: session_start captures its ctx for the whole
             // session — never suspend across it here. One-shot flows replace
             // the session inside async windows, so an awaited native-origin
@@ -2579,14 +2263,14 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
         pi.on("session_shutdown", () => {
             disposeSubagentSelfReg(subagentReg);
         });
-        // #4988: session_before_tree fires inside navigateTree BEFORE the leaf
-        // switch and the loadout reset — sample our tools' pre-navigation
-        // activity there so the re-assert below can tell a rewind-dropped tool
-        // apart from one deliberately kept off by an external loadout manager.
-        pi.on("session_before_tree", () => sampleActiveBili(pi, state));
         // #3542: a /tree rewind resets the active loadout from the transcript —
         // re-assert ours right after the reset (see reassertLoadoutAfterTree).
-        pi.on("session_tree", () => reassertLoadoutAfterTree(pi, state, agent));
+        pi.on("session_tree", () => {
+            // #6080: the host rebuilt its view — an instance map that was dead may be
+            // live again; allow an immediate re-assert instead of waiting out backoff.
+            state.reassertBackoffUntil = undefined;
+            reassertLoadoutAfterTree(pi, state, agent);
+        });
         // omp fires session_compact on in-session native compaction (sid does
         // not rotate), so the proxy reuses stale state — notify it to archive
         // the now-unreachable blocks (#395). Fire-and-forget: a failed
@@ -2610,59 +2294,6 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
             const name = (event as { name?: unknown }).name;
             reportSessionName(ctx, typeof name === "string" ? name : "");
         });
-        // #3912: persistent effective-context line (semantics in
-        // renderBiliContextLine above). Additive keyed status slot only —
-        // the native footer and other extensions' setFooter claims are
-        // untouched. Refreshed by the events that can change the proxy's
-        // observation: turn_end / agent_settled (settled turns) and
-        // after_provider_response (also fires for error-status responses,
-        // where no turn completes). session_start (any reason: startup /
-        // resume / new / fork / reload) force-refreshes so the incoming
-        // session repopulates or honestly clears; session_tree clears
-        // because a local rewind invalidates the last observed payload
-        // until the next request re-establishes it. Throttled; a failed
-        // refresh keeps the previous line rather than guessing. Pi lane
-        // only (issue scope); omp shares none of this wiring.
-        if (agent === "pi") {
-            let contextLineRefreshAt = 0;
-            let contextLineRefreshGen = 0;
-            const clearContextLine = (ctx: Ctx | undefined): void => {
-                const setStatus = ctx?.ui?.setStatus;
-                if (typeof setStatus !== "function") return;
-                try { setStatus(BILI_CONTEXT_STATUS_KEY, undefined); } catch { /* best-effort UI clear */ }
-            };
-            const refreshContextLine = async (ctx: Ctx | undefined, force: boolean): Promise<void> => {
-                const setStatus = ctx?.ui?.setStatus;
-                if (typeof setStatus !== "function" || ctx === undefined) return;
-                const now = Date.now();
-                if (!force && now - contextLineRefreshAt < CONTEXT_LINE_REFRESH_THROTTLE_MS) return;
-                const gen = ++contextLineRefreshGen;
-                contextLineRefreshAt = now;
-                try {
-                    const proxyBase = proxyBaseForCtx(ctx);
-                    const sid = sessionIdOf(ctx);
-                    if (proxyBase === undefined || sid === undefined || sid.length === 0) return;
-                    const status = await fetchStatus(proxyBase, sid);
-                    let hostPercent: number | null | undefined;
-                    try {
-                        const usage = ctx.getContextUsage?.();
-                        hostPercent = usage !== undefined && typeof usage.percent === "number" && Number.isFinite(usage.percent) ? usage.percent : null;
-                    } catch {
-                        hostPercent = null;
-                    }
-                    if (gen !== contextLineRefreshGen) return; // superseded — a newer refresh owns the slot
-                    setStatus(BILI_CONTEXT_STATUS_KEY, renderBiliContextLine(status, hostPercent, Date.now()));
-                } catch (err) {
-                    logHostEvent("error", "[native-client]", `bili-plugin(pi): context line refresh failed (${err instanceof Error ? err.message : String(err)})`);
-                }
-            };
-            pi.on("turn_end", (_event, ctx) => { void refreshContextLine(ctx, false); });
-            pi.on("agent_settled", (_event, ctx) => { void refreshContextLine(ctx, false); });
-            pi.on("after_provider_response", (_event, ctx) => { void refreshContextLine(ctx, false); });
-            pi.on("session_start", (_event, ctx) => { void refreshContextLine(ctx, true); });
-            pi.on("session_shutdown", (_event, ctx) => clearContextLine(ctx));
-            pi.on("session_tree", (_event, ctx) => clearContextLine(ctx));
-        }
         // #2186: acp_delegate surface for the pi lane, inlined from
         // billion-context-pi-subagents. omp never reaches the wiring (the
         // gate repeats inside) and a previously claimed surface stands down.

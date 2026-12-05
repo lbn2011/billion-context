@@ -4,7 +4,7 @@
 // into one module with four layers:
 //   A. kernel exports — every tool constant the pinned acp-kernel ships, per wire
 //   B. bili surfaces — everything bili itself builds/serves (BILI_* tools, synthesized
-//      variants)
+//      variants, retrieveToolsFor)
 //   C. plugin manifest — what handlePluginManifest advertises (default + opt-in configs)
 //   D. live forward matrix — scripted client request -> proxy -> validation-parity fake
 //      upstream, one lane per protocol (item 1 + item 4 phase (a)): the forwarded body
@@ -22,7 +22,7 @@ import http from "node:http";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { emitStreamError } from "../src/stream-error.ts";
-import { contentRejectionEnvelope, validateResponsesContentIndex } from "./wire-contract-fakes.ts";
+import { validateResponsesContentIndex } from "./wire-contract-fakes.ts";
 
 process.env.NODE_ENV = "test";
 
@@ -53,8 +53,9 @@ import {
     RULE_TOOL_OPENAI,
     RULE_TOOL_RESPONSES,
     RULE_TOOL_GOOGLE,
+    retrieveToolsFor,
 } from "../src/compress-tool.ts";
-import { verifySdkHmac, WIRE_RULES, WIRE_HEADER_RULES, VALIDATORS, startFakeUpstream, validateResponsesWsCreate, validateCodexResponsesWsCreate, validateGoSessionHeaders, validateVertexAnthropicBody, validateMistralChatBody, vertexAnthropicPathInfo, vertexErrorEnvelope, type Wire } from "./wire-contract-fakes.ts";
+import { verifySdkHmac, validateAnthropicThreadsCreate, WIRE_RULES, WIRE_HEADER_RULES, VALIDATORS, startFakeUpstream, validateResponsesWsCreate, validateCodexResponsesWsCreate, validateGoSessionHeaders, validateVertexAnthropicBody, vertexAnthropicPathInfo, vertexErrorEnvelope, type Wire } from "./wire-contract-fakes.ts";
 
 type ToolShape = Record<string, unknown>;
 
@@ -95,18 +96,6 @@ test("WC-015 validates message-item IDs without constraining provider namespaces
     assert.deepEqual(VALIDATORS.responses({ input: [{ type: "reasoning", id: "rs_1" }] }), []);
     assert.deepEqual(VALIDATORS.responses({ input: [{ type: "function_call", id: "fc_1", call_id: "c1", name: "f", arguments: "{}" }] }), []);
     assert.match(VALIDATORS.responses({ input: [{ type: "message", role: "assistant", id: "marker-1791393957942-2", content: "x" }] })[0], /WC-015/);
-});
-
-test("WC-027 Google function responses carry media-only parts and local named references", () => {
-    const image = { inlineData: { mimeType: "image/png", data: "AAAA", displayName: "shot.png" } };
-    const body = (parts: unknown[], response: unknown = { image: { $ref: "shot.png" } }) => ({ contents: [{ role: "user", parts: [{ functionResponse: { name: "screenshot", response, parts } }] }] });
-    assert.deepEqual(VALIDATORS.google(body([image])), []);
-    assert.deepEqual(VALIDATORS.google(body([], { output: "ordinary tool output" })), []);
-    assert.deepEqual(VALIDATORS.google(body([{ fileData: { mimeType: "image/png", fileUri: "gs://bucket/shot.png", displayName: "shot.png" } }])), []);
-    for (const invalid of [body([{ text: "resized image" }]), body([]), body([image, image]), body([image], { images: [{ $ref: "missing.png" }] }), body([{ ...image, fileData: { fileUri: "gs://bucket/shot.png" } }])]) {
-        assert.ok(VALIDATORS.google(invalid).some(error => error.startsWith("WC-027")));
-    }
-    assert.deepEqual(VALIDATORS.google(body([], { $ref: "literal", sibling: true })), [], "arbitrary JSON objects are not exact media references");
 });
 
 test("WC-022 tool_addition/tool_removal blocks are only valid inside role:system messages", () => {
@@ -302,20 +291,6 @@ test("WC-018 validates user-side part order on the Google wire (plain text befor
     }), []);
 });
 
-test("WC-027 validates that a signing conversation never leads a model content with an unsigned functionCall", () => {
-    const signedTurn = { role: "model", parts: [{ functionCall: { name: "ls", args: {} }, thoughtSignature: "sig" }] };
-    const reply = { role: "user", parts: [{ functionResponse: { name: "ls", response: {} } }] };
-    assert.match(VALIDATORS.google({
-        contents: [{ role: "user", parts: [{ text: "go" }] }, { role: "model", parts: [{ functionCall: { name: "manage_task", args: {} } }] }, reply, signedTurn],
-    })[0], /WC-027/);
-    assert.deepEqual(VALIDATORS.google({
-        contents: [{ role: "user", parts: [{ text: "go" }] }, { role: "model", parts: [{ functionCall: { name: "manage_task", args: {} }, thoughtSignature: "skip_thought_signature_validator" }, { functionCall: { name: "manage_task", args: {} } }] }, reply, signedTurn],
-    }), []);
-    assert.deepEqual(VALIDATORS.google({
-        contents: [{ role: "user", parts: [{ text: "go" }] }, { role: "model", parts: [{ functionCall: { name: "manage_task", args: {} } }] }],
-    }), []);
-});
-
 function syntheticBody(wire: Wire, tool: unknown): Record<string, unknown> {
     if (wire === "google") return { tools: [{ functionDeclarations: [tool] }] };
     return { tools: [tool] };
@@ -395,22 +370,12 @@ test("wire-contract ledger: every rule has a live enforcement clause", () => {
             { input: [{ type: "configuration_update", reasoning: { effort: "medium" } }, { type: "configuration_update", reasoning: { effort: "high" } }] },
             { model: "m", input: [], reasoning: { effort: "high", summary: "auto" } },
             { input: [{ role: "user", content: "u" }, { role: "system", content: "s" }] },
-            // WC-026: the #5670 shape — an output whose call was dropped before the wire boundary.
-            { input: [{ type: "tool_search_output", call_id: "call_00_gone" }] },
-            // WC-027: the #5670 I1 shape — a mid-history call whose output was dropped before the wire boundary.
-            { input: [{ type: "function_call", id: "fc-1", call_id: "c-orphan", name: "f", arguments: "{}" }, { type: "message", role: "user", content: "next" }] },
         ],
         google: [
-            { contents: [{ role: "user", parts: [{ functionResponse: { name: "screenshot", response: {}, parts: [{ text: "resized image" }] } }] }] },
             { tools: [{ functionDeclarations: [{ name: "bad-name", parameters: { type: "object", properties: {} } }] }] },
             { tools: [{ functionDeclarations: [{ name: "ok", parameters: { anyOf: [] } }] }] },
             // WC-018: the #3159 shape — plain text after a functionResponse part.
             { contents: [{ role: "user", parts: [{ functionResponse: { name: "add", response: {} } }, { text: "nudge" }] }] },
-            // WC-027: a fold kept an unsigned parallel sibling while a later turn stays signed.
-            { contents: [
-                { role: "model", parts: [{ functionCall: { name: "manage_task", args: {} } }] },
-                { role: "model", parts: [{ functionCall: { name: "ls", args: {} }, thoughtSignature: "S" }] },
-            ] },
         ],
     };
     for (const rule of WIRE_RULES) {
@@ -426,15 +391,6 @@ test("wire-contract ledger: every lane-scoped rule has a live enforcement clause
     // Lane-scoped constraints hold on ONE client's lane only — the shared wire validator
     // cannot enforce them (WC-013 forbids exactly what WC-017 requires, same frame shape).
     const laneProbes: Array<{ ruleId: string; validate: (body: unknown) => string[]; body: unknown }> = [
-        {
-            ruleId: "WC-027", body: null,
-            validate: () => {
-                const rejection = contentRejectionEnvelope();
-                const error = JSON.parse(rejection.body).error;
-                return rejection.status === 400 && error.code === "content-blocked" && error.type === "agent_router_content_blocked"
-                    ? ["WC-027 explicit content rejection envelope"] : [];
-            },
-        },
         { ruleId: "WC-026", validate: validateResponsesContentIndex, body: { type: "response.output_text.delta", output_index: 0, delta: "x" } },
         { ruleId: "WC-017", validate: validateCodexResponsesWsCreate, body: { type: "response.create", input: [] } },
         // WC-019/020/021 are the Vertex Anthropic lane (lane: "vertex-anthropic") — the wire rules that
@@ -455,13 +411,11 @@ test("wire-contract ledger: every lane-scoped rule has a live enforcement clause
                 Array.isArray(JSON.parse(vertexErrorEnvelope(streaming === true, "x").body)) ? ["WC-021 stream errors are array-wrapped"] : [],
             body: true,
         },
-        // WC-023 is the Mistral lane — its message schema forbids the strict-echo field bili injects on
-        // assistant tool-call messages (#5260). End-to-end assertions live in tests/issue5260-strict-echo-veto.test.ts.
-        {
-            ruleId: "WC-023",
-            validate: validateMistralChatBody,
-            body: { messages: [{ role: "assistant", content: "", tool_calls: [{ id: "c1" }], reasoning_content: "" }] },
-        },
+        // WC-022 is the anthropic-threads lane (#3744): a `system` message is only legal when some LATER
+        // message is `assistant`, or it ends the array — so the probe array must be a NON-terminal
+        // system with no assistant behind it (a trailing system would be legal and trip nothing).
+        // End-to-end enforcement lives in tests/threads-lane.test.ts, which 400s violating creates.
+        { ruleId: "WC-022", validate: validateAnthropicThreadsCreate, body: [{ role: "user" }, { role: "system" }, { role: "user" }] },
     ];
     for (const { ruleId, validate, body } of laneProbes) {
         assert.ok(validate(body).some(v => v.startsWith(ruleId)), `lane-scoped rule ${ruleId} has no live enforcement clause in its lane fake`);
@@ -498,6 +452,7 @@ const KERNEL_INDIVIDUALS: Array<[string, Wire]> = [
     ["ACP_CACHE_TOOL", "anthropic"], ["ACP_CACHE_TOOL_OPENAI", "openai-chat"], ["ACP_CACHE_TOOL_RESPONSES", "responses"],
     // opt-in tools the kernel ships individually (host-registered)
     ["ABSORB_TOOL", "anthropic"], ["ABSORB_TOOL_OPENAI", "openai-chat"], ["ABSORB_TOOL_GOOGLE", "google"],
+    ["RETRIEVE_TOOL", "anthropic"], ["RETRIEVE_TOOL_OPENAI", "openai-chat"], ["RETRIEVE_TOOL_RESPONSES", "responses"],
 ];
 
 test("wire-contract A: every kernel-exported tool passes its wire validator", () => {
@@ -541,6 +496,7 @@ const BILI_CONSTANTS: Record<string, unknown> = {
     BILI_SEARCH_CONTEXT_TOOL, BILI_SEARCH_CONTEXT_TOOL_OPENAI, BILI_SEARCH_CONTEXT_TOOL_RESPONSES, BILI_SEARCH_CONTEXT_TOOL_GOOGLE,
     BILI_DECOMPRESS_TOOL, BILI_DECOMPRESS_TOOL_OPENAI, BILI_DECOMPRESS_TOOL_RESPONSES, BILI_DECOMPRESS_TOOL_GOOGLE,
     ABSORB_TOOL_RESPONSES, RULE_TOOL, RULE_TOOL_OPENAI, RULE_TOOL_RESPONSES, RULE_TOOL_GOOGLE,
+    RETRIEVE_TOOLS: retrieveToolsFor("acp_retrieve"),
 };
 
 test("wire-contract B: every bili-built tool surface passes its wire validator", () => {
@@ -554,6 +510,12 @@ test("wire-contract B: every bili-built tool surface passes its wire validator",
     for (const [constName, wire] of BILI_INDIVIDUALS) {
         const t = BILI_CONSTANTS[constName] as ToolShape;
         failures.push(...VALIDATORS[wire](syntheticBody(wire, t)).map((s) => `${constName}: ${s}`));
+    }
+    // retrieveToolsFor keys are {anthropic, openai, responses, google} — map onto this module's Wire names.
+    const r = BILI_CONSTANTS.RETRIEVE_TOOLS as { anthropic: ToolShape; openai: ToolShape; responses: ToolShape; google: ToolShape };
+    const retrieve: [Wire, ToolShape][] = [["anthropic", r.anthropic], ["openai-chat", r.openai], ["responses", r.responses], ["google", r.google]];
+    for (const [wire, t] of retrieve) {
+        failures.push(...VALIDATORS[wire](syntheticBody(wire, t)).map((s) => `retrieveToolsFor(acp_retrieve).${wire}: ${s}`));
     }
     assert.equal(failures.length, 0, `bili serves wire-illegal tool schemas:\n${failures.join("\n")}`);
 });
@@ -599,25 +561,26 @@ test("wire-contract C: default manifest serves only legal base tools", () => {
     assertManifestLegal(m, "default");
     const anthNames = new Set(m.tools.anthropic.map((t) => t.name));
     for (const n of BILI_ACP_TOOLS_ANTHROPIC.map((t) => t.name)) assert.ok(anthNames.has(n), `default manifest: base tool ${n} present`);
-    for (const optIn of ["absorb"]) assert.ok(!anthNames.has(optIn), `default manifest: ${optIn} absent when disabled (#1192)`);
+    for (const optIn of ["absorb", "acp_retrieve"]) assert.ok(!anthNames.has(optIn), `default manifest: ${optIn} absent when disabled (#1192)`);
     assert.ok(!anthNames.has("acp_rule"), "default manifest: acp_rule absent — opt-in like absorb (#1192 discipline)");
     const offM = captureManifest({ ...defaultConfig(100_000), rules: { enabled: false } });
     assert.ok(!new Set(offM.tools.anthropic.map((t) => t.name)).has("acp_rule"), "disabled manifest: acp_rule absent (#1192)");
     assertCompressFormsKept(m.tools.anthropic.find((t) => t.name === "compress") as ToolShape, "manifest-default");
 });
 
-test("wire-contract C: opt-in manifest advertises absorb/acp_rule legally", () => {
-    const config = { ...defaultConfig(100_000), absorb: { ...K.DEFAULT_ABSORB_CONFIG, enabled: true }, rules: { enabled: true } };
+test("wire-contract C: opt-in manifest advertises absorb/acp_rule/acp_retrieve legally", () => {
+    const config = { ...defaultConfig(100_000), absorb: { ...K.DEFAULT_ABSORB_CONFIG, enabled: true }, rules: { enabled: true }, ccr: { ...K.DEFAULT_CCR_CONFIG, enabled: true } };
     const m = captureManifest(config);
     assertManifestLegal(m, "optin");
     const anthNames = new Set(m.tools.anthropic.map((t) => t.name));
     const openAiNames = new Set(m.tools.openai.map((t) => toolNameOf("openai-chat", t)));
     const respNames = new Set(m.tools.responses.map((t) => t.name));
-    for (const n of ["absorb", "acp_rule"]) {
+    for (const n of ["absorb", "acp_rule", "acp_retrieve"]) {
         assert.ok(anthNames.has(n), `optin manifest: anthropic advertises ${n}`);
         assert.ok(openAiNames.has(n), `optin manifest: openai advertises ${n}`);
     }
     for (const n of ["absorb", "acp_rule"]) assert.ok(respNames.has(n), `optin manifest: responses advertises ${n}`);
+    assert.ok(!respNames.has("acp_retrieve"), "optin manifest: responses does NOT advertise acp_retrieve (#1271)");
     assertCompressFormsKept(m.tools.anthropic.find((t) => t.name === "compress") as ToolShape, "manifest-optin");
 });
 
@@ -740,7 +703,7 @@ interface Rig {
 
 // Opt-in features arm through bili's CompressSettings namespace (`opts.compress`),
 // resolved per request by resolveCompress + applyCompressSettings — not through
-// the raw kernelConfig.
+// the raw kernelConfig (server.ts stamps effectiveCcr from compressCfg.ccr only).
 async function startRig(fakeUrl: string, model: string, compressOverrides: Record<string, unknown>, rigOpts?: { dropFields?: string[]; protocol?: string }): Promise<Rig> {
     _setStoreForTest(new SessionStore({ enabled: false }));
     setRegistryForTest({});
@@ -813,32 +776,12 @@ for (const lane of LANES) {
     });
 }
 
-test("WC-027: explicit content rejection is forwarded once without a cache-key probe", async () => {
-    const lane = LANES.find((candidate) => candidate.wire === "responses")!;
-    const fake = await startFakeUpstream("responses", { lane: "agentrouter-content-rejected" });
-    let rig: Rig | undefined;
-    try {
-        rig = await startRig(fake.url, lane.model, {});
-        const response = await fetch(`${rig.proxyUrl}${lane.path}`, {
-            method: "POST", headers: { "content-type": "application/json", "x-acp-session": "wc-content" },
-            body: JSON.stringify({ ...lane.clientBody, prompt_cache_key: "wc-content-key" }),
-        });
-        assert.equal(response.status, 400);
-        assert.equal(await response.text(), contentRejectionEnvelope().body);
-        assert.equal(fake.requests.length, 1, "no internal retry for the explicit upstream verdict");
-        assert.deepEqual(fake.violations, [], "the fixture rejects content independently of wire validity");
-    } finally {
-        if (rig) await rig.close();
-        await fake.close();
-    }
-});
-
 test("wire-contract D: opt-in lane (absorb+rules+ccr) forwards the extended surface legally", async () => {
     const lane = LANES[0];
     const fake = await startFakeUpstream(lane.wire);
     let rig: Rig | undefined;
     try {
-        rig = await startRig(fake.url, lane.model, { absorb: { enabled: true }, rules: true });
+        rig = await startRig(fake.url, lane.model, { absorb: { enabled: true }, rules: true, ccr: { enabled: true } });
         const res = await fetch(`${rig.proxyUrl}${lane.path}`, {
             method: "POST",
             headers: { "content-type": "application/json", "x-api-key": "test", "x-acp-session": "wc-anth-optin" },
@@ -848,8 +791,8 @@ test("wire-contract D: opt-in lane (absorb+rules+ccr) forwards the extended surf
         await res.text();
         assert.equal(fake.violations.length, 0, `opt-in fake violations:\n${fake.violations.join("\n")}`);
         const fwdNames = extractForwardedNames(lane.wire, fake.requests[0].body);
-        const expected = [...BASE_EXPECTED[lane.wire], ...lane.clientToolNames, "acp_rule", "absorb"].sort();
-        assert.deepEqual(fwdNames.sort(), expected, "opt-in lane forwards base + acp_rule (rules:true) + absorb + client tools");
+        const expected = [...BASE_EXPECTED[lane.wire], ...lane.clientToolNames, "acp_rule", "absorb", "acp_retrieve"].sort();
+        assert.deepEqual(fwdNames.sort(), expected, "opt-in lane forwards base + acp_rule (rules:true) + absorb/acp_retrieve + client tools");
         const fwdTools = (fake.requests[0].body as ToolShape).tools;
         const compress = (Array.isArray(fwdTools) ? fwdTools : []).find((t) => (t as ToolShape).name === "compress") as ToolShape;
         assert.ok(compress, "opt-in forwarded body carries compress");

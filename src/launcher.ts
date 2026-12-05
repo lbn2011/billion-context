@@ -65,6 +65,7 @@ import { selfPackageRoot, isBiliPiEntry, ompPluginLoadedFrom, dshNativeInstalled
 import { dshProfileFromArgs } from "./dsh-channel.js";
 import { applyOmpFirstEventTimeout, applyOmpMessageThreadsOff, envMillis } from "./agent/native-bootstrap.js";
 import { logHostEvent } from "./agent/host-log.js";
+import { compactionDisablePatchRows } from "./agent/dsh-compaction-disable.js";
 import { log as teeLog, logTimestamp } from "./logger.js";
 import { VERSION } from "./version.js";
 import { classifyStartupFailure } from "./startup-failure-page.js";
@@ -79,7 +80,7 @@ function selfDistFile(name: string): string {
     return path.join(selfPackageRoot(), "dist", name);
 }
 import { nonEmpty, resolvePiHome, resolveOmpHome, resolveDshHome, resolveCodexHome, resolveCodexEffectiveView, loadClientConfig, collectModelWindows, collectModelMaxOutputs, type ClientConfig, type CodexConfig, resolveOpencodeConfigFile, readOpencodeConfigRoot, opencodePluginBaseDir, type OpencodeConfig, type OpencodeProvider, type HermesConfig, type HermesProvider, qoderIsCnSite, QODER_DEFAULT_MODEL_HOSTS, resolveTraeHome, readTraeConfig, TRAE_DEFAULT_MODEL_HOSTS, JCODE_DEFAULT_MODEL_HOSTS, type TraeConfig, resolveKimiHome, readKimiConfig, parseKimiToml, KIMI_DEFAULT_MODEL_HOSTS, QWEN_DEFAULT_MODEL_HOSTS, type KimiConfig, type KimiProvider, readOpencodeProjectLayer, type OpencodeProjectLayer, readMcodeConfig, resolveMcodeInstallDir, MCODE_DEFAULT_MODEL_HOSTS, type McodeConfig, discoverAiderArgUrls, AIDER_DEFAULT_MODEL_HOSTS, COPILOT_DEFAULT_MODEL_HOSTS, AMP_DEFAULT_MODEL_HOSTS, CRUSH_DEFAULT_MODEL_HOSTS, ZED_DEFAULT_MODEL_HOSTS, readZedConfig, resolveGooseDirs, readGooseConfig, type GooseConfig, type GooseDirs } from "./client-config.js";
-import { loadRoutes, configFileEpoch, resolveConfiguredContextLimit, lookupContextLimit, resolveNativeAttachExternal, resolveNativeAttachLanePriority, resolveNativeAttachPolicy, resolveNativeAttachUrl, resolveMitmDomains, resolveNonHttpProviders, resolveRecordedMitmDomains, resolveRecordedPassthrough, type ProviderRoutes } from "./config.js";
+import { loadRoutes, resolveConfiguredContextLimit, lookupContextLimit, resolveNativeAttachExternal, resolveNativeAttachLanePriority, resolveNativeAttachPolicy, resolveNativeAttachUrl, resolveMitmDomains, resolveNonHttpProviders, resolveRecordedMitmDomains, resolveRecordedPassthrough, type ProviderRoutes } from "./config.js";
 import { discoverMitmDomains } from "./discover.js";
 import { contextFromRegistry } from "./registry.js";
 import { parseLauncherModelWindows, parseLauncherModelMaxOutputs } from "./server/context-window.js";
@@ -170,23 +171,12 @@ import { conflictRemediation } from "./conflict-watch.js";
 import { conflictScanEnabled, isDesignBenign, scanClientPlugins } from "./thirdparty-scan.js";
 
 export const LAUNCHER_DEFAULT_HOST = "127.0.0.1";
-export const LAUNCH_CLIENTS = ["pi", "codex", "claude", "omp", "opencode", "hermes", "dsh", "codebuddy", "qoder", "trae", "jcode", "kimi", "gemini", "iflow", "qwen", "mcode", "aider", "copilot", "amp", "crush", "zed", "goose", "antigravity", "antigravity-desktop", "kiro", "pi-test", "pi-inline", "opencode-inline"] as const;
+export const LAUNCH_CLIENTS = ["pi", "codex", "claude", "omp", "opencode", "hermes", "dsh", "codebuddy", "qoder", "trae", "jcode", "kimi", "gemini", "iflow", "qwen", "mcode", "aider", "copilot", "amp", "crush", "zed", "goose", "antigravity", "kiro", "pi-test", "pi-inline", "opencode-inline"] as const;
 export type ClientName = (typeof LAUNCH_CLIENTS)[number];
-/** #4368: lane names a manual `bili start --lane <name>` may declare — every
- *  built-in client lane plus zcode (native-hook only, never launchable). A
- *  typo here would silently re-create the worst-class attach misroute, so the
- *  CLI rejects unknown names at startup instead of recording them. */
-export const KNOWN_LANES = [...LAUNCH_CLIENTS, "zcode"] as const;
 type BaseClientName = "claude" | "codex" | "pi" | "omp" | "opencode" | "hermes" | "dsh" | "codebuddy" | "qoder" | "trae" | "jcode" | "kimi" | "gemini" | "iflow" | "qwen" | "mcode" | "aider" | "copilot" | "amp" | "crush" | "zed" | "goose" | "antigravity" | "kiro";
 
 const HEALTH_PATH = "/__bili/health";
 const HEALTH_POLL_INTERVAL_MS = 200;
-/** #4566(c): bounded re-probe window for a BUSY candidate (TCP alive, health
- *  silent — event loop saturated in a large fold). A saturated loop recovers
- *  within seconds; waiting it out yields a REAL health answer (watchdog state
- *  included) instead of freezing the blind BUSY verdict. A wedge that never
- *  answers keeps today's BUSY semantics — the window only bounds the wait. */
-const BUSY_GRACE_MS = 5_000;
 // Env knobs (envMillis contract, #1365): large stores (whole-DB pre-bind open,
 // #4939) and two lanes sharing one index.db (write-lock contention on cold
 // start) have been observed exhausting the fixed budget, kill-spawn looping
@@ -378,9 +368,6 @@ export interface LauncherDeps {
     /** #3654: registry view behind serving-twin adoption after exit code 3
      *  (default: discoverLiveInstances, instance.ts). */
     listAdoptCandidates?: () => ProxyInstanceFile[];
-    /** #4566(c): override of the BUSY-candidate grace window (default
-     *  BUSY_GRACE_MS) — tests drive it against a fake clock. */
-    busyGraceMs?: number;
     /** #5955: graceful termination REQUEST for an escalated wedged holder —
      *  POSIX SIGTERM (a saturated-but-yielding loop can still drain); win32
      *  has no graceful node signal, so the default no-ops and the caller goes
@@ -401,10 +388,6 @@ export interface LauncherDeps {
     /** #5955: process birth-stamp lookup for PID-reuse detection in the ledger
      *  key (default: processBirthStamp — /proc on linux, ps/powershell elsewhere). */
     processBirthStamp?: (pid: number) => Promise<string | undefined>;
-    /** #6257: pid-liveness probe for the orphan-attach gate (isOrphanedWatchdog)
-     *  and the orphan reap (default: isPidAlive — kill-0, EPERM counts as alive).
-     *  Tests inject a fake so no real pid is ever probed. */
-    isPidAlive?: (pid: number) => boolean;
 }
 
 export function isLaunchClient(value: string): value is ClientName {
@@ -412,10 +395,7 @@ export function isLaunchClient(value: string): value is ClientName {
 }
 
 export function baseClientName(client: ClientName): BaseClientName {
-    return client === "pi-test" || client === "pi-inline" ? "pi"
-        : client === "opencode-inline" ? "opencode"
-        : client === "antigravity-desktop" ? "antigravity"
-        : client;
+    return client === "pi-test" || client === "pi-inline" ? "pi" : client === "opencode-inline" ? "opencode" : client;
 }
 
 /** `pi-test` injects `--no-extensions` so the billion-context-pi client extension doesn't double-compress alongside the proxy. */
@@ -3573,11 +3553,6 @@ export function prepareCodexHome(opts: {
  *  built-in deepseek route). Returns the patch file path (undefined when it
  *  could not be written — dsh then just boots without the plugin). */
 const DSH_BARE_ENTRY = "billion-context";
-// #4627: the compaction gate's OWN bare specifier / shim package name. It
-// resolves to a package that declares NO dsh.client, so dsh >= 0.2.0-rc.x
-// (ClientModuleRegistry.reconcilePackage) never sees two active Loader rows
-// on the billion-context client package.
-const DSH_GATE_BARE_ENTRY = "billion-context-dsh-gate";
 
 /** #1590: shim package making the bare `billion-context` root resolvable from the two
  *  anchors dsh uses at runtime, without touching dsh's own tree:
@@ -3586,19 +3561,17 @@ const DSH_GATE_BARE_ENTRY = "billion-context-dsh-gate";
  *  - the client scanner's CJS resolve anchors inside dsh's install tree and
  *    only reaches a global npm prefix through NODE_PATH, which the launcher
  *    seeds with the same dir. The shim is a minimal package.json carrying the
- *  `dsh.client` declaration the scanner reads plus SYMLINKS into bili's
+ *  `dsh.client` declaration the scanner reads plus two SYMLINKS into bili's
  *  live dist — an auto-update that moves dist self-heals on the next launch.
- *
- *  #7643: the shim MUST also carry the real bundle declaration (`dsh.bundle.patch`):
- *  dsh resolves a selected bundle installation-anchor-first, so this DSH_HOME
- *  copy shadows the profile's installed package. A client-only shim therefore
- *  made dsh reject the selected bundle as `not-bundle` and skip its patch
- *  layer. Mirroring the published manifest keeps the shadow a valid bundle.
  *  Returns false when nothing was written (existing shims stay untouched). */
-export function writeDshClientShimFiles(shimDir: string, hostBundle: string, clientBundle: string, version: string, bundlePatch: string): boolean {
+export function writeDshClientShimFiles(shimDir: string, hostBundle: string, clientBundle: string, version: string, gateBundle?: string): boolean {
     try {
-        if (!fs.existsSync(hostBundle) || !fs.existsSync(clientBundle) || !fs.existsSync(bundlePatch)) return false;
+        if (!fs.existsSync(hostBundle) || !fs.existsSync(clientBundle)) return false;
+        // #3662: the always-on gate entry rides the same shim (a dangling
+        // symlink would break its load, so it joins only when present).
+        const hasGate = gateBundle !== undefined && fs.existsSync(gateBundle);
         const exportsMap: Record<string, string> = { ".": "./index.js", "./dsh": "./index.js", "./package.json": "./package.json", "./dsh/package.json": "./package.json", "./client": "./bundle.js" };
+        if (hasGate) exportsMap["./dsh-compaction-gate"] = "./gate.js";
         fs.rmSync(shimDir, { recursive: true, force: true });
         fs.mkdirSync(shimDir, { recursive: true });
         fs.writeFileSync(
@@ -3608,45 +3581,12 @@ export function writeDshClientShimFiles(shimDir: string, hostBundle: string, cli
                 version,
                 type: "module",
                 exports: exportsMap,
-                dsh: {
-                    bundle: { patch: "./dsh.bundle.patch.yml" },
-                    client: { platform: "web" },
-                },
+                dsh: { client: { platform: "web" } },
             })}\n`,
         );
         fs.symlinkSync(hostBundle, path.join(shimDir, "index.js"));
         fs.symlinkSync(clientBundle, path.join(shimDir, "bundle.js"));
-        fs.symlinkSync(bundlePatch, path.join(shimDir, "dsh.bundle.patch.yml"));
-        return true;
-    } catch {
-        return false;
-    }
-}
-
-/** #4627: the gate's OWN shim package beside the billion-context shim in the
- *  same node_modules dir. dsh >= 0.2.0-rc.x resolves every Loader row to its
- *  nearest package.json and hard-fails when ONE client package has more than
- *  one active source (ClientModuleRegistry.reconcilePackage) — riding the
- *  gate on the billion-context shim gave two rows resolving to the same
- *  dsh.client-declaring package and bricked dsh web boot. This package
- *  deliberately carries NO dsh.client declaration: the scanner ignores it,
- *  and each client package keeps exactly one active Loader row. Returns false
- *  when nothing was written (existing shims stay untouched). */
-export function writeDshGateShimFiles(shimDir: string, gateBundle: string, version: string): boolean {
-    try {
-        if (!fs.existsSync(gateBundle)) return false;
-        fs.rmSync(shimDir, { recursive: true, force: true });
-        fs.mkdirSync(shimDir, { recursive: true });
-        fs.writeFileSync(
-            path.join(shimDir, "package.json"),
-            `${JSON.stringify({
-                name: DSH_GATE_BARE_ENTRY,
-                version,
-                type: "module",
-                exports: { ".": "./index.js", "./package.json": "./package.json" },
-            })}\n`,
-        );
-        fs.symlinkSync(gateBundle, path.join(shimDir, "index.js"));
+        if (hasGate) fs.symlinkSync(gateBundle, path.join(shimDir, "gate.js"));
         return true;
     } catch {
         return false;
@@ -3664,10 +3604,7 @@ export function writeDshClientShim(dshHome: string): boolean {
     try {
         version = JSON.parse(fs.readFileSync(path.join(selfPackageRoot(), "package.json"), "utf8")).version ?? version;
     } catch {}
-    const nm = path.join(dshHome, "node_modules");
-    const okHost = writeDshClientShimFiles(path.join(nm, "billion-context"), hostBundle, clientBundle, version, path.join(selfPackageRoot(), "dsh.bundle.patch.yml"));
-    const okGate = writeDshGateShimFiles(path.join(nm, DSH_GATE_BARE_ENTRY), selfDistFile("agent/dsh-gate/index.js"), version);
-    return okHost && okGate;
+    return writeDshClientShimFiles(path.join(dshHome, "node_modules", "billion-context"), hostBundle, clientBundle, version, selfDistFile("agent/dsh-compaction-gate.js"));
 }
 
 /** #1590: entry name for the launcher's --patch overlay. The BARE package
@@ -3697,11 +3634,7 @@ export function writeDshAcpPatch(dshHome: string, entryName?: string): string | 
     // subpath through the shim; file URL otherwise) — dropping it would leave
     // the preset inject rows below pending forever whenever bili-native does
     // not run.
-    // #4627: the gate resolves into its OWN package identity in both lanes
-    // (own shim package / nested dist package.json — neither declares
-    // dsh.client) — dsh >= 0.2.0-rc.x rejects two Loader rows on one client
-    // package, which the old shared-billion-context layout tripped.
-    const gateUrl = pluginUrl === DSH_BARE_ENTRY ? DSH_GATE_BARE_ENTRY : pathToFileURL(selfDistFile("agent/dsh-gate/index.js")).href;
+    const gateUrl = pluginUrl === DSH_BARE_ENTRY ? `${DSH_BARE_ENTRY}/dsh-compaction-gate` : pathToFileURL(selfDistFile("agent/dsh-compaction-gate.js")).href;
     const dir = `${dshHome}-bili`;
     try {
         fs.mkdirSync(dir, { recursive: true });
@@ -3711,7 +3644,7 @@ export function writeDshAcpPatch(dshHome: string, entryName?: string): string | 
     writeOverlayFileAtomic(
         dir,
         ".bili-acp.patch.yml",
-        `- insert:\n    - id: bili-native\n      name: ${pluginUrl}\n    - id: bili-compaction-gate\n      name: ${gateUrl}\n- id: compaction-basic\n  config:\n    auto: false\n# #7154: keep in sync with dsh.bundle.patch.yml — /compact drives the host compaction call the #1729 wire guard refuses unconditionally, so on a bili-owned lane it can only fail (and dsh blames the model for it)\n- id: command-compact\n  disabled: true\n# #7111: keep in sync with dsh.bundle.patch.yml — the four preset rows are no longer gated on the gate service (a fail-closed inject bricked session creation); the always-on bili-compaction-gate entry reconciles them after load instead\n# #2605: keep in sync with dsh.bundle.patch.yml — a patch replaces the row's whole config, so every default code is restated\n- id: llm-deepseek\n  config:\n    retryPolicy:\n      mode: normal\n      retryableCodes: [EMPTY_RESPONSE, RATE_LIMIT, SERVER, TIMEOUT, TRANSPORT, MALFORMED_RESPONSE]\n- id: llm-deepseek-account\n  config:\n    retryPolicy:\n      mode: normal\n      retryableCodes: [EMPTY_RESPONSE, RATE_LIMIT, SERVER, TIMEOUT, TRANSPORT, MALFORMED_RESPONSE]\n`,
+        `- insert:\n    - id: bili-native\n      name: ${pluginUrl}\n    - id: bili-compaction-gate\n      name: ${gateUrl}\n- id: compaction-basic\n  config:\n    auto: false\n# #7154: keep in sync with dsh.bundle.patch.yml — /compact drives the host compaction call the #1729 wire guard refuses unconditionally, so on a bili-owned lane it can only fail (and dsh blames the model for it)\n- id: command-compact\n  disabled: true\n# #3354/#3662: keep in sync with dsh.bundle.patch.yml — web-profile presets run their own compaction-basic in nested rows no patch layer can address by id (#1772); these gates make them wait for the load-time overlay the always-on bili-compaction-gate entry registers (vendored from deshark42/dsh-compaction-basic-disable, MIT); #5245: with no bili-native verdict the gate transform restores the static auto:false line above to stock\n${compactionDisablePatchRows()}# #2605: keep in sync with dsh.bundle.patch.yml — a patch replaces the row's whole config, so every default code is restated\n- id: llm-deepseek\n  config:\n    retryPolicy:\n      mode: normal\n      retryableCodes: [EMPTY_RESPONSE, RATE_LIMIT, SERVER, TIMEOUT, TRANSPORT, MALFORMED_RESPONSE]\n- id: llm-deepseek-account\n  config:\n    retryPolicy:\n      mode: normal\n      retryableCodes: [EMPTY_RESPONSE, RATE_LIMIT, SERVER, TIMEOUT, TRANSPORT, MALFORMED_RESPONSE]\n`,
     );
     const file = path.join(dir, ".bili-acp.patch.yml");
     try {
@@ -4123,13 +4056,7 @@ interface HealthInfo {
      *  gate compares it against OUR version — absent on pre-#3544 builds, in
      *  which case the generation is unverifiable and no rotation happens. */
     version?: string;
-    /** #4705: the resident's BOOT-time config-file content epoch (absent on
-     *  pre-#4705 builds → unknown, no warning). Diffed against our own
-     *  configFileEpoch() at attach: a mismatch means the user edited the config
-     *  while this helper was alive, so its process-level settings stay inert until
-     *  a shutdown+respawn. */
-    configEpoch?: string;
-    /** #1753: the spawn-wait
+    /** Responder's OS pid from /__bili/health. #1753: the spawn-wait
      *  fallback uses this to verify the healthy responder on the preferred
      *  port is the child WE spawned (and not a foreign proxy squatting it). */
     pid?: number;
@@ -4145,11 +4072,8 @@ interface HealthInfo {
      *  unverifiable lifecycle, which the #1335 attach gate treats as unarmed.
      *  #1753 (shutdown side): `watchers` is the live watcher-pid set — the
      *  launcher consults it at client exit so a spawned-but-SHARED instance
-     *  is spared for its remaining owners instead of group-killed.
-     *  #6257: `parentPid` is the BILI_PARENT_PID captured at boot (the
-     *  declared spawner) — present whenever `armed` is true; the orphan gate
-     *  (isOrphanedWatchdog) probes it. Absent on pre-#6257 builds. */
-    watchdog?: { armed: boolean; parentPid?: number; watchers?: number[] };
+     *  is spared for its remaining owners instead of group-killed. */
+    watchdog?: { armed: boolean; watchers?: number[] };
 }
 
 async function fetchHealthInfoDefault(origin: string, opts?: { noKeepAlive?: boolean }): Promise<HealthInfo | undefined> {
@@ -4163,18 +4087,16 @@ async function fetchHealthInfoDefault(origin: string, opts?: { noKeepAlive?: boo
             ...(opts?.noKeepAlive ? { headers: { connection: "close" } } : {}),
         });
         if (!res.ok) return undefined;
-        const data = (await res.json()) as { ok?: boolean; instanceId?: string; version?: unknown; pid?: unknown; auxProxy?: unknown; auxProxySource?: unknown; configEpoch?: unknown; watchdog?: unknown };
+        const data = (await res.json()) as { ok?: boolean; instanceId?: string; version?: unknown; pid?: unknown; auxProxy?: unknown; auxProxySource?: unknown; watchdog?: unknown };
         const info: HealthInfo = { ok: Boolean(data.ok), instanceId: typeof data.instanceId === "string" ? data.instanceId : undefined };
         if (typeof data.version === "string") info.version = data.version;
         if (typeof data.pid === "number") info.pid = data.pid;
         if (typeof data.auxProxy === "string" && data.auxProxy.length > 0) info.auxProxy = data.auxProxy;
         if (typeof data.auxProxySource === "string" && data.auxProxySource.length > 0) info.auxProxySource = data.auxProxySource;
-        if (typeof data.configEpoch === "string") info.configEpoch = data.configEpoch;
         if (data.watchdog && typeof data.watchdog === "object" && typeof (data.watchdog as { armed?: unknown }).armed === "boolean") {
-            const wd = data.watchdog as { armed: boolean; parentPid?: unknown; watchers?: unknown };
+            const wd = data.watchdog as { armed: boolean; watchers?: unknown };
             const watchers = Array.isArray(wd.watchers) ? wd.watchers.filter((w): w is number => typeof w === "number") : undefined;
-            const parentPid = typeof wd.parentPid === "number" ? wd.parentPid : undefined;
-            info.watchdog = { armed: wd.armed, parentPid, watchers };
+            info.watchdog = { armed: wd.armed, watchers };
         }
         return info;
     } catch {
@@ -4338,50 +4260,17 @@ function instanceCompatible(inst: ProxyInstanceFile, opts: LaunchOptions, codeFi
     return instanceShapeMismatch(inst, opts, foreignLanes);
 }
 
-/** #4705: attaching REUSES the resident's boot-time config — process-level opts
- *  are cached from loadOptions() and never re-read, so a disk edit made while the
- *  helper was alive stays inert until a shutdown+respawn. The resident's boot
- *  epoch (health.configEpoch) vs our current one says whether the user's latest
- *  edit is being shadowed. Returns an actionable warning, or undefined when there's
- *  nothing to report: resident epoch absent (pre-#4705 build — unknown, not a
- *  false positive), either side blank ("" sentinel — defensive; the live
- *  configFileEpoch() never yields blank), or the two agree. */
-export function attachConfigDriftNote(residentEpoch: string | undefined, currentEpoch: string): string | undefined {
-    if (residentEpoch === undefined || residentEpoch === "" || currentEpoch === "") return undefined;
-    if (residentEpoch === currentEpoch) return undefined;
-    return "attached helper is serving STALE config — you edited your config file (billion-context.json or your BILI_CONFIG_FILE / -c target) after this helper started, so process-level settings (compress.*, providers table, subagentSplit, modelContextLimit, …) are NOT applied yet. Fix: stop this helper (POST /__bili/shutdown) and let the host respawn it, or save the config from the bili panel.";
-}
-// #5072: sentinel fragment embedded in the launcher's terminal error when the
-// stale-client evidence triple fires (every live same-lane candidate refused
-// for code-fingerprint-mismatch + child twin signal exit-3 + failed adopt).
-// Lane owners (pi-native.ts bootstrap catch) sniff this exact wording in the
-// error chain to upgrade their generic "goes direct (uncompressed)" log into
-// the actionable restart directive — keep both sides in lockstep.
-export const STALE_CLIENT_RESTART_SIGNAL = "RESTART THE HOST PROCESS";
-
 /** #1232: every healthy live instance — not just the last writer of the
  *  single proxy-origin file. With per-lane proxies (#1225/#1231) that file
  *  points at whichever instance registered LAST, which may be another
  *  client's, so the attach decision unions the file view with the
  *  multi-instance registry (every instance self-registers on startup) and
  *  health-probes each candidate in parallel. */
-/** #4566(c): bounded re-probe config for BUSY candidates. `eligible` scopes
- *  the wait to candidates THIS launch could attach to (compatible, own lane /
- *  user zone / attachExternal, port policy) — an unrelated lane's saturated
- *  proxy must not stall our bring-up. */
-interface BusyProbeConfig {
-    ms?: number;
-    now?: () => number;
-    sleep?: (ms: number) => Promise<void>;
-    eligible?: (inst: ProxyInstanceFile) => boolean;
-}
-
 async function probeLiveInstances(
     readInstance: () => ProxyInstanceFile | { origin: string } | undefined,
-    fetchHealthInfo: (origin: string, opts?: { noKeepAlive?: boolean }) => Promise<HealthInfo | undefined>,
+    fetchHealthInfo: (origin: string) => Promise<HealthInfo | undefined>,
     diag?: (msg: string) => void,
     isConnectable: (origin: string) => Promise<boolean> = tcpConnectable,
-    busy?: BusyProbeConfig,
 ): Promise<Array<{ inst: ProxyInstanceFile; health: HealthInfo | undefined }>> {
     const seen = new Map<string, ProxyInstanceFile>();
     const inst = readInstance();
@@ -4390,16 +4279,7 @@ async function probeLiveInstances(
     const checked = await Promise.all(
         [...seen.values()].map(async (c): Promise<{ inst: ProxyInstanceFile; health: HealthInfo | undefined } | undefined> => {
             if (!isPidAlive(c.pid)) { diag?.(`native-attach: drop ${c.origin} (pid ${c.pid}): owner process gone`); return undefined; }
-            // #6881: probe on a FRESH connection (Connection: close) — a
-            // draining instance has closed its listener but still answers its
-            // established keep-alive connections, so a pooled socket would
-            // report it "alive" and discovery would attach to a dead address
-            // (the incident: H2 attached to P1's draining tail). A fresh
-            // connect is refused once the listener is closed, so the instance
-            // is correctly dropped. A BUSY instance (accept queue still drains)
-            // still TCP-connects on a fresh socket, so the #3654/#4811 BUSY
-            // keep below is unaffected.
-            let health = await fetchHealthInfo(c.origin, { noKeepAlive: true });
+            const health = await fetchHealthInfo(c.origin);
             if (!health || !health.ok) {
                 // #3654: a refused connection and a saturated event loop both
                 // fail this probe — tell them apart in the log: connect-but-
@@ -4413,40 +4293,13 @@ async function probeLiveInstances(
                 // call, on lifecycle evidence. An ANSWERED probe that reports
                 // not-ok (instance draining) stays dropped.
                 if (health === undefined && (await isConnectable(c.origin))) {
-                    // #4566(c): a saturated event loop recovers within seconds —
-                    // give an attach-eligible candidate a bounded chance to
-                    // answer before freezing the verdict. An answer during the
-                    // window falls through to the regular gates below with REAL
-                    // data (watchdog state included) instead of the blind BUSY
-                    // bypass; silence keeps today's BUSY semantics unchanged.
-                    if (busy !== undefined && busy.eligible?.(c) !== false) {
-                        const nowFn = busy.now ?? Date.now;
-                        const sleepFn = busy.sleep ?? ((ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms)));
-                        const deadline = nowFn() + (busy.ms ?? BUSY_GRACE_MS);
-                        while (nowFn() < deadline) {
-                            await sleepFn(HEALTH_POLL_INTERVAL_MS);
-                            const again = await fetchHealthInfo(c.origin);
-                            if (again !== undefined) { health = again; break; }
-                        }
-                        if (health === undefined && !(await isConnectable(c.origin))) {
-                            diag?.(`native-attach: drop ${c.origin} (pid ${c.pid}): died while silent — dead, not BUSY (#4566/#3654)`);
-                            return undefined;
-                        }
-                    }
-                    if (health !== undefined && !health.ok) {
-                        diag?.(`native-attach: drop ${c.origin} (pid ${c.pid}): health probe answered but reports not-ok`);
-                        return undefined;
-                    }
-                    if (health === undefined) {
-                        diag?.(`native-attach: keep ${c.origin} (pid ${c.pid}): health probe failed but TCP connect succeeded — instance is BUSY (event loop saturated), not dead (#3654/#4811)`);
-                        return { inst: c, health };
-                    }
-                } else {
-                    diag?.(health === undefined
-                        ? `native-attach: drop ${c.origin} (pid ${c.pid}): health probe failed`
-                        : `native-attach: drop ${c.origin} (pid ${c.pid}): health probe answered but reports not-ok`);
-                    return undefined;
+                    diag?.(`native-attach: keep ${c.origin} (pid ${c.pid}): health probe failed but TCP connect succeeded — instance is BUSY (event loop saturated), not dead (#3654/#4811)`);
+                    return { inst: c, health: undefined };
                 }
+                diag?.(health === undefined
+                    ? `native-attach: drop ${c.origin} (pid ${c.pid}): health probe failed`
+                    : `native-attach: drop ${c.origin} (pid ${c.pid}): health probe answered but reports not-ok`);
+                return undefined;
             }
             if (health.instanceId !== undefined && health.instanceId !== c.instanceId) { diag?.(`native-attach: drop ${c.origin} (pid ${c.pid}): instance id mismatch (${c.instanceId} vs ${health.instanceId})`); return undefined; }
             return { inst: c, health };
@@ -4458,55 +4311,27 @@ async function probeLiveInstances(
 /** #1335: the attach gate — a listener may be attached to only when its
  *  health reports an ARMED session-lifecycle watchdog, or the user explicitly
  *  opted in via native.attachExternal / BILI_NATIVE_ATTACH_EXTERNAL. A missing
- *  watchdog field (pre-#1330 build) is unverifiable and refused by default —
- *  riding it pins every session to possibly-old code that outlives it (#1322);
- *  user-zone (token-less manual) instances stay exempt below (#1660/#4368). */
+ *  watchdog field (pre-#1330 build) is unverifiable and refused by default:
+ *  those are exactly the stale manually-started daemons behind #1322, and
+ *  riding them pins every session to possibly-old code that outlives it. */
 function attachGateAllows(health: HealthInfo | undefined, attachExternal: boolean): boolean {
     if (attachExternal) return true;
     return health?.watchdog?.armed === true;
 }
 
-/** #6257: orphaned-resident detection — the declared spawner (BILI_PARENT_PID
- *  at boot, reported as watchdog.parentPid) is dead AND no other live watcher
- *  remains. `selfPid` is excluded from the watcher scan: a previous bring-up
- *  cycle of this same host may already have registered us, and our own
- *  liveness must not keep a zombie attachable. The server reports parentPid
- *  whenever armed is true (both derive from the same boot-time value), so the
- *  check applies to every armed candidate; a missing parentPid (older build)
- *  is unverifiable and NOT orphaned — the #1335 gate's existing refusal covers
- *  that case. A dead parent with a LIVE co-owner is not an orphan: legitimate
- *  multi-owner sharing (#1190) must stay attachable. The probe is injectable
- *  (tests); the default kill-0 is existence-blind (a reused pid reads alive) —
- *  the same limitation as the server-side watchdog, closed by the #4367
- *  heartbeat design. */
-export function isOrphanedWatchdog(
-    health: HealthInfo,
-    selfPid: number,
-    isAlive: (pid: number) => boolean = isPidAlive,
-): boolean {
-    const wd = health.watchdog;
-    if (wd?.armed !== true || wd.parentPid === undefined) return false;
-    if (isAlive(wd.parentPid)) return false;
-    return (wd.watchers ?? []).every((w) => w === selfPid || !isAlive(w));
-}
-
-/** #1660/#4368: the user-sovereignty zone marker — a manually started
- *  `bili start` daemon carries no launcher launch token, with or without a
- *  declared lane (#4368: `bili start --lane <name>` marks WHICH client lane
- *  the user-maintained daemon serves; the env channel is BILI_LAUNCHER_LANE).
- *  By definition the user maintains it (they typed the command; it has no
- *  session lifecycle BY DESIGN, not by drift), so lanes may attach to it
- *  despite the unarmed watchdog — code-fingerprint and config-shape
- *  compatibility still apply, and an older build stays incompatible.
- *  Launcher-spawned instances always carry a token and keep the full #1335
- *  gate. */
+/** #1660: the user-sovereignty zone marker — neither a declared lane nor a
+ *  launcher launch token exists only for a manually started `bili start`
+ *  daemon. By definition the user maintains it (they typed the command; it
+ *  has no session lifecycle BY DESIGN, not by drift), so lanes may attach to
+ *  it despite the unarmed watchdog — code-fingerprint and config-shape
+ *  compatibility still apply, and an older build stays incompatible. */
 function isUserZoneInstance(inst: ProxyInstanceFile): boolean {
-    return inst.launchToken === undefined;
+    return inst.lane === undefined && inst.launchToken === undefined;
 }
 
 function gateRefusalMessage(inst: ProxyInstanceFile, health: HealthInfo): string {
     const reason = health.watchdog && health.watchdog.armed === false
-        ? "it reports NO session-lifecycle watchdog (started without BILI_PARENT_PID)"
+        ? "it reports NO session-lifecycle watchdog (started without BILI_PARENT_PID, e.g. manual `bili start`)"
         : "it does not report watchdog state (older bili build) — its lifecycle is unverifiable";
     return `bili: refusing to attach to ${inst.origin} (pid ${inst.pid}) — ${reason}. It would outlive this session and ignore config edits until killed (#1322/#1335). Starting a session-owned proxy instead; set native.attachExternal=true or BILI_NATIVE_ATTACH_EXTERNAL=1 to attach anyway.`;
 }
@@ -4551,7 +4376,6 @@ function pickAttachable(
     refusedLog: Set<string>,
     diag?: (msg: string) => void,
     foreignLanes: readonly string[] = [],
-    isAlive: (pid: number) => boolean = isPidAlive,
 ): ProxyInstanceFile | undefined {
     let best: ProxyInstanceFile | undefined;
     let bestClass = Number.MAX_SAFE_INTEGER;
@@ -4585,7 +4409,31 @@ function pickAttachable(
                 incompatible = adoptedShape;
             }
         }
-        if (incompatible !== undefined) { diag?.(`native-attach: skip ${c.inst.origin} (pid ${c.inst.pid}): incompatible (${incompatible})`); continue; }
+        if (incompatible !== undefined) {
+            diag?.(`native-attach: skip ${c.inst.origin} (pid ${c.inst.pid}): incompatible (${incompatible})`);
+            // #8006: a different-build (older/unknown) instance is still serving.
+            // After an in-place upgrade the old process keeps its port and the
+            // client's base URL keeps pointing at it, so traffic is served by
+            // stale bytes while the new process runs beside it (#7995). The
+            // per-poll info skip above is invisible in host lanes (file-only,
+            // #3200), so a user who just upgraded gets no signal that their
+            // traffic is on the old build. Warn once per bring-up per origin on
+            // the visible channel, naming pid + versions + the remedy. A
+            // STRICTLY NEWER different-build instance is NOT warned — it is not
+            // stale (same-lane newer is adopted automatically, #4125).
+            if (incompatible === "code-fingerprint-mismatch"
+                    && !(c.health?.version !== undefined && isVersionNewer(c.health.version, VERSION))
+                    && !refusedLog.has(c.inst.origin)) {
+                refusedLog.add(c.inst.origin);
+                const versionClause = c.health?.version !== undefined
+                    ? `it reports v${c.health.version}, this lane runs v${VERSION}`
+                    : `it does not report a version, this lane runs v${VERSION}`;
+                const msg = `bili: a different-build bili instance is still serving at ${c.inst.origin} (pid ${c.inst.pid}) — ${versionClause}. If your client's base URL points at ${c.inst.origin}, its traffic is being served by that build, not the one you just started. Stop it to converge on v${VERSION} (kill ${c.inst.pid}).`;
+                console.error(msg);
+                diag?.(msg);
+            }
+            continue;
+        }
         if (opts.strictPort && c.inst.port !== opts.port) { diag?.(`native-attach: skip ${c.inst.origin} (pid ${c.inst.pid}): port mismatch`); continue; }
         const sameLane = opts.lane !== undefined && c.inst.lane === opts.lane;
         // #2877: default "own-lane" — a LANEd hook rides only its own lane's
@@ -4626,25 +4474,6 @@ function pickAttachable(
                 refusedLog.add(c.inst.origin);
                 console.error(gateRefusalMessage(c.inst, c.health));
                 diag?.(gateRefusalMessage(c.inst, c.health));
-            }
-            continue;
-        }
-        // #6257: orphan gate — an armed resident whose declared spawner is dead
-        // and which has no other live owner is a zombie, not a shared daemon:
-        // on macOS a detached proxy has lost Local Network authorization
-        // (every LAN upstream EHOSTUNREACH, cloud fine — #6257) and its own
-        // watchdog cannot detect the grant loss (the process is alive; only
-        // LAN connects fail). Refusing it is what lets the host spawn a fresh,
-        // authorized proxy; reapOrphanedPredecessor frees the port first so
-        // the spawn does not ladder to a sticky port drift (#1660).
-        // attachExternal stays fully permissive (#1335 opt-in semantics
-        // unchanged); a live co-owner keeps the candidate attachable (#1190).
-        if (!attachExternal && c.health !== undefined && isOrphanedWatchdog(c.health, process.pid, isAlive)) {
-            if (!refusedLog.has(c.inst.origin)) {
-                refusedLog.add(c.inst.origin);
-                const msg = `bili: refusing to attach to ${c.inst.origin} (pid ${c.inst.pid}) — its declared owner (pid ${c.health.watchdog?.parentPid}) is gone and no other live watcher remains; a detached proxy like this has lost macOS Local Network authorization (LAN upstreams EHOSTUNREACH, #6257). Starting a session-owned proxy instead; set native.attachExternal=true or BILI_NATIVE_ATTACH_EXTERNAL=1 to attach anyway.`;
-                console.error(msg);
-                diag?.(msg);
             }
             continue;
         }
@@ -4729,7 +4558,7 @@ export async function findLiveAttachableInstance(
     const foreignLanes = (deps.attachLanePriority ?? resolveNativeAttachLanePriority)();
     const attachDiag = deps.attachDiag ?? defaultAttachDiag(opts.debug);
     const probed = await probeLiveInstances(readInstance, fetchHealthInfo, attachDiag, deps.isConnectable ?? tcpConnectable);
-    return pickAttachable(probed, opts, entryScriptFingerprint(deps.scriptPath ?? process.argv[1]), attachExternal, attachPolicy, attachUrl, new Set(), attachDiag, foreignLanes, deps.isPidAlive ?? isPidAlive);
+    return pickAttachable(probed, opts, entryScriptFingerprint(deps.scriptPath ?? process.argv[1]), attachExternal, attachPolicy, attachUrl, new Set(), attachDiag, foreignLanes);
 }
 
 export function findFreePort(preferred: number, host = LAUNCHER_DEFAULT_HOST): Promise<number> {
@@ -5232,74 +5061,6 @@ async function rotateStalePredecessor(
         if (!h?.ok) break;
         if (now() >= deadline) {
             console.error(`bili: stale rotation timed out after ${STALE_ROTATION_WAIT_MS}ms — ${candidate.inst.origin} still accepts fresh connections (listener open); falling back to the normal spawn ladder`);
-            return;
-        }
-        await sleep(HEALTH_POLL_INTERVAL_MS);
-    }
-}
-
-/** #6257: supervised drain+exit of an ORPHANED same-lane resident holding our
- *  target port — its declared spawner is dead and no other live watcher
- *  remains (isOrphanedWatchdog), so the #6257 gate refused to attach to it,
- *  but it still holds the canonical port: a plain spawn would hit EADDRINUSE
- *  and ladder to a sticky port drift (#1660). The orphan's own watchdog would
- *  reap it within ~5s of its last watcher dying (WATCHER_IDLE_GRACE_MS) — we
- *  just make that deterministic and free the port BEFORE the spawn. Same
- *  supervised machinery as rotateStalePredecessor (#3544): graceful shutdown
- *  request, then poll a FRESH connection until the listener closes; any doubt
- *  (refused, timed out, a live owner appeared in the meantime) falls through
- *  to the untouched spawn ladder. No raw kill: the pid could be reused, and
- *  the shutdown route is the version-safe ask. Unlike #3544 there is NO
- *  version requirement — the orphan's bytes are irrelevant, only its LAN
- *  authorization loss is, and a fresh spawn runs whatever our host has. */
-async function reapOrphanedPredecessor(
-    probed: Array<{ inst: ProxyInstanceFile; health: HealthInfo | undefined }>,
-    resolveTargetPort: () => number | undefined,
-    opts: LaunchOptions,
-    attachUrl: string | undefined,
-    foreignLanes: readonly string[],
-    selfPid: number,
-    fetchHealthInfoNoReuse: (origin: string) => Promise<HealthInfo | undefined>,
-    now: () => number,
-    sleep: (ms: number) => Promise<void>,
-    requestShutdown: (origin: string) => Promise<boolean>,
-    isAlive: (pid: number) => boolean,
-): Promise<void> {
-    if (attachUrl !== undefined) return;
-    const orphaned = probed.filter(
-        (c): c is { inst: ProxyInstanceFile; health: HealthInfo } =>
-            c.health !== undefined
-            && !isUserZoneInstance(c.inst)
-            && instanceShapeMismatch(c.inst, opts, foreignLanes) === undefined
-            && isOrphanedWatchdog(c.health, selfPid, isAlive));
-    if (orphaned.length === 0) return;
-    const targetPort = resolveTargetPort();
-    if (targetPort === undefined) return;
-    const candidate = orphaned.find((c) => c.inst.port === targetPort);
-    if (!candidate) return;
-    // Re-probe on a fresh connection right before the shutdown: if a live
-    // owner registered in the window since discovery, the candidate is no
-    // longer orphaned — abort and let the normal ladder handle it (the next
-    // bring-up may even attach to it).
-    const fresh = await fetchHealthInfoNoReuse(candidate.inst.origin);
-    if (fresh === undefined || !isOrphanedWatchdog(fresh, selfPid, isAlive)) {
-        console.error(`bili: orphan reap skipped — ${candidate.inst.origin} (pid ${candidate.inst.pid}) is no longer orphaned (a live owner appeared in the meantime)`);
-        return;
-    }
-    console.error(
-        `bili: reaping orphaned proxy ${candidate.inst.origin} (pid ${candidate.inst.pid}) — its declared owner (pid ${candidate.health.watchdog?.parentPid}) is gone and no other live watcher remains; on macOS such a detached proxy has lost Local Network authorization (LAN upstreams EHOSTUNREACH, #6257). Requesting graceful shutdown before taking over port ${targetPort}`,
-    );
-    const asked = await requestShutdown(candidate.inst.origin);
-    if (!asked) {
-        console.error(`bili: orphan reap skipped — ${candidate.inst.origin} refused /__bili/shutdown; falling back to the normal spawn ladder`);
-        return;
-    }
-    const deadline = now() + STALE_ROTATION_WAIT_MS;
-    for (;;) {
-        const h = await fetchHealthInfoNoReuse(candidate.inst.origin);
-        if (!h?.ok) break;
-        if (now() >= deadline) {
-            console.error(`bili: orphan reap timed out after ${STALE_ROTATION_WAIT_MS}ms — ${candidate.inst.origin} still accepts fresh connections (listener open); falling back to the normal spawn ladder`);
             return;
         }
         await sleep(HEALTH_POLL_INTERVAL_MS);
@@ -5990,9 +5751,6 @@ export async function ensureProxyRunning(
     const now = deps.now ?? Date.now;
     const sleepImpl = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
     const registerWatcher = deps.registerWatcher ?? registerWatcherDefault;
-    // #6257: pid-liveness probe for the orphan gate and the orphan reap
-    // (default: isPidAlive — kill-0, EPERM counts as alive).
-    const isAlive = deps.isPidAlive ?? isPidAlive;
     // #1335: attach-gate escape hatch, resolved once per bring-up (env > file >
     // false). One knob for every lane — explicit user-directed attaches (kimi/dsh
     // BILLION_CONTEXT_ATTACH / preset BILLION_CONTEXT_PROXY) never pass through
@@ -6010,13 +5768,8 @@ export async function ensureProxyRunning(
     const refusedLog = new Set<string>();
     const attachDiag = deps.attachDiag ?? defaultAttachDiag(opts.debug);
     // Same expression as the spawn path's BILI_PARENT_PID: one owner-pid
-    // semantic for spawned AND attached proxies (#1190). #7482: when the
-    // walk misses and the direct parent is not a transient shell,
-    // chooseWatchdogParentPid returns undefined — the lane arms the watcher
-    // without a parent pid and relies on the MCP child to detect session end.
-    // Do NOT fall back to process.pid (the hook process, which exits
-    // immediately) or the watcher would kill the lane ~2s into the session.
-    const watchPid = opts.parentPid;
+    // semantic for spawned AND attached proxies (#1190).
+    const watchPid = opts.parentPid ?? process.pid;
     // #1190: every ATTACH registers our owner pid with the shared proxy's
     // watchdog so its exit cannot kill the sessions still riding on it
     // (#7/#1183). Awaited before returning: a spawner that dies right after a
@@ -6028,9 +5781,6 @@ export async function ensureProxyRunning(
     // for our own pid each retry shortens the unregistered window. "refused"
     // (409) is a policy answer and is never retried.
     const registerOwner = async (inst: ProxyInstanceFile): Promise<WatcherRegistration> => {
-        // #7482: no parent pid (walk miss) — the MCP child registers itself;
-        // the spawner has no owner pid to register.
-        if (watchPid === undefined) return "refused";
         let reg = await registerWatcher(inst.origin, watchPid);
         for (let attempt = 1; reg === "failed" && attempt < WATCHER_REG_ATTEMPTS; attempt++) {
             await sleepImpl(WATCHER_REG_RETRY_BACKOFF_MS);
@@ -6044,23 +5794,10 @@ export async function ensureProxyRunning(
         // e.g. into Pi's input draft after herdr session restore.
         attachDiag(`bili: attaching to running proxy at ${inst.origin} (pid ${inst.pid})`);
         const reg = await registerOwner(inst);
-        // #6881: the watcher registration result was invisible in bili.log —
-        // success logged nothing and failure only hit console.error (a raw
-        // console.* on the attach path, #3404). Log it on the host-safe
-        // channel so a "failed" (watchdog not active) or "refused" (no
-        // watchdog) attach is visible right next to the attach line above.
-        if (reg === "ok") {
-            attachDiag(`bili: session-watcher registered at ${inst.origin} (pid ${inst.pid}) — lifecycle watchdog active`);
-        } else if (reg === "failed") {
-            attachDiag(`bili: session-watcher registration FAILED at ${inst.origin} (pid ${inst.pid}) — lifecycle watchdog NOT active; the proxy will outlive this session's cleanup until a heartbeat recovers it`);
-        } else {
-            attachDiag(`bili: session-watcher registration refused (409) at ${inst.origin} (pid ${inst.pid}) — proxy has no session-lifecycle watchdog (started without BILI_PARENT_PID)`);
-        }
         // #3544: keep re-asserting our liveness so the proxy's watchdog ages us
         // out by HEARTBEAT expiry, not just kill(pid,0) (identity-blind under
-        // Windows pid reuse). No-op unless we own the pid. #7482: no parent
-        // pid (walk miss) — no heartbeat to start.
-        if (watchPid !== undefined) startOwnerHeartbeat(inst.origin, watchPid);
+        // Windows pid reuse). No-op unless we own the pid.
+        startOwnerHeartbeat(inst.origin, watchPid);
         // #1322: a refusal means the shared proxy has NO session-lifecycle
         // watchdog (started without BILI_PARENT_PID, e.g. manually on a stable
         // port) — it will outlive every session; host-native bootstraps must
@@ -6073,9 +5810,8 @@ export async function ensureProxyRunning(
             // The shared proxy may be healthy again on the next beat: remember
             // the pending failure so the first ACKNOWLEDGED heartbeat flips it
             // to recovered with one host-visible notice (host-safe channel —
-            // never a raw console.* on the attach path). #7482: "failed" is
-            // only reachable when watchPid is defined (undefined → "refused").
-            markWatcherPendingRecovery(inst.origin, watchPid as number, attachDiag);
+            // never a raw console.* on the attach path).
+            markWatcherPendingRecovery(inst.origin, watchPid, attachDiag);
         } else {
             // A direct "ok" proves registration right now — drop any stale
             // pending entry for this origin (e.g. a sibling lane failed first).
@@ -6093,30 +5829,12 @@ export async function ensureProxyRunning(
     // candidates come from every live registry entry, not only the last
     // writer of the single proxy-origin file (that pointer can belong to
     // another client's per-lane proxy).
-    // #4566(c): only candidates THIS launch could attach to are worth waiting
-    // out — same predicate family as pickAttachable's BUSY branch (compatible,
-    // port policy, own lane / user zone / attachExternal).
-    const probed = await probeLiveInstances(readInstance, fetchHealthInfo, attachDiag, deps?.isConnectable ?? tcpConnectable, {
-        ms: deps?.busyGraceMs,
-        now,
-        sleep: sleepImpl,
-        eligible: (inst) =>
-            instanceCompatible(inst, opts, codeFingerprint, foreignLanes) === undefined
-            && !(opts.strictPort && inst.port !== opts.port)
-            && ((opts.lane !== undefined && inst.lane === opts.lane) || attachExternal || isUserZoneInstance(inst)),
-    });
-    const existing = pickAttachable(probed, opts, codeFingerprint, attachExternal, attachPolicy, attachUrl, refusedLog, attachDiag, foreignLanes, isAlive);
+    const probed = await probeLiveInstances(readInstance, fetchHealthInfo, attachDiag, deps?.isConnectable ?? tcpConnectable);
+    const existing = pickAttachable(probed, opts, codeFingerprint, attachExternal, attachPolicy, attachUrl, refusedLog, attachDiag, foreignLanes);
     if (existing) {
         // strictPort (#964) is enforced inside pickAttachable: the client
         // dials a STATIC url — attaching to a healthy proxy on a DIFFERENT
         // port would strand every request.
-        // #4705: this attach REUSES the resident's boot-time config — if the user
-        // edited the config file since this helper started, the new values are inert
-        // until a shutdown+respawn. Say so loudly instead of letting the edit read
-        // as "broken". The resident's boot epoch rides on its health probe.
-        const residentHealth = probed.find((c) => c.inst.origin === existing.origin)?.health;
-        const driftNote = attachConfigDriftNote(residentHealth?.configEpoch, configFileEpoch());
-        if (driftNote) attachDiag(driftNote);
         return attachTo(existing);
     }
     // #5103: an explicit attachUrl target that discovery FOUND but every gate
@@ -6169,25 +5887,6 @@ export async function ensureProxyRunning(
             deps?.requestInstanceShutdown ?? requestInstanceShutdown,
         );
     }
-    // #6257: the #6257 gate refused an orphaned same-lane holder, but it still
-    // holds our canonical port — reap it (supervised graceful shutdown) so the
-    // spawn below binds the canonical port instead of laddering to a sticky
-    // drift; on any doubt the spawn ladder runs untouched.
-    {
-        await reapOrphanedPredecessor(
-            probed,
-            resolveTargetPort,
-            opts,
-            attachUrl,
-            foreignLanes,
-            process.pid,
-            deps?.fetchHealthInfoNoReuse ?? ((origin: string) => fetchHealthInfoDefault(origin, { noKeepAlive: true })),
-            now,
-            sleepImpl,
-            deps?.requestInstanceShutdown ?? requestInstanceShutdown,
-            isAlive,
-        );
-    }
     // #5955: the cell neither attach nor rotation covers — a BUSY same-lane
     // holder with foreign bytes on our canonical port. Bounded patience across
     // bring-up cycles, then a supervised forced takeover. #7156: while the
@@ -6216,17 +5915,7 @@ export async function ensureProxyRunning(
         // pinned port — self-managed fallback is impossible here (we cannot
         // bind that port either). Fail fast with an actionable error instead
         // of burning SPAWN_WAIT_MS into a confusing EADDRINUSE.
-        // #6257: an ORPHANED armed holder is NOT lifecycle-less — its watchdog
-        // is armed, and the orphan reap above already asked it to drain
-        // (success: the port is free and the spawn binds it; abort: the #1903
-        // rediscovery after a child EADDRINUSE re-probes and attaches once a
-        // live owner appears). Throwing "kill that process" here would advise
-        // killing a proxy that may serve other sessions, or one that just
-        // released its port.
-        const squatter = probed.find((c) =>
-            c.inst.port === opts.port
-            && instanceCompatible(c.inst, opts, codeFingerprint, foreignLanes) === undefined
-            && !(c.health !== undefined && isOrphanedWatchdog(c.health, process.pid, isAlive)));
+        const squatter = probed.find((c) => c.inst.port === opts.port && instanceCompatible(c.inst, opts, codeFingerprint, foreignLanes) === undefined);
         if (squatter) {
             throw new Error(
                 `bili: port ${opts.port} is held by a lifecycle-less bili proxy at ${squatter.inst.origin} (pid ${squatter.inst.pid}) — ` +
@@ -6326,36 +6015,7 @@ export async function ensureProxyRunning(
         : zoneLane !== undefined
           ? preferredPort(zoneLane)
           : await pickEphemeralPort(opts.host);
-    // #4566 (A1, owner decision 2026-10-26): the sticky zone pointer must not
-    // move under a LIVE same-lane bili. When our child had to ladder ABOVE the
-    // preferred port because a same-lane instance still serves it (a different
-    // build after a dist change / auto-update), recording the laddered port
-    // would strand every host pinned to the old origin AND split the sessions
-    // dir across two writers (#3923/#3959). The holder keeps serving until it
-    // exits (the stack restarts it once idle); the freed port is reclaimed —
-    // and the record converges back — by the next launch. A wedged holder
-    // (TCP alive, health silent, live pid) is protected too: busy ≠ dead
-    // (#3654); moving the lane around it ratchets the port forever, so the log
-    // names the pid to kill instead.
-    const zoneHoldCheck = async (settled: number): Promise<boolean> => {
-        if (zoneLane === undefined || settled <= port) return false;
-        const preferredOrigin = proxyOrigin(opts.host, port);
-        const marker = listRegistry().find((e) => e.port === port && e.lane === zoneLane && e.instanceId !== "" && isPidAlive(e.pid));
-        if (marker === undefined) return false;
-        const info = await fetchHealthInfo(preferredOrigin);
-        if (info?.ok && (info.pid === undefined || info.pid === marker.pid)) {
-            attachDiag(`[zone] lane "${zoneLane}" keeps sticky port ${port} — same-lane instance ${marker.instanceId.slice(0, 8)} (pid ${marker.pid}) still serves it; laddered port ${settled} is NOT recorded, the pointer converges when the holder exits (#4566)`);
-            return true;
-        }
-        if (await (deps?.isConnectable ?? tcpConnectable)(preferredOrigin)) {
-            attachDiag(`[zone] lane "${zoneLane}" keeps sticky port ${port} — same-lane instance ${marker.instanceId.slice(0, 8)} (pid ${marker.pid}) answers TCP but never /__bili/health (BUSY/wedged #3654); laddered port ${settled} is NOT recorded — kill ${marker.pid} to reclaim the port (#4566)`);
-            console.error(`bili: lane "${zoneLane}"'s sticky port ${port} is held by an unresponsive same-lane proxy (pid ${marker.pid}) — new launches land on ${settled} without moving the record; kill ${marker.pid} to reclaim ${port} (#4566)`);
-            return true;
-        }
-        return false;
-    };
-    const settleZonePort = async (settled: number): Promise<void> => {
-        if (await zoneHoldCheck(settled)) return;
+    const settleZonePort = (settled: number): void => {
         if (zoneLane !== undefined) (deps?.writeZonePort ?? writeZonePort)(zoneLane, settled);
     };
     if (!script) throw new Error("bili: cannot resolve launcher script path");
@@ -6406,23 +6066,6 @@ export async function ensureProxyRunning(
         // "child exited (code 0)" without the runtime path forced users to
         // guess WHICH program was actually spawned.
         const runtime = deps.nodeRuntime ?? resolveNodeRuntime();
-        // #4125: the port log is SHARED across spawns (append fd, size-based
-        // rotation only) — a zero-output failed child used to leave the
-        // PREVIOUS spawn's content behind, and every quoted sample misattributed
-        // it (observed: a week-old EADDRINUSE line quoted as the current
-        // failure's evidence). The header marks where THIS spawn's segment
-        // starts; advance spawnLogOffset past it so "N bytes since this spawn"
-        // counts only the child's own output (the header is launcher-written,
-        // not child output). Published BEFORE the spawn — like #707's starting
-        // marker — because a spawned child can write before a post-spawn
-        // append lands, which would push its earliest bytes (crash tails,
-        // listen lines) below the offset into "previous spawn" territory.
-        // childPid stays off the header (unknown pre-spawn); the child names
-        // itself in its own pid-tagged listen line (#4994).
-        try {
-            fs.appendFileSync(logPath, `\n=== bili spawn ${new Date(now()).toISOString()} launcherPid=${process.pid} port=${port} ===\n`);
-            spawnLogOffset = fs.statSync(logPath).size;
-        } catch { /* diagnostics only */ }
         try {
             child = spawnImpl(
                 runtime,
@@ -6439,7 +6082,7 @@ export async function ensureProxyRunning(
                         // of relaunching the desktop app. Harmless to a real node (ignored).
                         ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
                         BILI_LAUNCH_TOKEN: launchToken,
-                        BILI_PARENT_PID: String(opts.parentPid ?? ""),
+                        BILI_PARENT_PID: String(opts.parentPid ?? process.pid),
                         ...(opts.lane ? { BILI_LAUNCHER_LANE: opts.lane } : {}),
                         ...(opts.mitmDomains && opts.mitmDomains.length
                             ? { BILI_MITM_DOMAINS: opts.mitmDomains.join(",") }
@@ -6480,9 +6123,6 @@ export async function ensureProxyRunning(
         // #1753: announce a healthy-but-foreign responder on the preferred port
         // at most once — silence would hide exactly the misroute this fix closes.
         let squatterAnnounced = false;
-        // #4125: same discipline for the PRIMARY settle branches (launchToken /
-        // registry-by-pid) — announce a contested claimed origin at most once.
-        let contestedAnnounced = false;
         child.on?.("exit", (...rest: unknown[]) => {
             childExit = {
                 code: typeof rest[0] === "number" ? rest[0] : null,
@@ -6596,17 +6236,21 @@ export async function ensureProxyRunning(
         const logTail = (): string => {
             try {
                 const size = fs.statSync(logPath).size;
-                // #4125/#4811: report bytes SINCE THIS SPAWN, not the whole
-                // shared file — a zero-output failed child must not be
-                // described by (or quoted from) a previous spawn's content.
-                // "0" still cannot tell "child wrote nothing" from "output
+                // "0 bytes" alone cannot tell "child wrote nothing" from "output
                 // rotated away" (rotatePortLogIfNeeded renames to .old before
                 // the fd is opened) — say which when the rotated half exists.
-                const own = Math.max(0, size - spawnLogOffset);
-                const rotated = fs.existsSync(`${logPath}.old`) ? `; earlier output rotated to ${logPath}.old` : "";
-                return own <= 0
-                    ? `, ${own} bytes since this spawn — EMPTY, the child produced no output of its own (any earlier content in this shared file belongs to previous spawns)${rotated}`
-                    : `, ${own} bytes since this spawn${rotated}${logHeadSample()}${logTailSample()}`;
+                // Same honesty when the child appended NOTHING to a non-empty
+                // file: the bytes on disk then belong to an EARLIER spawn, and
+                // quoting them as this child's head is exactly the #4811
+                // misdirection (a shrunken file means rotation under us — the
+                // bytes left ARE ours, so the tail sample stands). The .old
+                // guard keeps that claim honest: if a rotation happened, the
+                // captured offset is untrustworthy and the sample path applies.
+                const rotatedFile = fs.existsSync(`${logPath}.old`);
+                const rotated = rotatedFile ? `; earlier output rotated to ${logPath}.old` : "";
+                if (size === 0) return `, ${size} bytes — EMPTY, the child produced no output of its own${rotated}`;
+                if (size === spawnLogOffset && !rotatedFile) return `, ${size} bytes — this child appended nothing of its own (earlier content stays on disk until rotation)`;
+                return `, ${size} bytes${rotated}${logHeadSample()}${logTailSample()}`;
             } catch {
                 return "";
             }
@@ -6658,30 +6302,6 @@ export async function ensureProxyRunning(
             return { text: `last health probe failed with ${d}`, selfHealthy: false };
         };
 
-        // #4125: capture WHAT the planned port was doing at SPAWN time. The
-        // failure-time diagnosis (diagnosePort) only sees the END state; the
-        // start state separates "predecessor still draining/exiting on the
-        // port" from "child wedged on something unrelated" (e.g. a storage lock
-        // left by a forced exit) — the two read identically at the end, and in
-        // the field case the end state was plain ECONNREFUSED while the real
-        // story was the start state.
-        const initialPortNote = await (async (): Promise<string> => {
-            const origin = proxyOrigin(opts.host, port);
-            let info: HealthInfo | undefined;
-            let det: ProbeOutcome = { ok: false, detail: "probe error" };
-            try {
-                const [i, d] = await Promise.all([fetchHealthInfo(origin), fetchDetail(healthUrl(origin))]);
-                info = i;
-                det = d;
-            } catch { /* observability only — keep the generic clause */ }
-            if (info?.ok) return `healthy bili instance${info.pid !== undefined ? ` (pid ${info.pid})` : ""}`;
-            if (det.ok) return "foreign HTTP answer";
-            const d = det.detail ?? "unknown error";
-            if (/^(ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENETUNREACH|EPIPE)$/i.test(d)) return "nothing listening";
-            if (/^HTTP \d{3}$/.test(d)) return `${d} answer`;
-            if (/^timeout after \d+ms$/i.test(d) && (await (deps.isConnectable ?? tcpConnectable)(origin))) return "busy (TCP up, no health answer)";
-            return `probe failed (${d})`;
-        })();
         const deadline = now() + SPAWN_BUDGET_MS;
         // #2187: announce the phase boundary once — a live child past the
         // initial window is still being waited for, and the log is the only
@@ -6692,34 +6312,19 @@ export async function ensureProxyRunning(
             if (!slowStartNoticed && now() >= deadline - SLOW_START_GRACE_MS) {
                 slowStartNoticed = true;
                 console.error(
-                    `bili: spawned proxy not healthy after ${SPAWN_WAIT_MS}ms — child pid ${child.pid ?? "?"} is still starting up; extending wait to ${SPAWN_BUDGET_MS}ms total (${(await diagnosePort(true)).text}; at spawn: ${initialPortNote}) (log: ${logPath}${logTail()})`,
+                    `bili: spawned proxy not healthy after ${SPAWN_WAIT_MS}ms — child pid ${child.pid ?? "?"} is still starting up; extending wait to ${SPAWN_BUDGET_MS}ms total (${(await diagnosePort(true)).text}) (log: ${logPath}${logTail()})`,
                 );
             }
             await sleepImpl(HEALTH_POLL_INTERVAL_MS);
             const inst = readInstance();
             if (isProxyInstanceFile(inst) && inst.launchToken === launchToken) {
-                // #4125: the same identity discipline as the preferred-port
-                // fallback below — a healthy answer at the origin the child
-                // CLAIMED is proof of our child only while it does not positively
-                // name a different pid. A foreign responder that took over that
-                // address must not be exported to the client as ours (one writer
-                // per copy, #991/#1225); absent pid info keeps legacy semantics.
-                const claimed = await fetchHealthInfo(inst.origin);
-                const healthy = claimed?.ok ?? (await probeHealth(inst.origin, fetchImpl));
-                if (healthy && (claimed?.pid === undefined || child.pid === undefined || claimed.pid === child.pid)) {
+                if (await probeHealth(inst.origin, fetchImpl)) {
                     // #1660: settle the lane's sticky record on the port the
                     // child actually bound (preferred or laddered) so every
                     // later launch of this lane tries it first.
                     settleZonePort(inst.port);
-                    // #7482: no parent pid (walk miss) — no heartbeat to start.
-                    if (watchPid !== undefined) startOwnerHeartbeat(inst.origin, watchPid);
+                    startOwnerHeartbeat(inst.origin, watchPid);
                     return { origin: inst.origin, port: inst.port, child, logPath };
-                }
-                if (healthy && claimed?.pid !== undefined && child.pid !== undefined && !contestedAnnounced) {
-                    contestedAnnounced = true;
-                    attachDiag(
-                        `bili: ${inst.origin} answers health (pid ${claimed.pid}) but this launcher's child is pid ${child.pid} — refusing to claim a contested origin (#4125)`,
-                    );
                 }
                 continue;
             }
@@ -6735,8 +6340,7 @@ export async function ensureProxyRunning(
                 const mine = listRegistry().find((e) => e.pid === child.pid);
                 if (mine && mine.origin !== "" && (await probeHealth(mine.origin, fetchImpl))) {
                     settleZonePort(mine.port);
-                    // #7482: no parent pid (walk miss) — no heartbeat to start.
-                    if (watchPid !== undefined) startOwnerHeartbeat(mine.origin, watchPid);
+                    startOwnerHeartbeat(mine.origin, watchPid);
                     return { origin: mine.origin, port: mine.port, child, logPath };
                 }
             }
@@ -6758,8 +6362,7 @@ export async function ensureProxyRunning(
                 const info = await fetchHealthInfo(preferredOrigin);
                 if (info?.ok && child.pid !== undefined && info.pid === child.pid) {
                     settleZonePort(port);
-                    // #7482: no parent pid (walk miss) — no heartbeat to start.
-                    if (watchPid !== undefined) startOwnerHeartbeat(preferredOrigin, watchPid);
+                    startOwnerHeartbeat(preferredOrigin, watchPid);
                     return { origin: preferredOrigin, port, child, logPath };
                 }
                 if (info?.ok && !squatterAnnounced) {
@@ -6821,7 +6424,7 @@ export async function ensureProxyRunning(
             while (now() < rediscoveryDeadline) {
                 await sleepImpl(HEALTH_POLL_INTERVAL_MS);
                 const probedAgain = await probeLiveInstances(readInstance, fetchHealthInfo, attachDiag, deps.isConnectable ?? tcpConnectable);
-                const late = pickAttachable(probedAgain, opts, codeFingerprint, attachExternal, attachPolicy, attachUrl, refusedLog, attachDiag, foreignLanes, isAlive);
+                const late = pickAttachable(probedAgain, opts, codeFingerprint, attachExternal, attachPolicy, attachUrl, refusedLog, attachDiag, foreignLanes);
                 if (late) {
                     // #3404: successful-attach announcement on the recovery
                     // path — same class as attachTo, host-safe channel.
@@ -6836,10 +6439,6 @@ export async function ensureProxyRunning(
             throw new Error(`bili: proxy spawn failed (${detail}) (runtime: ${runtime}) (log: ${logPath})`);
         }
         if (childExit) {
-            // #5072: set below when the stale-client evidence triple holds —
-            // appended to the terminal throw so lane owners can recognize and
-            // re-emit the actionable restart directive in their own log.
-            let staleClient: string | undefined;
             // #3654: exit code 3 is the child's twin-collision signal (#3044
             // listen-policy): a live same-lane same-build instance already
             // serves the port. Discovery above declared it unhealthy or missed
@@ -6849,26 +6448,6 @@ export async function ensureProxyRunning(
                 const adopted = await adoptServingTwin();
                 if (adopted !== undefined) return adopted;
                 attachDiag("bili: serving-twin adoption failed verification — continuing with the standard post-exit re-discovery");
-                // #5072: evidence triple — the exit-3 proves the serving holder
-                // runs byte-identical code to the CURRENT disk script (the
-                // child executed exactly that script), the adopt above just
-                // re-applied the SAME instanceCompatible gate and found
-                // nothing rideable, so when EVERY live same-lane candidate was
-                // fingerprint-refused the difference sits INSIDE this process:
-                // its loaded build ≠ disk build. The host holds a stale bili
-                // plugin and only a host-process restart clears it. Evidence-
-                // based: no version-string trust needed — fingerprint equality
-                // did the proof. (Re-judged against a fresh discovery rather
-                // than parsed from the diag stream — same inputs, no string
-                // coupling.)
-                if (opts.lane !== undefined) {
-                    const liveSameLane = (deps.listAdoptCandidates ?? discoverLiveInstances)()
-                        .filter((inst) => isPidAlive(inst.pid) && inst.lane === opts.lane);
-                    if (liveSameLane.length > 0 && liveSameLane.every((inst) =>
-                        instanceCompatible(inst, opts, codeFingerprint, foreignLanes) === "code-fingerprint-mismatch")) {
-                        staleClient = `(#5072 stale client: every live ${opts.lane} candidate was refused for code-fingerprint-mismatch while the exited child's twin signal proves the serving holder matches the CURRENT disk script — this process loaded v${VERSION} while the disk build differs ⇒ compression is DISABLED for this host process; ${STALE_CLIENT_RESTART_SIGNAL} so it reloads the updated plugin — model requests go direct (uncompressed) until then)`;
-                    }
-                }
             }
             // #1903: the child died before becoming healthy. Under strictPort
             // that death is almost certainly EADDRINUSE — proof the pinned port
@@ -6884,7 +6463,7 @@ export async function ensureProxyRunning(
             const detail = childExit.code !== null
                 ? `code ${childExit.code}${childExit.code === TWIN_ADOPT_EXIT_CODE ? " (twin-collision signal)" : ""}`
                 : childExit.signal ? `signal ${childExit.signal}` : "unknown reason";
-            throw new Error(`bili: proxy child exited before becoming healthy (${detail}) — ${(await diagnosePort(false)).text}${staleClient !== undefined ? " " + staleClient : ""} (at spawn: ${initialPortNote}) (runtime: ${runtime}) (log: ${logPath}${logTail()})${failureHint()}`);
+            throw new Error(`bili: proxy child exited before becoming healthy (${detail}) — ${(await diagnosePort(false)).text} (runtime: ${runtime}) (log: ${logPath}${logTail()})${failureHint()}`);
         }
         // #4994: where THIS child says it bound, parsed from its own log
         // segment ([spawnLogOffset..end] — no other spawn's lines can answer;
@@ -6938,8 +6517,7 @@ export async function ensureProxyRunning(
             // the same identity proof the stale-record fallback trusts per-poll,
             // reached here because clobbered records starved it for the budget.
             settleZonePort(port);
-            // #7482: no parent pid (walk miss) — no heartbeat to start.
-            if (watchPid !== undefined) startOwnerHeartbeat(proxyOrigin(opts.host, port), watchPid);
+            startOwnerHeartbeat(proxyOrigin(opts.host, port), watchPid);
             attachDiag(`bili: adopting our own healthy child (pid ${child.pid}) at ${proxyOrigin(opts.host, port)} after ${SPAWN_BUDGET_MS}ms — the instance handshake never matched but the health probe proves this child serves the port; keeping it instead of killing (#4994)`);
             return { origin: proxyOrigin(opts.host, port), port, child, logPath };
         }
@@ -6951,17 +6529,16 @@ export async function ensureProxyRunning(
             const info = await fetchHealthInfo(bound.origin);
             if (info?.ok && info.pid === child.pid) {
                 settleZonePort(bound.port);
-                // #7482: no parent pid (walk miss) — no heartbeat to start.
-                if (watchPid !== undefined) startOwnerHeartbeat(bound.origin, watchPid);
+                startOwnerHeartbeat(bound.origin, watchPid);
                 attachDiag(`bili: adopting our own healthy child (pid ${child.pid}) at ${bound.origin} after ${SPAWN_BUDGET_MS}ms — it bound ${bound.port} per its own listen line and answers health under our pid; keeping it instead of killing (#4994)`);
                 return { origin: bound.origin, port: bound.port, child, logPath };
             }
         }
         killAbandonedChild(child);
         console.error(
-            `bili: killed spawned proxy (pid ${child.pid ?? "?"}) after ${SPAWN_BUDGET_MS}ms without health — ${diagnosis.text} (at spawn: ${initialPortNote}) (log: ${logPath}${logTail()})`,
+            `bili: killed spawned proxy (pid ${child.pid ?? "?"}) after ${SPAWN_BUDGET_MS}ms without health — ${diagnosis.text} (log: ${logPath}${logTail()})`,
         );
-        throw new Error(`bili: proxy did not become healthy within ${SPAWN_BUDGET_MS}ms — ${diagnosis.text} (at spawn: ${initialPortNote}) (runtime: ${runtime}) (log: ${logPath}${logTail()})${failureHint()}`);
+        throw new Error(`bili: proxy did not become healthy within ${SPAWN_BUDGET_MS}ms — ${diagnosis.text} (runtime: ${runtime}) (log: ${logPath}${logTail()})${failureHint()}`);
     } finally {
         if (claimed) clearStartingMarker(launchToken);
     }
@@ -7335,34 +6912,10 @@ function probeInstalledBin(base: string, exts: readonly string[]): string {
     return base;
 }
 
-// #4675: ordered candidate install locations for the Antigravity Desktop app
-// (per the issue report). The desktop IDE spawns the same Go language_server as
-// the agy CLI, so the CLOUD_CODE_URL lane is identical — only the binary path
-// differs. First existing candidate wins.
-function antigravityDesktopCandidates(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
-    const home = os.homedir();
-    if (platform === "win32") {
-        const localAppData = env.LOCALAPPDATA ?? path.join(home, "AppData", "Local");
-        const programFiles = env.PROGRAMFILES ?? "C:\\Program Files";
-        return [
-            path.join(localAppData, "Programs", "antigravity", "Antigravity.exe"),
-            path.join(programFiles, "antigravity", "Antigravity.exe"),
-        ];
-    }
-    if (platform === "darwin") {
-        return [path.join("/Applications", "Antigravity.app", "Contents", "MacOS", "Antigravity")];
-    }
-    return [
-        "/usr/bin/antigravity",
-        path.join(home, ".local", "share", "antigravity", "antigravity"),
-    ];
-}
-
 export function resolveClientCommand(
     client: ClientName,
     env: NodeJS.ProcessEnv,
     platform: NodeJS.Platform = process.platform,
-    opts?: { desktop?: boolean },
 ): { command: string; prefixArgs: string[] } {
     const binOverride = env.BILI_CLIENT_BIN?.trim();
     if (binOverride) {
@@ -7415,23 +6968,6 @@ export function resolveClientCommand(
         return { command: probeInstalledBin(binBase, platform === "win32" ? [".cmd", ".bat", ".exe", ""] : [""]), prefixArgs: [] };
     }
     if (client === "antigravity") {
-        if (opts?.desktop) {
-            // #4675: the desktop IDE (+ its IDE extension) spawns the same closed
-            // Go language_server as the agy CLI and honors the same CLOUD_CODE_URL
-            // env override — the env lane is identical (buildAntigravityEnv); only
-            // the launched binary differs. Probe the standard desktop install
-            // locations (first existing wins; the bare first candidate is the
-            // ENOENT fallback so a clean error names the expected path).
-            const candidates = antigravityDesktopCandidates(env, platform);
-            for (const c of candidates) {
-                if (fs.existsSync(c)) return { command: c, prefixArgs: [] };
-            }
-            console.error(
-                "bili: no Antigravity Desktop install found (looked at: " + candidates.join(", ") +
-                "). Pass --bin /path/to/Antigravity to launch a custom location.",
-            );
-            return { command: candidates[0], prefixArgs: [] };
-        }
         // #2115: the CLI binary is named `agy` (Gemini CLI successor), not
         // `antigravity`; install.sh places it at ~/.local/bin/agy (Windows:
         // %LOCALAPPDATA%\agy\bin\agy.exe).
@@ -7859,14 +7395,10 @@ export async function runLaunch(params: RunLaunchParams, deps: LauncherDeps = {}
         // #535 phase 2: file-free — no overlay HERMES_HOME, no config.yaml
         // runs on its REAL home — including a user-set HERMES_HOME (discovery
         // resolved the same path, so the MITM whitelist matches). Its httpx
-        // stack resolves proxy envs PER SCHEME (#5116, field-verified on Hermes
-        // v0.22.5): https upstreams read HTTPS_PROXY (CONNECT + cert MITM),
-        // plain-http upstreams read HTTP_PROXY (absolute-form forward-proxy
-        // requests the server understands) — HTTPS_PROXY alone left plain-http
-        // providers going straight out, invisible to bili. NO_PROXY keeps the
-        // loopback legs (local model endpoints, MCP) direct; the env was
-        // stripped above, so the static constant is the whole value. CA trust
-        // (#1375): current hermes resolves the main
+        // stack resolves ONE proxy env var (HTTPS_PROXY first) for both
+        // schemes: https upstreams ride CONNECT + cert MITM, plain-http
+        // upstreams ride absolute-form forward-proxy requests the server
+        // understands. CA trust (#1375): current hermes resolves the main
         // client via agent/ssl_verify.py — platform store + per-provider
         // ssl_ca_cert, ambient trust only through SSL_CERT_FILE (OpenSSL
         // replace semantics → the COMBINED bundle keeps blind-tunnelled hosts
@@ -7876,7 +7408,6 @@ export async function runLaunch(params: RunLaunchParams, deps: LauncherDeps = {}
         // carrier is present (anonymous requests are accepted, #286).
         env = stripInheritedProxy(process.env);
         env.HTTPS_PROXY = origin;
-        env.HTTP_PROXY = origin;
         // #6862: keep hermes' own toolchain children (git/uv/npm update runners, shell tasks) off
         // the lane for code/dependency hosts — they inherit HTTPS_PROXY and a flaky lane egress or
         // dead port then takes the host's whole toolchain down. Model hosts are not listed, so
@@ -7912,7 +7443,7 @@ export async function runLaunch(params: RunLaunchParams, deps: LauncherDeps = {}
         const usesProxyEnv = routes.httpsDomains.length > 0 || routes.httpEnvRoutes.length > 0;
         env = usesProxyEnv ? stripInheritedProxy(process.env) : stripInternalLauncherChannels(process.env);
         env.BILLION_CONTEXT_PROXY = origin;
-        env.DEEPSEEK_BASE_URL = wrapUpstream(origin, "https://api.deepseek.com/anthropic");
+        env.DEEPSEEK_BASE_URL = wrapUpstream(origin, "https://api.deepseek.com");
         if (usesProxyEnv) {
             const caBundle = resolveCombinedCaPath(process.env);
             env.HTTPS_PROXY = origin;
@@ -8396,12 +7927,7 @@ export async function runLaunch(params: RunLaunchParams, deps: LauncherDeps = {}
         }
     }
 
-    const { command, prefixArgs } = resolveClientCommand(
-        base,
-        process.env,
-        deps.platform ?? process.platform,
-        { desktop: params.client === "antigravity-desktop" },
-    );
+    const { command, prefixArgs } = resolveClientCommand(base, process.env, deps.platform ?? process.platform);
     const effectiveClientArgs = piTestArgs(params.client, clientArgs);
     let code = 0;
     try {

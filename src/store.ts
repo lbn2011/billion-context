@@ -12,17 +12,17 @@ import {
     type RetrievalExport,
 } from "acp-kernel";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, utimesSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { log as loggerLog } from "./logger.js";
-import { retrievalExportDir } from "./paths.js";
+import { stateDir } from "./paths.js";
 import { getStore } from "./persist.js";
 import type { CompressSettings } from "./config.js";
 import { ccrRetrievalTtlMs as knobCcrRetrievalTtlMs } from "./knobs.js";
-import { isDroppedContentStore, blockContentSnapshot, historicalBlockCitations, mayHaveHistoricalCitations, type PendingRetrieval, type Session } from "./session.js";
+import type { PendingRetrieval, Session } from "./session.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
 
-type CcrSettings = NonNullable<CompressSettings["ccr"]>;
+export type CcrSettings = NonNullable<CompressSettings["ccr"]>;
 
 const EFFECTIVE_CCR_KEY = "effectiveCcr";
 
@@ -58,23 +58,27 @@ export function ccrEnabled(session: Session | undefined): boolean {
     return effectiveCcr(session)?.enabled === true;
 }
 
-// #3400: per-request stamp of the acp_read_original_image TOOL registration gate.
-// The rescale PASS itself runs on every lane (governed by the BILI_IMAGE_RESCALE
-// knob); only the manifest registration and the annotation's invocation entry
-// follow this stamp — codex/plugin lanes get size-only notes.
+// #3400: the acp_read_original_image TOOL registration gate. The rescale PASS
+// itself runs on every lane (governed by the BILI_IMAGE_RESCALE knob); only the
+// manifest registration and the annotation's invocation entry follow this stamp —
+// codex/plugin lanes get size-only notes.
 const EFFECTIVE_IMAGE_RESCALE_KEY = "effectiveImageRescale";
 
-/** Stamp whether acp_read_original_image may be registered for this session's
- *  lane (per-request). */
+/** Decide whether acp_read_original_image is registered for this session — ONCE,
+ *  on the first request — and pin it for the session's life (#4789). Tool
+ *  definitions render ahead of system + messages, so a mid-session flip of this
+ *  flag re-prices the whole prefix cache; the first request's decision is
+ *  authoritative and no later request may change it (a mid-session feature toggle
+ *  used to rewrite it per request and drop/re-add the tool). Stored in
+ *  session.metadata on purpose: the pin must survive LRU eviction+reload and the
+ *  post-save lazy swap. Shape note (#4789): a decided-not-armed session now stores
+ *  an explicit `false` (previously omitted); storage-render goldens regenerated. */
 export function storeEffectiveImageRescale(session: Session, armed: boolean | undefined): void {
-    // Absent == not armed (imageRescaleToolArmed reads === true). Writing only the
-    // armed state keeps non-armed lanes' metadata byte-identical to pre-#3400
-    // (storage-render digests pin that shape).
-    if (armed === true) session.metadata[EFFECTIVE_IMAGE_RESCALE_KEY] = true;
-    else delete session.metadata[EFFECTIVE_IMAGE_RESCALE_KEY];
+    if (EFFECTIVE_IMAGE_RESCALE_KEY in session.metadata) return;
+    session.metadata[EFFECTIVE_IMAGE_RESCALE_KEY] = armed === true;
 }
 
-/** Read back the #3400 tool-registration stamp. */
+/** Read back the #3400 tool-registration stamp (pinned per session, #4789). */
 export function imageRescaleToolArmed(session: Session | undefined): boolean {
     return session?.metadata[EFFECTIVE_IMAGE_RESCALE_KEY] === true;
 }
@@ -131,16 +135,9 @@ export function contentStoreOf(session: Session): MessageContentStore {
 
 /** Adopt the store returned by kernel processTurn (append-only, first write
  *  wins — refs are never rewritten). Stats and the persist dirty flag move
- *  only when new entries appeared, so a no-growth turn costs nothing —
- *  #7223: when the kernel hands back the EXACT resident store object (its
- *  store path is immutable: storeOriginal returns the input unchanged when
- *  it adds nothing), that is proven no-growth and the adoption is a zero-
- *  enumeration no-op. The exception is a still-folded lazy proxy: adopting
- *  it is what pays the one narrow re-materialization (or the warn+throw on
- *  lost backing), so it must keep the full path. */
+ *  only when new entries appeared, so a no-growth turn costs nothing. */
 export function adoptContentStore(session: Session, store: MessageContentStore): void {
     const prev = session.contentStore;
-    if (prev === store && !isDroppedContentStore(prev)) return;
     // #4788 phase-2 dropped prev can be a lazy re-materialize proxy whose disk
     // proof vanished after the drop (envelope lost/corrupted). Touching it
     // throws by design (#2674 payload-first discipline) — but nothing READABLE
@@ -163,10 +160,6 @@ export function adoptContentStore(session: Session, store: MessageContentStore):
     if (added.length === 0) return;
     let saved = 0;
     for (const [ref, entry] of added) {
-        // A future DSH generation must not mistake a lost CCR binding for
-        // a session that never enabled CCR. No plaintext is duplicated.
-        const witness = session.metadata.dshGenerationWitness as {ccr?: Record<string,string>} | undefined;
-        if (witness?.ccr) witness.ccr[entry.rawId] = entry.hash;
         const placeholder = buildStoredPlaceholder({
             ref,
             kind: entry.kind,
@@ -200,60 +193,22 @@ export function cloneStoreForRefs(store: MessageContentStore, refs: Iterable<str
     return Object.keys(byRef).length > 0 ? { version: 1, byHash, byRef } : null;
 }
 
-/** A bare CCR ref has no block to narrow its meaning. Check every frozen
- *  block that contains that label on pre-fix sessions, on explicit lookup
- *  only. A vacant number can still have a unique archived owner. */
-function resolveStoredCitation(session: Session, requested: string): { ref: string; raw?: string } | { error: string } {
-    const { byRaw, byRef } = session.state.messageRefs;
-    if (requested.startsWith("current:")) {
-        const ref = requested.slice("current:".length).trim();
-        const raw = byRef[ref];
-        return /^m\d+$/.test(ref) && raw && byRaw[raw] === ref ? { ref, raw } : { error: "no current message owns " + requested };
-    }
-    const current = byRef[requested];
-    if (!mayHaveHistoricalCitations(session) || !/^m\d+$/.test(requested)) return { ref: requested, raw: current };
-
-    let owner = current;
-    const tagEnd = "\x3e" + requested + "\x3c/acp\x3e\n";
-    for (const block of session.state.blocks) {
-        const view = blockContentSnapshot(session.blockContents, block)?.full;
-        if (!view?.text.includes(tagEnd)) continue;
-        const citations = historicalBlockCitations(session, block, view, true);
-        if (!citations) return { error: "the original owner of " + requested + " in " + block.blockId + " cannot be verified. Open the full block or use current: with a verified current number." };
-        for (const c of citations) {
-            if (c.ref !== requested) continue;
-            if (owner !== undefined && owner !== c.raw) {
-                const choices = [owner, c.raw].flatMap(raw => {
-                    const ref = byRaw[raw];
-                    return ref && /^m\d+$/.test(ref) && byRef[ref] === raw ? ["current:" + ref] : [];
-                });
-                return { error: requested + " has different historical and current owners. Open " + block.blockId + " to identify the original, then choose a current number" + (choices.length ? " (" + choices.join(", ") + ")" : "") + "." };
-            }
-            owner = c.raw;
-        }
-    }
-    const live = owner !== undefined ? byRaw[owner] : undefined;
-    return { ref: live && byRef[live] === owner ? live : requested, raw: owner };
-}
-
 /** Execute a retrieve-tool call against the kernel store: resolve the ref,
  *  count hit/miss, and return the framed original IN THE TOOL RESULT ITSELF
  *  (GHSA jc6g v2: untrusted data rides back at the trust tier it came from,
  *  never as a host-synthesized system message). Originals at or above the
- *  inline threshold are exported to <stateDir>/retrieve/<session>/<ref>.txt
- *  (per-session partition — refs are per-session numbers, a flat layout
- *  collides across sessions, #4699) and the tool result carries a file
- *  pointer the model reads with its file tool.
+ *  inline threshold are exported to <stateDir>/retrieve/<ref>.txt and the
+ *  tool result carries a file pointer the model reads with its file tool.
  *  A hallucinated ref costs one tool call by design. */
 export function executeRetrieve(args: Record<string, unknown>, session: Session): ProxyToolResult {
     session.stats.retrieveCalls = (session.stats.retrieveCalls ?? 0) + 1;
     const rawRef = args.ref;
-    const requested = typeof rawRef === "string" ? rawRef.trim() : "";
-    if (!requested) {
+    const ref = typeof rawRef === "string" ? rawRef.trim() : "";
+    if (!ref) {
         session.stats.retrieveMisses = (session.stats.retrieveMisses ?? 0) + 1;
         return toolFail(`[${retrieveToolName(session)} FAILED: ref (an mNNNNN id) is required]`);
     }
-    const result = applyRetrieve({ store: contentStoreOf(session), ref, exportDir: retrievalExportDir(session.id) });
+    const result = applyRetrieve({ store: contentStoreOf(session), ref, exportDir: retrievalExportDir() });
     if (!result.ok) {
         session.stats.retrieveMisses = (session.stats.retrieveMisses ?? 0) + 1;
         loggerLog("info", `[ccr] retrieve ${ref}: miss (${result.reason})`);
@@ -272,27 +227,22 @@ export function executeRetrieve(args: Record<string, unknown>, session: Session)
     // returns, so it counts as delivered now — nothing left to queue.
     session.stats.retrieveDelivered = (session.stats.retrieveDelivered ?? 0) + 1;
     loggerLog("info", `[ccr] retrieve ${ref} (${result.entry.tokens} tok, ${result.entry.chars} chars${result.export ? `, exported ${result.export.path}` : ""})`);
-    const receipt = toolOk(result.toolResultText);
-    if (result.export && ref !== requested) receipt.retrievalRef = ref;
-    return receipt;
+    return toolOk(result.toolResultText);
 }
 
-/** Host side of the kernel RetrievalExport effect: writes the export file
- *  (path comes from retrievalExportDir(session.id), #4699) with 0600 (folded
- *  conversation content is not world-readable on multi-user hosts), parents
- *  created on demand. Addressed by session + ref, so a repeated retrieve
- *  rewrites identical bytes (idempotent; the kernel already deduped by
- *  content). */
+/** Host side of the kernel RetrievalExport effect: exports land under
+ *  <stateDir>/retrieve/<ref>.txt with 0600 (folded conversation content is
+ *  not world-readable on multi-user hosts), parents created on demand.
+ *  Content-addressed by ref, so a repeated retrieve rewrites identical
+ *  bytes (idempotent; the kernel already deduped by content). */
+function retrievalExportDir(): string {
+    return join(stateDir(), "retrieve");
+}
+
 function writeRetrievalExport(exported: RetrievalExport): boolean {
-    const dir = dirname(exported.path);
     try {
-        mkdirSync(dir, { recursive: true });
+        mkdirSync(dirname(exported.path), { recursive: true });
         writeFileSync(exported.path, exported.text, { encoding: "utf8", mode: 0o600 });
-        // Overwriting an existing file does NOT touch its parent dir's mtime —
-        // and the GC age gate (#4699) reads exactly that mtime. Without this,
-        // a live session that only re-retrieves the same refs would age out and
-        // get its export dir swept while still active. Refresh it explicitly.
-        utimesSync(dir, new Date(), new Date());
         return true;
     } catch (e) {
         loggerLog("warn", `[ccr] retrieve export write failed (${exported.path}): ${String(e)}`);
@@ -325,35 +275,77 @@ function readLedger(session: Session): UndeliveredEntry[] {
 }
 
 // Some session paths (and test harnesses) leave the in-memory carrier unset;
-// treat an absent carrier as empty rather than crash. Writers assign a defined
-// array. The carrier serves request-only injections (range restore #1207).
+// treat an absent carrier as empty rather than crash (preserves the pre-#1343
+// `pendingRetrievals?.length` tolerance). Writers assign a defined array.
 function carrierOf(session: Session): PendingRetrieval[] {
     return session.pendingRetrievals ?? [];
 }
 
-/** Confirmed upstream success: remove the delivered refs from the carrier.
- *  Idempotent (a concurrent prior removal is a no-op). */
+function retrievalTtlMs(): number {
+    return knobCcrRetrievalTtlMs();
+}
+
+function bufferDropNote(session: Session, refs: string[], reason: string): void {
+    const existing = session.metadata.ccrDropNotes;
+    const arr = Array.isArray(existing) ? (existing as DropNote[]) : [];
+    arr.push({ id: randomUUID(), refs, reason, createdAt: Date.now() });
+    // Bounded: undelivered notes are rare (one per loss event); the cap only
+    // guards a pathological never-delivered loop from growing metadata forever.
+    while (arr.length > MAX_DROP_NOTES) {
+        const evicted = arr.shift();
+        loggerLog("warn", `[ccr] corrective note buffer full (${MAX_DROP_NOTES}) — evicting oldest (${evicted?.refs.join(", ") ?? "?"}: ${evicted?.reason ?? "?"})`);
+    }
+    session.metadata.ccrDropNotes = arr;
+}
+
+/** Snapshot the currently-queued items WITHOUT removing them. Plugin-lane
+ *  prepares attach these to the outgoing request; the items stay in the queue
+ *  until commit/drop, so an overflow-refold re-prepare re-sends them and a
+ *  concurrent same-session request is resolved by ref-set filtering. */
+export function snapshotPendingRetrievals(session: Session): PendingRetrieval[] {
+    return carrierOf(session).slice();
+}
+
+/** Confirmed upstream success: remove the delivered refs from carrier + ledger
+ *  and count them. Idempotent (a concurrent prior removal is a no-op). */
 export function commitRetrievals(session: Session, refs: Iterable<string>): void {
     const requested = [...new Set(refs)];
     if (requested.length === 0) return;
     const reqSet = new Set(requested);
     const carrier = carrierOf(session);
-    if (!carrier.some((p) => reqSet.has(p.ref))) return;
+    const ledger = readLedger(session);
+    const inCarrier = carrier.filter((p) => reqSet.has(p.ref));
+    const inLedger = ledger.filter((e) => reqSet.has(e.ref));
+    if (inCarrier.length === 0 && inLedger.length === 0) return;
     session.pendingRetrievals = carrier.filter((p) => !reqSet.has(p.ref));
+    session.metadata.ccrUndelivered = ledger.filter((e) => !reqSet.has(e.ref));
+    // Only CCR retrieves count as delivered; plain carriers (#1207 range restore) are removed without touching the metric.
+    const ccr = new Set<string>([...inCarrier.filter((p) => p.ccr).map((p) => p.ref), ...inLedger.map((e) => e.ref)]);
+    if (ccr.size > 0) session.stats.retrieveDelivered = (session.stats.retrieveDelivered ?? 0) + ccr.size;
 }
 
-/** Undelivered loss: remove the refs from the carrier and log refs+count+
- *  reason at warn. Idempotent. */
+/** Undelivered loss: remove the refs from carrier + ledger, log refs+count+
+ *  reason at warn, bump the failure counter, and queue a corrective note for
+ *  the next round. Idempotent. */
 export function dropRetrievals(session: Session, refs: Iterable<string>, reason: string): void {
     const requested = [...new Set(refs)];
     if (requested.length === 0) return;
     const reqSet = new Set(requested);
     const carrier = carrierOf(session);
-    const lost = carrier.filter((p) => reqSet.has(p.ref));
-    if (lost.length === 0) return;
+    const ledger = readLedger(session);
+    const inCarrier = carrier.filter((p) => reqSet.has(p.ref));
+    const inLedger = ledger.filter((e) => reqSet.has(e.ref));
+    if (inCarrier.length === 0 && inLedger.length === 0) return;
     session.pendingRetrievals = carrier.filter((p) => !reqSet.has(p.ref));
-    const tok = lost.reduce((s, p) => s + p.tokens, 0);
-    loggerLog("warn", `${lost.length} injection carrier(s) not delivered (${reason}): ${lost.map((p) => p.ref).join(", ")}${tok ? ` (${tok} tok)` : ""}`);
+    session.metadata.ccrUndelivered = ledger.filter((e) => !reqSet.has(e.ref));
+    // Plain carriers (#1207 range restore) lose on failure exactly as before — silently removed.
+    // Only CCR acks get the observable loss (log + counter + corrective note).
+    const ccrRefs = [...new Set([...inCarrier.filter((p) => p.ccr).map((p) => p.ref), ...inLedger.map((e) => e.ref)])];
+    if (ccrRefs.length === 0) return;
+    const tok = inCarrier.filter((p) => p.ccr).reduce((s, p) => s + p.tokens, 0);
+    session.stats.retrieveDropped = (session.stats.retrieveDropped ?? 0) + ccrRefs.length;
+    loggerLog("warn", `[ccr] ${ccrRefs.length} retrieval(s) not delivered (${reason}): ${ccrRefs.join(", ")}${tok ? ` (${tok} tok)` : ""}`);
+    bufferDropNote(session, ccrRefs, reason);
 }
 
 /** Loud TTL expiry: drop items still waiting for a qualifying request past the
@@ -392,7 +384,7 @@ export function snapshotRetrievalNotes(session: Session): DropNote[] {
 
 /** Render buffered drop notes into ONE model-facing correction (pure — does
  *  not consume them). Returns null when nothing is pending. Rides as an
- *  ephemeral trailing user message. */
+ *  ephemeral trailing user message (same channel as nudges). */
 export function renderRetrievalNotes(notes: DropNote[]): string | null {
     if (notes.length === 0) return null;
     const lines = notes.map((n) => `${n.refs.join(", ")}: ${n.reason}`).join("; ");
@@ -420,9 +412,26 @@ export function commitRetrievalNotes(session: Session, ids: Iterable<string>): v
  *  cross-request window), so draining commits delivery immediately. Preserves
  *  the four-wire proxy happy path and ack/injection pairing. */
 export function drainPendingRetrievals(session: Session): CoreMessage[] {
+    pruneExpiredRetrievals(session);
     const items = carrierOf(session).slice();
     if (items.length === 0) return [];
     session.pendingRetrievals = [];
     commitRetrievals(session, items.map((i) => i.ref));
     return items.map((i) => i.injection);
+}
+
+// #1336: per-ref hit counts feed plan-aware search steering (repeat-retrieve
+// hint). In-memory only, bounded — an unbounded map would grow with every
+// distinct ref across a long session. Map insertion order gives FIFO trim.
+const RETRIEVE_COUNT_CAP = 512;
+
+export function recordRetrieveHit(session: Session, ref: string): void {
+    const counts = session.retrieveCountsByRef ?? new Map<string, number>();
+    counts.set(ref, (counts.get(ref) ?? 0) + 1);
+    while (counts.size > RETRIEVE_COUNT_CAP) {
+        const oldest = counts.keys().next().value;
+        if (oldest === undefined) break;
+        counts.delete(oldest);
+    }
+    session.retrieveCountsByRef = counts;
 }

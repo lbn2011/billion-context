@@ -1,38 +1,38 @@
 import http from "node:http";
 import type { CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts } from "acp-kernel";
-import { isRenderedSummaryMessage, viableRanges } from "acp-kernel";
+import { isRenderedSummaryMessage, renderNudgeText, viableRanges } from "acp-kernel";
 import { recordNudgeInject } from "../cache-ledger.js";
 import { coreToOpenai, injectOpenaiSystem, openaiToCore, type BiliMessage, type OpenAIMessage, type OpenAIRequestBody, type OpenAITool } from "acp-kernel/wire";
 import type { CompressReasoningConfig } from "../reasoning-drop.js";
 import type { ProxyOptions } from "../config.js";
+import type { VisibilityMode } from "../compress-settings.js";
 import { effectivePromptCacheRouting } from "../config.js";
-import { effectiveCalibration, hardenOpenaiAssistantContent, hardenOpenaiToolCallArguments, systemToUser } from "../util.js";
+import { currentCalibrationFactor, hardenOpenaiAssistantContent, hardenOpenaiToolCallArguments, systemToUser } from "../util.js";
 import { conversationHeaderSource, resolveRelayAffinityPck } from "../session-id.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER, applyMsgSeqStamps, incomingSeqsOf, validateMsgSeqs, wirePinGroups } from "../msgid-pin.js";
-import { applyDshEventTimes, pluginAgentHeader, reconcilePluginFoldCallIds } from "../plugin.js";
-import { applyReasoningDrop, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, kernelTokenCountSource, planReasoningDrop, reapOrphansLogged, resolveKnownOutputCeiling, runNudgeDecision, stripKernelSummaries, warnDroppedOpenaiParts, warnReasoningPairs, type Prepared } from "../server.js";
+import { pluginAgentHeader, reconcilePluginFoldCallIds } from "../plugin.js";
+import { applyReasoningDrop, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, outboundImageReserve, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, isTagShapedText, planReasoningDrop, reapOrphansLogged, resolveKnownOutputCeiling, runNudgeDecision, stripKernelSummaries, warnDroppedOpenaiParts, warnReasoningPairs, type Prepared } from "../server.js";
 import { isSubagentPrompt } from "../session-title.js";
 import { recordNudgeObservation } from "../context-analysis.js";
 import { yieldToEventLoop } from "../yield-loop.js";
-import { applyDecisionReasoningPolicy, buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange, type DecideConfig } from "../nudge-decide.js";
+import { buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange, stripDecisionReasoningFields, type DecideConfig } from "../nudge-decide.js";
 import { emitNudgeInjected, nudgeDebugMeta } from "../nudge-debug.js";
 import { excludeDeadRefRanges } from "../acp-status.js";
-import { applyFoldTaintToTurn } from "../fold-taint.js";
-import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode, type FoldReconcileResult } from "../fold-reconcile.js";
-import { maybeSnapshotView, probeTranscriptAlignment } from "./snapshot-render.js";
+import { outboundBiliSurface, reconcileFoldCoverage, noteBiliToolSurface, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
+import { maybeSnapshotView } from "./snapshot-render.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
-import { nudgeInjectionBlocked } from "../net-progress-guard.js";
+import { nudgeSuppressed } from "../session-self-heal.js";
 import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../stream.js";
 import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, coveredRealHistoryIds, detectUnannouncedHistoryRewrite, foldCoverage, markCompactionBoundary, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type PendingRetrieval, type Session } from "../session.js";
 import { getStore } from "../persist.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
 import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
 import { carriesCodexLocalCompactionSummary, CODEX_LOCAL_COMPACTION_MIN_MISSING, isCodexHost } from "../codex-compact.js";
-import { ABSORB_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_OPENAI, RULE_TOOL_OPENAI, absorbToolsFor, blockOpsTools, buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressSystemPrompt, renderHostNudgeText, withNudgeNotes, withFirstSightDrain, withMarkerIntegrityNote, withMcpDialectNote, withSummaryBudgetNote, withProjectAttribution } from "../compress-tool.js";
+import { ABSORB_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_OPENAI, RULE_TOOL_OPENAI, absorbToolsFor, blockOpsTools, buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressSystemPrompt, retrieveToolsFor, withFirstSightDrain, withMarkerIntegrityNote, withMcpDialectNote, withSummaryBudgetNote, withProjectAttribution } from "../compress-tool.js";
 import { absorbToolName, applyAbsorbView, storeEffectiveAbsorb } from "../absorb.js";
 import { storeEffectiveBlockOps } from "../acp-block-ops.js";
 import { buildBlockOpsSystemPrompt } from "acp-kernel";
-import { imageRescaleToolArmed } from "../store.js";
+import { adoptContentStore, ccrEnabled, ccrLoopConfig, contentStoreOf, dropRetrievals, imageRescaleToolArmed, pruneExpiredRetrievals, reconcileReloadedRetrievals, renderRetrievalNotes, retrieveToolName, snapshotPendingRetrievals, snapshotRetrievalNotes } from "../store.js";
 import { rulesEnabled, storeEffectiveRules } from "../rules-feature.js";
 import { autoFoldEngaged, autoFoldFloor, conversationPromptSections, externalSummaryEnabled, growthFoldingArmed, messageTimestampSections } from "../external-summary-surface.js";
 import { filterDeadRanges } from "../dead-ranges.js";
@@ -49,12 +49,8 @@ import { FoundationRejectError } from "../snapshot/plane.js";
 import { runStage0 } from "../snapshot/stage0.js";
 import { buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 import { applyImageRescalePass } from "../image-rescale.js";
-import { clampOutgoingOutput, countSystemAndToolsTokens, emergencyNudgeArmed, emergencyNudgeForConfig } from "./budget.js";
+import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig } from "./budget.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
-import { stripTraeCodeNativeCompactInstruction } from "./traecode-compact.js";
-import { looksLikeNativeCompactionRequest } from "./native-compact-shape.js";
-import { buildOpenaiCompactForgeBody } from "./openai-compact-forge.js";
-import { codexCompactGate, mergeForgedSummaries } from "../codex-compact.js";
 import { injectOpenaiTool, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
 import { featureEnabled } from "../rollout.js";
@@ -70,9 +66,10 @@ interface EgressRecordSourceMsg {
 }
 import { rebuildCoreFromLog, rebuildOutboundFromLog } from "../storage/egress-serve.js";
 import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, stampEgressRids } from "./egress-lane-io.js";
-import { EgressConcurrentWriteError, EgressInvariantError } from "../storage/egress-state.js";
+import { EgressConcurrentWriteError } from "../storage/egress-state.js";
 import { DeltaReanchorError, PF_TAIL_IDS_HEADER, evaluateDeltaResend, evaluateWatermarkFastpath, finalizeWatermarkTurn, parseTailIdsForPin, type FastpathHit, type FastpathOutcome } from "./fastpath.js";
 import { collectRequestIds, probeRequestMembership } from "../request-membership.js";
+import { noteLocalTextEstimate } from "../cache-ledger.js";
 
 /** #7398: put the conversation array back into a body whose parse handle.ts
  *  deferred. Everything else is kept EXACTLY as it stands on `parsed`.
@@ -118,12 +115,11 @@ export async function prepareOpenai(
     upstreamOrigin: string,
     nativeWindow: number,
     reasoning: CompressReasoningConfig | undefined,
-    visibilityMarkers: boolean,
+    visibilityMode: VisibilityMode,
     billingUpstream?: string,
     decide?: DecideConfig,
     bodyText?: string,
     bodyParseDeferred = false,
-    preserveProviderCacheKey = false,
 ): Promise<Prepared> {
     const sessionId = session.id;
     const stream = parsed.stream === true;
@@ -185,39 +181,10 @@ export async function prepareOpenai(
     let sysNotes: string[] = [];
     let openaiOutboundSystem: string | undefined;
     let processedMessages: CoreMessage[] = [];
-    // #5664 render-snapshot capture carriers (null/empty = no engaged v6 turn
-    // captured this request — the commit block below skips on null).
-    let renderedCaptureStrings: string[] | null = null;
-    let renderedTailObjects: unknown[] = [];
-    let renderedImageDelta = 0;
-    let renderCapturedSid: string | null = null;
-    let renderCapturedCaps: RenderCaps | null = null;
-    // #5643 补充裁定 witnesses (structural events) for this turn's capture —
-    // pre-snapshots here, compared against post-pass state at station 2. The
-    // dsh native-compaction detector sets its flag deeper in the pipeline;
-    // hoisted here so station 2 can read it.
-    let dshRebased = false;
-    let renderPreBlocksSig = "";
-    let renderFoldUsagePre = false;
-    let renderGateReason: string | null = null;
-    // #5664 green verdict carrier (declared here so the clamp/estimate/capture
-    // consumers AFTER the try block see it; assigned at the gate below).
-    let renderFast: { rw: RenderWorld; F: number; maxPos: number; sid: string } | null = null;
-    // #5664 no-recast regime (owner ruling 2026-11-05): once this sid's plane
-    // is durably dead the session rides pure legacy FOREVER — skip building
-    // capture strings entirely (an O(full history) stringify on every later
-    // turn would be pure waste: the module refuses the commit anyway).
-    let renderLaneDead = false;
     // #3222: #651's reasoning-drop plan, computed on the INBOUND history before
     // core.processTurn — see planReasoningDrop for why the post-turn view is
     // too late (the kernel hides consumed call+result pairs inside it).
     let reasoningPlan = new Set<string>();
-    // #5257: operator strict-echo verdict (providers.<url>.models.<m>
-    // .strictReasoningEcho / providers.<url>.strictReasoningEcho) — passed to
-    // every isStrictReasoningEcho below so a gateway whose schema rejects the
-    // injected reasoning_content field (Mistral 422) can opt out; undefined =
-    // the static /deepseek/ detection applies unchanged.
-    const strictEchoConfigured = resolveStrictReasoningEcho(opts.routes, billingUpstream ?? upstreamOrigin, modelIdOf(parsed));
     let attachedRetrievals: PendingRetrieval[] = [];
     let attachedRetrievalNoteIds: string[] = [];
     let originalMessages: CoreMessage[] = [];
@@ -236,12 +203,7 @@ export async function prepareOpenai(
     let egressBootstrap = false;
     let egressArmed = false;
     let egressServedFromLog = false;
-    // #7906: a corrupt op-log (EgressStateCorruptError) is detected once per
-    // turn at the first read (seg 4b) and the remaining reads (seg 3 / seg 4a)
-    // are skipped — aligns the old serve path's degrade with the new lane's
-    // non-armed behavior (one loud failure + skip, no re-scan, no 3× warn spam).
-    let egressLogCorrupt = false;
-    // The EXACT array fed to the outbound chain (post reasoning-drop /
+    // The EXACT array fed to the outbound chain (post reasoning-drop / ccr /
     // image-rescale) — segment 3 records this, not processedMessages, so the
     // log view is position-for-position what outbound saw.
     let egressRecordSource: readonly EgressRecordSourceMsg[] | undefined;
@@ -262,20 +224,7 @@ export async function prepareOpenai(
     // acp loop is structurally unreachable (same reasoning as DSH #3177) — the
     // model-side compress surface (tools + standing prompt + nudge) is off.
     const zedLane = req.headers["x-bili-zed-lane"] !== undefined;
-    // #2411 Class A: a host-native compaction request (the host's summarization
-    // template as last user message) IS a compression act — bili stands down its
-    // whole compression surface for that turn. Live evidence: on 11/17 captured
-    // compactions the outbound system was sys_char 11417 = 69 host chars +
-    // 11346 of bili's own compress doctrine, directly contradicting the host's
-    // "output only a summary" instruction, plus 6890 chars of compress tool
-    // schema the call must not use. Detection fails open — anchors + evidence in
-    // src/server/native-compact-shape.ts.
-    const nativeCompact = looksLikeNativeCompactionRequest(parsed);
-    if (nativeCompact && session.metadata.nativeCompactSuppressed !== true) {
-        session.metadata.nativeCompactSuppressed = true;
-        log("info", `[${sessionId}] host-native compaction request detected (summarization template as last user message) — ACP compression surface stood down for this turn (#2411)`);
-    }
-    const shouldInject = opts.compress.injectTool && !isTitleGen && !zedLane && !nativeCompact;
+    const shouldInject = opts.compress.injectTool && !isTitleGen && !zedLane;
     const injectTools = shouldInject && !pluginMode;
     // #3177: DSH registers bili's ACP tools host-scope (invisible to the preset
     // agent — 0/3939 request headers carry them), so model-driven compression is
@@ -293,38 +242,11 @@ export async function prepareOpenai(
     // seed stash minted on identical bytes last turn (#3642 deterministic ids),
     // while head + tail fragments and scalar fields are decoded from raw
     // slices. Every miss falls through to the legacy path byte-identically.
-    // #5643 fastpath v6 — composite-identity lane ((sessionid, msgid)):
-    // evaluated FIRST and owns the turn whenever it engages (hit / arm /
-    // stamped degrade). Its identity fault (FastpathV6IdentityFault)
-    // PROPAGATES on purpose to handle.ts → 400 refusal (§3.2) — nothing
-    // upstream of that mapping may swallow it.
-    // #5403/#5418 watermark fastpath (v5, count-watermark era) follows and
-    // keeps serving non-cohort traffic byte-identically as before.
     let wpHit: FastpathHit | undefined;
     let wpOutcome: FastpathOutcome | null = null;
     let wpFullText: string | undefined;
-    let v6Evaluated: V6Outcome | null = null;
     const wpModel = typeof parsed.model === "string" ? parsed.model : "";
-    if (bodyText !== undefined && pluginMode && !isTitleGen && featureEnabled("watermarkV6MsgId")) {
-        v6Evaluated = evaluateWatermarkV6(bodyText, req, session, { pluginMode, titleGen: isTitleGen, model: wpModel }, log);
-        if (v6Evaluated !== null) {
-            wpFullText = bodyText; // whole-wire image accounting stays honest
-            log("debug", `[${session.id}] fastpath v6 ${v6Evaluated.hit ? "HIT" : v6Evaluated.decision}${v6Evaluated.measuredT !== undefined ? ` T=${v6Evaluated.measuredT}` : ""}`);
-            if (v6Evaluated.hit) {
-                // V6Hit is field-for-field identical to FastpathHit — the same
-                // consumption pattern applies below.
-                wpHit = v6Evaluated.hit;
-                const fields: Record<string, unknown> = {};
-                for (const [key, span] of wpHit.fieldSpans) {
-                    if (key === "messages") fields[key] = wpHit.windowMessages;
-                    else fields[key] = JSON.parse(bodyText.slice(span.start, span.end));
-                }
-                parsed = fields as OpenAIRequestBody;
-                inboundMessageCount = wpHit.totalT;
-            }
-        }
-    }
-    if (v6Evaluated === null && bodyText !== undefined && pluginMode && !isTitleGen && featureEnabled("pluginFullResendWatermark")) {
+    if (bodyText !== undefined && pluginMode && !isTitleGen && featureEnabled("pluginFullResendWatermark")) {
         wpFullText = bodyText;
         // Delta arm first: a delta claim is EXCLUSIVE — the body carries only
         // the tail slice, so the full-body lane cannot evaluate it at all. A
@@ -368,25 +290,6 @@ export async function prepareOpenai(
     // the window's logical view, so report zero wall time for THIS turn (#6018).
     const markerCounts = wpHit !== undefined ? { ...wpHit.markerCounts, strippedMs: 0 } : stripRawStage(parsed, "openai");
     logRawStripCounts(markerCounts, log, sessionId);
-    // #2411 Phase 1: TRAE Code's native auto-compact instruction ("the system
-    // will automatically compress prior messages…") reaches the model in the
-    // SAME request as bili's injected compress philosophy — two mutually
-    // exclusive "who compresses" stories. Neutralize it exactly when bili
-    // presents its own compression surface (injectTools), so the model sees one
-    // philosophy; runs BEFORE openaiToCore so kernel state and every rebuilt
-    // view carry the clean system. Evidence-permitlist match on the tracked
-    // sentence (src/server/traecode-compact.ts). No opt-out knob for now —
-    // behavior first, escape hatch only if users ask (dsh-guard rollout order).
-    if (injectTools) {
-        const trae = stripTraeCodeNativeCompactInstruction(parsed.messages);
-        if (trae.neutralized > 0 && session.metadata.traeCompactNeutralized !== true) {
-            session.metadata.traeCompactNeutralized = true;
-            log("info", `[${sessionId}] traecode native auto-compact instruction neutralized (${trae.neutralized} system message line(s)) — single compression philosophy now (#2411)`);
-        } else if (trae.shapeDrift && session.metadata.traeCompactShapeDrift !== true) {
-            session.metadata.traeCompactShapeDrift = true;
-            log("warn", `[${sessionId}] traecode tracked compact sentence present but line shape drifted — NOT neutralized; refresh TRAE_NATIVE_COMPACT_SENTENCE from a fresh dump (#2411)`);
-        }
-    }
 
     // #5874 P2-final: in-request snapshot flush verdict (set after processTurn,
     // read at end-of-prepare to decide whether the debounce still needs a shot).
@@ -394,10 +297,9 @@ export async function prepareOpenai(
     // #7064 §8: hoisted so the end-of-prepare response-header block can stamp
     // the pin-mode signal (stage 0 runs inside the try below).
     let s0PinMode: "full" | "incremental" | null = null;
-    // Envelope identity for the eg_debug ids plane (discussions/7978) — hoisted
+    // Envelope identity for the egress_debug ids plane (discussions/7978) — hoisted
     // the same way; `env` itself is scoped to the try.
     let envDebug: { cmd: "create" | "append"; anchorId?: string; entries: number } | undefined;
-    let openaiTransformOk = true;
     try {
         // Plugin envelope (discussions/7978, v5) — MINIMAL BODY (owner
         // ruling 2026-11-30): an envelope session's body carries ONLY
@@ -563,7 +465,6 @@ export async function prepareOpenai(
         s0PinMode = s0.pinMode;
         if (s0.pinned !== null) {
             msgs = s0.pinned;
-            applyDshEventTimes(msgs, session, req.headers);
             originalMessages = msgs;
         }
         // #7064 D3 (尾锚常活): the stage-0 cursor may have advanced BEFORE
@@ -637,17 +538,6 @@ export async function prepareOpenai(
                 }
             }
         }
-        // #5403/#5418 v6 (R1) confirmation layer: on a watermark MISS turn
-        // the full parse is already paid — let the CANONICAL transcript
-        // confirm/contradict the ledger's view with a light identity-rows-only
-        // probe (no content bytes), one log per session at most.
-        if (wpOutcome !== null && wpHit === undefined && featureEnabled("snapshotRender")
-                && session.state.blocks.some((b) => b.active)
-                && session.metadata["pfV6ConfirmLogged"] !== true) {
-            session.metadata["pfV6ConfirmLogged"] = true;
-            const probe = probeTranscriptAlignment(session, originalMessages);
-            log("debug", `[${session.id}] [pf-v6] transcript-alignment confirmation after watermark miss (${wpOutcome.decision}): ${probe.anchored ? `anchored (join row ${probe.joinRow})` : `not anchored (${probe.reason ?? "unknown"})`}`);
-        }
         // #3756 snapshot render: the outbound prefix renders from the unified
         // transcript (server-authoritative, fold-time ids — immune to identity
         // re-mints #3752); only the live tail keeps the client's bytes.
@@ -673,7 +563,7 @@ export async function prepareOpenai(
         // tokenCount = upstream's real input_tokens from the previous turn
         // tokenCount = upstream's real input_tokens from the previous turn
         // (see anthropic branch comment + its #553-follow-up exception).
-        let { tokens: tokenCount, source: tokenCountSource } = effectiveTokenCount(session, renderMsgs, imageReserveFor(session, "openai", reserveBody, opts, billingUpstream ?? upstreamOrigin));
+        const { tokens: tokenCount, source: tokenCountSource } = effectiveTokenCount(session, renderMsgs, outboundImageReserve(session, renderMsgs, opts, billingUpstream ?? upstreamOrigin));
 
         const activeBefore = new Set(session.state.blocks.filter((b) => b.active).map((b) => b.blockId));
         // Absorb markers ride in the kernel's processTurn output (gated by
@@ -686,59 +576,7 @@ export async function prepareOpenai(
         const blockOps = blockOpsTools();
         const blockOpsActive = effectiveBlockOpsEnabled(pluginMode, config, opts.compress.blockOps) && shouldInject;
         const rulesActive = rulesEnabled(config) && shouldInject;
-        const loopConfig = { ...config, absorb: absorbActive ? absorbBlock : undefined };
-        // #5664 render-snapshot lane — gate at station entry (cheap probes
-        // only). Every red condition keeps the pre-#5664 path byte-for-byte;
-        // a green verdict only swaps the processTurn slot below to a bounded
-        // window pass; the egress splice + byte verification happen at the
-        // capture site. Rollout: watermarkV6Render (default OFF, nested in
-        // the watermarkV6MsgId cohort bucket).
-        const renderSid = v6Evaluated?.extraHeaders?.[PF_SESSION_HEADER] ?? null;
-        const renderGeom = renderSid !== null ? watermarkV6DebugState(sessionId).worlds[renderSid] : undefined;
-        if (wpHit !== undefined && renderSid !== null && renderGeom !== undefined && featureEnabled("watermarkV6Render")) {
-            renderCapturedSid = renderSid;
-            const rcaps: RenderCaps = {
-                v: 1,
-                strategy: renderStrategy,
-                // #6132 removed fold-point clear-thinking — reasoning is never dropped at folds now
-                droppable: false,
-                multimodal: wpHit.seedMultimodal === true || wpHit.windowCores.some((m) => Array.isArray((m as { content?: unknown }).content)),
-            };
-            renderCapturedCaps = rcaps;
-            // PRE-TURN structural snapshots (fold layer state BEFORE this
-            // request's own kernel pass) — the diff with the post-pass state
-            // is turn-level evidence that compression moved under us.
-            renderPreBlocksSig = activeBlocksSignature(session.state.blocks);
-            renderFoldUsagePre = session.stats.pendingFoldUsage === true;
-            const renderGate: RenderGateDecision = renderPlaneGate({
-                sessionId,
-                session,
-                store: getStore(),
-                engagedHit: true,
-                armedTurn: v6Evaluated?.armed !== undefined,
-                isTitleGen,
-                sid: renderSid,
-                maxPos: renderGeom.maxPos,
-                tokenCount,
-                modelContextLimit: config.modelContextLimit,
-                caps: rcaps,
-                blocksSig: renderPreBlocksSig,
-                snapshotLaneActive: judgeBaseline !== undefined,
-                absorbActive,
-                ccrOn: false,
-                foldUsagePending: session.stats.pendingFoldUsage === true,
-                markerNonZero: markerArtifactCount(markerCounts) > 0,
-                log,
-            });
-            if (renderGate.ok) {
-                bumpAuditTick(renderSid);
-                renderFast = { rw: renderGate.rw, F: renderGate.F, maxPos: renderGeom.maxPos, sid: renderSid };
-            } else {
-                log("debug", `[${sessionId}] #5664 render lane off (${renderGate.reason}) — baseline full path`);
-                if (renderGate.reason === "lane-dead") renderLaneDead = true;
-                renderGateReason = renderGate.reason;
-            }
-        }
+        const loopConfig = ccrLoopConfig(session, { ...config, absorb: absorbActive ? absorbBlock : undefined });
         // #2432: dsh desktop's native compaction can LAND without ever
         // transiting bili — its summarizer calls ctx.llm.stream() directly,
         // and manual /compact / idle-session paths have no ALS attribution so
@@ -757,6 +595,7 @@ export async function prepareOpenai(
         // lane does (#2373 commit note). Either signal alone stays on the
         // existing paths: framing paste with intact history has no gap; a gap
         // without framing falls through to detectUnannouncedHistoryRewrite.
+        let dshRebased = false;
         if (!isTitleGen && laneDecisions.profile.compactsClientSide && session.state.blocks.some((b) => b.active)) {
             const coveredBeforeDshCompact = coveredRealHistoryIds(session.state.blocks);
             const dshGap = foldCoverage(coveredBeforeDshCompact, msgs.map((m) => m.id));
@@ -771,9 +610,7 @@ export async function prepareOpenai(
                     // as a foreign one, but recorded + logged as the intended event.
                     const authored = carriesBiliSnapshotCheckpoint(msgs, knownRefsBefore);
                     if (authored) session.metadata.dshAuthoredCheckpointLanded = true;
-                    recordConflict(session, "native-compaction", authored
-                        ? `bili authored checkpoint (intercepted, answered locally): ${missing}/${dshGap.expected} covered id(s) replaced by the bili snapshot; ACP state rebased (#3733)`
-                        : `dsh native compaction: ${missing}/${dshGap.expected} covered id(s) replaced by the compacted history; ACP state rebased (#2432)`);
+                    recordConflict(session, "native-compaction", `dsh native compaction: ${missing}/${dshGap.expected} covered id(s) replaced by the compacted history; ACP state rebased (#2432)`);
                     log(authored ? "info" : "warn", `[${sessionId}] dsh ${authored ? "AUTHORED checkpoint landed" : "native compaction detected"} (${dshGap.matched}/${dshGap.expected} covered id(s) retained, checkpoint framing in resent history) — ${authored ? "rebasing ACP state onto the authored bili-snapshot checkpoint (#3733)" : "rebasing ACP state onto the compacted history (#2432)"}`);
                     markNativeCompactionBoundary(session);
                     dshRebased = reconcileNativeCompactionBoundary(session);
@@ -809,15 +646,6 @@ export async function prepareOpenai(
                 }
             }
         }
-        if (dshRebased || codexRebased) {
-            // #3712: the rebase just wiped the sizing anchors tokenCount was derived
-            // from (and tokenCount itself described the pre-compaction payload).
-            // Re-measure the current compacted view so this turn's nudge decision
-            // prices reality instead of a stale-low value that strands firstSightMassReady.
-            ({ tokens: tokenCount, source: tokenCountSource } = postRebaseTokenCount(parsed, imageReserveFor(session, "openai", reserveBody, opts, billingUpstream ?? upstreamOrigin)));
-            noteRebasePricing(session, { tokens: tokenCount, source: tokenCountSource });
-            log("info", `[${sessionId}] post-rebase pricing: ${tokenCount} tok (${tokenCountSource}) — nudge meter re-based off the current compacted view (#3712)`);
-        }
         // [#1921] re-anchor fold coverage onto churned-but-same messages
         // before the #1195 snapshot, so covered ids surviving a client
         // re-serialization stay covered (src/fold-reconcile.ts). The verdict
@@ -829,10 +657,7 @@ export async function prepareOpenai(
         if (pluginMode && !isTitleGen) reconcilePluginFoldCallIds(session, msgs);
         const foldMode = resolveFoldReconcileMode(process.env, opts.compress.reconcile);
         const reconcileOutcome = reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount, storedMessages: foldMode === "off" ? undefined : storedMessagesFor(session, sessionId, msgs), storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId) });
-        // Native compaction requests carry the host's summarization system —
-        // a one-off side shape that must not perturb the conversation's
-        // fingerprint record (same rationale as the title-gen skip).
-        if (!isTitleGen && !nativeCompact) noteSystemPromptFingerprint(session, systemText, { sessionId, log });
+        if (!isTitleGen) noteSystemPromptFingerprint(session, systemText, { sessionId, log });
         // #1195: pre-turn snapshot of the fold's covered ids — syncBlocks inside
         // processTurn may deactivate fully-drifted blocks, erasing them.
         const foldCoveredBefore = session.stats.pendingFoldUsage === true
@@ -841,7 +666,7 @@ export async function prepareOpenai(
         // #3222: BEFORE processTurn — its hide-compress-calls node removes
         // inactive call+result pairs inside, which would strip the anchors
         // this pass needs (the leak applies to the bare name too).
-        reasoningPlan = planReasoningDrop(renderMsgs, reasoning, isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed), strictEchoConfigured));
+        reasoningPlan = planReasoningDrop(renderMsgs, reasoning, isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed)));
         // #4528: processTurn is the largest single synchronous pass over the
         // resent history; yield before it so UI/API requests that queued during
         // this turn are served, not frozen behind the whole turn.
@@ -852,13 +677,11 @@ export async function prepareOpenai(
         // nudge-carrying request rolls the cadence back to pre-turn (lane
         // mirror of the anthropic-lane fix).
         nudgeStampsBefore = nudgeStampsOf(session);
-        // #8136: kernel sees the overflow arm as usage-grade (estimate-hold
-        // would delay the rescue action); the display stamp below keeps the
-        // arm's own provenance.
-        const turn = core.processTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, tokenCountSource: kernelTokenCountSource(tokenCountSource), renderTags: renderStrategy, contentStore: contentStoreOf(session) });
+        const turn = core.processTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, tokenCountSource, renderTags: renderStrategy, contentStore: contentStoreOf(session) });
         session.state = turn.state;
         const nudgeHeldAfterReject = session.transient?.nudgeHeldAfterReject === true;
         if (nudgeHeldAfterReject) restoreNudgeStamps(session, nudgeStampsBefore);
+        adoptContentStore(session, turn.contentStore);
         // In-request ledger flush: the transcript up to THIS user message is
         // durable before the model call (#3397 durability-before-render) and
         // the stage-0 envelope / M2 evidence read a current ledger.
@@ -951,7 +774,7 @@ export async function prepareOpenai(
         nudge = turn.nudge;
         session.stats.contextTokens = tokenCount;
         session.stats.contextTokensSource = tokenCountSource;
-        if (!session.meta.title || isAutoInjectedNotification(session.meta.title) || isSubagentPrompt(session.meta.title)) {
+        if (!session.meta.title || isAutoInjectedNotification(session.meta.title) || isTagShapedText(session.meta.title) || isSubagentPrompt(session.meta.title)) {
             const t = deriveTitle(msgs);
             if (t) session.meta.title = t;
         }
@@ -983,7 +806,7 @@ export async function prepareOpenai(
         // counter on the same round, so at most ONE legacy advisory punches
         // through per DECIDE_FALLBACK_THRESHOLD consecutive decision failures.
         const decideFallbackOverride = decideTier1Arm && ladderMode(session.metadata) === "fallback";
-        const nudgeEligible = opts.compress.injectNudge && !!turn.nudge && laneDecisions.compressSurfaceOn && (!nudgeInjectionBlocked(session) || decideFallbackOverride) && !compressBreakerArmed(session) && !(autoFoldEngaged(loopConfig, session) && growthFoldingArmed(loopConfig, undefined, autoFoldFloor(session)));
+        const nudgeEligible = opts.compress.injectNudge && !!turn.nudge && laneDecisions.compressSurfaceOn && (!nudgeSuppressed(session) || decideFallbackOverride) && !compressBreakerArmed(session) && !(autoFoldEngaged(loopConfig, session) && growthFoldingArmed(loopConfig, undefined, autoFoldFloor(session)));
         // #3461: pressure admitted by every standing gate but held by the backoff
         // is still an active nudge round — self-heal credit (#2155/#3004) must
         // not starve because we chose not to re-inject this round.
@@ -1001,18 +824,18 @@ export async function prepareOpenai(
         // same first-seen arm).
         const nudgeEmergency = turn.nudge === undefined || turn.nudge.shouldInject
             ? false
-            : emergencyNudgeArmed(session, turn.nudge, loopConfig.compress.minCompressRange, tokenCount, loopConfig.nudge.growthFloor, loopConfig);
+            : emergencyNudgeArmed(session, turn.nudge, loopConfig.compress.minCompressRange, tokenCount, loopConfig.nudge.growthFloor, loopConfig.nudge.maxContextLimitPct);
         // #8205: hoist so the rescue grant and the modelWantsIt conjunct share
         // the SAME value — the grant must cover kernel-driven decisions
         // (shouldInject), not only the host emergency arm (see
         // breakerRescueGrant).
         const modelWantsIt = turn.nudge !== undefined && (turn.nudge.shouldInject || nudgeEmergency);
-        const willInjectNudge = !nudgeHeldAfterReject && !gateRefusalDamperArmed(session) && nudgeOn({
+        const willInjectNudge = !nudgeHeldAfterReject && nudgeOn({
             injectNudge: opts.compress.injectNudge,
             hasNudgePlan: !!turn.nudge,
             compressSurfaceOn: laneDecisions.compressSurfaceOn,
             compactionTrigger: false,
-            suppressionBypassed: !nudgeInjectionBlocked(session) || decideFallbackOverride,
+            suppressionBypassed: !nudgeSuppressed(session) || decideFallbackOverride,
             breakerArmed: compressBreakerArmed(session),
             breakerRescue: breakerRescueGrant(session, modelWantsIt),
             autoFoldEngaged: autoFoldEngaged(loopConfig, session),
@@ -1021,7 +844,7 @@ export async function prepareOpenai(
         });
         const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
         if (caLine) log("info", caLine);
-        log(nudgeDiagLogLevel(tokenCount, turn.nudge), diagNudge(turn, sessionId, tokenCount, config.modelContextLimit, parsed.model, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool)));
+        log("info", diagNudge(turn, sessionId, tokenCount, config.modelContextLimit, parsed.model, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool)));
         processedMessages = applyReasoningDrop(stripKernelSummaries(turn.messages, turn.state), reasoningPlan, log, sessionId);
         // #1001: a silent client history rewrite takes the same archive+prune path
         // as an announced /compact boundary — syncBlocks above has already
@@ -1031,7 +854,7 @@ export async function prepareOpenai(
         // recorded as "native-compaction" and rebased — a second
         // "unannounced-rewrite" entry beside it would present the substrate
         // destruction as "another compressor fighting you".
-        if (reconcileOutcome !== null && !dshRebased && !codexRebased) {
+        if (!dshRebased && !codexRebased) {
             const rewrite = detectUnannouncedHistoryRewrite(session, knownRefsBefore, msgs.map((m) => m.id), reconcileOutcome);
             if (rewrite.churnExplained) {
                 // #4131: cross-build id re-mint (#3642) — fold-reconcile found every
@@ -1041,109 +864,42 @@ export async function prepareOpenai(
             } else if (rewrite.detected) {
                 // #2709: attribute a framing-absent rewrite to client-native compaction when bili witnessed the client's own compaction being refused — stops the phantom-second-compressor errand.
                 const dshWitness = dshNativeCompactionWitness(session, { incomingTotal: rewrite.incomingTotal, knownBefore: rewrite.knownBefore });
-                // #6653: a rewrite with no active fold blocks to lose is a clean rebase — the
-                // client's own native compaction, not a second compressor. Classify as
-                // native-compaction (handled tier, quiet) instead of unannounced-rewrite (alarm).
-                const cleanRebase = activeBefore.size === 0;
-                log("warn", `[${sessionId}] ${dshWitness !== undefined ? "client-native compaction landing (framing absent; attributed from refusal ledger)" : cleanRebase ? "client-native compaction landing (clean rebase; no active fold blocks to lose)" : "unannounced client history rewrite"} detected (${rewrite.knownIncoming}/${rewrite.incomingTotal} incoming message(s) carry pre-turn refs of ${rewrite.knownBefore} known) — marking compaction boundary (#1001${dshWitness !== undefined ? "/#2709" : cleanRebase ? "/#6653" : ""})`);
+                log("warn", `[${sessionId}] ${dshWitness !== undefined ? "client-native compaction landing (framing absent; attributed from refusal ledger)" : "unannounced client history rewrite"} detected (${rewrite.knownIncoming}/${rewrite.incomingTotal} incoming message(s) carry pre-turn refs of ${rewrite.knownBefore} known) — marking compaction boundary (#1001${dshWitness !== undefined ? "/#2709" : ""})`);
                 if (dshWitness !== undefined) {
                     recordConflict(session, "native-compaction-inferred", `framing absent on replay; bili refused ${dshWitness} client-native compaction call(s) this session (#1729/#2028) — attributed to client-native compaction [inferred] (${rewrite.knownIncoming}/${rewrite.incomingTotal} incoming carry pre-turn refs of ${rewrite.knownBefore} known, #2709)`);
-                } else if (cleanRebase) {
-                    recordConflict(session, "native-compaction", `clean rebase: no active fold blocks before processTurn; ${rewrite.knownIncoming}/${rewrite.incomingTotal} incoming carry pre-turn refs of ${rewrite.knownBefore} known — client-native compaction, no fold base lost (#6653)`);
                 } else {
                     recordConflict(session, "unannounced-rewrite", `${rewrite.knownIncoming}/${rewrite.incomingTotal} incoming message(s) carry pre-turn refs of ${rewrite.knownBefore} known`);
                 }
                 markCompactionBoundary(session);
             }
         }
-        // #5664: archive/orphan sweeps ride the full path — the render lane
-        // defers them to the audit/full pass (the conjunction gate guarantees
-        // nothing depends on their having run this round).
-        if (renderFast === null) {
-            applyCompactionArchive(session, activeBefore, new Set(msgs.map((m) => m.id)), log);
-            reapOrphansLogged(session, msgs, log, sessionId);
+        applyCompactionArchive(session, activeBefore, new Set(msgs.map((m) => m.id)), log);
+        reapOrphansLogged(session, msgs, log, sessionId);
+        // [#1271/#1343] plugin mode: acp_retrieve already acked via the tool API; snapshot
+        // the queued full text onto THIS forward (stays in the queue until commit/drop, so an
+        // upstream failure drops-and-logs it instead of vanishing it).
+        if (pluginMode && ccrEnabled(session)) {
+            reconcileReloadedRetrievals(session);
+            pruneExpiredRetrievals(session);
+            attachedRetrievals = snapshotPendingRetrievals(session);
+            if (attachedRetrievals.length > 0) processedMessages = [...processedMessages, ...attachedRetrievals.map((i) => i.injection)];
         }
+        // #3400: egress image rescale — outbound copies only; the originals
+        // stay in session state/persistence untouched.
+        const egressMessages = await applyImageRescalePass(processedMessages as BiliMessage[], { session, sessionId, log, maxDim: imageRescaleMaxDim(), toolArmed: imageRescaleToolArmed(session) });
         // #4166: re-voice ONLY bili's own summary carriers (isRenderedSummaryMessage).
         // Client-origin mid system/developer messages (DSH tool_addition and
         // friends) are conversation data — they re-emit verbatim through the
         // kernel's rawOpenaiMessage sidecar and must never change voice (#4159).
-        const summaryVoiceFn = (m: BiliMessage): boolean => isRenderedSummaryMessage(m);
-        const mapEgress = async (pms: CoreMessage[]): Promise<OpenAIMessage[]> =>
-            hardenOpenaiAssistantContent(coreToOpenai(systemToUser(await applyImageRescalePass(pms as BiliMessage[], { session, sessionId, log, maxDim: imageRescaleMaxDim(), toolArmed: imageRescaleToolArmed(session) }), summaryVoiceFn)));
-        if (renderFast !== null) {
-            // Station 3 (#5643 ruling §5, owner 2026-11-05 — canonical flow):
-            // stored rows are the POST-REWRITE GENERIC CORE FORM, so the
-            // tripwire compares this round's rewritten window cores against
-            // the stored suffix AT THAT BOUNDARY (never mapped wire bytes).
-            // On match the full core sequence (cached prefix ++ window
-            // output) passes through the mapping chain FRESH this turn —
-            // rescale/harden/coreToOpenai/voice/serialize all run with THIS
-            // turn's model/maxDim/toolArmed inputs; nothing mapped is cached.
-            // On mismatch redo the legacy full pass THIS turn; there is no
-            // row repair (no-recast ruling) — if stored rows and truth
-            // genuinely diverge, the next full-path capture kills this sid's
-            // plane permanently instead of recasting.
-            const rw = renderFast.rw;
-            const winCores = processedMessages;
-            if (verifyRenderWindow(winCores.slice(0, renderFast.F).map((m) => JSON.stringify(m)), rw, renderFast.F)) {
-                const fullCores = spliceOutboundRows<CoreMessage>(rw, renderFast.F, winCores);
-                rebuiltMessages = await mapEgress(fullCores);
-                // Image reserve DELTA covers only this turn's NEW elements —
-                // the F frozen-window rows' reserve already sits in rw.imgCum;
-                // counting them again drifts the ledger by a whole window each
-                // green round (review P1-2). The full sequence is
-                // [prefix n-F][frozen F][kNew], so the kNew fresh tails start
-                // at index n = rw.rows.length — slice(len) is exactly them.
-                // Billing metadata: computed on the fresh map.
-                renderedImageDelta = imageReserveFor(session, "openai", { model: parsed.model, messages: rebuiltMessages.slice(rw.rows.length) } as unknown as OpenAIRequestBody, opts, billingUpstream ?? upstreamOrigin);
-                renderedCaptureStrings = winCores.slice(renderFast.F).map((m) => JSON.stringify(m));
-                renderedTailObjects = [...winCores];
-                log("debug", `[${sessionId}] #5664 render snapshot FAST emit (prefix=${rw.rows.length - renderFast.F} cached core rows, tail=${winCores.length - renderFast.F} new cores, outbound=${rebuiltMessages.length} re-mapped this turn)`);
-            } else {
-                log("warn", `[${sessionId}] #5664 render snapshot core-form mismatch vs stored rows — legacy full pass this turn (no row repair exists: the next full-path capture kills the plane instead of recasting)`);
-                renderFast = null;
-                const turnFull = core.processTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, renderTags: renderStrategy });
-                session.state = turnFull.state;
-                const pmFull = applyReasoningDrop(stripKernelSummaries(turnFull.messages, turnFull.state), planReasoningDrop(renderMsgs, reasoning, isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed))), log, sessionId);
-                processedMessages = pmFull;
-                rebuiltMessages = await mapEgress(pmFull);
-                renderedCaptureStrings = pmFull.map((m) => JSON.stringify(m));
-                renderedTailObjects = [];
-                renderedImageDelta = 0;
-            }
-        } else {
-            rebuiltMessages = await mapEgress(processedMessages);
-            // Capture strings exist ONLY for turns whose render plane can
-            // actually commit them: the gate block ran (renderCapturedSid
-            // set ⇒ v6 engaged hit + watermarkV6Render on) AND the lane is
-            // not durably dead. Building them for anything else would tax
-            // EVERY openai-wire turn (feature OFF included) with an O(n)
-            // full-view stringify that station 2 skips anyway — exactly the
-            // cost class this plane exists to remove. Rows store the
-            // post-rewrite core form (#5643 §5), so capture from cores,
-            // never wire bytes.
-            if (renderCapturedSid !== null && !renderLaneDead) renderedCaptureStrings = processedMessages.map((m) => JSON.stringify(m));
-            renderedTailObjects = [];
-            renderedImageDelta = 0;
-        }
-
-        // ONLY the static compress prompt goes into the system message — the
-        // system prompt is the prefix-cache anchor and must be byte-stable
-        // across turns. The nudge (which changes every turn: token count,
-        // growth %, dynamic example) is appended as a trailing user message
-        // instead, mirroring pai-acp's design. Putting the nudge in system
-        // would invalidate the cache every turn.
         // #7398 seg 4b: egress serve-from-log decision. The sysParts block that
         // used to follow this line is computed FIRST (moved up) because the
         // op-log recording stores the outbound system text and the rebuild
         // replaces the conversation elements below.
         const sysParts: string[] = [];
         if (openaiSystemText) sysParts.push(openaiSystemText);
-        let acpStandingText = "";
         let acpStandingPushed = false;
-        if (laneDecisions.compressSurfaceOn) { sysParts.push(withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(buildCompressSystemPrompt(prompts, messageTimestampSections(conversationPromptSections(surface?.promptSections, externalSummaryEnabled(config)))), externalSummaryEnabled(config)), visibilityMarkers), laneDecisions.mcpDialect, blockOpsActive))); acpStandingPushed = true; }
-        // #2411: native compaction turns must carry only the host system text.
-        else if (!isTitleGen && !nativeCompact && !knobRenderNone()) {
+        if (laneDecisions.compressSurfaceOn) { sysParts.push(withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(buildCompressSystemPrompt(prompts, messageTimestampSections(conversationPromptSections(surface?.promptSections, externalSummaryEnabled(config)))), externalSummaryEnabled(config)), visibilityMode !== "off"), laneDecisions.mcpDialect, blockOpsActive))); acpStandingPushed = true; }
+        else if (!isTitleGen && !knobRenderNone()) {
             // #1881: the NEVER-echo prohibition follows the rendered tags, not the tool switch.
             const tagsOnly = buildAcpTagsOnlyPrompt("function", prompts, messageTimestampSections(surface?.promptSections));
             if (tagsOnly) { sysParts.push(tagsOnly); acpStandingPushed = true; }
@@ -1153,9 +909,6 @@ export async function prepareOpenai(
         if (acpStandingPushed && detectGenerationBoundary(session, processedMessages, log)) sysParts.push(GENERATION_BOUNDARY_NOTE);
         if (absorbActive) sysParts.push(buildAbsorbSystemPrompt(absorbToolName(loopConfig)));
         if (blockOpsActive) sysParts.push(buildBlockOpsSystemPrompt("function"));
-        // #memory-toc: appended last, same cache-anchor rules as the compress prompt.
-        const memoryToc = renderSessionMemoryToc(session, loopConfig, log);
-        if (memoryToc) sysParts.push(memoryToc);
         openaiOutboundSystem = sysParts.join("\n\n");
         if (!isTitleGen && egressPlaneGateOn() && !(egressArmed && !egressSwapApplied)) {
             const st = getStore().egressOpLogStore();
@@ -1189,23 +942,25 @@ export async function prepareOpenai(
                     if (err instanceof EgressInvariantFaultError) {
                         throw err;
                     }
-                    if (err instanceof EgressInvariantError) throw err; // H+UD write-time invariant: loud 5xx, the stamped history survives intact (#8098)
                     egressServedFromLog = false;
-                    if (err instanceof EgressStateCorruptError) egressLogCorrupt = true;
                     log("warn", `[${sessionId}] egress-serve rebuild failed — legacy kept: ${String(err)}`);
                 }
             }
         }
         if (!egressServedFromLog) {
-            rebuiltMessages = hardenOpenaiAssistantContent(coreToOpenai(systemToUser(voicedSource, (m) => isRenderedSummaryMessage(m))));
+            const argsHardened = hardenOpenaiToolCallArguments(coreToOpenai(systemToUser(egressMessages, (m) => isRenderedSummaryMessage(m))));
+            if (argsHardened.replaced > 0) log("warn", `[${sessionId}] rebuilt ${argsHardened.replaced} empty/unrecoverable tool-call argument(s) with a parseable placeholder so the request stays sendable (#5595)`);
+            rebuiltMessages = hardenOpenaiAssistantContent(argsHardened.messages);
         }
         legacyCoreElements = rebuiltMessages;
         egressRecordSource = egressMessages;
 
         // ONLY the static compress prompt goes into the system message — the
         // system prompt is the prefix-cache anchor and must be byte-stable
-        // across turns. Dynamic compression guidance follows the conversation as
-        // a developer instruction so the client owns the last user message.
+        // across turns. The nudge (which changes every turn: token count,
+        // growth %, dynamic example) is appended as a trailing user message
+        // instead, mirroring pai-acp's design. Putting the nudge in system
+        // would invalidate the cache every turn.
         // sysParts was computed above (seg 4b serve decision needs it).
         rebuiltMessages = injectOpenaiSystem(rebuiltMessages, sysParts);
         if (sysNotes.length > 0) {
@@ -1214,13 +969,16 @@ export async function prepareOpenai(
         // #532: openaiOutboundSystem was captured above (seg 4b moved it up so
         // the op-log recording stores the outbound system text).
         if (injectTools) {
-            toolsOut = injectOpenaiTool(parsed.tools, [...(absorbActive ? [absorbTools.openai] : []), ...(rulesActive ? [RULE_TOOL_OPENAI] : []), ...(imageRescaleToolArmed(session) ? [READ_ORIGINAL_IMAGE_TOOL_OPENAI] : []), ...(blockOpsActive ? blockOps.openai : [])], surface?.toolPrompts, externalSummaryEnabled(config));
+            toolsOut = injectOpenaiTool(parsed.tools, [...(absorbActive ? [absorbTools.openai] : []), ...(rulesActive ? [RULE_TOOL_OPENAI] : []), ...(ccrEnabled(session) ? [retrieveToolsFor(retrieveToolName(session)).openai] : []), ...(imageRescaleToolArmed(session) ? [READ_ORIGINAL_IMAGE_TOOL_OPENAI] : []), ...(blockOpsActive ? blockOps.openai : [])], surface?.toolPrompts, ccrEnabled(session), externalSummaryEnabled(config));
         }
-        // The nudge stays at the tail of the request for prefix-cache reuse. Injected
+        // #4789: observe the FINAL outbound array — in plugin lanes the proxy injects nothing, so host-declared presence must be read off the artifact itself.
+        if (!isTitleGen) noteBiliToolSurface(session, outboundBiliSurface(toolsOut, retrieveToolName(session)), { sessionId, log });
+        // Nudge as a separate trailing user message (cache-friendly). Injected
         // in BOTH modes (#451): plugin agents supply the ACP tools but have no
         // nudge channel of their own, so this proxy-side nudge is the proactive
-        // trigger (preflight alone fires only at the hard limit). The instruction
-        // is ephemeral and does not enter the agent's re-sent history.
+        // trigger (preflight alone fires only at the hard limit). Ephemeral user
+        // message — not persisted, never enters the agent's re-sent history,
+        // prefix-cache-anchor safe.
         if (willInjectNudge && turn.nudge) {
             // #2228: model-decided timing (see prepareAnthropic for the policy):
             // gentle/over-limit T1 arms ask the model first; EMERGENCY and
@@ -1233,11 +991,11 @@ export async function prepareOpenai(
             if (useDecide && ladderMode(session.metadata) === "fallback") {
                 consumeFallback(session.metadata);
                 try {
-                    const rendered = renderHostNudgeText(turn.nudge, acpStandingText, prompts, surface?.nudgeSections, "openai");
+                    const rendered = renderNudgeText(turn.nudge, prompts, surface?.nudgeSections, "openai");
                     const renderedWithPayload = rendered.text;
                     if (rendered.text) {
-                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers));
-                        rebuiltMessages = [...rebuiltMessages, { role: "developer", content: wireText }];
+                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMode !== "off"));
+                        rebuiltMessages = [...rebuiltMessages, { role: "user", content: wireText }];
                         nudgeOutcome = "injected";
                         emitNudgeInjected({ sessionId, protocol: "openai", kind: "fallback", text: wireText, ts: Date.now(), ...nudgeMeta });
                     } else {
@@ -1250,21 +1008,17 @@ export async function prepareOpenai(
                 const ranges = turn.nudge.compressibleRanges ?? [];
                 // Mirror the post-try strict-echo repair on the stable prefix so
                 // the side call's bytes match the main request's cache line.
-                const stablePrefix = normalizeStrictEchoReasoning([...rebuiltMessages], isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed)), log, sessionId);
-                // #5534: the main-body args guard below runs AFTER this branch —
-                // repair the side call's prefix here too, or a poisoned prefix
-                // 500s every decide round-trip on strict-JSON upstreams.
-                const stable = hardenOpenaiToolCallArguments(stablePrefix, log, sessionId);
+                const stable = normalizeStrictEchoReasoning([...rebuiltMessages], isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed)), log, sessionId);
                 const sideBody: Record<string, unknown> = { ...parsed, messages: [...stable, { role: "user", content: buildDecisionPrompt(ranges) }], tools: toolsOut as OpenAITool[] | undefined, stream: false };
                 sideBody[typeof (parsed as Record<string, unknown>).max_completion_tokens === "number" ? "max_completion_tokens" : "max_tokens"] = decide.maxTokens;
                 delete sideBody.prompt_cache_retention;
-                applyDecisionReasoningPolicy("openai", sideBody, decide.reasoning ?? "strip");
-                const outcome = await runNudgeDecision({ req, opts, protocol: "openai", sideBody, session, log, timeoutMs: decide.timeoutMs });
+                stripDecisionReasoningFields("openai", sideBody);
+                const outcome = await runNudgeDecision({ req, opts, protocol: "openai", sideBody, session, log });
                 if (outcome.kind === "yes") {
                     const span = resolveDecisionRange(outcome, ranges);
                     if (span) {
-                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers));
-                        rebuiltMessages = [...rebuiltMessages, { role: "developer", content: wireText }];
+                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMode !== "off"));
+                        rebuiltMessages = [...rebuiltMessages, { role: "user", content: wireText }];
                         nudgeOutcome = "injected";
                         emitNudgeInjected({ sessionId, protocol: "openai", kind: "directive", text: wireText, ts: Date.now(), ...nudgeMeta });
                     } else {
@@ -1280,11 +1034,11 @@ export async function prepareOpenai(
                 }
             } else {
                 try {
-                    const rendered = renderHostNudgeText(turn.nudge, acpStandingText, prompts, surface?.nudgeSections, "openai");
+                    const rendered = renderNudgeText(turn.nudge, prompts, surface?.nudgeSections, "openai");
                     const renderedWithPayload = rendered.text;
                     if (rendered.text) {
-                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers));
-                        rebuiltMessages = [...rebuiltMessages, { role: "developer", content: wireText }];
+                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMode !== "off"));
+                        rebuiltMessages = [...rebuiltMessages, { role: "user", content: wireText }];
                         nudgeOutcome = "injected";
                         emitNudgeInjected({ sessionId, protocol: "openai", kind: "advisory", text: wireText, ts: Date.now(), ...nudgeMeta });
                     } else {
@@ -1301,6 +1055,12 @@ export async function prepareOpenai(
         // trailing user note (kept last so it never reorders cached messages).
         // Snapshot WITHOUT consuming: forward() commits the ids only once
         // upstream accepts this request; on failure they ride the next one.
+        const retrNotes = snapshotRetrievalNotes(session);
+        const retrNote = renderRetrievalNotes(retrNotes);
+        if (retrNote) {
+            rebuiltMessages = [...rebuiltMessages, { role: "user", content: retrNote }];
+            attachedRetrievalNoteIds = retrNotes.map((n) => n.id);
+        }
     } catch (err) {
         // #6181 B1: the R3 identity fault is a HARD reject, not a degrade —
         // rethrow it to the server funnel (400 + x-bili-snapshot:identity)
@@ -1319,25 +1079,17 @@ export async function prepareOpenai(
         // #8098: a server-side egress invariant fault is a loud 500 — the
         // generic forward below would serve the client's bytes on a regression.
         if (err instanceof EgressInvariantFaultError) throw err;
-        openaiTransformOk = false;
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
+        if (attachedRetrievals.length > 0) dropRetrievals(session, attachedRetrievals.map((i) => i.ref), "prepare failed; forwarded unprocessed");
         processedMessages = [];
     }
 
     // #762: repair the strict-echo rejection class BEFORE the sentinel sees
     // the array — a normalized body must not fire its own canary.
     rebuiltMessages = normalizeStrictEchoReasoning(rebuiltMessages, isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed)), log, sessionId);
-    // #5534: last line of defense for strict-JSON upstreams — a latch replay
-    // can land clipped prose into a tool-call core's text (= arguments JSON).
-    // Covers BOTH paths: kernel-processed and the catch fallback above (which
-    // forwards parsed.messages verbatim, poison included).
-    rebuiltMessages = hardenOpenaiToolCallArguments(rebuiltMessages, log, sessionId);
     const rebuilt: OpenAIRequestBody = { ...parsed, messages: rebuiltMessages, tools: toolsOut as OpenAITool[] | undefined };
     warnReasoningPairs(rebuiltMessages, log, sessionId);
-    // #5370: ring k̂ first, provisional overflow-stated bias when the ring has
-    // nothing applicable to this route.
-    const calibration = effectiveCalibration(session.stats, session.metadata?.lastModel, billingUpstream ?? upstreamOrigin);
-    clampOutgoingOutput(rebuilt as Record<string, unknown>, typeof (parsed as Record<string, unknown>).max_completion_tokens === "number" ? "max_completion_tokens" : "max_tokens", { systemText: openaiSystemText, tools: toolsOut, processedMessages, lastInputTokens: session.stats.lastInputTokens, lastInputTokensSource: session.stats.lastInputTokensSource, nativeWindow, headroomWindow: config.modelContextLimit, imageTokens: imageReserveFor(session, "openai", rebuilt, opts, billingUpstream ?? upstreamOrigin), kFactor: calibration.k, kOrigin: calibration.origin, origin: billingUpstream ?? upstreamOrigin, ledgerFloorTokens: dshLedgerFloorTokens(session.metadata), knownOutputCeiling: resolveKnownOutputCeiling(req.headers, parsed as Record<string, unknown>, opts.routes, billingUpstream ?? upstreamOrigin, opts.sessionHeader, modelIdOf(parsed)) }, sessionId, log, (c) => { session.stats.lastOutputClamp = { ...c, at: Date.now() }; });
+    clampOutgoingOutput(rebuilt as Record<string, unknown>, typeof (parsed as Record<string, unknown>).max_completion_tokens === "number" ? "max_completion_tokens" : "max_tokens", { systemText: openaiSystemText, tools: toolsOut, processedMessages, lastInputTokens: session.stats.lastInputTokens, lastInputTokensSource: session.stats.lastInputTokensSource, nativeWindow, headroomWindow: config.modelContextLimit, imageTokens: imageReserveFor(session, "openai", rebuilt, opts, billingUpstream ?? upstreamOrigin), kFactor: currentCalibrationFactor(session.stats, session.metadata?.lastModel), kOrigin: session.stats.calibratedEstimateOrigin, origin: billingUpstream ?? upstreamOrigin, ledgerFloorTokens: dshLedgerFloorTokens(session.metadata), knownOutputCeiling: resolveKnownOutputCeiling(req.headers, parsed as Record<string, unknown>, opts.routes, billingUpstream ?? upstreamOrigin, opts.sessionHeader, modelIdOf(parsed)) }, sessionId, log, (c) => { session.stats.lastOutputClamp = { ...c, at: Date.now() }; });
     // prompt_cache_retention is an OpenAI-host-only cache directive; the dsh
     // launcher forces PI_CACHE_RETENTION=long (for the session-id
     // prompt_cache_key) which makes the client also emit it. Third-party
@@ -1357,13 +1109,11 @@ export async function prepareOpenai(
     // A/B seam as the rejection backstop; disabled never emits a bili-owned
     // key but still forwards genuine client keys verbatim (and still honors
     // an A/B ablation against them).
-    if (!preserveProviderCacheKey) {
-        const pckDecision = resolveRelayAffinityPck(conversationHeaderSource(req.headers)?.name, parsed.prompt_cache_key, billingUpstream, upstreamOrigin, effectivePromptCacheRouting(opts.promptCache), session.id, modelIdOf(parsed));
-        if (pckDecision === "stamp") {
-            rebuilt.prompt_cache_key = session.id;
-        } else if (pckDecision === "drop") {
-            delete (rebuilt as Record<string, unknown>).prompt_cache_key;
-        }
+    const pckDecision = resolveRelayAffinityPck(conversationHeaderSource(req.headers)?.name, parsed.prompt_cache_key, billingUpstream, upstreamOrigin, effectivePromptCacheRouting(opts.promptCache), session.id, modelIdOf(parsed));
+    if (pckDecision === "stamp") {
+        rebuilt.prompt_cache_key = session.id;
+    } else if (pckDecision === "drop") {
+        delete (rebuilt as Record<string, unknown>).prompt_cache_key;
     }
     // OpenAI Chat Completions only emits a usage object in the final stream
     // chunk when the client sets stream_options.include_usage=true. Without
@@ -1375,35 +1125,26 @@ export async function prepareOpenai(
         (rebuilt as Record<string, unknown>).stream_options = { include_usage: true };
     }
     // #532: title-gen side requests carry their own tiny system and would
-    // clobber the conversation's measured overhead — skip them. #2411 Class A:
-    // native compaction requests are the same class (69-char host system, zero
-    // tools) — measuring them would record near-zero overhead against a full
-    // conversation.
-    if (!isTitleGen && !nativeCompact && openaiOutboundSystem !== undefined) {
+    // clobber the conversation's measured overhead — skip them.
+    if (!isTitleGen && openaiOutboundSystem !== undefined) {
         session.metadata.systemPromptTokens = countSystemAndToolsTokens(openaiOutboundSystem, toolsOut);
     }
     // #728: record this turn's outbound payload upper bound as the fallback
     // token source for upstreams that never report usage (see effectiveTokenCount).
     // Title-gen side requests are skipped like the overhead row above — their
-    // tiny payload would clobber the conversation's measurement. #2411 Class A:
-    // native compaction payloads are one-off outliers (full history + template)
-    // and would feed the k̂ learning pair a non-steady-state sample.
-    if (!isTitleGen && !nativeCompact) {
+    // tiny payload would clobber the conversation's measurement.
+    if (!isTitleGen) {
         // One tree walk shared by both calibers (see the anthropic lane).
-        // #5664: render-lane rounds bound every walk to the new tail — the
-        // frozen prefix basis rides the persistent per-plane cumulants (cast
-        // absolute, appended per round, rebaselined end-to-end each audit).
-        const imageReserve = rf !== null ? rf.rw.imgCum + renderedImageDelta : imageReserveFor(session, "openai", rebuilt, opts, billingUpstream ?? upstreamOrigin);
-        session.stats.localInputEstimate = (rf !== null ? rf.rw.estCum + estimateCoreMessagesUpper(rfTail) : estimateCoreMessagesUpper(processedMessages.length > 0 ? processedMessages : originalMessages))
+        const imageReserve = imageReserveFor(session, "openai", rebuilt, opts, billingUpstream ?? upstreamOrigin);
+        session.stats.localInputEstimate = estimateCoreMessagesUpper(processedMessages.length > 0 ? processedMessages : originalMessages)
             + countSystemAndToolsTokens(openaiOutboundSystem || openaiSystemText, toolsOut)
             + imageReserve;
         // #1933 F1: billed-caliber twin (chars/4) for the k̂ learning pair —
         // see the anthropic-lane counterpart above.
-        session.stats.lastLocalTextEstimate = (rf !== null ? rf.rw.textCum + estimateCoreMessages(rfTail) : estimateCoreMessages(processedMessages.length > 0 ? processedMessages : originalMessages))
+        // #4425: an aux-sized body must not clobber the outstanding main-turn pair.
+        noteLocalTextEstimate(session, estimateCoreMessages(processedMessages.length > 0 ? processedMessages : originalMessages)
             + countSystemAndToolsTokens(openaiOutboundSystem || openaiSystemText, toolsOut)
-            + imageReserve;
-        const openaiPairOrigin = billingUpstream ?? upstreamOrigin;
-        if (openaiPairOrigin) session.stats.lastLocalTextEstimateOrigin = openaiPairOrigin;
+            + imageReserve, billingUpstream ?? upstreamOrigin);
         // #4805/#8163: id-membership evidence for the settle gate (see the
         // anthropic-lane counterpart) — the envelope ids when the lane sends
         // them (any rollout state), else the tool-call ids resent in the
@@ -1424,14 +1165,7 @@ export async function prepareOpenai(
     // (stats probes land at the next flush) or the flush never landed.
     if (!snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch) markDirty(session);
     let wpResponseHeaders: Record<string, string> | undefined;
-    if (v6Evaluated !== null && wpTurnStrip !== undefined) {
-        wpResponseHeaders = finalizeWatermarkV6(session, v6Evaluated, {
-            bodyText: wpFullText,
-            armSystemText: wpSeedSystemText,
-            armStripCounts: wpTurnStrip,
-        }, log);
-        if (Object.keys(wpResponseHeaders).length === 0) wpResponseHeaders = undefined;
-    } else if (wpFullText !== undefined && wpOutcome !== null && wpTurnStrip !== undefined) {
+    if (wpFullText !== undefined && wpOutcome !== null && wpTurnStrip !== undefined) {
         wpResponseHeaders = finalizeWatermarkTurn(session, wpOutcome, {
             model: wpModel,
             legacyCores: originalMessages,
@@ -1452,69 +1186,6 @@ export async function prepareOpenai(
         }
         if (Object.keys(wpResponseHeaders).length === 0) wpResponseHeaders = undefined;
     }
-    // #5664 station 2 — ONE snapshot commit per engaged turn: steady append
-    // (fast rounds), arm cast / audit diff / evidence-addressed APPLY
-    // (#5643 附录二：the table evolves by single-tx row events — covered cells
-    // upserted, prefix bytes + checksums untouched) / witnessed REBASE as
-    // COARSE tier for count-changing layout events / UNWITNESSED divergence-
-    // KILL (full-path rounds carry the complete captured array; #5643 补充
-    // 裁定：快照必须随压缩演进). Fail-soft for this turn only — the identity
-    // plane already committed independently.
-    if (renderedCaptureStrings !== null && renderCapturedSid !== null && renderCapturedCaps !== null && featureEnabled("watermarkV6Render")) {
-        const store = getStore();
-        if (store.pfRenderAvailable()) {
-            // steady-mode contract (CaptureSums "DELTAS for the tail"): rows
-            // AND sums cover ONLY this turn's new elements. The frozen window
-            // rows entered the ledger when they were first captured —
-            // re-appending them shifts every pos forward, doubles the table,
-            // and inflates estCum/textCum/imgCum by a whole window per green
-            // round (review P1-2 + tail-only rows fix). The slice past F is
-            // exactly the appended tail (committedTail was capped at F+kNew).
-            const steadyTailRows = renderFast !== null ? renderedTailObjects.slice(renderFast.F).map((m) => JSON.stringify(m)) : renderedCaptureStrings;
-            const sumsSrc = renderFast !== null ? processedMessages.slice(Math.min(renderFast.F, processedMessages.length)) : processedMessages;
-            // #5643 补充裁定 witness assembly — server-side evidence ONLY:
-            // ① the fold layer's block multiset moved around this turn's own
-            //    kernel pass (proxy-mode compress, kernel-side rebase…); ② the
-            //    dsh native-compaction detector fired (its folds bypass bili
-            //    entirely, #2432 — its reconcile DEACTIVATES blocks, which can
-            //    leave the signature byte-equal, hence the explicit term);
-            // ③ fold usage was pending pre-turn and got consumed by it;
-            // ④ the gate itself had observed the signature move pre-turn
-            //    ("blocks-changed" red sent this request down the full path);
-            // ⑤ the first-scene journal is pending materialization
-            //    ("structural-pending" red forced this full pass — its very
-            //    existence is the evidence).
-            // Absent ALL of them, a diverged capture stays a kill verdict.
-            const renderPostBlocksSig = activeBlocksSignature(session.state.blocks);
-            const renderWitness =
-                dshRebased ||
-                renderPostBlocksSig !== renderPreBlocksSig ||
-                (renderFoldUsagePre && session.stats.pendingFoldUsage !== true) ||
-                renderGateReason === "blocks-changed" ||
-                renderGateReason === "structural-pending";
-            const capOp = commitRenderCapture({
-                sessionId,
-                store,
-                sid: renderCapturedSid,
-                mode: renderFast !== null ? "steady" : "legacy",
-                caps: renderCapturedCaps,
-                rowStrings: steadyTailRows,
-                witness: renderWitness,
-                blocksSig: renderPostBlocksSig,
-                // #5643 附录二：kernel-evidence coverage for the fine-grained
-                // apply tier (legacy turns only — steady never classifies;
-                // empty-block sessions short-circuit before touching storage).
-                coveredPos: renderFast !== null ? undefined : boundCoveredPositions(store, renderCapturedSid, session.state.blocks),
-                sums: {
-                    estCum: estimateCoreMessagesUpper(sumsSrc),
-                    textCum: estimateCoreMessages(sumsSrc),
-                    imgCum: renderFast !== null ? renderedImageDelta : imageReserveFor(session, "openai", rebuilt, opts, billingUpstream ?? upstreamOrigin),
-                },
-                log,
-            });
-            if (capOp.committed) log("debug", `[${sessionId}] #5664 render snapshot capture ${capOp.op} (${renderedCaptureStrings.length} rows)`);
-        }
-    }
     if (nudgeOutcome === "injected") recordNudgeInject(session, nudge);
     // #7398 seg 3: record this turn's outbound conversation view as sparse
     // ops (rollout-gated, default off — zero rows, zero cost). Skipped when
@@ -1525,7 +1196,7 @@ export async function prepareOpenai(
     // empty flow records the client view ONCE — that is the cold start, not
     // "untrusted bytes advancing the flow" (there is no flow to advance
     // against; from turn 2 the armed gate is fully enforced again).
-    if (!isTitleGen && egressPlaneGateOn() && !egressServedFromLog && !egressLogCorrupt && !(egressArmed && !egressSwapApplied && !egressBootstrap)) {
+    if (!isTitleGen && egressPlaneGateOn() && !egressServedFromLog && !(egressArmed && !egressSwapApplied && !egressBootstrap)) {
         try {
             const st = getStore().egressOpLogStore();
             if (st) {
@@ -1551,7 +1222,6 @@ export async function prepareOpenai(
             if (err instanceof EgressInvariantFaultError) {
                 throw err;
             }
-            if (err instanceof EgressInvariantError) throw err; // H+UD write-time invariant: fail loudly (5xx), the stamped history survives intact (owner ruling, #8098)
             if (err instanceof EgressConcurrentWriteError) {
                 log("warn", `[${sessionId}] egress op-log recording skipped this turn (another request on this session recorded first): ${String(err)}`);
             } else {
@@ -1570,7 +1240,7 @@ export async function prepareOpenai(
     // identity rate the swap will rely on (rollout egressPlane, default 0;
     // reads the hydrated flow view — on a bootstrap turn that is the view
     // the record above just wrote, i.e. an exact self-compare).
-    if (!isTitleGen && egressPlaneGateOn() && !egressServedFromLog && !egressLogCorrupt) {
+    if (!isTitleGen && egressPlaneGateOn() && !egressServedFromLog) {
         try {
             const st = getStore().egressOpLogStore();
             const view = egressBaseRows ?? (st ? st.egressStateView(sessionId) : undefined);
@@ -1595,25 +1265,7 @@ export async function prepareOpenai(
         const ack = buildAck(sessionId);
         if (ack !== undefined) wpResponseHeaders = { ...(wpResponseHeaders ?? {}), [ENV_ACK_HEADER]: ack };
     }
-    // #2411 Stage B: a host-native compaction request with healthy ACP state
-    // gets bili's own fold summaries served AS the completion — upstream never
-    // contacted (zero-egress contract, codexForge class). E2 capture proved the
-    // backend answer to this request shape is an ordinary chat completion, so
-    // the forge is a standard SSE/JSON pair (src/server/openai-compact-forge.ts).
-    // No active block yet → gate fails → honest passthrough (nothing folded to
-    // hand off). Captured summaries are append-only deduped per session so a
-    // second compaction in the same session hands off everything folded so far.
-    let nativeCompactForge: Prepared["nativeCompactForge"];
-    if (nativeCompact && openaiTransformOk && codexCompactGate(session, config.modelContextLimit, true)) {
-        const prevForged = session.metadata.nativeCompactForgedSummaries as string[] | undefined;
-        const captured = mergeForgedSummaries(prevForged, session.state.blocks);
-        if (captured.length !== (prevForged?.length ?? 0)) session.metadata.nativeCompactForgedSummaries = captured;
-        const est = estimateCoreMessagesUpper(originalMessages) + countSystemAndToolsTokens(openaiSystemText || "", []);
-        const total = Math.max(session.stats.lastInputTokens, est, 1);
-        nativeCompactForge = buildOpenaiCompactForgeBody(captured.join("\n\n"), typeof parsed.model === "string" ? parsed.model : "gpt", { inputTokens: total, outputTokens: 0, totalTokens: total }, stream);
-        log("info", `[${sessionId}] host-native compaction intercepted; forged ${stream ? "SSE" : "JSON"} completion with ${captured.length} block summary(s), upstream not contacted (#2411)`);
-    }
-    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, attachedRetrievals, attachedRetrievalNoteIds, processedMessages, originalMessages, judgeBaseline, protocol: "openai", stream, compressInjected: injectTools, nativeCompact, nativeCompactForge, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, openaiSystemText, systemNotes: sysNotes, renderTags: renderStrategy, responseExtraHeaders: wpResponseHeaders, envDebug, dropReasoning: (msgs: BiliMessage[]) => applyReasoningDrop(msgs, reasoningPlan, log, sessionId) } as Prepared;
+    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, attachedRetrievals, attachedRetrievalNoteIds, processedMessages, originalMessages, judgeBaseline, protocol: "openai", stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, openaiSystemText, systemNotes: sysNotes, renderTags: renderStrategy, responseExtraHeaders: wpResponseHeaders, envDebug, dropReasoning: (msgs: BiliMessage[]) => applyReasoningDrop(msgs, reasoningPlan, log, sessionId) } as Prepared;
 }
 
 /** Append the ephemeral nudge to a Gemini `contents` array. Gemini is

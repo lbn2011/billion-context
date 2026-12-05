@@ -110,7 +110,7 @@ Pick by your client:
 | **gemini** (Gemini CLI) | `bili gemini` (launcher, `GOOGLE_GEMINI_BASE_URL` `/bili/` rewrite) or `/bili/` prefix — launcher-only (no in-loop tool seam, #1043) |
 | **iflow** (iFlow CLI) | `bili iflow` (launcher, `IFLOW_BASE_URL` `/bili/` rewrite) or `/bili/` prefix |
 | **qwen** (Qwen Code) | `bili qwen` (launcher, cert-MITM) or `/bili/` prefix |
-| **antigravity** (Antigravity CLI / agy + Desktop IDE, Google) | `bili antigravity` (CLI; launcher, `CLOUD_CODE_URL` `/bili/` rewrite of daily-cloudcode-pa.googleapis.com — Antigravity's real default upstream, #3129) or `bili antigravity-desktop` (Desktop IDE; same `CLOUD_CODE_URL` lane, probes desktop install paths, #4675) or `/bili/` prefix — no plugin seam (closed Go language_server; its user-plugin surface is additive-only, #2115) — details: [docs/clients.md](docs/clients.md) |
+| **antigravity** (Antigravity CLI / agy, Google) | `bili antigravity` (launcher, `CLOUD_CODE_URL` `/bili/` rewrite of daily-cloudcode-pa.googleapis.com — Antigravity's real default upstream, #3129) or `/bili/` prefix — no plugin seam (closed Go language_server; its user-plugin surface is additive-only, #2115) — details: [docs/clients.md](docs/clients.md) |
 | **mcode** (MiniMax Code) | [`billion-context`](https://github.com/ranxianglei/billion-context) via `bili mcode` (cert-MITM) or `/bili/` prefix — no native mode (event hooks only, no model-request seam, [#1050](https://github.com/ranxianglei/billion-context/issues/1050)) |
 | **aider** | [`billion-context`](https://github.com/ranxianglei/billion-context) via `bili aider` (cert-MITM) or `/bili/` prefix — no native mode (shell-command-only hooks, no tool-injection seam, [#1048](https://github.com/ranxianglei/billion-context/issues/1048)) |
 | **copilot** (GitHub Copilot CLI) | `bili copilot` (launcher, cert-MITM) — closed Go binary, no plugin seam (#1049) |
@@ -121,7 +121,7 @@ Pick by your client:
 | **goose** (Goose CLI) | `bili goose` (launcher) — rustls trusts no CA file, so no cert-MITM: openai/anthropic legs via `OPENAI_HOST`/`ANTHROPIC_HOST`, custom providers via a regenerated `GOOSE_PATH_ROOT` overlay (#1049) |
 | **everything else** (no context hook) | [`billion-context`](https://github.com/ranxianglei/billion-context) — `bili <client>` (launcher, preferred) or `/bili/` prefix |
 
-**Native mode vs standalone extensions.** The host-native plugins (`bili plugin install …`) and the standalone in-process extensions (`opencode-acp`, legacy `billion-context-pi`) are **mutually exclusive** — both active means double compression. The installer makes the switch: it replaces the legacy entries (bare name, `npm:` alias, versioned, path form; array or object shape) and snapshots the original config to `.bili-bak` once; a **project-local** install is not touched — remove that one by hand. As a runtime safety net for manual installs, the native entries set `BILLION_CONTEXT_NATIVE=<host>` synchronously at load so a standalone extension can stand down at action time. For pi this is now mostly history: since #1988 the default pi lane IS billion-context's own in-process entry (`dist/agent/pi-inprocess.js`, no server), and the standalone `billion-context-pi` package is deprecated pending retirement — its state files (`.acp.json` sidecars) are read as-is by the new entry, and builds ≥ 0.1.72 stand down automatically on our marker. Older builds predate the marker, so BOTH pi entries scan the global + project pi settings files and warn loudly when they spot a co-resident legacy `billion-context-pi` — that warning, not silence, is what you get if one lingers.
+**Native mode vs standalone extensions.** The host-native plugins (`bili plugin install …`) and the standalone in-process extensions (`billion-context-pi`, `opencode-acp`) are **mutually exclusive** — both active means double compression. The installer makes the switch: it replaces the legacy entries (bare name, `npm:` alias, versioned, path form; array or object shape) and snapshots the original config to `.bili-bak` once; a **project-local** install is not touched — remove that one by hand. As a runtime safety net for manual installs, the native entries set `BILLION_CONTEXT_NATIVE=<host>` synchronously at load so a standalone extension can stand down at action time. On the pi side the marker needs `billion-context-pi` **0.1.72+**, and the pi-native entry scans both pi settings files once its proxy is up and warns loudly when it spots a co-resident legacy entry the installer never saw — that warning is the only visible signal while an old `billion-context-pi` silently double-compresses.
 
 
 ## Install
@@ -146,6 +146,10 @@ permanent fix; avoid `sudo`.
 
 Prefer containers? A `Dockerfile` ships at the repository root — see
 [Running in Docker](#running-in-docker) below.
+
+## Desktop tray (BiliTray)
+
+Prefer always-on desktop stats over a browser tab? **BiliTray** is a standalone system-tray indicator (macOS / Windows / Linux) that polls the loopback admin API and shows live sessions, context pressure and cache hit rate in your tray tooltip and menu. It ships via GitHub Releases only — not part of the npm package or any plugin lane, so installs stay unchanged. Docs: [tray/README.md](tray/README.md).
 
 ## Quickstart
 
@@ -243,19 +247,18 @@ install <client>` writes their config entries for you (kimi's declarative
 
 Notes:
 
-- **pi alternate compression entry (#1988):** explicitly load `dist/agent/pi-inprocess.js` (also exported as `billion-context/pi`) for the vendored compression core with direct upstream traffic and no fetch patch. Load only one bili extension. This entry omits the native lane's built-in subagents and proxy-only Web UI/image billing; `BILI_PI_INPROC=0/false/off/no` delegates to the current native posture (including `pi.inline`). The package default remains the native entry with built-in subagents. Host-adapter exports: [docs/host-adapter.md](docs/host-adapter.md).
 - Native mode is **mutually exclusive** with the standalone in-process extensions (`billion-context-pi`, `opencode-acp`) — the installer swaps the entries and snapshots the original config (`.bili-bak`).
 - **pi:** native installs wire in built-in subagents by default (`acp_delegate` / `acp_delegate_wait` / `acp_delegate_cancel`) — how to disable them while keeping context compression: [Pi built-in subagents](#pi-built-in-subagents).
 - OpenCode legacy sessions, V1/V2 shapes and caveats: [OpenCode](docs/clients.md#opencode).
 - `kimi` reports runtime-info at bootstrap only (static headers can't carry per-request window/model values); subagent tool calls are routed by the proxy's outbound tool-use witness ring (#1685) — no model-visible conversation id.
 - `hermes`'s native plugin is Python: it points hermes' httpx stack at the proxy via env vars after a health check and stamps per-request headers through an `llm_request` middleware.
 - `codex` is the one client a plugin install cannot make self-sufficient: codex routes model traffic via env only (no config-file routing seam for the default ChatGPT-login provider — a managed `model_providers` block would force API-key auth and drop subscription login), and an MCP server cannot inject env into its parent. `bili plugin install codex` writes a single `[mcp_servers.bili]` block into `~/.codex/config.toml` (command = node, args = dist/mcp.js) exposing the four ACP tools; at session start the shell resolves a proxy — env `BILI_MCP_PROXY` > the live-instance record (any lane's proxy or a `bili start` daemon) > the 8787 user-zone default (#1660 removed the install-time origin bake, #403) — nothing reachable → `tools/list` fails with -32003. So: start bili first (`bili start` or any client's lane proxy), export HTTPS_PROXY yourself if you also want compression, or use `bili codex` for the zero-config full posture. Mechanics: [docs/clients.md](docs/clients.md#codex-openai-codex-cli).
-- `claude` has a native posture (#964): managed settings block + `SessionStart` hook + MCP shell; the hook rides the self-managed port zone (#1660) and re-pins the managed URL to the live origin each session, so port drift self-heals. Since #1821 the MCP shell also watches the proxy mid-session (30 s tick × 3 failures by default — both configurable since #4006 via `watchdog.*` / `BILI_WATCHDOG_*`) and respawns a dead lane proxy itself, so model requests recover within ~90 s at the default cadence instead of a new session (same semantics as the zcode lane). Opt out with `BILI_NATIVE_CLAUDE=0` (passthrough). Mechanics: [docs/technical-notes.md](docs/technical-notes.md). **Known limitation (#2290):** the Claude Desktop app's Code tab (`CLAUDE_CODE_ENTRYPOINT=claude-desktop`) sets its own `ANTHROPIC_BASE_URL` on its embedded Claude Code, overriding the managed one — desktop sessions bypass the proxy entirely while the managed block's `DISABLE_AUTO_COMPACT=1` still applies, so they get neither bili compression nor native auto-compaction. The hook warns loudly at session start (and records it for `bili doctor`, which also flags machines where Claude Desktop is installed alongside the native lane); terminal sessions are unaffected. **Field-tested 2026-10-06 (#2290):** putting `HTTPS_PROXY` in the settings `env` block produced zero CONNECT traffic to a live MITM-enabled proxy on Claude Desktop 2.19675.1 / embedded CC 2.1.288 (Windows 11) — the variable reaches no network stack there, matching the CLI behavior of that era — note that newer builds (CC 2.1.301+) DO honour `HTTPS_PROXY` on the CLI, which is why `bili claude` routes via the `/bili/` base-URL rewrite — the launcher gives this lane no proxy and no CA at all, and a child that brings a proxy of its own gets the loopback hosts merged into `NO_PROXY`/`no_proxy` so that leg stays direct regardless of its proxy behavior (#3446). As of that version there is no usable routing seam on the desktop Code tab; the lane stays tracked in [#2290](https://github.com/ranxianglei/billion-context/issues/2290) in case upstream changes behavior. **Account-bound features (#4693):** because the lane routes via a custom `ANTHROPIC_BASE_URL`, Claude Code treats the session as third-party/API-key and disables features bound to your Anthropic account/Cloud — **Remote Control** (`/remote-control`, driving a local session from mobile/desktop/web) disappears from the command list while bili routes traffic. Compression is unaffected; run plain `claude` without bili (or `bili plugin remove claude`) for sessions that need those features. This is inherent to the base-URL routing seam — no alternative interception point survives CC's undici stack (#2290) — not a config deletion. Desktop-only users can restore native auto-compact with `bili plugin remove claude`. Since #5095 the managed block also installs a `SubagentStart` hook (`node <root>/dist/claude-subagent-hook.js`) that mints a per-dispatch lane token into each subagent's context: subagents that ride the parent's session id with no agent-id headers (the VS Code extension build, #4352) key onto their own `<id>|sub:…:t:<token>` compression lanes, so parallel same-type dispatches stop merging (and the token disappears from later requests once the first message folds — those fall back to the fingerprint lane). Uninstall removes the hook with the managed block.
+- `claude` has a native posture (#964): managed settings block + `SessionStart` hook + MCP shell; the hook rides the self-managed port zone (#1660) and re-pins the managed URL to the live origin each session, so port drift self-heals. Since #1821 the MCP shell also watches the proxy mid-session (30 s tick × 3 failures) and respawns a dead lane proxy itself, so model requests recover within ~90 s instead of a new session (same semantics as the zcode lane). Opt out with `BILI_NATIVE_CLAUDE=0` (passthrough). Mechanics: [docs/technical-notes.md](docs/technical-notes.md). **Known limitation (#2290):** the Claude Desktop app's Code tab (`CLAUDE_CODE_ENTRYPOINT=claude-desktop`) sets its own `ANTHROPIC_BASE_URL` on its embedded Claude Code, overriding the managed one — desktop sessions bypass the proxy entirely while the managed block's `DISABLE_AUTO_COMPACT=1` still applies, so they get neither bili compression nor native auto-compaction. The hook warns loudly at session start (and records it for `bili doctor`, which also flags machines where Claude Desktop is installed alongside the native lane); terminal sessions are unaffected. **Field-tested 2026-10-06 (#2290):** putting `HTTPS_PROXY` in the settings `env` block produced zero CONNECT traffic to a live MITM-enabled proxy on Claude Desktop 2.19675.1 / embedded CC 2.1.288 (Windows 11) — the variable reaches no network stack there, matching the CLI behavior of that era — note that newer builds (CC 2.1.301+) DO honour `HTTPS_PROXY` on the CLI, which is why `bili claude` routes via the `/bili/` base-URL rewrite — the launcher gives this lane no proxy and no CA at all, and a child that brings a proxy of its own gets the loopback hosts merged into `NO_PROXY`/`no_proxy` so that leg stays direct regardless of its proxy behavior (#3446). As of that version there is no usable routing seam on the desktop Code tab; the lane stays tracked in [#2290](https://github.com/ranxianglei/billion-context/issues/2290) in case upstream changes behavior. **Account-bound features (#4693):** because the lane routes via a custom `ANTHROPIC_BASE_URL`, Claude Code treats the session as third-party/API-key and disables features bound to your Anthropic account/Cloud — **Remote Control** (`/remote-control`, driving a local session from mobile/desktop/web) disappears from the command list while bili routes traffic. Compression is unaffected; run plain `claude` without bili (or `bili plugin remove claude`) for sessions that need those features. This is inherent to the base-URL routing seam — a cert-MITM posture (newer builds honour `HTTPS_PROXY`, tracked in #5775) would preserve these features — not a config deletion. Desktop-only users can restore native auto-compact with `bili plugin remove claude`. Since #5095 the managed block also installs a `SubagentStart` hook (`node <root>/dist/claude-subagent-hook.js`) that mints a per-dispatch lane token into each subagent's context: subagents that ride the parent's session id with no agent-id headers (the VS Code extension build, #4352) key onto their own `<id>|sub:…:t:<token>` compression lanes, so parallel same-type dispatches stop merging (and the token disappears from later requests once the first message folds — those fall back to the fingerprint lane). Uninstall removes the hook with the managed block. **Desktop threads exposure (#3744, field report on embedded CC 2.1.299):** the app enables Anthropic server-side threads only when `CLAUDE_CODE_TETHER_LIVE` (tri-state env) is unset, `ANTHROPIC_BASE_URL` is unset or hosts `api.anthropic.com`, the provider is firstParty, and `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` is off. So terminal sessions routed through bili never use threads (base URL ≠ official → full-history requests take the classic compression path), while desktop under cert-MITM forces `ANTHROPIC_BASE_URL=https://api.anthropic.com` → CC believes it talks to the official API directly → threads turn on (with global cache scope) — the hardest lane, which is what the threads reforge (#2648/#2701/#3569) exists for. `CLAUDE_CODE_TETHER_LIVE=0` would disable threads, but the main conversation still carries `scope:"global"` and the non-threads passthrough rule (#2650) forwards it uncompressed anyway (untested).
 - `zcode` has a native posture (#1145): managed `~/.zcode/cli/config.json` block + per-session provider `baseURL` rewrite. Full mechanics: [docs/clients.md](docs/clients.md).
 - `jcode` and `aider` have no native mode (no plugin/MCP/tool-injection seam: #962, #1048) — use `bili jcode` / `bili aider`.
 - `copilot`, `amp` and `goose` are launcher-only (#1049); goose cannot be cert-MITMed (rustls trusts no CA file) and rides plain-HTTP base-URL redirects instead.
 
-### Option 2 — Launcher (`bili pi` / `bili codex` / `bili claude` / `bili omp` / `bili opencode` / `bili hermes` / `bili dsh` / `bili codebuddy` / `bili qoder` / `bili trae` / `bili jcode` / `bili kimi` / `bili gemini` / `bili iflow` / `bili qwen` / `bili antigravity` / `bili antigravity-desktop` / `bili mcode` / `bili aider` / `bili copilot` / `bili amp` / `bili goose` / `bili kiro`)
+### Option 2 — Launcher (`bili pi` / `bili codex` / `bili claude` / `bili omp` / `bili opencode` / `bili hermes` / `bili dsh` / `bili codebuddy` / `bili qoder` / `bili trae` / `bili jcode` / `bili kimi` / `bili gemini` / `bili iflow` / `bili qwen` / `bili antigravity` / `bili mcode` / `bili aider` / `bili copilot` / `bili amp` / `bili goose` / `bili kiro`)
 
 The launcher wraps a client in one command: it starts a proxy on an
 independent port (a fresh instance is always spawned — a port is never
@@ -272,8 +275,8 @@ bili codex                            # launch codex through the proxy
 bili claude                           # launch claude through the proxy
 bili omp                              # pi-style, file-free (#535): env + extension registerProvider + compaction cancel, real ~/.omp untouched
 bili opencode                         # OpenCode (1.x & 2.x): full guide in the [OpenCode](docs/clients.md#opencode) section below
-bili hermes                           # file-free (#535): hermes proxy env (HTTPS_PROXY + HTTP_PROXY per scheme (#5116) + combined CA bundle via SSL_CERT_FILE; loopback direct via NO_PROXY) — https via CONNECT MITM, http via absolute-form forward proxy; real ~/.hermes untouched
-bili dsh                              # deepseek-harness: full native plugin injected via --patch (#941) — real dsh tools, session-bound /acp + /acp-cache (plugin mode); non-loopback upstreams ride proxy envs, loopback keeps the overlay DSH_HOME rewrite (#535); dsh auto-compaction off everywhere — host plane via the bundle patch, web-profile presets at load time (#1772/#2474/#3354)
+bili hermes                           # file-free (#535): hermes proxy env (HTTPS_PROXY + combined CA bundle via SSL_CERT_FILE) — https via CONNECT MITM, http via absolute-form forward proxy; real ~/.hermes untouched
+bili dsh                              # deepseek-harness: full native plugin injected via --patch (#941) — real dsh tools, session-bound /acp + /acp-cache (plugin mode); non-loopback upstreams ride proxy envs, loopback keeps the overlay DSH_HOME rewrite (#535); dsh auto-compaction off while bili-native owns the lane — host plane via the bundle patch, web-profile presets at load time; restored to stock on disable since #5245 (#1772/#2474/#3354)
 bili codebuddy                        # Tencent CodeBuddy Code CLI: CODEBUDDY_BASE_URL /bili/ rewrite (OpenAI chat completions wire), budget aligned via CODEBUDDY_AUTO_COMPACT_WINDOW; real ~/.codebuddy untouched
 bili qoder                            # qoder CLI (`qoder`/`qodercli`): model endpoint is hardcoded https (no /bili/ rewrite possible) — cert-MITM via HTTPS_PROXY + NODE_EXTRA_CA_CERTS, default model hosts whitelisted (#653). Qoder Desktop is a separate BYOK/custom channel that speaks plaintext OpenAI over a `/bili/` prefix — point it at bili as a normal custom provider (not this MITM lane); its official-subscription traffic is encrypted and out of scope (#764)
 bili trae                             # Trae CLI (ByteDance, closed Go binary, no base-URL override) — cert-MITM via HTTPS_PROXY + SSL_CERT_FILE, model host from TRAE_CLI_API_HOST or the default enterprise gateway (#655)
@@ -283,7 +286,6 @@ bili gemini                           # Gemini CLI (Google): GOOGLE_GEMINI_BASE_
 bili iflow                            # iFlow CLI: IFLOW_BASE_URL /bili/ rewrite to apis.iflow.cn/v1 (OpenAI chat-completions wire), real ~/.iflow untouched
 bili qwen                             # Qwen Code (multi-protocol gemini-cli fork, no base-URL hook): cert-MITM via HTTPS_PROXY + NODE_EXTRA_CA_CERTS, default DashScope/Qwen model hosts whitelisted, custom relays via --mitm-domain
 bili antigravity                      # Antigravity CLI (agy, Google): CLOUD_CODE_URL /bili/ rewrite of daily-cloudcode-pa.googleapis.com — the real default upstream (bare cloudcode-pa 400s on /v1internal:*, #3129); undocumented language-server env override, v2.19.1 binary-verified; wire recognized as Google native by path (#2115)
-bili antigravity-desktop              # Antigravity Desktop (IDE, Google): same CLOUD_CODE_URL lane as the CLI, probes standard desktop install paths, --bin override for custom locations (#4675)
 bili mcode                            # MiniMax Code CLI: same shape as kimi (proxy envs, unconditional loopback bypass, cert-MITM/absolute-form); session bound via X-Mavis-Session-Id (#1050)
 bili aider                            # Aider (Python pair programmer): cert-MITM via HTTPS_PROXY + SSL_CERT_FILE/REQUESTS_CA_BUNDLE; endpoint from OPENAI_API_BASE / ANTHROPIC_BASE_URL / --openai-api-base / .aider.conf.yml (#1048)
 bili copilot                          # Copilot CLI (GitHub, closed Go binary) — cert-MITM via HTTPS_PROXY + SSL_CERT_FILE, api.githubcopilot.com + per-plan subdomains whitelisted (#1049)
@@ -309,8 +311,6 @@ forward without any config:
 client baseURL before:  https://api.openai.com/v1
 client baseURL after:   http://localhost:8787/bili/https://api.openai.com/v1
 ```
-
-**Scope:** `/bili/` tunnels **client API/model traffic** — point clients' baseURLs at it. It relays bytes verbatim and is NOT a browser-facing web proxy: opening an arbitrary web page in a browser through it (`…/bili/https://example.com/`) shows only the server-rendered HTML — interactive features fail, because the page's own requests to other hosts leave the browser directly (they never pass through bili) and hit CORS walls with no cookies for those sites (#5241). Fetching such a page as data (e.g. for a model to read its text) works fine.
 
 For more per-client configuration examples, see the web UI guide at [http://localhost:8787](http://localhost:8787).
 
@@ -358,15 +358,12 @@ prints a **text summary report right in the client**, headed by a clickable
 hit-rate **line chart** plus per-break **attribution**:
 
 ![web session page: cache hit-rate chart + attribution](docs/cache-web-session.en.png)
-The report has five
+The report has four
 blocks that pin things down at a glance: **GRAND LEDGER** (totals + hit% with
 an explicit `HEALTHY` verdict; misses decomposed into new content /
 compress re-pay / upstream-ttl-or-client-rewrite) · **FOLD ECONOMICS** (per-fold
-economics: net tokens saved, paid-back verdicts) · **PRICED ECONOMICS** (when the
-model matches models.dev or uses configured unit prices: gross / one-time cost
-/ net savings in real $, each figure paired with its token count — the
-compression output's own cost is counted too; #2478) · **LINE ITEMS** (anomalies
-only: hit<85% or miss≥5000). Every row's timestamp carries its date (`MM-DD HH:MM:SS`) and a `SESSION SPAN … (Nd)` line sits under the header; `#N` is session-global across days. Rule of thumb: **compression itself costs ≤2%** —
+economics: net tokens saved, paid-back verdicts) · **LINE ITEMS** (anomalies
+only: hit<85% or miss≥5000). Rule of thumb: **compression itself costs ≤2%** —
 a healthy session sits at **96–99%**. When you see less, the attribution tells
 you which of the usual suspects it was, in this order: ① upstream cache TTL
 expiry (shows up as stable-prefix misses — the top-spikes line names idle
@@ -383,13 +380,9 @@ same machinery fingerprints the outbound credential (a 12-hex sha256 of the
 `authorization`/`x-api-key`-family headers — the raw key is never stored) and
 attributes a **key switch** — the relay behind a stable URL rotated to a
 different account — in a dedicated `KEY SWITCHES` section, a `key switch:`
-line in `CACHE INVALIDATION`, and a 🔑 badge in the web sessions column. Since
-#2478 every web face keeps tokens as the primary number and adds a small ≈$
-line under the overview savings cards, the SAVED column and the detail card for
-sessions priced via a models.dev listing or configured unit prices (unpriced
-models stay pure-token), and the report
-JSON carries a matching `priced` field. HTTP: `GET /__bili/cache-report`; the
-raw per-request `[acp-usage]` lines still land in the log file for deep dives.
+line in `CACHE INVALIDATION`, and a 🔑 badge in the web sessions column.
+HTTP: `GET /__bili/cache-report`; the raw per-request `[acp-usage]` lines still
+land in the log file for deep dives.
 
 **What does `/acp` show?** In clients with the native plugin (opencode, dsh,
 hermes), `/acp` renders the ACP status panel of the current conversation
@@ -409,11 +402,9 @@ for scripting (`/__bili/stats`, `/__bili/sessions`, `/__bili/config`, …).
 
 **When does compression happen?** It is model-driven: the injected context
 tools are called by the model as context grows, gentle growth nudges
-(~50K-token steps by design, adjustable via `compress.nudgeGrowthTokens`, or
-fully throughput-adaptive via `compress.nudgeAdaptive` so the step widens on
-bulk file/log reads and narrows on quiet interactive turns) prompt it along the
-way, and preflight fires as a hard backstop when the input alone exceeds the
-window (#470). Watch it live with `/acp` or the web UI.
+(~50K-token steps by design, adjustable via `compress.nudgeGrowthTokens`)
+prompt it along the way, and preflight fires as a hard backstop when the input
+alone exceeds the window (#470). Watch it live with `/acp` or the web UI.
 
 **Does compression shrink my client's own conversation file?** No — the most
 common surprise in very long sessions (#5796). Compression shrinks **what is
@@ -426,10 +417,18 @@ host-side file grows with every turn: each turn takes longer as it grows
 (measured: tens of seconds per turn at ~30K messages, #5796), and the
 practical convergence path is to **start a new session** when it gets heavy.
 The web session list badges sessions at 5,000+ requests (长会话/slow) as a
-reminder that this point has been reached. If you plan to uninstall bili, see
-the dsh "Before you uninstall" note in [docs/clients.md](docs/clients.md) — a
-bili-era session already over the model window cannot be continued by stock
-dsh after uninstall (#6972).
+reminder that this point has been reached.
+
+**Frequent nudges don't mean the context is running out.** Nudges fire on the
+growth of compressible content (`compress.nudgeGrowthTokens`, default one step
+per 50,000 tokens), independent of window occupancy — repeated appearances in
+a long session are normal rhythm, not a water-level alarm. The only real danger
+signals are usage reaching the forced-compaction line at `maxContextLimit`
+(default 75%, applied to the effective window after the output reservation is
+subtracted) and preflight firing when the input alone exceeds the window. To
+check actual headroom, read the `Nudge:` line on the `/acp` panel:
+`max compressible X < threshold 50000` means the compressible mass has not
+accumulated a full growth step yet — compressible anytime, not needed now.
 
 **Why does the first compaction wait until ~200k?** Compaction does not
 trigger on absolute window position but on growth intervals: by default the
@@ -440,22 +439,6 @@ until ~200k. To make it fire earlier: 1) trim the system prompt, disable
 unneeded tools, prune skills; 2) lower `compress.nudgeGrowthTokens` to ~50k;
 3) enable lean mode. Worked example in
 [docs/configuration.md](docs/configuration.md#why-the-first-compaction-waits-until-200k).
-
-**My omp conversation isn't compressing and I use the idle recap — why?** In
-native plugin mode (`bili plugin install omp`), omp's idle **recap**
-(`recap.enabled`, on by default; fires after `recap.idleSeconds`, default 240 s)
-and other ephemeral side turns (`/btw`, IRC auto-replies) reach the proxy bound
-to your **main session**: on the OpenAI wire they carry the parent session's
-`prompt_cache_key` while the host's `:side:` sub-id never serializes. Because such
-a turn ships the full tool table, bili treats it as a main turn — so if a
-compression nudge happens to be due at that moment, it lands in this throwaway
-request whose reply never enters history and whose tool calls are never executed:
-the nudge slot is consumed with no possible result, and repeated idle turns can
-trip the nudge self-heal suppression and delay soft compression until the
-preflight hard backstop fires (#4897/#4903). This is a known limitation, not data
-loss. Workaround today: set `"recap": { "enabled": false }` in omp's config (or
-lower `recap.idleSeconds`) to remove the trigger source; the root fix — host-side
-marking so these route to their own sub-session — is scoped in the decision request #4903.
 
 **Is bili transparent? How do I turn it off?** Unrecognized endpoints forward
 unchanged ([docs/clients.md](docs/clients.md)), and every mode reverses cleanly:
@@ -492,6 +475,24 @@ three wires (OpenAI Chat / Responses / Anthropic Messages, including
 cross-protocol conversion), #4433.
 
 **Does this work with [opencodex](https://github.com/lidge-jun/opencodex) (`ocx`) — the local Codex/Claude Code gateway with a ChatGPT account pool?** Same pattern: point the client at bili, and point bili at ocx through the `/bili/` prefix — OpenAI-style clients (chat completions and Responses, e.g. Codex) → `OPENAI_BASE_URL=http://localhost:8787/bili/http://127.0.0.1:10100/v1`; Anthropic-style clients → `ANTHROPIC_BASE_URL=http://localhost:8787/bili/http://127.0.0.1:10100`. A dummy key value satisfies clients that require one; it rides through untouched. Keep bili *in front of* ocx rather than behind it: ocx owns the provider credentials and the account pool at its final hop, so only this order keeps compression and pooling working together. Loopback needs no key between the two (ocx's default loopback bind reads no token); a non-loopback bind takes `OPENCODEX_API_AUTH_TOKEN` plus the `x-opencodex-api-key` header per its docs. Request models by ocx's `provider/model` id so routing is deterministic; as with any gateway, routed ids are opaque to bili's window lookup (declare them via `models.<name>.context`) and a mid-session account rebind invalidates the prefix cache (watch `KEY SWITCHES` in `/acp-cache`). Verified end-to-end over all three wires (OpenAI Chat / Responses / Anthropic Messages), bili 0.1.212 × ocx 2.97.0.
+
+**Can I combine bili with the [qoder-trae-workbuddy-switch](https://github.com/NextAgentX/qoder-trae-workbuddy-switch) quota gateway?**
+Yes — same `/bili/` prefix pattern: `http://localhost:8787/bili/http://127.0.0.1:5789x/v1`
+(OpenAI wire) or without `/v1` (Anthropic wire) + the gateway's sk-* key; ports
+57891 WorkBuddy / 57892 unified / 57894 Trae / 57895 Qoder. Caveats: ① the
+gateway's account stickiness reads ONLY the non-standard body field
+`metadata.conversation_id` (no header fallback) — clients that don't write it
+(Claude Code, Codex) get a per-request account draw from the pool, and each
+vendor account keeps its own prefix cache, so cross-turn prefix-cache hits ≈ 0;
+use a client that writes the field (Cursor/Cline) or set the gateway's pick
+mode to Sequential / keep one account in the allowlist; ② the unified gateway
+requires namespaced model names `<ns>:<model>` (bare names → 400) — declare
+their context windows under the providers key via `models.<name>.context`
+(#2317); ③ the Qoder lane reports zero token usage upstream → bili's usage
+stats degrade there (compression is unaffected — it runs on local tokenization);
+④ mid-conversation account switches invalidate the provider's prefix cache and
+stay invisible to bili's KEY SWITCHES attribution (the outbound key is always
+the stable sk-* gateway key). Full analysis: #5193.
 
 **Where are logs and session data stored?** Log:
 `~/.local/state/billion-context/bili.log` (also mirrored to stderr); session
@@ -530,7 +531,6 @@ above.
 ```bash
 bili --port 9000              # change listen port
 bili --host 0.0.0.0           # listen on all interfaces (see host note below)
-bili start --lane zcode       # declare which client lane a manual instance serves (#4368)
 bili --debug                 # verbose logging (also: set "debug": true in config)
 bili --passthrough           # forward without compression (smoke-test mode)
 bili --config ~/my-bili.json # use a different config file
@@ -549,15 +549,6 @@ bili --bin /path/to/client   # launcher: spawn this exact client binary instead 
 
 Flags override env vars and the config file. `bili --help` lists them all.
 
-### Performance tooling (`bili bench` / `bili fixture-gen`, #5460)
-
-Record-only performance harness: `bili bench <scenario>` boots the real proxy as a child process against an in-process deterministic fake upstream in throwaway XDG dirs (random ports, auto-update off), replays a seeded fixture as sequential full-resend rounds (the dsh plugin lane's traffic shape), then reads the child's `perf.sqlite` (#5460 P1) and prints a JSON artifact — `total_ms` p50/p95/max/min/mean, inbound/outbound byte totals, memory HWM, per-round errors. **It records, never judges:** slow metrics still exit 0; only harness failures (server never ready, every round failed, telemetry did not arm, mid-run crash) exit 1. Tolerance bands / baseline ratchet / FULL+nightly CI wiring are follow-ups (#5460 P3). `bili bench` with no scenario lists the catalog: `smoke-openai-tiny`, `proxy-append-openai-s-small`, `proxy-append-openai-s-med`, `proxy-append-anthropic-s-med`, `proxy-compress-openai-s-med` (declares a 16K window to force fold density), `proxy-append-openai-s-large` (~80 MiB fixture mirroring #5403 — nightly tier).
-
-```bash
-bili bench proxy-append-openai-s-med --rounds 3 --out report.json  # --keep-workdir keeps the throwaway dir; --dist PATH picks which dist/index.js to boot
-bili fixture-gen --seed 42 --msgs 2000 --shape anthropic > fx.json # pure function of seed/msgs/shape: same input ⇒ byte-identical output; --out FILE writes instead of stdout
-```
-
 ### Remote agents (`--host`)
 
 By default the proxy binds `127.0.0.1` and only accepts loopback connections. To serve agents on other machines: `bili --host 0.0.0.0` (or your LAN IP); remote agents point their model `baseURL` at `http://<this-host>:<port>/bili/…`.
@@ -572,7 +563,7 @@ By default the proxy binds `127.0.0.1` and only accepts loopback connections. To
 
 ### Log file
 
-All logs tee to `~/.local/state/billion-context/bili.log` by default (XDG state dir) and still print to stderr. Override with `"logFile"` in config or `ACP_LOG_FILE` (`off` disables the file). Auto-rotates at 10 MB (older lines are sealed into `bili.log.archive/` next to the file). Per-request cache-hit stats log as `[acp-usage] round N input=X cached=Y (cache hit Z%)` so you can measure prefix-cache health directly from the log.
+All logs tee to `~/.local/state/billion-context/bili.log` by default (XDG state dir) and still print to stderr. Override with `"logFile"` in config or `ACP_LOG_FILE` (`off` disables the file). Auto-rotates at 10 MB (`bili.log.old`). Per-request cache-hit stats log as `[acp-usage] round N input=X cached=Y (cache hit Z%)` so you can measure prefix-cache health directly from the log.
 
 ### Connection lifecycle tuning (#1982)
 
@@ -582,11 +573,9 @@ Client-facing connections close gracefully after the final response: when the pr
 
 The proxy checks npm on startup and every 3 minutes; a newer version is installed in place and a notice is logged — **restart `bili` to pick it up**, unless you enable opt-in self-restart (`--auto-restart-on-update` flag, env `ACP_AUTO_RESTART_ON_UPDATE=1`, or `"autoRestartOnUpdate": true` in config — default OFF): with zero in-flight requests it verifies the new install, stops accepting connections, drains, spawns a replacement on the same port, and exits once it accepts connections (clients reconnect automatically; session state survives on disk). Safety gates: zero in-flight through the drain window, an install sanity check before re-exec, and a 10-minute cooldown marker so a flapping version can never loop-restart; any failure resumes the original listener and falls back to the plain reminder.
 
-**Staggered rollout (#3619):** a discovered version is not applied immediately by automatic updates. Each instance draws ONE random moment inside a delay window (built-in default **15 min – 7 days**) and upgrades when it arrives; the drawn moment is persisted, so restarts never re-roll. Fleet upgrades therefore spread across the window instead of completing within minutes of a release, leaving time to catch a bad release mid-rollout (#3401/#3600/#3394). The window plus emergency controls live in a public policy file (`auto-update-policy.json` in this repo, fetched anonymously with ETag caching): `hold` freezes automatic upgrades fleet-wide, `blocked` skips listed versions, `pinned` sets an upgrade ceiling. Fail-open by design — an unreachable or malformed file simply falls back to local defaults, and the file can steer timing/skip/pin only, never what gets installed. Per-machine exits: manual `bili update` bypasses `hold`/stagger (still respects `blocked`/`pinned`), `"staggerMinDelayMs": 0` + `"staggerMaxDelayMs": 0` (or `BILI_UPDATE_STAGGER_MIN_MS`/`BILI_UPDATE_STAGGER_MAX_MS`) restore legacy immediate upgrades, and `ACP_AUTO_UPDATE=0` disables auto-updates entirely. Local version lock (#6804): `bili pin [duration]` (or the Updates tab in the panel) pins the installed version — checks keep reporting newer tag-channel versions but never install them until the pin expires or is released; a version installed from a prerelease/temp build (e.g. a CI `pr.N` tag) is likewise only reported — auto-upgrade follows the tag channel and only moves temp builds along it. Explicit installs (`bili update [version]`) and advisory repairs always take precedence. Full format and semantics: [docs/configuration.md → `update`](docs/configuration.md#update).
+**Staggered rollout (#3619):** a discovered version is not applied immediately by automatic updates. Each instance draws ONE random moment inside a delay window (built-in default **15 min – 48 h**) and upgrades when it arrives; the drawn moment is persisted, so restarts never re-roll. Fleet upgrades therefore spread across the window instead of completing within minutes of a release, leaving time to catch a bad release mid-rollout (#3401/#3600/#3394). The window plus emergency controls live in a public policy file (`auto-update-policy.json` in this repo, fetched anonymously with ETag caching): `hold` freezes automatic upgrades fleet-wide, `blocked` skips listed versions, `pinned` sets an upgrade ceiling. Fail-open by design — an unreachable or malformed file simply falls back to local defaults, and the file can steer timing/skip/pin only, never what gets installed. Per-machine exits: manual `bili update` bypasses `hold`/stagger (still respects `blocked`/`pinned`), `"staggerMinDelayMs": 0` + `"staggerMaxDelayMs": 0` (or `BILI_UPDATE_STAGGER_MIN_MS`/`BILI_UPDATE_STAGGER_MAX_MS`) restore legacy immediate upgrades, and `ACP_AUTO_UPDATE=0` disables auto-updates entirely. Local version lock (#6804): `bili pin [duration]` (or the Updates tab in the panel) pins the installed version — checks keep reporting newer tag-channel versions but never install them until the pin expires or is released; a version installed from a prerelease/temp build (e.g. a CI `pr.N` tag) is likewise only reported — auto-upgrade follows the tag channel and only moves temp builds along it. Explicit installs (`bili update [version]`) and advisory repairs always take precedence. Full format and semantics: [docs/configuration.md → `update`](docs/configuration.md#update).
 
 While the running process is behind the on-disk install ("stale"), the web UI shows a banner (running vs installed version, auto-restart state) and `GET /__bili/status` returns `{version, diskVersion, stale, autoRestartOnUpdate, advisory, updatePolicy, inFlight}` for scripting (`advisory` is the active critical-defect entry or `null`, see below; `updatePolicy` reports the #3619 rollout state — policy source, `hold`/`pinned`/`blocked`, and the pending staggered upgrade with its due time). Disable permanently via `"autoUpdate": false` in config or `ACP_AUTO_UPDATE=0`.
-
-To run with no unattended installs at all (`autoUpdate`, `advisoryCheck` and `storage.sqliteAutoDownload` together), see [Controlled updates](docs/configuration.md#controlled-updates-no-unattended-installs).
 
 In **plugin mode** (`bili opencode` / `bili pi` / `bili dsh` — the proxy runs embedded in a long-lived host), "restart bili" means restarting the **host**: the embedded process cannot exit on its own, so a host left open keeps serving whatever code it started with, silently missing every fix auto-update reports as installed (#1603). Enable `--auto-restart-on-update` to have it self-restart at a safe point, or run `/acp` (OpenCode hosts today — pi/dsh coverage tracked in #2084) — the status panel appends a one-line staleness warning (running vs installed version) whenever the on-disk install is ahead of the live process. Auto-update only ever replaces disk files and (optionally) the proxy process; **injected code inside the host process only takes effect after the host itself restarts** — so if the injection breaks at runtime mid-session (a disposed agent scope, a disabled plugin), model traffic goes direct and uncompressed until then. Since #3581 this state is visible instead of silent: the web UI shows a "takeover broken" banner (agent + refusal count) whenever a plugin reports its attribution gate degraded while no session is live, and `GET /__bili/status` / `/__bili/overview` expose the per-agent `attribution` state (`ok`/`none`/`threw`, refusal count, first-refusal timestamp). Background lanes that are agentless **by design** (e.g. dsh's title-generation sidecar) never carry an initiator, so their small one-shot calls go direct by definition; under the #3651 contract these normal interceptions are NEVER reported and therefore can never raise the banner. The banner fires only when the attribution lookup itself throws (an internal host error, e.g. a disposed agent scope), and then names what failed: the thrown error text, the masked endpoint, when the episode started, how many requests went uncompressed, the remedy (restart the host process), plus copy/submit-diagnostics buttons that prefill a GitHub issue.
 
@@ -605,8 +594,6 @@ A **long-lived** standalone proxy can keep holding stale OS-resolver state after
 ### Critical-defect advisories (forced updates)
 
 Independent of auto-update (#1481): even with `autoUpdate` off, the proxy polls a small companion npm package (`billion-context-advisories`, published by CI from this repo's [`advisories/`](advisories/) directory) on the same 3-minute cadence. Each advisory names a semver range of broken versions (`affected`), the exact version to install (`target` — which may be *older* than the current one, i.e. a rollback), and a user-facing `reason`. When the local version falls inside `affected`, bili force-installs `target` through the self-updater's full safety chain (cross-process lock, backup + verify + rollback; source checkouts and host-managed installs are refused with manual instructions instead) and warns prominently: a one-time `[advisory] ⚠️ …` log line per process per advisory id, a banner on the web UI showing the reason and the exact manual upgrade command, and the active entry under `advisory` in `/__bili/status`. The check is fail-open by design: an unreachable or malformed advisory source only produces a warning — model traffic is never blocked by it. Disable via config (`"advisoryCheck": false`) or env (`BILI_ADVISORY_CHECK=0`); point at a custom document with `"advisoryUrl"` / `BILI_ADVISORY_URL`.
-
-Turning `advisoryCheck` off also removes the emergency rollback; what you then own is described in [Controlled updates](docs/configuration.md#controlled-updates-no-unattended-installs).
 
 **Announcements** (#5548) — distinct from the defect advisory above, three sources feed the web-UI banners, and equal ids shadow in the order **local file > remote feed > built-in**: (1) *built-in* one-time notices rendered from the UI i18n strings; (2) *local* — drop JSON files into `<config dir>/announcements/*.json` (`~/.config/billion-context/announcements/` by default) and they render automatically: bilingual records with kind-derived color, npm-style `versions` targeting (`>=a.b.c`, `^`, `~`, `[lo hi]`, `||` lists), `percent` grey rollout, time windows, and per-kind priority — one bad file disables only itself; (3) *remote* — this repo's master branch [`announcements/remote.json`](announcements/remote.json) (CI-linted on every PR), fetched on the ~3-minute watcher cadence, whose last-known-good snapshot survives restarts and outages while malformed pushes are rejected; unreachable installs (firewalls) point `"remoteAnnouncementsUrl"` / `BILI_ANNOUNCEMENTS_URL` at a relay mirror of the same document. Dismissal follows each record's declared mode: `persistent` (default, content-addressed — editing a notice shows it again), `instance` (this process run only), or `always` (renders without a close button). Dismissing a built-in intro notice is recorded per install in bili's unified storage (SQLite by default; the MySQL backend works too), so it survives restarts — the old `upgrade-notices.json` state file remains only as fallback on legacy-only installs without a unified sidecar. The official feed currently ships an empty entry list.
 
@@ -627,7 +614,7 @@ What's inside (details in docs/configuration.md):
 
 - `providers` — per-provider routing table: upstream override, model context windows, per-provider/model compress tuning, wire-protocol declaration, compaction opt-in.
 - `compress` — three-level compression tuning (global → provider → model): thresholds, nudge cadence, preservation rules, prompts, tiers.
-- Server-level blocks — process-wide behavior, including the #2030 additions: `network` (timeouts / retry / keep-alive / preflight cadence), `persist` (session persistence format + tail), `sessions` (cap + GC policy), `update` (registry mirror + check interval), `diagnostics` (dumps, render-tag mode, injection switches), `fakeCompletion`, plus scalars `codexCompact` / `decompressTmpCap` and extensions `mitm.handshakeTimeoutMs`, `compat.noCacheControl`, `compat.keepResponseId`.
+- Server-level blocks — process-wide behavior, including the #2030 additions: `network` (timeouts / retry / keep-alive / preflight cadence), `persist` (session persistence format + tail), `sessions` (cap + GC policy), `update` (registry mirror + check interval), `diagnostics` (dumps, render-tag mode, injection switches), `fakeCompletion`, plus scalars `codexCompact` / `ccrRetrievalTtlMs` / `decompressTmpCap` and extensions `mitm.handshakeTimeoutMs`, `compat.noCacheControl`, `compat.keepResponseId`.
 
 Minimal example:
 
@@ -643,7 +630,7 @@ Knobs people look for first:
 
 - **Upstream proxy (firewall/GFW)** — routing the proxy's own outbound traffic through v2rayA/clash: full resolution order, empty-string = explicit direct, SOCKS5 rejection, both egress paths, and the `mitm://` vs `https://` key schemes live in [docs/configuration.md](docs/configuration.md) (Server Settings → `proxy`; Providers → key schemes).
 - **Wire-compat role rewrite (`compat.roles`)** — an upstream that rejects the `developer` role? Covered by [docs/configuration.md](docs/configuration.md) (Server Settings → `compat`) — including the learn-on-failure auto-fix that needs no configuration at all.
-- **Signed upstreams (body-covering signatures)** — a gateway whose requests carry a body-covering signature (CodeArts APIG's `SDK-HMAC-SHA256`, or gateway-invented headers like `x-ofm-signature`): the built-in scheme re-signs transparently on dsh; every other detected scheme is ALWAYS refused locally — signed requests are either re-signed+compressed or refused, never passed through unsigned — and bili keeps reminding at startup and in the web UI until it ships the scheme's re-signer (#1884/#2090) — with one permanent exception: `x-ofm-signature` (the dsh free-model plugin's EAC channel) is refused by POLICY rather than pending — its service side blocks bili-routed traffic and its terms forbid third-party interception/re-signing, so bili will never ship a re-signer for it; the reminders there carry the explanation plus your options (keep bili / after removing the plugin, route only the other models through the `/bili/` base-URL prefix so this channel stays direct with valid signatures / wait for an official mode) instead of a promise (#4632). Detection rules, per-scheme overrides, and `BILI_RESIGN` / `BILI_RESIGN_PASSTHROUGH` / `BILI_CODEARTS_REF` live in [docs/configuration.md](docs/configuration.md) (Server Settings → `resign`).
+- **Signed upstreams (body-covering signatures)** — a gateway whose requests carry a body-covering signature (CodeArts APIG's `SDK-HMAC-SHA256`, or gateway-invented headers like `x-ofm-signature`): the built-in scheme re-signs transparently on dsh; every other detected scheme is ALWAYS refused locally — signed requests are either re-signed+compressed or refused, never passed through unsigned — and bili keeps reminding at startup and in the web UI until it ships the scheme's re-signer (#1884/#2090). Detection rules, per-scheme overrides, and `BILI_RESIGN` / `BILI_RESIGN_PASSTHROUGH` / `BILI_CODEARTS_REF` live in [docs/configuration.md](docs/configuration.md) (Server Settings → `resign`).
 
 ### Pi built-in subagents
 
@@ -671,9 +658,9 @@ Where the value comes from, first hit wins: the plugin's
 `x-bili-plugin-conversation` (honored only alongside the `x-bili-plugin`
 marker header), then per-client headers (`x-claude-code-session-id`,
 `x-grok-session-id`/`x-grok-conv-id`, `x-mavis-session-id`,
-`agent-session-id`, `x-opencode-session-id`), then generic
-headers (`x-session-affinity`, `x-acp-session`, `x-conversation-id`,
-`x-session-id`, `x-opencode-session`, `session-id`/`session_id`), then body fields:
+`x-opencode-session-id`), then generic
+headers (`x-session-affinity`, `x-acp-session`, `x-session-id`,
+`x-opencode-session`, `session-id`/`session_id`), then body fields:
 `session_id` / `metadata.session_id` on the Responses wire, and
 `prompt_cache_key` promoted over the content-fingerprint fallback on the
 Responses/OpenAI/Anthropic wires.
@@ -704,7 +691,7 @@ client already supplied (e.g. a body `session_id` is forwarded upstream as
 
 ### Derived (child) sessions inherit the parent's compressed context (#1333, #1362)
 
-A child session (subagent/fork starting from an empty history) reports its lineage at birth — its identity registration carries `parentConversationId` and the proxy records a read-only `derivedFrom` link — so `decompress` / `search_context` fall back along the parent chain for content the child never saw itself (cycle-guarded, depth cap 8). Nothing is copied into the child, the parent is never modified; if the parent is unknown the child simply starts fresh. Per-lane parent signals (pi/omp `parentSession` header, OpenCode V1/V2 `parentID`): [docs/session-identity.md](docs/session-identity.md#derived-child-sessions-lineage-at-birth-1333-1362). claude/codex/dsh need nothing here: they share one session id across subagents or have no child-session concept at all.
+A child session (subagent/fork starting from an empty history) reports its lineage at birth — its identity registration carries `parentConversationId` and the proxy records a read-only `derivedFrom` link — so `decompress` / `search_context` fall back along the parent chain for content the child never saw itself (cycle-guarded, depth cap 8). Nothing is copied into the child, the parent is never modified; if the parent is unknown the child simply starts fresh. Per-lane parent signals (pi/omp `parentSession` header, OpenCode V1/V2 `parentID`): [docs/session-identity.md](docs/session-identity.md#derived-child-sessions-lineage-at-birth-1333-1362). claude/codex need nothing here: their subagents stamp the main session id too (the proxy separates those lanes by other signals). dsh mints a fresh session id per subagent spawn (verified against deepseek-harness @ 0.2.2-alpha.3, #5630), so its child conversations are already isolated by id.
 
 ### Running multiple instances (#3633)
 
@@ -731,7 +718,7 @@ Consequences for anyone tempted to put several instances behind one Service:
   that is never shared. Pointing two instances at the same RWX/NFS path does
   not give you a shared store — it gives you silent corruption behind a
   timeout. One RWO volume per instance, `storage.unified` included: "unified"
-  means one store *for that instance* (sessions + CAS in one
+  means one store *for that instance* (sessions + CCR + CAS in one
   `index.db`), not one store for the fleet.
 - **The workload that actually scales** is *many independent short-lived
   conversations* — one proxy per client or per lane — not *one long
@@ -767,7 +754,7 @@ The proxy rewrites each session's state file every turn of a long session; on Wi
 
 ### Session file cleanup (#1082)
 
-Short-lived sessions leave small state files behind that are never resumed. Cleanup is **opt-in** (`BILI_SESSION_GC=1`; off by default — session files are user data, no silent deletion policy): when enabled, bili sweeps the sessions dir at boot and hourly and deletes a file only when BOTH hold — older than `BILI_SESSION_GC_MAX_AGE_DAYS` (default 7 days) AND never compressed with its newest request body ≤ `BILI_SESSION_GC_MAX_TOKENS` tokens (default 1M) — so deletion loses nothing but bytes. compressed sessions are never deleted; every deletion is audit-logged. Full policy: [docs/configuration.md](docs/configuration.md#environment-variables).
+Short-lived sessions leave small state files behind that are never resumed. Cleanup is **opt-in** (`BILI_SESSION_GC=1`; off by default — session files are user data, no silent deletion policy): when enabled, bili sweeps the sessions dir at boot and hourly and deletes a file only when BOTH hold — older than `BILI_SESSION_GC_MAX_AGE_DAYS` (default 7 days) AND never compressed with its newest request body ≤ `BILI_SESSION_GC_MAX_TOKENS` tokens (default 1M) — so deletion loses nothing but bytes. CCR content stores follow their session file's lifecycle; compressed sessions are never deleted; every deletion is audit-logged. Full policy: [docs/configuration.md](docs/configuration.md#environment-variables).
 
 ### Storage maintenance CLI (#3928)
 
@@ -781,7 +768,6 @@ bili sessions restore <id>       # bring an archived session back from the log l
 bili sessions foreign-blocks     # (#5312) list fold blocks whose covered messages never belonged to this transcript — dry-run; --apply reversibly archives them, --restore <sid>:<bid> brings one back
 bili storage gc [--days N] [--vacuum full|incremental] [--dry-run]
                                  # print the sweep plan (sessions past retention, zero-ref content rows, ~pages reclaimable), then run the same gc() the HTTP endpoint calls; --dry-run stops after the plan
-bili storage migrate [--dry-run]  # (#5599) one-shot bulk import of every legacy JSON session into the unified SQLite index with per-session digest reconciliation (imported / indexed / drifted / failed); read-only over the JSON files — archive/delete them yourself once the report is clean; --dry-run plans without writing
 bili storage backup [--keep N]   # online-consistent index.db snapshot into <sessions>/backups/ (VACUUM INTO —
                                  # never rewrites the source, no exclusive lock, safe while a proxy runs); the
                                  # snapshot is quick_check-verified before it counts; keeps the newest N (default 3)
@@ -795,7 +781,7 @@ bili storage repair [--from f.db] # with --from: verify the source (quick_check 
                                  # survives). Both swap paths refuse to run while another live process holds index.db.lock.
 ```
 
-`archive`/`restore`/`gc`/`migrate` require the unified store (`BILI_STORAGE_UNIFIED=sqlite|shadow|full` or `storage.unified` in the config file — the default is now pure sqlite) — legacy-only installs refuse with a hint. `--days` defaults to `storage.archiveAfterDays` (365). No scheduler: these run on demand. All commands accept `--json`.
+`archive`/`restore`/`gc` require the unified store (`BILI_STORAGE_UNIFIED=sqlite|shadow|full` or `storage.unified` in the config file — the default is now pure sqlite) — legacy-only installs refuse with a hint. `--days` defaults to `storage.archiveAfterDays` (365). No scheduler: these run on demand. All commands accept `--json`.
 
 **Backup & repair (#7156, 2026-11-20 production incident).** A 3.2 GB index.db proved corrupt (foreign second writer, #7156) and the only recovery path was a hand-rolled `.recover`-equivalent plus manual file surgery — those two manual moves are now the `backup`/`repair` commands above. Operational discipline that keeps the incident from recurring: run `bili storage backup` on a schedule (the retention flag is the only state it keeps), and keep **exactly one** long-lived bili process per sessions dir — a second live writer is the corruption mode, and every storage command now detects a live foreign writer and refuses rather than contending.
 
@@ -807,7 +793,7 @@ bili storage repair [--from f.db] # with --from: verify the source (quick_check 
 
 Early. Protocol handling and compression work against mock tests (500+ passing). Real-model integration testing is the next milestone. Expect rough edges.
 
-Client-side entries for pi / omp / opencode ship inside `billion-context` (`dist/agent/*.js`): pi gets both the in-process engine (default, #1988) and the server-based native (`BILI_PI_INPROC=0`), while omp / opencode ride the cooperative-proxy path. See the **"Which do I need?"** section above for how `billion-context`, the standalone `opencode-acp`, and the deprecated `billion-context-pi` relate.
+Client-side plugins for pi / omp / opencode ship inside `billion-context` (`dist/agent/*.js`) for the cooperative-proxy path. See the **"Which do I need?"** section above for how `billion-context`, the standalone `billion-context-pi`, and `opencode-acp` relate.
 
 ## Attribution requirement (one term on top of MIT)
 

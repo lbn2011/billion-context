@@ -28,7 +28,7 @@
 import type { CoreMessage, CompressionBlock } from "../../kernel/src/types.js";
 import type { BlockView } from "../session.js";
 import { refToIndex } from "../../kernel/src/refs.js";
-import { sha256Hex, normalizeMessageRole, type BlockRow, type CcrEntryRow, type IngestSessionInput, type MessageRow, type RefRow, type SessionRow } from "./store.js";
+import { sha256Hex, type BlockRow, type CcrEntryRow, type IngestSessionInput, type MessageRow, type RefRow, type SessionRow } from "./store.js";
 import { CcrLedgerRow, hydrateSlimCcrStore, isEmptyStateValue, slimCcrEnvelope, splitKstate } from "./slim.js";
 import { log as loggerLog } from "../logger.js";
 import { splitMediaContent, identityOfStoredContent } from "./identity.js";
@@ -38,7 +38,7 @@ import { splitMediaContent, identityOfStoredContent } from "./identity.js";
  * (src/state-hydration.ts), not hand-kept: the hand list had already drifted
  * (#4192). The loader rebuilds the state object in exactly this order.
  */
-import { COMPRESSION_STATE_FIELDS as MERGE_STATE_FIELDS, REF_FLOOR_RAW_ID } from "../state-hydration.js";
+import { COMPRESSION_STATE_FIELDS as MERGE_STATE_FIELDS } from "../state-hydration.js";
 import { KSTATE_RESIDUAL_FIELDS } from "./egress-block.js";
 
 /** Fields owned by dedicated tables/columns — never inside kstate_json. */
@@ -68,7 +68,8 @@ export interface LegacySessionLike {
      *  lowest seqs (they are the oldest evidence). Consumed by the full
      *  ingest only; the delta planner falls back to the full path while it is
      *  present (its rows would otherwise be skipped as "trusted prefix"). */
-     decompositionLog?: CoreMessage[];
+    decompositionLog?: CoreMessage[];
+    contentStore?: { version: 1; byHash: Record<string, string>; byRef: Record<string, unknown> };
 }
 
 interface IngestPlan extends IngestSessionInput {
@@ -136,6 +137,7 @@ export function toLegacyLike(s: {
     lastMessagesFolded?: boolean;
     pluginSnapshot?: LegacySessionLike["pluginSnapshot"];
     decompositionLog?: LegacySessionLike["decompositionLog"];
+    contentStore?: LegacySessionLike["contentStore"];
 }): LegacySessionLike {
     return {
         id: s.id,
@@ -150,6 +152,7 @@ export function toLegacyLike(s: {
         lastMessagesFolded: s.lastMessagesFolded,
         pluginSnapshot: s.pluginSnapshot,
         decompositionLog: s.decompositionLog,
+        contentStore: s.contentStore,
     };
 }
 
@@ -224,31 +227,13 @@ export function planStoredMessageRow(m: CoreMessage): HandoffReplyStashRow {
     };
 }
 
-/** #6878: the raw ids already summarized by an ACTIVE block — the tail
- *  (lastMessages) is the folded visible tail by contract, so rows whose
- *  originals a live block covers must not ride the pointer sequence. A fork
- *  child replays the parent's full raw history as its tail; without this
- *  filter the adopted blocks' coverage is double-counted (block summaries +
- *  the same raw text again), inflating the context estimate by orders of
- *  magnitude and burning the preflight budget on bytes the blocks already
- *  summarize. Rows stay in the LOG (interned) so block startSeq/endSeq and
- *  ref resolution keep working; only the tail pointer drops them.
- *
- *  #2960 ⑤: applies ONLY to fork children (metadata.derivedFromSessionId
- *  set by maybeAdoptForkBlocks). A normal session's raw tail (mid-turn) is
- *  the durable record of everything the client ever sent — the unified table
- *  must hold it in full even when the envelope truncates it (#2960 ⑤ pin).
- *  The fork child's raw tail is a REPLAY of the parent's history, not the
- *  child's own durable record, so the filter is safe there. */
- function coveredTailIds(session: LegacySessionLike): Set<string> {
-    const derived = session.metadata?.derivedFromSessionId;
-    if (typeof derived !== "string" || derived.length === 0) return new Set();
-    const ids = new Set<string>();
-    for (const b of session.state.blocks) {
-        if (!b.active) continue;
-        for (const id of b.effectiveMessageIds) ids.add(id);
-    }
-    return ids;
+/** Position-independent ingest dedupe identity of a CoreMessage (#4390/#8206).
+ *  Matches the `messages.identity` column written by planIngest without
+ *  touching ingestSerializations instrumentation. */
+export function coreMessageIdentity(m: CoreMessage): string {
+    const raw = serializeForStore(m);
+    const split = splitMediaContent(raw);
+    return identityOfStoredContent(split.content);
 }
 
 /** Builds rows + pointer sequences. Pure: no database touched, so tests can
@@ -269,7 +254,7 @@ export function planIngest(session: LegacySessionLike): IngestPlan {
         ingestSerializations.count++;
         const parsed = JSON.parse(raw) as { role: string; contentType?: string };
         const split = splitMediaContent(raw);
-        const entry = { msgId: m.id, content: split.content, hash: split.hash, role: normalizeMessageRole(parsed.role), kind: parsed.contentType ?? "message", media: split.media };
+        const entry = { msgId: m.id, content: split.content, hash: split.hash, role: parsed.role, kind: parsed.contentType ?? "message", media: split.media };
         // #4390: the cross-save JOIN key is the POSITION-INDEPENDENT identity
         // (stored-bytes serialization minus id/wireIndex). content_hash stays
         // the byte-faithful CAS key; only the join moves to identity.
@@ -286,14 +271,7 @@ export function planIngest(session: LegacySessionLike): IngestPlan {
     // seqs so the stored log reads oldest-evidence-first.
     if (session.decompositionLog && session.decompositionLog.length > 0) session.decompositionLog.forEach(intern);
     const pluginSnapshotSeqs = session.pluginSnapshot ? session.pluginSnapshot.map(intern) : null;
-    // #6878: intern every tail row (the log must keep them for block
-    // startSeq/endSeq + ref resolution) but the POINTER sequence drops the
-    // rows an active block already covers — the tail is the folded visible
-    // tail, not the raw replay.
-    const covered = coveredTailIds(session);
-    const tailSeqs = session.lastMessages
-        ? session.lastMessages.map((m) => ({ seq: intern(m), id: m.id })).filter((e) => !covered.has(e.id)).map((e) => e.seq)
-        : null;
+    const tailSeqs = session.lastMessages ? session.lastMessages.map(intern) : null;
 
     return finishPlan(session, byRawRef, log, pluginSnapshotSeqs, tailSeqs);
 }
@@ -404,12 +382,6 @@ export function planIngestDelta(
     const byRawRef = session.state.messageRefs.byRaw;
     const log: LogEntry[] = [];
     const appended: number[] = [];
-    // #6878: same tail-derivation rule as the full path — intern every new
-    // row (the log keeps them) but the pointer sequence drops the rows an
-    // active block already covers. The trusted prefix is the previous save's
-    // tailSeqs, which the full path already filtered; a pre-fix stored tail
-    // self-heals on the next full re-ingest.
-    const covered = coveredTailIds(session);
     for (let i = trustedLen; i < tail.length; i++) {
         const m = tail[i];
         const raw = serializeForStore(m);
@@ -420,14 +392,14 @@ export function planIngestDelta(
         // watermark); ingestSession renumbers from max(seq)+1 inside the
         // transaction when a fold left rows above the trusted tip.
         const seq = watermark + 1 + log.length;
-        if (!covered.has(m.id)) appended.push(seq);
+        appended.push(seq);
         log.push({
             seq,
             msgId: m.id,
             content: split.content,
             hash: split.hash,
             identity: identityOfStoredContent(split.content),
-            role: normalizeMessageRole(parsed.role),
+            role: parsed.role,
             kind: parsed.contentType ?? "message",
             ref: byRawRef[m.id] ?? null,
             ...(split.media.length > 0 ? { media: split.media } : {}),
@@ -579,7 +551,7 @@ function finishPlan(
             // recomputes nothing — same bytes, same utf8, same sha256).
             summaryHash: sha256Hex(summaryJson),
             oneHash: oneJson === null ? null : sha256Hex(oneJson),
-            supersedesBlockId: b.supersedesBlockId ?? null,
+            supersedesBlockId: null,
             active: b.active,
             createdAt: b.createdAt,
             coveredHash: sha256Hex(JSON.stringify(covered)),
@@ -599,11 +571,6 @@ function finishPlan(
         if (!knownBlockIds.has(blockId)) orphanEntries[blockId] = { one: view.one, full: view.full };
     }
     const orphansJson = Object.keys(orphanEntries).length > 0 ? JSON.stringify(orphanEntries) : null;
-    // #5589-C × #6785: NO block rows at all means the live view is complete
-    // authority over the journal — a null/empty journal is an authoritative
-    // clear, not a trimmed live map. Blocks present ⇒ the map may be
-    // LazyBlockContents-trimmed and the journal merges (#4216/#4242).
-    const orphansAuthoritative = session.state.blocks.length === 0;
 
     const deadRefs = (session.state.deadRefs ?? []).map((ref, ord) => ({
         ord,
@@ -611,6 +578,33 @@ function finishPlan(
         refNum: refToIndex(ref) ?? Number.MAX_SAFE_INTEGER,
         recordedAt: session.lastSeen,
     }));
+
+    const ccrEntries: CcrEntryRow[] = session.contentStore
+        ? Object.entries(session.contentStore.byRef).map(([key, value], ord): CcrEntryRow => {
+              const content = JSON.stringify(value);
+              // #6785 step 6: the orig half — the kernel invariant
+              // (content-store.ts storeOriginal) pins byHash[entry.hash]
+              // as the original text behind each entry; the slim column
+              // keeps no bytes, so the CAS row must carry them.
+              const entry = value as { hash?: unknown } | null;
+              const origKey = entry !== null && typeof entry === "object" && typeof entry.hash === "string" ? entry.hash : null;
+              if (origKey === null) {
+                  // Hashless/null entry (fork-receipt stubs): no original
+                  // exists, so the row is complete as-is — "" keeps it
+                  // slim-hydratable (null would mark the WHOLE store
+                  // file-lane-authoritative and drop the orphan byHash half).
+                  return { ord, key, content, contentHash: sha256Hex(content), origContent: "", origHash: sha256Hex("") };
+              }
+              const stored = session.contentStore!.byHash[origKey];
+              // A missing byHash entry (bytes absent from memory/sidecar)
+              // must land as null, not "": "" would look like a legitimate
+              // empty original and the slim store would reconstruct an
+              // empty original instead of degrading to the file lane
+              // (getCcrEntries null contract, store.ts).
+              const orig = stored === undefined ? null : stored;
+              return { ord, key, content, contentHash: sha256Hex(content), origContent: orig, origHash: orig === null ? null : sha256Hex(orig) };
+          })
+        : [];
 
     // #7577 D4: egress-on sessions do not persist tsStamps/tokenSnapshot/
     // lastPassIds in the kstate column: tsStamps is derived on load from the
@@ -672,7 +666,6 @@ function finishPlan(
         createdAt: session.createdAt,
         updatedAt: session.lastSeen,
         orphansJson,
-        orphansAuthoritative,
         nextBlockId: session.state.nextBlockId,
         nextRunId: session.state.nextRunId,
         metaJson: JSON.stringify(session.meta),
@@ -680,23 +673,13 @@ function finishPlan(
         metadataJson: JSON.stringify(session.metadata),
         kstateJson: JSON.stringify(kstateColumn),
         tailJson: JSON.stringify({ pluginSnapshotSeqs, tailSeqs, tailFolded: session.lastMessagesFolded === true }),
-        // #7755: CCR removed — the ccr_json column is no longer written. The
-        // ingest upsert never overwrites an existing value (see store.ts), so
-        // pre-#7755 envelopes stay intact in the DB (owner ruling: existing
-        // data is neither migrated, read, nor destroyed).
-        ccrJson: null,
+        // #6785 step 6: slim envelope — the column keeps key→hash only; the
+        // original bytes live in the CAS behind ccr_entries and are re-fetched
+        // on read (byte-identical by construction).
+        ccrJson: session.contentStore ? JSON.stringify(slimCcrEnvelope(session.contentStore)) : null,
     };
 
-    return { session: sessionRow, messages, blocks, deadRefs, refs, stateFields, pluginSnapshotSeqs, tailSeqs, orphanJournalGeneration: orphanJournalGenerationOf(session) };
-}
-
-/** #5597-C: the plan's authoritative-clear generation — bumped by
- *  resetSessionCompression when a rebase empties blockContents for good. The
- *  store compares it with the persisted row and drops the orphan journal on
- *  an increase; an ordinary save (no bump) merges as before. */
-function orphanJournalGenerationOf(session: { metadata?: Record<string, unknown> }): number {
-    const value = session.metadata?.orphanJournalGeneration;
-    return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+    return { session: sessionRow, messages, blocks, deadRefs, refs, ccrEntries, stateFields, pluginSnapshotSeqs, tailSeqs };
 }
 
 /** Rebuilds the legacy load view from unified rows alone. */
@@ -731,9 +714,10 @@ interface LegacyViewRows {
         metadataJson: string;
         kstateJson: string;
         tailJson: string;
+        ccrJson: string | null;
         orphansJson?: string | null;
     };
-    messages: { seq: number; msgId: string; ref: string | null; content: string; ts?: number | null }[];
+    messages: { seq: number; msgId: string; ref: string | null; content: string }[];
     blocks: { blockId: string; summary: string; one: string | null; payloadJson: string }[];
     deadRefs: { ord: number; ref: string }[];
     refs: { ord: number; rawId: string; ref: string }[];
@@ -751,31 +735,20 @@ interface LegacyView {
     lastMessages?: CoreMessage[];
     lastMessagesFolded?: boolean;
     pluginSnapshot?: CoreMessage[];
+    contentStore?: LegacySessionLike["contentStore"];
     /** #4390: tail/pluginSnapshot pointers whose backing row is missing. */
     tailGaps?: number;
 }
 
 type BlockContents = LegacyView["blockContents"];
 
-/** Shared by full-view and resident-field reads; each page is released after parsing.
- *  #7335: a poisoned summary/one CAS row (stored bytes no longer parse) is skipped and
- *  reported through `skipped` instead of aborting the whole load — the block's state row
- *  survives, completeBlockContents falls back to the block's own inline summary for the
- *  missing text, and the next full ingest re-points the row at the synthesized content. */
-export function appendBlockContents(
-    contents: BlockContents,
-    rows: Pick<LegacyViewRows["blocks"][number], "blockId" | "summary" | "one">[],
-    skipped?: { table: "messages" | "blocks"; key: string; error: string }[],
-): void {
+/** Shared by full-view and resident-field reads; each page is released after parsing. */
+export function appendBlockContents(contents: BlockContents, rows: Pick<LegacyViewRows["blocks"][number], "blockId" | "summary" | "one">[]): void {
     for (const b of rows) {
-        try {
-            contents.set(b.blockId, {
-                one: b.one === null ? null : (JSON.parse(b.one) as BlockView),
-                full: JSON.parse(b.summary) as BlockView,
-            });
-        } catch (err) {
-            skipped?.push({ table: "blocks", key: `content:${b.blockId}`, error: String(err) });
-        }
+        contents.set(b.blockId, {
+            one: b.one === null ? null : (JSON.parse(b.one) as BlockView),
+            full: JSON.parse(b.summary) as BlockView,
+        });
     }
 }
 
@@ -805,17 +778,13 @@ export class LegacyViewBuilder {
     private readonly blocks: unknown[] = [];
     private readonly blockContents: BlockContents = new Map();
     private readonly messagesBySeq = new Map<number, CoreMessage>();
+    private ccrRows: readonly CcrLedgerRow[] = [];
     private orphanViews?: Record<string, { one: unknown; full: unknown }>;
     private stateFieldsRows: Record<string, string> | null = null;
     /** The kstate column as stored — needed by applyStateFieldsRows to
      *  tell an older build's default from a value written after the rows
      *  (#7574 rollback). */
     private columnKstate: Record<string, unknown> = {};
-    /** #7335 poison-row isolation: rows whose stored bytes no longer parse as
-     *  JSON are skipped and recorded here instead of aborting the whole load —
-     *  before this, one bad row threw out of finish() and the session was
-     *  rebuilt from scratch (all blocks and refs discarded). */
-    readonly skippedCorruptRows: { table: "messages" | "blocks"; key: string; error: string }[] = [];
 
     constructor(
         private readonly session: LegacyViewRows["session"],
@@ -834,14 +803,11 @@ export class LegacyViewBuilder {
         const byRef: Record<string, string> = {};
         for (const r of refs) {
             byRaw[r.rawId] = r.ref;
-            // "BLOCKED" and the ref floor (#2592/F5, REF_FLOOR_RAW_ID) are
-            // byRaw-only tokens: the in-memory map keeps the inverse
-            // projection strictly mNNNNN→rawId. Admitting either into byRef
+            // "BLOCKED" is a byRaw-only token: the in-memory map keeps the
+            // inverse projection strictly mNNNNN→rawId. Admitting it into byRef
             // mints a key the persisted state never had (#2671 soak: sub-agent
-            // sessions with protected messages drifted on every save; #5589:
-            // the floor row drifted every Codex native-compaction session on
-            // every sampled verify → watermark drop + envelope freeze).
-            if (r.ref !== "BLOCKED" && r.rawId !== REF_FLOOR_RAW_ID && byRef[r.ref] === undefined) byRef[r.ref] = r.rawId;
+            // sessions with protected messages drifted on every save).
+            if (r.ref !== "BLOCKED" && byRef[r.ref] === undefined) byRef[r.ref] = r.rawId;
         }
 
         const state = this.state;
@@ -875,13 +841,9 @@ export class LegacyViewBuilder {
 
     /** #6785 step 8: the unbounded CompressionState field rows (state_fields
      *  table). Call AFTER constructing, BEFORE finish(); rows overlay the
-     *  column values (legacy sessions have no rows → column serves).
-     *  Applied immediately (idempotent — finish() re-applies): callers that
-     *  feed messages before the state fields (cold-view stamping, #6818)
-     *  must see the row-backed values at addMessages time. */
+     *  column values (legacy sessions have no rows → column serves). */
     addStateFields(fields: Record<string, string>): void {
         this.stateFieldsRows = fields;
-        this.applyStateFieldsRows();
     }
 
     /** #6785 step 8: apply the row-backed state fields OVER the column
@@ -910,24 +872,12 @@ export class LegacyViewBuilder {
     }
 
     addBlocks(rows: LegacyViewRows["blocks"]): void {
-        for (const b of rows) {
-            try {
-                this.blocks.push(JSON.parse(b.payloadJson));
-            } catch (err) {
-                this.skippedCorruptRows.push({ table: "blocks", key: String(b.blockId), error: String(err) });
-            }
-        }
-        appendBlockContents(this.blockContents, rows, this.skippedCorruptRows);
+        for (const b of rows) this.blocks.push(JSON.parse(b.payloadJson));
+        appendBlockContents(this.blockContents, rows);
     }
 
     addMessages(rows: LegacyViewRows["messages"]): void {
-        for (const m of rows) {
-            try {
-                this.messagesBySeq.set(m.seq, JSON.parse(m.content) as CoreMessage);
-            } catch (err) {
-                this.skippedCorruptRows.push({ table: "messages", key: `seq=${m.seq}`, error: String(err) });
-            }
-        }
+        for (const m of rows) this.messagesBySeq.set(m.seq, JSON.parse(m.content) as CoreMessage);
     }
 
     /** #6785 step 6: the ccr_entries ledger (CAS content) that backs a slim
@@ -986,19 +936,59 @@ export class LegacyViewBuilder {
             lastMessagesFolded: tail.tailFolded,
         };
         if (pluginSnapshot) out.pluginSnapshot = pluginSnapshot;
+        out.contentStore = resolveCcrContentStore(s.ccrJson, this.ccrRows, s.sessionId);
         return out;
     }
 }
 
+/**
+ * #6785 step 6: the ONE definition of "what does a sessions.ccr_json column
+ * mean" — shared by the builder (finish), the verifier header and
+ * loadLegacyView, so the slim/full/legacy degradation rule cannot drift
+ * between legs. Slim envelope → hydrate from the CAS-backed ledger; a slim
+ * row whose ledger is empty or still carries legacy NULL-orig rows is an
+ * inconsistency: no store (the file lane still has it), never a partial one.
+ * Full (pre-step-6) envelopes parse verbatim. Corrupt JSON → undefined.
+ *
+ * #7574: no longer a SILENT degradation. The one way this shape arises in
+ * practice is a rollback: an older build (everything before the unified
+ * storage) parses the slim column as if it were the old full envelope, so
+ * its save rewrites the ledger rows to the bare `{ hash }` stubs it saw and
+ * drops the link to the original text. Those texts cannot be linked back —
+ * the session loads without its content store and the log says why (the
+ * nine row-backed state fields DO come back, see applyStateFieldsRows).
+ */
+export function resolveCcrContentStore(
+    ccrJson: string | null,
+    ccrRows: readonly CcrLedgerRow[],
+    sessionId = "?",
+): LegacyView["contentStore"] {
+    if (ccrJson === null) return undefined;
+    try {
+        const head = JSON.parse(ccrJson) as { ccrSlim?: number };
+        if (head.ccrSlim === 1) {
+            const store = hydrateSlimCcrStore(JSON.parse(ccrJson) as Parameters<typeof hydrateSlimCcrStore>[0], ccrRows);
+            if (store === null && ccrRows.length > 0) {
+                const linkDropped = ccrRows.some((r) => r.origContent === null);
+                loggerLog("warn", `[storage] session=${sessionId}: the content store could not be rebuilt from its ${ccrRows.length} ledger row(s) (${linkDropped
+                    ? "the rows carry no original text — this is what an older build leaves behind after it saved this session; those tool-output and file-read texts cannot be restored"
+                    : "a body the content table no longer has, or a key the ledger no longer lists"}) — the session is loaded without it`);
+            }
+            return store ?? undefined;
+        }
+        return JSON.parse(ccrJson) as LegacyView["contentStore"];
+    } catch {
+        return undefined;
+    }
+}
+
 /** Compatibility wrapper for callers that already hold all rows. */
-export function loadLegacyView(rows: LegacyViewRows, stateFieldsRows?: Record<string, string> | null, orphanViews?: Record<string, { one: unknown; full: unknown }>): LegacyView {
+export function loadLegacyView(rows: LegacyViewRows, ccrRows?: readonly CcrLedgerRow[], stateFieldsRows?: Record<string, string> | null, orphanViews?: Record<string, { one: unknown; full: unknown }>): LegacyView {
     const builder = new LegacyViewBuilder(rows.session, rows.refs, rows.deadRefs);
-    // #6818: row-backed state fields (tsStamps) must be effective BEFORE
-    // addMessages — the per-message provenance check reads state.tsStamps.
-    if (stateFieldsRows) builder.addStateFields(stateFieldsRows);
     builder.addBlocks(rows.blocks);
     builder.addMessages(rows.messages);
     if (ccrRows) builder.addCcrEntries(ccrRows);
+    if (stateFieldsRows) builder.addStateFields(stateFieldsRows);
     if (orphanViews !== undefined) builder.addOrphanViews(orphanViews);
     return builder.finish();
 }

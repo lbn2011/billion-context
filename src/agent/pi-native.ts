@@ -24,21 +24,21 @@
 // co-resident legacy billion-context-pi entry and warn — see
 // warnLegacyBcpCoResident (#939).
 
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { ensureProxyRunning, LAUNCHER_DEFAULT_HOST, SPAWN_BUDGET_MS, STALE_CLIENT_RESTART_SIGNAL } from "../launcher.js";
+import { ensureProxyRunning, LAUNCHER_DEFAULT_HOST, SPAWN_BUDGET_MS } from "../launcher.js";
+import { piPackageStrings } from "../plugin-install.js";
 import { createBiliPlugin, createPiDirectSendGuard, piDeclaredWindowForDirect } from "./pi.js";
-import { isLegacyBcpEntry, legacyBcpEntriesIn, markNativeHost, nativeAttachOrigin, nativeBootstrapGate, nativeProxyScriptPath, proxyEnvOrigin, setNativeOriginWaiter, singleFlight } from "./native-bootstrap.js";
-import { VERSION } from "../version.js";
+import { isLegacyBcpEntry, markNativeHost, nativeAttachOrigin, nativeBootstrapGate, nativeProxyScriptPath, proxyEnvOrigin, setNativeOriginWaiter, singleFlight } from "./native-bootstrap.js";
 import { loadConfigFile } from "../config.js";
 import { getInlineEngine } from "./inline-engine-ref.js";
 import { INLINE_ORIGIN } from "./inline-origin.js";
 import { installNativeFetchIntercept, noteRoutedOrigin, observeRoutedOrigin, readyOrigin, setDeclaredModelEndpoints, type NativeInterceptState } from "./native-intercept.js";
 import { loadDeclaredModelEndpoints } from "../model-endpoints.js";
-import { armNativeLane, verifyAttachAndRecover as verifyAttachAndRecoverShared, type NativeLaneSpec } from "./native-attach.js";
 import { installInlineTransport } from "./pi-inline.js";
 import { installNativeWebSocketIntercept } from "./native-ws-intercept.js";
-import { fetchProxyVersion, fetchStatus } from "./shared.js";
+import { fetchProxyVersion, fetchStatus, waitForProxyVersion } from "./shared.js";
 import { logHostEvent } from "./host-log.js";
 
 // Shared plumbing lives in native-bootstrap.ts (side-effect-free — importing
@@ -82,10 +82,17 @@ export function planNativePi(env: NodeJS.ProcessEnv, fileInline: boolean | undef
     // Explicit choices keep the historical precedence — an explicit env OFF
     // still suppresses a file-true value (env > file, #3278 contract):
     if (!inlineEnvOff && (inlineEnvOn || fileInline === true)) return { mode: "inline" };
-    const attachOrigin = nativeAttachOrigin(env) ?? proxyEnvOrigin(env);
-    // An ANNOUNCED attach target beats the #5428 inline default: `bili pi`
-    // sets BILLION_CONTEXT_PROXY before the child starts, and its launcher
-    // proxy must keep serving that child.
+    // #5645: an inherited INLINE_ORIGIN is not an announced attach target. The
+    // inline placeholder (src/inline-engine.ts) only means something to the
+    // process that booted the in-process engine. It appears in a process's
+    // INITIAL env ONLY when that process is a nested child (e.g. a pi-subagents
+    // acp_delegate session spawned with {...process.env}) of an inline parent.
+    // Such a child must run ITS OWN in-process engine (#5428 default) rather than
+    // attach to a host that never listens — so discount the placeholder and let
+    // the child resolve its own posture below. A REAL launcher origin (`bili pi`
+    // sets a live proxy) is untouched and still beats the default.
+    const rawAttach = nativeAttachOrigin(env) ?? proxyEnvOrigin(env);
+    const attachOrigin = rawAttach === INLINE_ORIGIN ? undefined : rawAttach;
     if (attachOrigin !== undefined) return { mode: "attach", attachOrigin };
     // #5428 default flip (supersedes #4687): with NO explicit choice anywhere
     // (env unset/blank AND file unset) the lane runs INLINE in-process. Reach
@@ -96,7 +103,25 @@ export function planNativePi(env: NodeJS.ProcessEnv, fileInline: boolean | undef
     return { mode: "spawn" };
 }
 
-export { isLegacyBcpEntry, legacyBcpEntriesIn };
+export { isLegacyBcpEntry };
+
+/** packages[] entries in one pi settings.json that load billion-context-pi. */
+export function legacyBcpEntriesIn(file: string): string[] {
+    let text: string;
+    try {
+        text = fs.readFileSync(file, "utf8");
+    } catch {
+        return [];
+    }
+    try {
+        const parsed = JSON.parse(text) as { packages?: unknown };
+        // #3131: string specs only — object entries ({source: "…"}) stringify
+        // to "[object Object]" and can never match.
+        return piPackageStrings(parsed.packages).filter(isLegacyBcpEntry);
+    } catch {
+        return [];
+    }
+}
 
 // Co-residence net for manual installs (#939): `bili plugin install pi`
 // strips legacy entries from the GLOBAL settings, but a project-scope entry
@@ -137,36 +162,17 @@ state.declaredWindowForDirect = piDeclaredWindowForDirect;
 
 async function bootstrap(): Promise<string | undefined> {
     try {
-        const handle = await (_ensureProxyForTest ?? ensureProxyRunning)(
+        const handle = await ensureProxyRunning(
             { host: LAUNCHER_DEFAULT_HOST, port: 0, passthrough: false, debug: false, lane: "pi" },
             { scriptPath: nativeProxyScriptPath() },
         );
         const origin = handle.origin;
-        // #5072: a retry bootstrap that succeeds means the skew is gone — stop
-        // tagging degraded dispatches restart-required (the interceptor also
-        // clears lastUnavailableReason on its own next successful resolution).
-        state.staleClientRestartRequired = false;
         state.origin = origin;
         process.env.BILLION_CONTEXT_PROXY = origin;
         warnLegacyBcpCoResident();
         return origin;
     } catch (err) {
-        const msg = errMessage(err);
-        if (msg.includes(STALE_CLIENT_RESTART_SIGNAL)) {
-            // #5072: the launcher proved the loaded plugin build differs from
-            // the disk/proxy build — plain "goes direct" left users silent on
-            // the only remedy (host restart). Keep the same host-event channel
-            // (this IS the pi-lane user surface) but say the actionable part,
-            // and mark the degraded state so later refusals/dispatches carry
-            // the same directive.
-            state.staleClientRestartRequired = true;
-            logHostEvent("error", "[native-client]", `bili-native: STALE CLIENT — the bili plugin loaded into THIS pi process (v${VERSION}) no longer matches the build on disk / served by the proxy (attach refused: code-fingerprint-mismatch; every recovery path hit the same gate). Compression is DISABLED for this host process — model requests go direct (uncompressed) until you ${STALE_CLIENT_RESTART_SIGNAL} (restart pi so it reloads the updated plugin).\nfull diagnosis: ${msg}`);
-        } else {
-            // Generic bootstrap failure — must NOT be labeled stale-client:
-            // the launcher's evidence triple did not fire, so the fix may not
-            // be a restart (port squatter, spawn crash, …).
-            logHostEvent("error", "[native-client]", `bili-native: proxy bootstrap failed — model traffic goes direct (uncompressed): ${msg}`);
-        }
+        logHostEvent("error", "[native-client]", `bili-native: proxy bootstrap failed — model traffic goes direct (uncompressed): ${errMessage(err)}`);
         return undefined;
     }
 }
@@ -179,60 +185,87 @@ export function _setSpawnForTest(fn?: () => Promise<string | undefined>): void {
     _spawnForTest = fn;
 }
 
-let _ensureProxyForTest: typeof ensureProxyRunning | undefined;
-
-/** Test hook (#5072): replace the launcher entry inside bootstrap() — its sole
- *  external call — so the stale-client signal sniff runs hermetically. */
-export function _setEnsureProxyForTest(fn?: typeof ensureProxyRunning): void {
-    _ensureProxyForTest = fn;
-}
-
-/** Test hook (#5072): the private bootstrap entry, including its failure logging. */
-export function _bootstrapForTest(): () => Promise<string | undefined> {
-    return bootstrap;
-}
-
-/** Test hook (#5072): observe the stale-client flag bootstrap set on failure. */
-export function _staleClientFlagForTest(): boolean {
-    return state.staleClientRestartRequired === true;
-}
-
-/** #1135/#1365: shared since #5241 phase 1 — the lifecycle itself lives in
- *  native-attach.ts (one implementation for all lanes, behavior frozen by
- *  tests/contract-v2-stake-verify-attach.test.ts). This lane spec is the
- *  pi-specific surface: publish = shared state + BILLION_CONTEXT_PROXY. */
-const laneSpec: NativeLaneSpec = {
-    lane: "pi",
-    state,
-    spawnForTest: () => _spawnForTest,
-    bootstrap,
-    publish: (origin) => {
-        state.origin = origin;
-        process.env.BILLION_CONTEXT_PROXY = origin;
-    },
-    unpublish: () => {
-        delete process.env.BILLION_CONTEXT_PROXY;
-    },
-    onEvent: (level, message) => logHostEvent(level, "[native-client]", message),
-};
-
-/** Doc comment moved to native-attach.ts#verifyAttachAndRecover. */
+/** #1135/#1365: the attached origin can go stale — at startup (the owning
+ *  launcher exited before this process started) or at runtime (it exits while
+ *  this session still rides the shared proxy, #1130). Probe before trusting
+ *  it: healthy → keep attaching (a transient blip costs nothing — the session
+ *  never migrates). DEAD + routed-channel evidence (#1365: /bili/-baked model
+ *  traffic was observed at some origin) → the session's context lives at THAT
+ *  origin, so wait for the pinned target to come back (bounded by
+ *  BILI_ATTACH_HEALTH_DEADLINE_MS) instead of spawning — a second instance
+ *  would serve tools while the model channel stays pinned elsewhere and every
+ *  bili tool call 404s against it (unrecoverable split); the env is preserved
+ *  so the user's target stays declared. DEAD with no evidence after the grace
+ *  window (BILI_ATTACH_EVIDENCE_GRACE_MS) → unfreeze the preset env and fall
+ *  back to spawning our own proxy, re-arming respawn as a pure spawn. Resolves
+ *  to the origin the client should use — the (recovered) attach origin, the
+ *  fallback origin, or undefined when nothing came up. */
 export async function verifyAttachAndRecover(attachOrigin: string): Promise<string | undefined> {
-    return verifyAttachAndRecoverShared(laneSpec, attachOrigin);
+    // #1365: routed evidence outranks the planned origin — probe where the
+    // model channel actually points, not where the env says it should. An
+    // EXPLICIT BILLION_CONTEXT_ATTACH outranks both: it names the plugin API
+    // endpoint directly, and a routed model origin may be a plain model-only
+    // path (e.g. an admin-gated port) that never exposes the plugin manifest.
+    const explicitAttachOrigin = nativeAttachOrigin(process.env);
+    const home = explicitAttachOrigin ?? state.routedOrigin ?? attachOrigin;
+    const version = await fetchProxyVersion(home).catch(() => undefined);
+    if (version !== undefined) {
+        // Restore the readyOrigin short-circuit — a runtime recovery clears
+        // state.origin before re-probing, and a transient blip must not leave
+        // it dangling.
+        state.origin = home;
+        process.env.BILLION_CONTEXT_PROXY = home;
+        return home;
+    }
+    const pinned = explicitAttachOrigin ?? state.routedOrigin ?? (await observeRoutedOrigin(state));
+    if (pinned !== undefined) {
+        const back = await waitForProxyVersion(pinned);
+        if (back !== undefined) {
+            state.origin = back;
+            process.env.BILLION_CONTEXT_PROXY = back;
+            logHostEvent("info", "[native-client]", `bili-native(pi): attach target ${pinned} is healthy again — attached, no second instance spawned`);
+            return back;
+        }
+        logHostEvent(
+            "error",
+            "[native-client]",
+            explicitAttachOrigin !== undefined
+                ? `bili-native(pi): explicit attach target ${pinned} unreachable within the health deadline — refusing to spawn a second instance (your declared endpoint stays authoritative). Start your proxy at ${pinned} or unset BILLION_CONTEXT_ATTACH; bili keeps re-checking and self-heals when it comes back.`
+                : `bili-native(pi): attach target ${pinned} is down and this process's model channel is pinned to it — refusing to spawn a second instance (bili tools would 404 against the other one). Start your proxy at ${pinned} or unset BILLION_CONTEXT_PROXY; bili keeps re-checking and self-heals when it comes back.`,
+        );
+        state.origin = undefined;
+        return undefined;
+    }
+    logHostEvent("error", "[native-client]", `bili-native(pi): attach target ${attachOrigin} is not healthy — falling back to a spawned proxy`);
+    delete process.env.BILLION_CONTEXT_PROXY;
+    state.attach = false;
+    state.origin = undefined;
+    const start = singleFlight(_spawnForTest ?? bootstrap);
+    state.respawn = start;
+    // #5507: same in-flight-spawn hold as the plan-time arm below (#4516).
+    state.spawnWaitMs = SPAWN_BUDGET_MS + 10_000;
+    // Publish whatever origin lands on BOTH the shared state and the env —
+    // env readers (compaction reporter, /acp status) must never disagree with
+    // what the route resolves, whoever produced the origin.
+    const landed = start().then((o) => {
+        if (o !== undefined) {
+            state.origin = o;
+            process.env.BILLION_CONTEXT_PROXY = o;
+        }
+        return o;
+    });
+    state.ready = landed;
+    return landed;
 }
 
-let _started = false;
+const plan = planNativePi(process.env, loadConfigFile().pi?.inline);
 
 /** Wire the shared intercept state for the planned mode. Attach mode arms
  *  even under NODE_TEST_CONTEXT (it installs no global patches and spawns
  *  nothing while the target is healthy, so tests can drive it directly);
  *  spawn mode stays test-guarded because bootstrap forks a real proxy. */
-export function armNativePi(p: ReturnType<typeof planNativePi>): void {
+export function armNativePi(p: typeof plan): void {
     if (p.mode === "off") return;
-    // #5241 phase 1: one native lane per process — a second, different lane
-    // would overwrite this lane's BILLION_CONTEXT_PROXY and fetch intercept
-    // (see native-attach.ts).
-    armNativeLane("pi");
     markNativeHost(process.env, "pi");
     if (p.mode === "attach") {
         state.attach = true;
@@ -278,20 +311,17 @@ export function armNativePi(p: ReturnType<typeof planNativePi>): void {
         warnLegacyBcpCoResident();
         logHostEvent("info", "[native-client]", "bili-native(pi): inline mode — compression runs in-process, no proxy server will be started");
         const start = singleFlight(async () => {
-            const engine = await getInlineEngine();
-            // #4526: publish the dialable WS-bridge origin (undefined when the
-            // bind failed — the Codex WS channel then degrades direct).
-            state.wsOrigin = engine.wsOrigin;
+            await getInlineEngine();
             return INLINE_ORIGIN;
         });
         state.respawn = start;
-        // Lazy on purpose: awaiting it triggers the memoized engine start, so a
-        // test-context arm stays inert until something actually resolves it.
-        // A bootstrap rejection propagates to the wrapper's catch → degrade.
-        state.resolveInlineWs = async () => {
-            await start();
-            return state.wsOrigin;
-        };
+        // Codex Responses WS lane (#3278 follow-up): the pseudo-origin is
+        // never dialable, so the WS wrapper rewrites to the engine's loopback
+        // bridge instead. Assigned SYNCHRONOUSLY as a promise — any WS
+        // constructed before the bridge listens defers (bounded), and a failed
+        // bridge settles undefined → the wrapper degrades that lane DIRECT
+        // (warned) while HTTP compression keeps running in-process.
+        state.wsOrigin = (async () => (await getInlineEngine()).wsOrigin)().catch(() => undefined);
         setNativeOriginWaiter({ wait: () => readyOrigin(state) });
         state.onGiveUp = () => {
             delete process.env.BILLION_CONTEXT_PROXY;
@@ -321,38 +351,27 @@ export function armNativePi(p: ReturnType<typeof planNativePi>): void {
     }
 }
 
-/** Start the current native posture once, including inline transport, model
- *  endpoint declarations and WebSocket routing. The explicit pi-inprocess
- *  entry dynamically delegates here when BILI_PI_INPROC disables its engine. */
-export function startPiNative(): void {
-    if (_started) return;
-    _started = true;
-    const plan = planNativePi(process.env, loadConfigFile().pi?.inline);
-    if (plan.mode === "off") return;
-    armNativePi(plan);
+if (plan.mode !== "off") armNativePi(plan);
 
-    // node:test imports this module for shouldBootstrapNative/nativeProxyScriptPath —
-    // never patch globalThis.fetch or bootstrap a real proxy from inside a test run.
-    if (process.env.NODE_TEST_CONTEXT === undefined) {
-        // #3278: chain order is install order — the inline transport must sit
-        // BELOW the fetch intercept so its `/bili/<upstream>` rewrite lands on
-        // this link instead of egressing toward a proxy port that does not exist.
-        if (plan.mode === "inline") installInlineTransport();
-        installNativeFetchIntercept(state);
-        // #1295: declared custom-wire endpoints — same config source as the proxy;
-        // takes effect on the next host start (config is read once at arm time).
-        void loadDeclaredModelEndpoints().then(setDeclaredModelEndpoints);
-        // #2111: the Codex Responses WS leg shares the fetch intercept's enable
-        // conditions and lifecycle — off mode patches nothing, repeated loads are
-        // no-ops, and the wrapper installs before any model connection exists.
-        // Inline mode rewrites WS traffic to the engine's loopback bridge
-        // (state.wsOrigin) — the lane was previously left unpatched there, which
-        // let codex WS traffic bypass compression entirely.
-        installNativeWebSocketIntercept(state);
-    }
+// node:test imports this module for shouldBootstrapNative/nativeProxyScriptPath —
+// never patch globalThis.fetch or bootstrap a real proxy from inside a test run.
+if (process.env.NODE_TEST_CONTEXT === undefined && plan.mode !== "off") {
+    // #3278: chain order is install order — the inline transport must sit
+    // BELOW the fetch intercept so its `/bili/<upstream>` rewrite lands on
+    // this link instead of egressing toward a proxy port that does not exist.
+    if (plan.mode === "inline") installInlineTransport();
+    installNativeFetchIntercept(state);
+    // #1295: declared custom-wire endpoints — same config source as the proxy;
+    // takes effect on the next host start (config is read once at arm time).
+    void loadDeclaredModelEndpoints().then(setDeclaredModelEndpoints);
+    // #2111: the Codex Responses WS leg shares the fetch intercept's enable
+    // conditions and lifecycle — off mode patches nothing, repeated loads are
+    // no-ops, and the wrapper installs before any model connection exists.
+    // Inline mode rewrites WS traffic to the engine's loopback bridge
+    // (state.wsOrigin) — the lane was previously left unpatched there, which
+    // let codex WS traffic bypass compression entirely.
+    installNativeWebSocketIntercept(state);
 }
-
-startPiNative();
 
 /** Test hook: expose the armed runtime-recovery seam (mirrors opencode/dsh). */
 export function _stateRespawnForTest(): (() => Promise<string | undefined>) | undefined {
@@ -364,9 +383,14 @@ export function _declaredWindowHookForTest(): (() => number | undefined) | undef
     return state.declaredWindowForDirect;
 }
 
-/** Test hook (#4526): the module-level intercept state, so suites can drive
- *  installNativeWebSocketIntercept against exactly what armNativePi armed
- *  (the install block itself is skipped under NODE_TEST_CONTEXT). */
+/** Test hook (#5507): expose the in-flight-respawn hold budget armed by the
+ *  launcher-spawn transitions (undefined = generic readiness cap applies). */
+export function _spawnWaitMsForTest(): number | undefined {
+    return state.spawnWaitMs;
+}
+
+/** Test hook (#5507): expose the shared intercept state so a suite can await
+ *  readiness and observe which origin attached. */
 export function _nativeStateForTest(): NativeInterceptState {
     return state;
 }
@@ -381,8 +405,6 @@ export function _noteRoutedForTest(url: string): void {
 export function _resetNativeStateForTest(): void {
     state.attach = undefined;
     state.origin = undefined;
-    state.wsOrigin = undefined;
-    state.resolveInlineWs = undefined;
     state.routedOrigin = undefined;
     state.onRoutedOriginObserved = undefined;
     state.respawn = undefined;
@@ -390,8 +412,6 @@ export function _resetNativeStateForTest(): void {
     state.spawnWaitMs = undefined;
     state.ready = Promise.resolve(undefined);
     _spawnForTest = undefined;
-    _ensureProxyForTest = undefined;
-    state.staleClientRestartRequired = undefined;
     delete process.env.BILLION_CONTEXT_PROXY;
     delete process.env.BILI_PI_INLINE;
 }
@@ -402,12 +422,6 @@ export function _resetNativeStateForTest(): void {
 // after_provider_response) is inherited unchanged; pi-native only changes
 // HOW the proxy base is found (self-spawned handle vs external lane). No
 // incremental-specific code lives here by design (#3248 phase 2).
-const nativeExtension = createBiliPlugin();
-
-/** Bridge the real host API to the structurally narrower shared plugin API. */
-export function nativePiExtension(api: import("@earendil-works/pi-coding-agent").ExtensionAPI): void {
-    nativeExtension(api as unknown as Parameters<typeof nativeExtension>[0]);
-}
-export default nativeExtension;
+export default createBiliPlugin();
 
 export { fetchStatus } from "./pi.js";

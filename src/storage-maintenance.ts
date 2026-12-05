@@ -1,13 +1,12 @@
 /**
- * `bili sessions …` / `bili storage gc|migrate` — CLI plumbing over the existing
+ * `bili sessions …` / `bili storage gc` — CLI plumbing over the existing
  * persistence + #3911 store maintenance APIs. No new store semantics: every
  * mutation here is the same call the HTTP surface makes (admin.ts), so the
  * two lanes stay structurally identical.
  */
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { SessionStore, ccrSidecarForRouteFile, type LegacyMigrateReport } from "./persist.js";
-import { withTailGapSummary } from "./storage/shadow.js";
+import { SessionStore } from "./persist.js";
 import type { GcPlan } from "./storage/store.js";
 import { fileStorageArchiveAfterDays, resolveArchiveAfterDays } from "./knobs.js";
 import { scanForeignBlocks, applyForeignBlockSweep, type ForeignBlockPlan } from "./foreign-block-sweep.js";
@@ -62,7 +61,7 @@ function indexDbSize(dir: string): number | undefined {
 // Decoded-bytes idiom (#2803): codec-decoded length of the session's files,
 // not raw stat size — framed (encrypted/zstd) files would otherwise report
 // framing overhead instead of content.
-async function sessionSizeBytes(store: SessionStore, id: string, meta: { protocol?: string; upstreamOrigin?: string }): Promise<number> {
+async function sessionSizeBytes(store: SessionStore, id: string, meta?: { protocol?: string; upstreamOrigin?: string }): Promise<number> {
     let total = 0;
     for (const rel of await store.findSessionFiles(id, meta)) {
         const abs = join(store.dir, rel);
@@ -85,26 +84,42 @@ function fail(text: string, json?: boolean, data?: Record<string, unknown>): Sto
 }
 
 async function runLs(store: SessionStore, json: boolean): Promise<StorageCommandResult> {
-    const loaded = await store.loadAll();
-    const dbRows = new Map<string, { status: string; updatedAt: number; label?: string }>();
-    for (const r of store.unifiedWebSummaries(({ sessionId, status, updatedAt, label }) => ({ sessionId, status, updatedAt, label })) ?? []) {
-        dbRows.set(r.sessionId, { status: r.status, updatedAt: r.updatedAt, label: r.label });
+    // #6795: metadata-only row source — one SQL over the sessions table
+    // (full mode: authoritative) plus a parse-and-drop legacy file walk.
+    // Never loadAll(): that materialized the whole corpus (every file parsed
+    // AND every full-mode index view rebuilt) into the heap — the 2.8 GiB
+    // OOM. The row-set follows webSummaryBaseline: full = DB ∪ files
+    // (ghost index rows are honest rows there: jsonWriter=off), shadow/legacy
+    // = files (JSON is the truth base; shadow index rows may lag).
+    const baseline = store.webSummaryBaseline();
+    const dbRows = new Map<string, { status: string; updatedAt: number; label?: string; protocol?: string; upstreamOrigin?: string }>();
+    if (baseline !== null) {
+        for (const r of store.unifiedWebSummaries() ?? []) {
+            dbRows.set(r.sessionId, { status: r.status, updatedAt: r.updatedAt, label: r.label, protocol: r.protocol, upstreamOrigin: r.origin });
+        }
     }
+    const fileRows = await store.enumerateLegacyMeta();
+    const ids = new Set<string>([...fileRows.keys()]);
+    if (baseline === "authoritative") for (const id of dbRows.keys()) ids.add(id);
     const rows: LsRow[] = [];
-    for (const [id, s] of loaded) {
+    for (const id of ids) {
         const d = dbRows.get(id);
-        let size = await sessionSizeBytes(store, id, s.meta);
+        const f = fileRows.get(id);
+        const meta = f ? { protocol: f.protocol, upstreamOrigin: f.upstreamOrigin } : d ? { protocol: d.protocol, upstreamOrigin: d.upstreamOrigin } : undefined;
+        let size = await sessionSizeBytes(store, id, meta);
         if (size === 0 && store.replicasAvailable()) {
-            // File-less row (deleted JSON, index-only survivor, #2960 R2.1):
+            // File-less row (jsonWriter=off, deleted JSON, index-only #2960 R2.1):
             // report the honest DB footprint instead of a misleading 0.
             const st = store.unifiedSessionStorageStats(id);
             if (st) size = st.inlineBytes + st.casExclusiveBytes;
         }
         rows.push({
             id,
-            label: s.meta.label ?? d?.label ?? "",
+            // Full mode: the index row is the load path, so its label wins
+            // (web parity); shadow/legacy: the file is the truth base.
+            label: baseline === "authoritative" ? d?.label ?? f?.label ?? "" : f?.label ?? d?.label ?? "",
             sizeBytes: size,
-            lastUpdated: Math.max(s.lastSeen, d?.updatedAt ?? 0),
+            lastUpdated: Math.max(f?.savedAt ?? 0, d?.updatedAt ?? 0),
             status: d?.status ?? "active",
         });
     }
@@ -130,27 +145,14 @@ async function runRm(store: SessionStore, target: string | undefined, json: bool
     let vacuumed = false;
     let vacuumNote: string | undefined;
     if (!noVacuum && unified) {
-        // #7156/#7681: a full VACUUM holds the exclusive write lock across the
-        // whole O(db-size) rewrite (#4612 starvation shape) and its TRUNCATE
-        // checkpoint reclaims the WAL + -shm index under a live peer (#7156
-        // corruption shape). The #4612 guard covers gc full-vacuum but not this
-        // path. Skip the shrink when a live foreign writer is present — the
-        // deletion above is already committed; freed pages return on the next
-        // gc/vacuum after the peer exits. Same skip-with-note semantics as the
-        // SQLITE_BUSY catch below.
-        const foreignWriter = store.unifiedActiveWriter();
-        if (foreignWriter !== null) {
-            vacuumNote = `shrink skipped (live foreign writer pid ${foreignWriter}) — deletion committed; the full VACUUM would hold the exclusive write lock across the whole rewrite and starve the peer (#4612), and its TRUNCATE would reclaim the WAL under the live peer (#7156). Freed pages return on the next gc/vacuum after the peer exits`;
-        } else {
-            try {
-                store.unifiedVacuum("full");
-                vacuumed = true;
-            } catch (err) {
-                // VACUUM lost the SQLITE_BUSY race (another bili instance holds
-                // the db): the deletion itself is committed — say so, don't lose it.
-                const detail = /SQLITE_BUSY|database is locked/i.test(String(err)) ? "database busy" : String(err);
-                vacuumNote = `shrink skipped (${detail}) — deletion committed; freed pages return on the next gc/vacuum`;
-            }
+        try {
+            store.unifiedVacuum("full");
+            vacuumed = true;
+        } catch (err) {
+            // VACUUM lost the SQLITE_BUSY race (another bili instance holds
+            // the db): the deletion itself is committed — say so, don't lose it.
+            const detail = /SQLITE_BUSY|database is locked/i.test(String(err)) ? "database busy" : String(err);
+            vacuumNote = `shrink skipped (${detail}) — deletion committed; freed pages return on the next gc/vacuum`;
         }
     }
     const dbAfter = indexDbSize(store.dir);
@@ -256,12 +258,10 @@ async function runGc(store: SessionStore, days: number | undefined, vacuum: "ful
     data.result = result;
     data.indexDbBefore = dbBefore;
     data.indexDbAfter = dbAfter;
-    const code = result.skipped > 0 ? 1 : 0;
-    if (json) return { code, text: `${JSON.stringify(data, null, 2)}\n` };
-    text += `\nexecuted:\n  archived sessions:    ${result.archived}\n  content rows deleted: ${result.contentRowsDeleted}\n  skipped (concurrent change): ${result.skipped}`;
+    if (json) return { code: 0, text: `${JSON.stringify(data, null, 2)}\n` };
+    text += `\nexecuted:\n  archived sessions:    ${result.archived}\n  content rows deleted: ${result.contentRowsDeleted}`;
     if (dbBefore !== undefined && dbAfter !== undefined) text += `\n  index.db size:        ${formatBytes(dbBefore)} -> ${formatBytes(dbAfter)}`;
-    if (result.skipped > 0) text += `\nwarning: ${result.skipped} stale candidate(s) did not archive (see log) — re-run to confirm the sweep completed`;
-    return { code, text: `${text}\n` };
+    return { code: 0, text: `${text}\n` };
 }
 
 function renderForeignPlan(plan: ForeignBlockPlan): string {
@@ -331,25 +331,18 @@ export async function runSessionsCommand(opts: {
 }): Promise<StorageCommandResult> {
     const store = new SessionStore({ dir: opts.dir, enabled: true });
     try {
-        const run = async (): Promise<StorageCommandResult> => {
-            switch (opts.sub) {
-                case "ls":
-                    return await runLs(store, !!opts.json);
-                case "rm":
-                    return await runRm(store, opts.target, !!opts.json, !!opts.noVacuum);
-                case "archive":
-                    return await runArchive(store, opts.target, !!opts.json);
-                case "restore":
-                    return await runRestore(store, opts.target, !!opts.json);
-                case "foreign-blocks":
-                    return await runForeignBlocks(store, !!opts.json, !!opts.apply, opts.restoreTarget);
-            }
-        };
-        // #8267: the `ls` subcommand walks every session (loadAll → viewFor per
-        // id); wrap the whole command so tail-gap warnings (#4390) from a bulk
-        // load collapse into ONE summary line instead of flooding the log (the
-        // running proxy keeps the per-session warn).
-        return await withTailGapSummary(run);
+        switch (opts.sub) {
+            case "ls":
+                return await runLs(store, !!opts.json);
+            case "rm":
+                return await runRm(store, opts.target, !!opts.json, !!opts.noVacuum);
+            case "archive":
+                return await runArchive(store, opts.target, !!opts.json);
+            case "restore":
+                return await runRestore(store, opts.target, !!opts.json);
+            case "foreign-blocks":
+                return await runForeignBlocks(store, !!opts.json, !!opts.apply, opts.restoreTarget);
+        }
     } finally {
         store.closeQuietly();
     }
@@ -374,78 +367,7 @@ export async function runStorageGcCommand(opts: {
         throw err;
     }
     try {
-        // #8267: same aggregate scope as the sessions command — if any sub-path
-        // loads sessions, the per-session tail-gap warnings (#4390) collapse to
-        // one summary line (no-op when nothing is collected).
-        return await withTailGapSummary(() => runGc(store, opts.days, opts.vacuum, !!opts.dryRun, !!opts.json));
-    } finally {
-        store.closeQuietly();
-    }
-}
-
-function renderMigrate(report: LegacyMigrateReport, dryRun: boolean): string {
-    const lines = [
-        `storage migrate${dryRun ? " (dry run)" : ""}: ${report.scannedFiles} files scanned`,
-        `  imported: ${report.counts.imported}   indexed: ${report.counts.indexed}${dryRun ? `   planned: ${report.counts.planned}` : ""}   drifted: ${report.counts.drifted}   failed: ${report.counts.failed}`,
-    ];
-    const problems = report.results.filter((r) => r.status === "drifted" || r.status === "failed");
-    if (problems.length > 0) {
-        lines.push("");
-        lines.push("problems:");
-        for (const p of problems) {
-            lines.push(`  ${p.status.toUpperCase()}  ${p.id}`);
-            lines.push(`            ${p.file}`);
-            if (p.reason) lines.push(`            ${p.reason}`);
-            if (p.alternates) lines.push(`            (${p.alternates} same-id route file(s) left untouched)`);
-        }
-    } else if (report.results.length > 0) {
-        lines.push(`  all ${report.results.length} session(s) reconciled`);
-    } else {
-        lines.push("  no legacy JSON sessions found");
-    }
-    // #5599 guard: sidecars hold acp_retrieve originals (#1097) that migrate
-    // does NOT import — a "clean" report must never invite deleting them.
-    const withCcr = report.results.filter((r) => r.ccrSidecar === true);
-    if (withCcr.length > 0 || report.unpairedCcrSidecars.length > 0) {
-        lines.push("");
-        lines.push("CCR sidecars NOT imported by this tool — KEEP them (they hold the acp_retrieve originals, #1097):");
-        for (const r of withCcr) lines.push(`  ${r.id}  ${ccrSidecarForRouteFile(r.file)}`);
-        for (const f of report.unpairedCcrSidecars) lines.push(`  (no matching envelope)  ${f}`);
-    }
-    if (dryRun) lines.push("dry-run: nothing written");
-    else if (withCcr.length === 0 && report.unpairedCcrSidecars.length === 0) {
-        lines.push("note: JSON files were not modified — archive or delete them yourself once this report is clean.");
-    } else {
-        lines.push("note: JSON files were not modified — but do NOT delete the listed .content-store.json sidecar(s): they hold acp_retrieve originals this tool did not import, and deleting them makes those originals unrecoverable.");
-    }
-    return lines.join("\n");
-}
-
-async function runMigrate(store: SessionStore, dryRun: boolean, json: boolean): Promise<StorageCommandResult> {
-    if (!store.replicasAvailable()) return fail(`storage migrate ${UNIFIED_REQUIRED}`, json);
-    const dbBefore = indexDbSize(store.dir);
-    const report = await store.migrateLegacyToUnified({ dryRun });
-    const dbAfter = indexDbSize(store.dir);
-    const code = dryRun || (report.counts.drifted + report.counts.failed) === 0 ? 0 : 1;
-    if (json) {
-        return { code, text: `${JSON.stringify({ dryRun, ...report, indexDbBefore: dbBefore, indexDbAfter: dbAfter }, null, 2)}\n` };
-    }
-    let text = renderMigrate(report, dryRun);
-    if (!dryRun && dbBefore !== undefined && dbAfter !== undefined) text += `\n  index.db size: ${formatBytes(dbBefore)} -> ${formatBytes(dbAfter)}`;
-    return { code, text: `${text}\n` };
-}
-
-/** #5599 one-shot bulk import of every legacy JSON session into the unified
- *  SQLite index with per-session digest reconciliation. Read-only over the
- *  JSON files; exit 1 when any session is drifted or failed. */
-export async function runStorageMigrateCommand(opts: {
-    dryRun?: boolean;
-    json?: boolean;
-    dir?: string;
-}): Promise<StorageCommandResult> {
-    const store = new SessionStore({ dir: opts.dir, enabled: true });
-    try {
-        return await runMigrate(store, !!opts.dryRun, !!opts.json);
+        return await runGc(store, opts.days, opts.vacuum, !!opts.dryRun, !!opts.json);
     } finally {
         store.closeQuietly();
     }

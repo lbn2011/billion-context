@@ -32,13 +32,13 @@
 
 import { log as loggerLog } from "../logger.js";
 import { planIngest, planIngestDelta, planIngestReanchor, loadLegacyView, LegacyViewBuilder, appendBlockContents, mergeOrphanBlockContents, completeBlockContents, type LegacySessionLike } from "./ingest.ts";
-import { splitMediaContent } from "./identity.js";
+import type { CcrLedgerRow } from "./slim.ts";
+import { identityOfStoredContent, splitMediaContent } from "./identity.js";
 import { rebuildEgressKstateOverlay, type EgressBlockSnapshot } from "./egress-block.ts";
-import type { BlockView, RefHistoryCollision } from "../session.js";
+import type { BlockView } from "../session.js";
 import { effectiveJsonWriterOff, egressPlaneGateOn, resolveStorageMode, resolveStorageWalJournalSizeLimit, unifiedSelectionIsSqlite, type StorageMode } from "../knobs.js";
 import { dataDirName } from "../paths.js";
 import { UnifiedStore, StorageIntegrityError, type CheckpointRow, type SessionSummaryRow, type WebSummaryRow } from "./store.ts";
-import { StorageSchemaFloorError } from "./schema.ts";
 import path from "node:path";
 import { resolveBackendName, backendSelectionNotice, selectedBackendRaw, openBackend, type StorageBackend } from "./backend.ts";
 import { canonicalDigest, canonicalize, sha256 } from "./canonical.ts";
@@ -46,7 +46,7 @@ import { sqliteCorruptionDetail } from "./sqlite-errors.ts";
 import { recordSidecarInstance, recordSidecarOpenFailure } from "./runtime-status.ts";
 import type { SqliteEngineName, SqliteEngineSource } from "./driver.ts";
 import type { MessageRow, BlockRow, SessionRow, RefRow, MessageRefContentRow, MessageIdContentRow } from "./store.js";
-import type { CompressionBlock, CoreMessage, MessageContentStore } from "acp-kernel";
+import type { CoreMessage, MessageContentStore } from "acp-kernel";
 
 // True once quick_check proved this process's index corrupt. such a boot is
 // alarm-only by design (files stay put; the operator repairs/moves them by
@@ -198,18 +198,11 @@ export const INGEST_FAILURE_ESCALATION_STEPS: readonly number[] = [100, 1000, 10
  *    unified-full mode it may hold the only copy of recent session state.
  * Empty elsewhere: every field instance of this failure domain is win32-x64
  * (#3338/#3385/#3788/#3823/#4614), and Linux/macOS causes (permissions, disk
- * full) are too varied to hint at usefully. The NO-ENGINE failure is the one
- * platform-independent exception: one line — "requires Node.js 22+" (owner
- * 2026-10-31: the error only needs to say Node.js 22 or newer).
+ * full) are too varied to hint at usefully.
  * #5103: also applied to INGEST-time failures (noteIngestFailure) — the same
  * OS-refusal class surfaces after a successful open, so those warnings carry
  * this hint too. */
 export function sqliteOpenFailureHint(err: string): string {
-    // #4343-era no-engine failure (any platform): one actionable line is all
-    // it needs — owner 2026-10-31: "报错只需要说 需要 nodejs 22 以上即可".
-    if (/no SQLite engine available/i.test(err)) {
-        return "requires Node.js 22 or newer";
-    }
     if (process.platform !== "win32") return "";
     if (/unable to open database file/i.test(err)) {
         return ` (win32: the OS refused to open the file — check the Node runtime's integrity label FIRST (icacls "<path-to-node.exe>"; a Low label is refused by Windows integrity control even with correct ACLs, #5154), then antivirus/Defender locking the sessions dir, OneDrive placeholder files under the profile dir, or a path over 260 chars; if the label is clean, exclude %USERPROFILE%\\.local\\share\\${dataDirName()}\\ from antivirus real-time scanning; deleting the file will not clear a lock)`;
@@ -430,13 +423,6 @@ export class UnifiedShadow {
         return this.consecutiveFailures;
     }
 
-    /** #7561: the sqlite file behind this shadow (null on network backends) —
-     *  the online-backup worker opens it read-only to run VACUUM INTO off the
-     *  proxy's event loop. */
-    get dbFilePath(): string | null {
-        return this.dbPath;
-    }
-
     /** Opens the sidecar when a knob asks for one; null (no cost) otherwise.
      *  THROWS when the environment is broken (transient open failures) or
      *  when a PROVEN-corrupt index would leave a pure-sqlite process without
@@ -479,10 +465,6 @@ export class UnifiedShadow {
                     // asserting the LEGACY table shape while egressPlane=1
                     // simulate a pre-gate DB and set it — production never does.
                     legacyTables: !egressPlaneGateOn() || !!process.env.BILI_TEST_FORCE_FULL_DDL,
-                    // #7912 discipline 4: the egress_* group is created only
-                    // when the egress plane is on (the mirror image of the
-                    // legacy gate above; the test escape hatch forces both).
-                    egressTables: egressPlaneGateOn() || !!process.env.BILI_TEST_FORCE_FULL_DDL,
                 });
             } catch (err) {
                 // #4175: anything else throwing StorageIntegrityError means quick_check
@@ -565,24 +547,6 @@ export class UnifiedShadow {
                 integrityQuickCheckFailed = true; // proven-corrupt: operator hand-fix only — no in-process auto-retry
                 return null;
             }
-            // #5788: the store's reader floor is above this build — a newer
-            // build migrated it with a non-additive change this build cannot
-            // read. Refuse (same bucket as CANTOPEN/readonly — the file is
-            // NOT corrupt, it is newer). The generic tail below must NOT
-            // apply here: "move index.db aside to force a fresh rebuild"
-            // would DESTROY the newer build's data, so the floor error gets
-            // its own line naming the real remediation (upgrade bili, or
-            // restore a pre-upgrade backup). The explicit legacy opt-out is
-            // offered like the other environment-refusals — the JSON
-            // envelopes keep being written and stay the load path.
-            if (err instanceof StorageSchemaFloorError) {
-                loggerLog(
-                    "error",
-                    `[storage] unified sidecar refused to open ${dir}/index.db (${errStr}) — REFUSING TO START (owner policy 2026-10-30: NO degradation in any case — upgrade bili to a build that can read this store, or restore a pre-upgrade index.db{,-wal,-shm} backup, or set BILI_STORAGE_UNIFIED=legacy explicitly to serve JSON-only)`,
-                );
-                recordSidecarOpenFailure(errStr);
-                throw err;
-            }
             // Deleting the index cannot fix a no-engine failure (the engine is
             // missing from the process, not from the file), so the deletion
             // hint below must not be offered for those shapes.
@@ -593,7 +557,9 @@ export class UnifiedShadow {
             // two manual moves for the shapes that CAN be fixed by hand, and
             // the loud log line carries the file path + the exact reason.
             const hint = sqliteOpenFailureHint(errStr);
-            const tail = hint !== "" ? `; ${hint}` : "; check file/OS state (CANTOPEN/readonly) or move index.db{,-wal,-shm} aside after backing up to force a fresh rebuild";
+            const tail = /no SQLite engine available/i.test(errStr)
+                ? ""
+                : hint !== "" ? `; ${hint}` : "; check file/OS state (CANTOPEN/readonly) or move index.db{,-wal,-shm} aside after backing up to force a fresh rebuild";
             loggerLog(
                 "error",
                 `[storage] unified sidecar failed to open ${dir}/index.db (${errStr}) — REFUSING TO START (owner policy 2026-10-30: NO degradation in any case — fix the environment or set BILI_STORAGE_UNIFIED=legacy explicitly to serve JSON-only${tail})`,
@@ -666,20 +632,6 @@ export class UnifiedShadow {
             return shadow;
         } catch (err) {
             const errStr = String(err);
-            // #5788: the library's reader floor is above this build — a
-            // newer build migrated it with a non-additive change this build
-            // cannot read. Refuse with the real remediation (upgrade bili /
-            // restore a pre-upgrade backup) instead of the generic
-            // "fix the connection" line, which would mislead the operator
-            // into thinking the DSN is at fault.
-            if (err instanceof StorageSchemaFloorError) {
-                loggerLog(
-                    "error",
-                    `[storage] mysql backend refused to open (${errStr}) — REFUSING TO START (no degradation in any case, 2026-10-30 owner policy); upgrade bili to a build that can read this library, or restore a pre-upgrade backup`,
-                );
-                recordSidecarOpenFailure(errStr);
-                throw err;
-            }
             loggerLog("error", `[storage] mysql backend failed to open (${errStr}) — REFUSING TO START (no degradation in any case, 2026-10-30 owner policy); fix the connection or unset storage.backend`);
             recordSidecarOpenFailure(errStr);
             throw err;
@@ -703,7 +655,7 @@ export class UnifiedShadow {
     // engine/engineSource introspection lives in engineInfo (sqlite-only
     // diagnostics widened for network backends); runtime-status reads that.
 
-    /** Ingest + verify one committed record. Required commits propagate failures.
+    /** Ingest + verify one committed record. Never throws.
      *
      *  `rawTail` (#2960 ⑤): the live in-memory conversation tail when the
      *  caller has one. The envelope persists only a pruned+truncated view of
@@ -711,28 +663,25 @@ export class UnifiedShadow {
      *  message log authoritatively, so the ingest uses the raw tail whenever
      *  available; both digest legs go through the same override, so parity
      *  accounting stays honest. */
-     record(record: unknown, rawTail?: { lastMessages: CoreMessage[]; lastMessagesFolded?: boolean }): void {
-         // #3931 step 3: network backend — the ingest runs on the serial
-         // queue (fire-and-forget; failures are logged once per distinct message — never disabled).
-         if (this.sync === null) {
-             this.enqueueAsyncRecord(record, rawTail);
-             return;
-         }
+    record(record: unknown, rawTail?: { lastMessages: CoreMessage[]; lastMessagesFolded?: boolean }, liveCcr?: MessageContentStore): void {
+        // #3931 step 3: network backend — the ingest runs on the serial
+        // queue (fire-and-forget; failures are logged once per distinct message — never disabled).
+        if (this.sync === null) {
+            this.enqueueAsyncRecord(record, rawTail, liveCcr);
+            return;
+        }
         // #5627: which stage is running — the failure forensics must name
         // the operation that died, not just the engine's one-line verdict.
         let phase = "legacy-load";
         let sessionId: string | undefined;
         try {
             const loaded = this.legacyLoad(record);
-            if (!loaded) {
-                return;
-            }
+            if (!loaded) return;
             sessionId = loaded.id;
             // #4216/#4242: the reap shape (blockContents without their
             // state.blocks entries) is now REPRESENTABLE — planIngest
             // journals the orphan contents into sessions.orphans_json and
-            // the store records it authoritatively in the same transaction
-            // (#5589-C: replacement, not merge), while the blocks
+            // the store merges it in the same transaction, while the blocks
             // stale-sweep drops the reaped rows. The old early-return here
             // froze every subsequent save for such sessions (rows stuck at
             // hours-old state, #4216). Normal ingest for everyone.
@@ -742,6 +691,12 @@ export class UnifiedShadow {
                 hasRawTail = true;
                 legacy = { ...legacy, lastMessages: rawTail.lastMessages, lastMessagesFolded: rawTail.lastMessagesFolded === true };
             }
+            // #2960 ③: the live kernel content store when the caller has one
+            // materialized — the envelope only serializes it for fork-receipt
+            // sessions, so without this override the unified ccr mirror would
+            // stay empty for every plain compressed session. Both digest legs
+            // flow through the same override.
+            if (liveCcr) legacy = { ...legacy, contentStore: liveCcr };
             // #3133 watermark: pay the full O(log) ingest only when the
             // trusted-prefix probe cannot vouch for the stored prefix —
             // steady-state saves stringify+hash+INSERT just the NEW tail.
@@ -835,7 +790,7 @@ export class UnifiedShadow {
                 this.stats.verifySamples++;
                 const sessionRow = this.sync.getSessionRow(legacy.id);
                 if (!sessionRow) throw new Error(`session row missing after ingest: ${legacy.id}`);
-                const verifier = new BatchedViewVerification(legacy, sessionRow, this.sync.getRefs(legacy.id), this.sync.getDeadRefs(legacy.id), this.sync.getStateFields(legacy.id), this.sync.getOrphanViews(legacy.id) ?? {});
+                const verifier = new BatchedViewVerification(legacy, sessionRow, this.sync.getRefs(legacy.id), this.sync.getDeadRefs(legacy.id), this.sync.getCcrEntries(legacy.id), this.sync.getStateFields(legacy.id), this.sync.getOrphanViews(legacy.id) ?? {});
                 for (let offset = 0; ; offset += VERIFY_BATCH_SIZE) {
                     const rows = this.sync.getBlocks(legacy.id, { limit: VERIFY_BATCH_SIZE, offset });
                     verifier.addBlocks(rows);
@@ -910,12 +865,6 @@ export class UnifiedShadow {
                     // tail slot through the exact full path (divergence
                     // window bounded to ≤ VERIFY_EVERY_INGESTS saves).
                     this.sync.clearIngestWatermark(legacy.id);
-                    // #6325: the per-column "unchanged" cache is now
-                    // untrustworthy too — without clearing it the heal's full
-                    // re-ingest would skip the diverged columns and the drift
-                    // would persist. Re-arm the full write alongside the
-                    // watermark clear.
-                    this.sync.clearLastWrittenColumns(legacy.id);
                     loggerLog("error", `[storage] unified shadow DIGEST DRIFT for ${legacy.id}: unified replay != legacy load view${repeat ? " (repeat: consecutive sampled drift — the views are not converging)" : ""}${diagnosis} — dropped the ingest watermark, the next save re-ingests the full tail`);
                 } else {
                     this.stats.verifyOk++;
@@ -1016,18 +965,16 @@ export class UnifiedShadow {
                     builder.addBlocks(blocks);
                     if (blocks.length < VIEW_READ_BATCH_SIZE) break;
                 }
-                // #6818: row-backed state fields (tsStamps) must be effective
-                // BEFORE addMessages — the per-message provenance check reads
-                // state.tsStamps at feed time.
-                builder.addStateFields(store.getStateFields(id) ?? {});
                 for (let offset = 0; offset < builder.messageSeqs.length; offset += VIEW_READ_BATCH_SIZE) {
                     builder.addMessages(store.getMessages(id, { seqs: builder.messageSeqs.slice(offset, offset + VIEW_READ_BATCH_SIZE) }));
                 }
+                // #6785 step 6: slim ccr envelopes hydrate from the CAS-backed
+                // ledger; full legacy envelopes ignore these rows.
+                builder.addCcrEntries(store.getCcrEntries(id));
                 // #6785 step 7: the orphan journal now lives in orphan_blocks;
                 // getOrphanViews also unions any legacy column entries.
                 builder.addOrphanViews(store.getOrphanViews(id) ?? {});
                 builder.addStateFields(store.getStateFields(id) ?? {});
-                warnCorruptSkips(id, builder);
                 // The builder preserves every MERGE_STATE_FIELDS key; its
                 // generic state declaration only needs widening here.
                 const view = builder.finish();
@@ -1098,15 +1045,11 @@ export class UnifiedShadow {
                 }
                 if (fields.blockContents) {
                     const contents: NonNullable<ResidentFields["blockContents"]> = new Map();
-                    const corruptSkips: { table: "messages" | "blocks"; key: string; error: string }[] = [];
                     for (let offset = 0; ; offset += VIEW_READ_BATCH_SIZE) {
                         const page = store.getBlockContents(id, { limit: VIEW_READ_BATCH_SIZE, offset });
                         const blocks = Array.isArray(page) ? page : [];
-                        appendBlockContents(contents, blocks, corruptSkips);
+                        appendBlockContents(contents, blocks);
                         if (blocks.length < VIEW_READ_BATCH_SIZE) break;
-                    }
-                    if (corruptSkips.length > 0) {
-                        loggerLog("warn", `[storage] resident block contents degraded for ${id}: ${corruptSkips.length} unparseable row(s) skipped (${corruptSkips.map((s) => s.key).join(", ")})`);
                     }
                     mergeOrphanBlockContents(contents, JSON.stringify(store.getOrphanViews(id) ?? {}));
                     result.blockContents = contents;
@@ -1178,27 +1121,6 @@ export class UnifiedShadow {
             loggerLog("warn", `[storage] unified import failed for a legacy record (${String(err)}) — serving the legacy view`);
             return null;
         }
-    }
-
-    /** #5599 bulk migration: one-shot digest verification of a freshly imported
-     *  session against its legacy source view — the same verifier as the
-     *  steady-state sample in record(), without the latch/freeze side effects
-     *  (the migrate tool reports, it does not heal). Null on network backends
-     *  (no sync read path); throws only when the ingest vanished its own row. */
-    verifyImported(legacy: LegacySessionLike): ReturnType<BatchedViewVerification["finish"]> | null {
-        if (this.sync === null) return null;
-        const sessionRow = this.sync.getSessionRow(legacy.id);
-        if (!sessionRow) throw new Error(`session row missing after import: ${legacy.id}`);
-        const verifier = new BatchedViewVerification(legacy, sessionRow, this.sync.getRefs(legacy.id), this.sync.getDeadRefs(legacy.id), this.sync.getCcrEntries(legacy.id), this.sync.getStateFields(legacy.id), this.sync.getOrphanViews(legacy.id) ?? {});
-        for (let offset = 0; ; offset += VERIFY_BATCH_SIZE) {
-            const rows = this.sync.getBlocks(legacy.id, { limit: VERIFY_BATCH_SIZE, offset });
-            verifier.addBlocks(rows);
-            if (rows.length < VERIFY_BATCH_SIZE) break;
-        }
-        for (let i = 0; i < verifier.messageSeqs.length; i += VERIFY_BATCH_SIZE) {
-            verifier.addMessages(this.sync.getMessages(legacy.id, { seqs: verifier.messageSeqs.slice(i, i + VERIFY_BATCH_SIZE) }));
-        }
-        return verifier.finish();
     }
 
     /** GC parity: remove the session's rows when the legacy files are deleted. */
@@ -1312,8 +1234,8 @@ export class UnifiedShadow {
         return this.sync.backupInto(dstPath);
     }
 
-    gc(opts: { archiveAfterDays: number; archiveDir: string; vacuum?: "full" | "incremental" }): { archived: number; contentRowsDeleted: number; skipped: number } {
-        if (this.sync === null) return { archived: 0, contentRowsDeleted: 0, skipped: 0 };
+    gc(opts: { archiveAfterDays: number; archiveDir: string; vacuum?: "full" | "incremental" }): { archived: number; contentRowsDeleted: number } {
+        if (this.sync === null) return { archived: 0, contentRowsDeleted: 0 };
         return this.sync.gc(opts);
     }
 
@@ -1498,14 +1420,9 @@ export class UnifiedShadow {
 
     /** #6029: per-msg_id stored bodies — the restamp-proof twin of
      *  messageContentByRefNums (sync store only, like its sibling). */
-    messageContentByMsgIds(sessionId: string, msgIds: readonly string[], mode?: MessageIdReadMode): MessageIdContentRow[] {
+    messageContentByMsgIds(sessionId: string, msgIds: readonly string[]): MessageIdContentRow[] {
         if (this.sync === null || msgIds.length === 0) return [];
-        return this.sync.messageContentByMsgIds(sessionId, msgIds, mode);
-    }
-
-    sessionAliasRows(): SessionAliasRow[] {
-        if (this.sync === null) return [];
-        return this.sync.sessionAliasRows();
+        return this.sync.messageContentByMsgIds(sessionId, msgIds);
     }
 
     sessionSummaries(): SessionSummaryRow[] {
@@ -1513,48 +1430,19 @@ export class UnifiedShadow {
         return this.sync.sessionSummaries();
     }
 
+    /** #2960 ③: whole-store CCR read from the sessions row's ccr mirror. */
+    getCcr(sessionId: string): MessageContentStore | null {
+        if (this.sync === null) return null;
+        return this.sync.getCcr(sessionId);
+    }
+
     /** #4316 PR3/3: raw id → canonical seq (single-row ids only) for the
      *  one-time ledger re-stamp. Shadow mode's index may lag files it has
-     *  not re-recorded, so this is full-trust only: sync store
+     *  not re-recorded, so like getCcr this is full-trust only: sync store
      *  or nothing — a stale map would re-bind citations wrongly. */
     seqByRaw(sessionId: string): Map<string, number> | null {
         if (this.sync === null) return null;
         return this.sync.seqByRaw(sessionId);
-    }
-
-    /** Retained ref-history collisions (see UnifiedStore.findRefHistoryCollisions).
-     *  Full-trust only: a stale index could invent or miss a conflict, so a
-     *  degraded/shadow read returns null and the caller must not treat that as
-     *  a clean bill of health. */
-    refHistoryCollisions(sessionId: string): RefHistoryCollision[] | null {
-        if (this.sync === null) return null;
-        if (this.stats.disabled) return null;
-        try {
-            return this.sync.findRefHistoryCollisions(sessionId);
-        } catch {
-            return null;
-        }
-    }
-
-    /** #5599: row-backed msg ids (live OR retired) for the re-stamp
-     *  completeness check — same full-trust gate as seqByRaw. Null when the
-     *  store cannot answer; the caller fails safe to keeping legacy refs. */
-    backedMsgIds(sessionId: string, msgIds: string[]): Set<string> | null {
-        if (this.sync === null) return null;
-        try {
-            return this.sync.backedMsgIds(sessionId, msgIds);
-        } catch {
-            return null;
-        }
-    }
-
-    /** #7258: distinct live msg_ids (any generation count). Null when the
-     *  unified store is unavailable. Unlike seqByRaw, multi-generation ids
-     *  (edits) are included — they have live rows, so their byRaw entries
-     *  are not orphans. */
-    liveMsgIds(sessionId: string): Set<string> | null {
-        if (this.sync === null) return null;
-        return this.sync.liveMsgIds(sessionId);
     }
 
     /** #4316 PR3/3: live (non-retired) message row count. */
@@ -1583,12 +1471,10 @@ export class UnifiedShadow {
         return false;
     }
 
-    /** Web summaries are projected before the next SQLite row is decoded. */
-    webSummaryRows(): WebSummaryRow[];
-    webSummaryRows<T>(map: (row: WebSummaryRow) => T): T[];
-    webSummaryRows(map?: (row: WebSummaryRow) => unknown): unknown[] {
+    /** #2960 R2.2: web list rows (stats/metadata JSON + block aggregates). */
+    webSummaryRows(): WebSummaryRow[] {
         if (this.sync === null) return [];
-        return map ? this.sync.webSummaryRows(map) : this.sync.webSummaryRows();
+        return this.sync.webSummaryRows();
     }
 
     // ------------------------------------------------------------------
@@ -1596,11 +1482,6 @@ export class UnifiedShadow {
     // AND full mode — extension state is side-table substrate (like
     // checkpoints), not part of the legacy load path.
     // ------------------------------------------------------------------
-
-    withSessionExtTransaction<T>(action: () => T): T {
-        if (this.sync === null) throw new Error('Synchronous extension transaction unavailable');
-        return this.sync.withSessionExtTransaction(action);
-    }
 
     setSessionExt(sessionId: string, key: string, value: unknown): void {
         if (this.sync === null) return;
@@ -1615,169 +1496,6 @@ export class UnifiedShadow {
     listSessionExt(sessionId: string): { key: string; value: unknown; updatedAt: number }[] {
         if (this.sync === null) return [];
         return this.sync.listSessionExt(sessionId);
-    }
-
-    // ------------------------------------------------------------------
-    // #5643 fastpath v6 identity plane passthroughs. SQLite fast lane only:
-    // on a network backend (mysql) sync === null → every method returns the
-    // "lane unavailable" value (null / empty / false) so the request path
-    // degrades softly onto the legacy watermark path (§7-A②).
-    // ------------------------------------------------------------------
-
-    pfAvailable(): boolean {
-        if (this.sync === null) return false;
-        try {
-            return this.sync.pfAvailable();
-        } catch {
-            return false;
-        }
-    }
-
-    pfProbePairs(sessRaw: string, ledgerIds: string[]): Map<string, { sid: string; pos: number }> | null {
-        if (this.sync === null) return null;
-        try {
-            return this.sync.pfProbePairs(sessRaw, ledgerIds);
-        } catch {
-            return null; // mid-call degrade: treat as unavailable, lane rides baseline
-        }
-    }
-
-    pfMeta(
-        sid: string,
-    ): {
-        ckpt: { ckptLsSeq: number; metaJson: string; checksum: string; updatedAt: number } | null;
-        log: { lsSeq: number; kind: string; payloadJson: string; bornPosHi: number; ts: number }[];
-    } | null {
-        if (this.sync === null) return null;
-        try {
-            return this.sync.pfMeta(sid);
-        } catch {
-            return null;
-        }
-    }
-
-    pfLatestGeom(sid: string): { t: number; maxPos: number } | null {
-        if (this.sync === null) return null;
-        try {
-            return this.sync.pfLatestGeom(sid);
-        } catch {
-            return null;
-        }
-    }
-
-    /** Throws are NOT swallowed here deliberately: a failed turn commit must
-     *  be loud to the caller (it re-parses nothing and fails soft for that
-     *  turn only — see fastpath-v6). Network backends: null (unavailable). */
-    pfCommitTurn(
-        sid: string,
-        args: {
-            rows: { pos: number; ledgerId: string; sessRaw: string; coreId: string; coreJson: string }[];
-            logEntries: { kind: string; payloadJson: string; bornPosHi: number; ts?: number }[];
-        },
-    ): number | null {
-        if (this.sync === null) return null;
-        return this.sync.pfCommitTurn(sid, args);
-    }
-
-    pfCompact(sid: string, args: { metaJson: string; nextLsSeq: number }): void {
-        if (this.sync === null) return;
-        this.sync.pfCompact(sid, args);
-    }
-
-    pfHydrateWindow(sid: string, posFrom: number, posTo: number): Map<number, string> {
-        if (this.sync === null) return new Map();
-        try {
-            return this.sync.pfHydrateWindow(sid, posFrom, posTo);
-        } catch {
-            return new Map();
-        }
-    }
-
-    pfLedgerIds(sid: string): { pos: number; ledgerId: string; coreId: string }[] | null {
-        if (this.sync === null) return null;
-        try {
-            return this.sync.pfLedgerIds(sid);
-        } catch {
-            return null;
-        }
-    }
-
-    pfNeedsCompaction(opts: { entriesAfterCkpt: number; logBytesEstimate: number; lastEntryTsMs: number }): boolean {
-        if (this.sync === null) return false;
-        try {
-            return this.sync.pfNeedsCompaction(opts);
-        } catch {
-            return false;
-        }
-    }
-
-    pfDeleteAll(sids: string[]): void {
-        if (this.sync === null || sids.length === 0) return;
-        try {
-            this.sync.pfDeleteAll(sids);
-        } catch {
-            // teardown sweep: log-and-continue semantics like sibling sweeps
-        }
-    }
-
-    // #5664 render snapshot plane — same soft-degrade shape as the identity
-    // plane: reads return empty/null, the turn commit returns null (the v6
-    // lane fails soft onto the legacy full path for that turn only).
-
-    pfRenderAvailable(): boolean {
-        if (this.sync === null) return false;
-        try {
-            return this.sync.pfRenderAvailable();
-        } catch {
-            return false;
-        }
-    }
-
-    pfRenderRows(sid: string): { pos: number; rowJson: string | null }[] {
-        if (this.sync === null) return [];
-        try {
-            return this.sync.pfRenderRows(sid);
-        } catch {
-            return [];
-        }
-    }
-
-    /** Throws are NOT swallowed deliberately (same as pfCommitTurn): a failed
-     *  render commit must be loud to the caller. Network backends: null. */
-    pfRenderCommit(
-        sid: string,
-        args: {
-            rows: { pos: number; rowJson: string | null }[];
-            logEntries: { kind: string; payloadJson: string }[];
-            checkpointMetaJson?: string;
-            ts?: number;
-        },
-    ): number | null {
-        if (this.sync === null) return null;
-        return this.sync.pfRenderCommit(sid, args);
-    }
-
-    pfRenderMeta(
-        sid: string,
-    ): {
-        ckpt: { ckptLsSeq: number; metaJson: string; checksum: string; updatedAt: number } | null;
-        log: { lsSeq: number; kind: string; payloadJson: string; ts: number }[];
-    } | null {
-        if (this.sync === null) return null;
-        try {
-            return this.sync.pfRenderMeta(sid);
-        } catch {
-            return null;
-        }
-    }
-
-    pfRenderCkptIntact(sid: string): boolean {
-        if (this.sync === null) return false;
-        try {
-            return this.sync.pfRenderCkptIntact(sid);
-        } catch {
-            return false;
-        }
     }
 
     deleteSessionExt(sessionId: string, key?: string): number {
@@ -1823,7 +1541,7 @@ export class UnifiedShadow {
      *  above (orphan guard + #3841 reap journal, #3133 watermark delta,
      *  full ingest, #3133 sampled verify + drift latch). Serialized by the
      *  shadow queue; failures feed the same per-message warn — nothing disables (#2432-era breaker removed 2026-10-30). */
-    private enqueueAsyncRecord(record: unknown, rawTail?: { lastMessages: CoreMessage[]; lastMessagesFolded?: boolean }): void {
+    private enqueueAsyncRecord(record: unknown, rawTail?: { lastMessages: CoreMessage[]; lastMessagesFolded?: boolean }, liveCcr?: MessageContentStore): void {
         void this.enqueue(async () => {
             // #5627: same failing-stage forensics as the sync record() above.
             let phase = "legacy-load";
@@ -1839,6 +1557,7 @@ export class UnifiedShadow {
                     hasRawTail = true;
                     legacy = { ...legacy, lastMessages: rawTail.lastMessages, lastMessagesFolded: rawTail.lastMessagesFolded === true };
                 }
+                if (liveCcr) legacy = { ...legacy, contentStore: liveCcr };
                 // #4216/#4242: orphan shape rides the plan journal — normal
                 // ingest (the async twin of the sync fix); no freeze.
                 // #3133 watermark delta.
@@ -1903,7 +1622,7 @@ export class UnifiedShadow {
                     this.stats.verifySamples++;
                     const sessionRow = await backend.getSessionRow(legacy.id);
                     if (!sessionRow) throw new Error(`session row missing after ingest: ${legacy.id}`);
-                    const verifier = new BatchedViewVerification(legacy, sessionRow, await backend.getRefs(legacy.id), await backend.getDeadRefs(legacy.id), await backend.getStateFields(legacy.id), (await backend.getOrphanViews(legacy.id)) ?? {});
+                    const verifier = new BatchedViewVerification(legacy, sessionRow, await backend.getRefs(legacy.id), await backend.getDeadRefs(legacy.id), await backend.getCcrEntries(legacy.id), await backend.getStateFields(legacy.id), (await backend.getOrphanViews(legacy.id)) ?? {});
                     for (let offset = 0; ; offset += VERIFY_BATCH_SIZE) {
                         const rows = await backend.getBlocks(legacy.id, { limit: VERIFY_BATCH_SIZE, offset });
                         verifier.addBlocks(rows);
@@ -1949,17 +1668,15 @@ export class UnifiedShadow {
                         builder.addBlocks(blocks);
                         if (blocks.length < VIEW_READ_BATCH_SIZE) break;
                     }
-                    // #6818: row-backed state fields (tsStamps) must be effective
-                    // BEFORE addMessages — the per-message provenance check reads
-                    // state.tsStamps at feed time.
-                    builder.addStateFields(await reader.getStateFields(id) ?? {});
                     for (let offset = 0; offset < builder.messageSeqs.length; offset += VIEW_READ_BATCH_SIZE) {
                         builder.addMessages(await reader.getMessages(id, { seqs: builder.messageSeqs.slice(offset, offset + VIEW_READ_BATCH_SIZE) }));
                     }
+                    // #6785 step 6: same slim-envelope hydration on the async
+                    // (MySQL seam) leg — one source, both legs.
+                    builder.addCcrEntries(await reader.getCcrEntries(id));
                     // #6785 step 7: same orphan-journal union on the async leg.
                     builder.addOrphanViews(await reader.getOrphanViews(id) ?? {});
                     builder.addStateFields(await reader.getStateFields(id) ?? {});
-                    warnCorruptSkips(id, builder);
                     return builder.finish() as LegacySessionLike;
                 });
                 if (!loaded) return null;
@@ -1999,6 +1716,45 @@ export class UnifiedShadow {
         return this.viaAsync([], () => this.listSessionIds(), () => this.backend!.listSessionIds());
     }
 
+    listSubLanesAfterAsync(rawId: string, afterUpdatedAt: number): Promise<{ sessionId: string; updatedAt: number; blocks: number }[]> {
+        const prefix = `${rawId}|sub:`;
+        return this.viaAsync(
+            [],
+            () => (this.sync === null ? [] : this.sync.listSubLanesAfter(rawId, afterUpdatedAt)),
+            async () => {
+                const rows = await this.backend!.sessionSummaries();
+                return rows
+                    .filter((r) => r.sessionId.startsWith(prefix) && r.updatedAt > afterUpdatedAt)
+                    .sort((a, b) => b.updatedAt - a.updatedAt)
+                    .map((r) => ({ sessionId: r.sessionId, updatedAt: r.updatedAt, blocks: r.blocks }));
+            },
+        );
+    }
+
+    tailMessageIdentitiesAsync(sessionId: string, limit: number): Promise<{ msgId: string; identity: string }[]> {
+        return this.viaAsync(
+            [],
+            () => (this.sync === null ? [] : this.sync.tailMessageIdentities(sessionId, limit)),
+            async () => {
+                if (limit <= 0) return [];
+                const rows = (await this.backend!.getMessages(sessionId))
+                    .filter((r) => r.retiredAt === null && !r.msgId.startsWith("acp_summary_"));
+                return rows.slice(-limit).map((r) => ({
+                    msgId: r.msgId,
+                    identity: identityOfStoredContent(splitMediaContent(r.content).content),
+                }));
+            },
+        );
+    }
+
+    clearIngestWatermark(sessionId: string): void {
+        if (this.sync !== null) {
+            this.sync.clearIngestWatermark(sessionId);
+        } else if (this.backend !== null) {
+            void this.enqueue(() => this.backend!.clearIngestWatermark(sessionId)).catch(() => {});
+        }
+    }
+
     sessionSummariesAsync(): Promise<SessionSummaryRow[]> {
         return this.viaAsync([], () => this.sessionSummaries(), () => this.backend!.sessionSummaries());
     }
@@ -2021,6 +1777,15 @@ export class UnifiedShadow {
 
     sessionUpdatedAtAsync(sessionId: string): Promise<number | null> {
         return this.viaAsync(null, () => this.sessionUpdatedAt(sessionId), () => this.backend!.sessionUpdatedAt(sessionId));
+    }
+
+    /** #8212 lane-ownership probe for the legacy-fork-adopt gate: true when
+     *  the session has an "inc:"-prefixed session_ext key (the incremental
+     *  lane consumes its messages table positionally). Async backends have
+     *  no equivalent probe and report false (the gate is a safety net; the
+     *  sync SQLite path is the one that matters for cold-load adoption). */
+    isIncrementalLaneOwnedAsync(sessionId: string): Promise<boolean> {
+        return this.viaAsync(false, () => this.sync!.hasLaneExt(sessionId), async () => false);
     }
 
     sessionTipSeqAsync(sessionId: string): Promise<number> {
@@ -2050,8 +1815,8 @@ export class UnifiedShadow {
         return this.viaAsync(false, () => this.deleteCheckpoint(cpId), () => this.backend!.deleteCheckpoint(cpId));
     }
 
-    gcAsync(opts: { archiveAfterDays: number; archiveDir: string; vacuum?: "full" | "incremental" }): Promise<{ archived: number; contentRowsDeleted: number; skipped: number }> {
-        return this.viaAsync({ archived: 0, contentRowsDeleted: 0, skipped: 0 }, () => this.gc(opts), () => this.enqueue(() => this.backend!.gc(opts)));
+    gcAsync(opts: { archiveAfterDays: number; archiveDir: string; vacuum?: "full" | "incremental" }): Promise<{ archived: number; contentRowsDeleted: number }> {
+        return this.viaAsync({ archived: 0, contentRowsDeleted: 0 }, () => this.gc(opts), () => this.enqueue(() => this.backend!.gc(opts)));
     }
 
     restoreArchivedAsync(sessionId: string, opts: { archiveDir: string }): Promise<{ ok: boolean; reason?: string }> {
@@ -2101,18 +1866,26 @@ export class UnifiedShadow {
         });
     }
 
+    forkMessageRowsAsync(sessionId: string): Promise<{ seq: number; msgId: string; content: string }[]> {
+        return this.viaAsync([], () => this.sync!.getMessages(sessionId, { includeRetired: true }), () => this.backend!.getMessages(sessionId, { includeRetired: true }));
+    }
+
     /** Fork publication is strict: clone and initial state land together, or
      * nothing lands. Unlike shadow mirrors, an error cannot mean success. */
-    createForkAsync(parentId: string, child: LegacySessionLike): Promise<boolean> {
+    createForkAsync(parentId: string, child: LegacySessionLike, throughSeq?: number): Promise<boolean> {
         const initial = planIngest(child);
         if (this.sync !== null) {
-            const throughSeq = this.sync.lastLiveSeq(parentId);
-            return Promise.resolve(this.sync.cloneSessionRows(parentId, child.id, throughSeq ?? -1, initial));
+            const bound = throughSeq ?? this.sync.lastLiveSeq(parentId) ?? -1;
+            return Promise.resolve(this.sync.cloneSessionRows(parentId, child.id, bound, initial));
         }
         return this.enqueue(async () => {
-            const throughSeq = await this.backend!.lastLiveSeq(parentId);
-            return this.backend!.cloneSessionRows(parentId, child.id, throughSeq ?? -1, initial);
+            const bound = throughSeq ?? await this.backend!.lastLiveSeq(parentId) ?? -1;
+            return this.backend!.cloneSessionRows(parentId, child.id, bound, initial);
         });
+    }
+
+    getCcrAsync(sessionId: string): Promise<MessageContentStore | null> {
+        return this.viaAsync(null, () => this.getCcr(sessionId), () => this.backend!.getCcr(sessionId));
     }
 
     setSessionExtAsync(sessionId: string, key: string, value: unknown): Promise<void> {
@@ -2176,75 +1949,10 @@ export class UnifiedShadow {
 
 /** #4390: tail/pluginSnapshot pointers whose backing row is gone used to be
  *  silently dropped — the view shrank with no trace (legacy tail 缺行静默
- *  缩水). Make it loud: every load path reports the gap count.
- *
- *  The report routes through a swappable sink (#8267). The DEFAULT sink logs
- *  one warn per gapped session — the running-proxy behavior, where a session
- *  is loaded one at a time and the per-session line is the timely signal. A
- *  bulk load (the CLI `bili sessions` / `bili storage` commands, which walk
- *  every session) installs a COLLECTING sink via withTailGapSummary so the
- *  same N observations collapse into ONE summary line instead of flooding the
- *  log. The sink is process-wide but only the CLI ever swaps it; the proxy
- *  keeps the default. */
-type TailGapSink = (id: string, gaps: number) => void;
-
-const LOG_TAIL_GAP: TailGapSink = (id, gaps) => {
-    loggerLog("warn", `[storage] ${gaps} tail pointer(s) for ${id} reference missing rows — view is shorter than the recorded tail (#4390)`);
-};
-
-let tailGapSink: TailGapSink = LOG_TAIL_GAP;
-
+ *  缩水). Make it loud: every load path reports the gap count. */
 function warnTailGaps(id: string, view: { tailGaps?: number }): void {
-    const gaps = view.tailGaps ?? 0;
-    if (gaps > 0) tailGapSink(id, gaps);
-}
-
-/** #8267: scope a bulk store operation (the CLI `bili sessions` / `bili
- *  storage` commands) so tail-pointer gap warnings (#4390) are COLLECTED and
- *  reported as a single summary line instead of one line per gapped session.
- *  The running proxy never enters this scope — it keeps the per-session warn.
- *  The sink is restored even if `fn` throws, and the summary (when any gaps
- *  were collected) is logged in the finally, before the caller proceeds. */
-export async function withTailGapSummary<T>(fn: () => T | Promise<T>): Promise<T> {
-    const collected = new Map<string, number>();
-    const prev = tailGapSink;
-    tailGapSink = (id, gaps) => {
-        collected.set(id, (collected.get(id) ?? 0) + gaps);
-    };
-    try {
-        return await fn();
-    } finally {
-        tailGapSink = prev;
-        if (collected.size > 0) {
-            const total = [...collected.values()].reduce((a, b) => a + b, 0);
-            loggerLog("warn", `[storage] ${collected.size} session(s) with ${total} tail pointer(s) referencing missing rows — view is shorter than the recorded tail (#4390)`);
-        }
-    }
-}
-
-/** Test seam: route one tail-gap observation through the active sink (the
- *  exact path every load/verify call site uses) so the collect-vs-log switch
- *  is testable without standing up a full store. */
-export function reportTailGapsForTests(id: string, gaps: number): void {
-    warnTailGaps(id, { tailGaps: gaps });
-}
-
-/** #7335: poison-row isolation report — unparseable rows the builder skipped
- *  so a single corrupt row cannot abort the whole load (previously one bad
- *  row threw out of finish(), the session was rebuilt from scratch and every
- *  block and ref was discarded). */
-function warnCorruptSkips(
-    id: string,
-    builder: { skippedCorruptRows: { table: string; key: string; error: string }[] },
-): void {
-    const rows = builder.skippedCorruptRows;
-    if (rows.length > 0) {
-        loggerLog(
-            "warn",
-            `[storage] unified view degraded for ${id}: ${rows.length} unparseable row(s) skipped (${rows
-                .map((r) => `${r.table} ${r.key}: ${r.error}`)
-                .join("; ")}); the session loaded without them (#7335)`,
-        );
+    if ((view.tailGaps ?? 0) > 0) {
+        loggerLog("warn", `[storage] ${view.tailGaps} tail pointer(s) for ${id} reference missing rows — view is shorter than the recorded tail (#4390)`);
     }
 }
 
@@ -2267,7 +1975,7 @@ interface DriftDiagnostics {
      *  converges the tables it owns; the sub-key names the actual residue. */
     stateKeys?: string[];
     /** First divergent lastMessages slot (or the length-mismatch index). */
-    tailSlot?: { index: number; expect: DriftSlotFingerprint; got: DriftSlotFingerprint; /** #5677: top-level field names whose values disagree (names only). */ fields?: string[]; /** #5589: for object-typed divergent fields, the inner keys that disagree (wire schema names only, capped). */ nestedFields?: Record<string, string[]> };
+    tailSlot?: { index: number; expect: DriftSlotFingerprint; got: DriftSlotFingerprint; /** #5677: top-level field names whose values disagree (names only). */ fields?: string[] };
 }
 
 /** Compare the replay by component, retaining only message fingerprints across batches. */
@@ -2279,7 +1987,7 @@ class BatchedViewVerification {
     // #5677: the parsed row rides along with its signature so the FIRST
     // divergent slot can be field-diffed without re-reading the store; the
     // verifier is per-sample and short-lived, so the extra retention is bounded.
-    private readonly messages = new Map<number, { sig: ReturnType<typeof messageSignature>; raw: unknown; ts: MessageRow["ts"] }>();
+    private readonly messages = new Map<number, { sig: ReturnType<typeof messageSignature>; raw: unknown }>();
     private readonly keys = new Set<string>();
     private headerDiag: DriftDiagnostics | null = null;
     private drift = false;
@@ -2288,8 +1996,8 @@ class BatchedViewVerification {
     private tailGaps = 0;
     private tailSlot: DriftDiagnostics["tailSlot"];
 
-    constructor(private readonly legacy: LegacySessionLike, session: SessionRow, refs: RefRow[], deadRefs: { ord: number; ref: string }[], stateFieldsRows: Record<string, string> | null = null, orphanViews: Record<string, { one: unknown; full: unknown }> | null = null, private readonly skipLastMessages = false) {
-        const header = loadLegacyView({ session, refs, deadRefs, messages: [], blocks: [] }, stateFieldsRows, orphanViews ?? undefined);
+    constructor(private readonly legacy: LegacySessionLike, session: SessionRow, refs: RefRow[], deadRefs: { ord: number; ref: string }[], ccrRows: readonly CcrLedgerRow[] = [], stateFieldsRows: Record<string, string> | null = null, orphanViews: Record<string, { one: unknown; full: unknown }> | null = null, private readonly skipLastMessages = false) {
+        const header = loadLegacyView({ session, refs, deadRefs, messages: [], blocks: [] }, ccrRows, stateFieldsRows, orphanViews ?? undefined);
         this.orphans = header.blockContents;
         this.remainingContents = new Map(completeBlockContents(legacy.blockContents, legacy.state.blocks));
         this.tail = JSON.parse(session.tailJson);
@@ -2319,28 +2027,11 @@ class BatchedViewVerification {
 
     addBlocks(rows: BlockRow[]): void {
         for (const row of rows) {
-            let payload: CompressionBlock;
-            try {
-                payload = JSON.parse(row.payloadJson);
-            } catch {
-                // #7335: a poisoned block row must not abort the whole save —
-                // mark drift so the comparison surfaces it loudly, and keep
-                // positional alignment for the slots that follow.
-                this.changed("state");
-                this.blockCount++;
-                continue;
-            }
+            const payload = JSON.parse(row.payloadJson);
             if (payload?.active === true) this.activeBlocks++;
             if (this.blockCount >= this.legacy.state.blocks.length || shadowDigest(payload) !== shadowDigest(this.legacy.state.blocks[this.blockCount])) this.changed("state");
             this.blockCount++;
-            try {
-                this.compareContents(row.blockId, { one: row.one === null ? null : JSON.parse(row.one), full: JSON.parse(row.summary) });
-            } catch {
-                // #7335: poisoned summary/one CAS row — the block slot above
-                // already compared; the unreadable text is drift, not a crash.
-                this.changed("blockContents");
-                this.remainingContents.delete(row.blockId);
-            }
+            this.compareContents(row.blockId, { one: row.one === null ? null : JSON.parse(row.one), full: JSON.parse(row.summary) });
             // A current block wins over an identically named journal entry.
             this.orphans.delete(row.blockId);
         }
@@ -2348,17 +2039,7 @@ class BatchedViewVerification {
 
     addMessages(rows: MessageRow[]): void {
         for (const row of rows) {
-            let raw: unknown;
-            try {
-                raw = JSON.parse(row.content);
-            } catch {
-                // #7335: a poisoned row must not abort the whole save — the
-                // verify-sample throw retried on every subsequent save until
-                // the store was cleaned. Skip it and mark drift so the
-                // comparison surfaces the disagreement loudly instead.
-                this.changed("messages");
-                continue;
-            }
+            const raw = JSON.parse(row.content);
             this.messages.set(row.seq, { sig: messageSignature(raw), raw });
         }
     }
@@ -2412,20 +2093,14 @@ class BatchedViewVerification {
                 continue;
             }
             const wantIndex = index - offset;
-            const message = expected !== undefined && wantIndex >= 0 && wantIndex < expected.length ? expected[wantIndex] : undefined;
-            const stamp = message?.ts;
-            const body = message && typeof stamp === "number" ? { ...message, ts: undefined } : message;
-            const want = message !== undefined ? messageSignature(body) : undefined;
-            // Ingest stores kernel timestamps separately; historical unstamped bodies use a batch-time fallback.
-            const stampMatches = typeof stamp !== "number" || stamp === rec.ts;
-            if (want !== undefined && (want.digest !== rec.sig.digest || !stampMatches)) {
+            const want = expected !== undefined && wantIndex >= 0 && wantIndex < expected.length ? messageSignature(expected[wantIndex]) : undefined;
+            if (want !== undefined && want.digest !== rec.sig.digest) {
                 this.changed(key);
                 if (key === "lastMessages" && expected && !this.tailSlot) {
                     const fields = diffFieldNames(expected[wantIndex], rec.raw);
-                    const nestedFields = diffNestedFieldKeys(expected[wantIndex], rec.raw, fields);
                     this.tailSlot = fields === undefined
                         ? { index, expect: want.slot, got: rec.sig.slot }
-                        : { index, expect: want.slot, got: rec.sig.slot, fields, ...(nestedFields ? { nestedFields } : {}) };
+                        : { index, expect: want.slot, got: rec.sig.slot, fields };
                 }
             }
             index++;
@@ -2464,7 +2139,7 @@ function missingSlot(): DriftSlotFingerprint {
     return { id: "-", role: "-", length: 0, sha8: "-" };
 }
 
-/** #6356: the two legs hold the same message in DIFFERENT media representations.
+/** #6351: the two legs hold the same message in DIFFERENT media representations.
  *
  *  Rows are written media-SPLIT (`planIngest` -> `splitMediaContent`: an
  *  `imageBase64` payload and every >=2 KiB data URL become `{"$media":hash}`
@@ -2515,39 +2190,6 @@ function diffFieldNames(a: unknown, b: unknown): string[] | undefined {
         if (ser(ao[k]) !== ser(bo[k])) out.push(k);
     }
     return out.length > 0 ? out : undefined;
-}
-
-/** #5589: one level deeper than diffFieldNames — for each divergent top-level
- *  field whose value is a PLAIN OBJECT on both legs, name the inner keys whose
- *  canonicalized values disagree. Wire schema names only — values never leave
- *  this function (same privacy contract as the #5677 field names). Bounded:
- *  at most MAX_DRIFT_NESTED_KEYS inner keys per field, sorted. Fields absent on
- *  one leg are NOT drilled (the top-level name already says "the sidecar
- *  appeared/disappeared"); arrays are not drilled (index-level diffs are a
- *  different shape). undefined when no field qualifies. */
-const MAX_DRIFT_NESTED_KEYS = 5;
-function diffNestedFieldKeys(a: unknown, b: unknown, fields: string[] | undefined): Record<string, string[]> | undefined {
-    if (!fields || !a || typeof a !== "object" || Array.isArray(a) || !b || typeof b !== "object" || Array.isArray(b)) return undefined;
-    const ao = a as Record<string, unknown>;
-    const bo = b as Record<string, unknown>;
-    const ser = (v: unknown): string | null => (v === undefined ? null : JSON.stringify(canonicalize(v)));
-    const out: Record<string, string[]> = {};
-    for (const f of fields) {
-        const av = ao[f];
-        const bv = bo[f];
-        if (av === null || typeof av !== "object" || Array.isArray(av) || bv === null || typeof bv !== "object" || Array.isArray(bv)) continue;
-        const aobj = av as Record<string, unknown>;
-        const bobj = bv as Record<string, unknown>;
-        const inner: string[] = [];
-        for (const k of [...new Set([...Object.keys(aobj), ...Object.keys(bobj)])].sort()) {
-            if (ser(aobj[k]) !== ser(bobj[k])) {
-                inner.push(k);
-                if (inner.length >= MAX_DRIFT_NESTED_KEYS) break;
-            }
-        }
-        if (inner.length > 0) out[f] = inner;
-    }
-    return Object.keys(out).length > 0 ? out : undefined;
 }
 
 // #3919: which dimensions disagree when the sampled verify detects drift —
@@ -2602,10 +2244,9 @@ export function describeViewDivergence(expectView: unknown, gotView: unknown): D
             const ea = index < et.length ? et[index] : null;
             const ga = index < gt.length ? gt[index] : null;
             const fields = diffFieldNames(ea, ga);
-            const nestedFields = diffNestedFieldKeys(ea, ga, fields);
             diagnostics.tailSlot = fields === undefined
                 ? { index, expect: fp(ea), got: fp(ga) }
-                : { index, expect: fp(ea), got: fp(ga), fields, ...(nestedFields ? { nestedFields } : {}) };
+                : { index, expect: fp(ea), got: fp(ga), fields };
         }
     }
     return diagnostics;
@@ -2616,10 +2257,8 @@ export function formatDriftDiagnostics(d: DriftDiagnostics): string {
     const parts = [`diverged: ${d.keys.length > 0 ? d.keys.join(",") : "<unknown>"}`];
     if (d.stateKeys) parts.push(`state: ${d.stateKeys.join(",")}`);
     if (d.tailSlot) {
-        const { index, expect: ex, got: go, fields, nestedFields } = d.tailSlot;
-        let suffix = fields ? `; fields: ${fields.join(",")}` : "";
-        if (nestedFields) suffix += `; ${Object.entries(nestedFields).map(([f, ks]) => `${f}: ${ks.join(",")}`).join("; ")}`;
-        parts.push(`tail slot ${index}: expect ${ex.id}/${ex.role} len=${ex.length} sha=${ex.sha8}, got ${go.id}/${go.role} len=${go.length} sha=${go.sha8}${suffix}`);
+        const { index, expect: ex, got: go, fields } = d.tailSlot;
+        parts.push(`tail slot ${index}: expect ${ex.id}/${ex.role} len=${ex.length} sha=${ex.sha8}, got ${go.id}/${go.role} len=${go.length} sha=${go.sha8}${fields ? `; fields: ${fields.join(",")}` : ""}`);
     }
     return " [" + parts.join("; ") + "]";
 }

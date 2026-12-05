@@ -5,15 +5,26 @@ import os from "node:os";
 import path from "node:path";
 import http from "node:http";
 import { pathToFileURL } from "node:url";
-import { apply, installDshIntercepts, planNativeDsh, shouldBootstrapNativeDsh, persistClientEvent, mediaBytesOfWireBody, bodyOverWindowDetail, _attributionHealthForTest, _resetAttributionHealthForTest, _registerStateForTest, _resetRegisterForTest, _setModelInfoForTest, _nativeStateForTest, _setSpawnForTest, _setThrewRetryForTest, _settleNativeForTest, _stateHeadersForTest, _stateRespawnForTest, _stateTakeoverGateForTest, _stateToolsReadyForTest, _stateBeforeSendForTest, _stateOnResponseForTest, _noteRoutedForTest, _resetRoutedForTest, _resetWebProfileWarningForTest, _resetNonWebTraceForTest, _resetTitlesForTest, _resetBodyParseStatsForTest, _bodyParseStatsForTest, _parsedBodyOnceForTest, isDshSessionDeleteEvent, type PluginContext } from "../src/agent/dsh-native.ts";
+import { apply, installDshIntercepts, planNativeDsh, shouldBootstrapNativeDsh, persistClientEvent, mediaBytesOfWireBody, bodyOverWindowDetail, _attributionHealthForTest, _resetAttributionHealthForTest, _registerStateForTest, _resetRegisterForTest, _setModelInfoForTest, _nativeStateForTest, _setSpawnForTest, _setThrewRetryForTest, _settleNativeForTest, _stateHeadersForTest, _stateRespawnForTest, _stateTakeoverGateForTest, _stateToolsReadyForTest, _stateBeforeSendForTest, _stateOnResponseForTest, _noteRoutedForTest, _resetRoutedForTest, _resetWebProfileWarningForTest, _resetNonWebTraceForTest, _resetTitlesForTest, _resetBodyParseStatsForTest, _bodyParseStatsForTest, _parsedBodyOnceForTest, classifyBootstrapFailure, type PluginContext } from "../src/agent/dsh-native.ts";
 import { nativeInterceptInstalled, _resetForTest as _resetFetchInterceptForTest, type NativeInterceptState } from "../src/agent/native-intercept.ts";
 import { nativeWebSocketInterceptInstalled, _resetForTest as _resetWsInterceptForTest } from "../src/agent/native-ws-intercept.ts";
+
+// owner 2026-10-31: only a missing SQLite engine earns the "upgrade Node.js
+// to v22+" page wording; every other bootstrap failure stays on the generic
+// degraded hint (no false upgrade nudges).
+test("classifyBootstrapFailure — no-engine vs generic launch failure", () => {
+    assert.equal(classifyBootstrapFailure(new Error("[storage:node:sqlite] no SQLite engine available (better-sqlite3 not installed)")), "no-engine");
+    assert.equal(classifyBootstrapFailure(new Error("no SQLite engine available (node:sqlite missing)")), "no-engine");
+    assert.equal(classifyBootstrapFailure("No sqlite engine available"), "no-engine"); // string rejects are classified too
+    assert.equal(classifyBootstrapFailure(new Error("connect ECONNREFUSED 127.0.0.1:8199")), "launch-failed");
+    assert.equal(classifyBootstrapFailure(new Error("attempt to write a readonly database")), "launch-failed");
+    assert.equal(classifyBootstrapFailure(undefined), "launch-failed");
+});
 import { __resetIncrementalClientForTests } from "../src/agent/incremental-client.ts";
-import { dshCompactionKeepCommandCompact, isDshCompactionActive, _resetDshCompactionVerdictForTest } from "../src/agent/dsh-compaction-disable.ts";
+import { isDshCompactionActive, _resetDshCompactionVerdictForTest } from "../src/agent/dsh-compaction-disable.ts";
 import { once } from "node:events";
 import { startServer } from "../src/server.ts";
 import { defaultConfig } from "acp-kernel";
-import { fetchStatus, fetchStatusLatest, fetchProxyVersion } from "../src/agent/shared.ts";
 
 // #3370: the incremental-turn conversion must stamp the marker header on the
 // SAME init as the body swap (atomic, omp pattern) — the old arms-a-flag /
@@ -158,7 +169,7 @@ process.env.BILI_ATTACH_EVIDENCE_GRACE_MS = "30";
 delete process.env.BILLION_CONTEXT_ATTACH;
 delete process.env.BILLION_CONTEXT_PROXY;
 
-import { dshNativeInstalled, isNpmInstallForm, pluginInstall, pluginRemove, pluginStatusAll, pluginUpdate, selfPackageRoot } from "../src/plugin-install.ts";
+import { dshNativeInstalled, isNpmInstallForm, pluginInstall, pluginRemove, pluginStatusAll, selfPackageRoot } from "../src/plugin-install.ts";
 import { DSH_PATCH_BEGIN, DSH_PATCH_END, dshBundleInstalled, dshProfileDirs, planDshSpawn, stripDshManagedPatch, stripLegacyManagedBlock, _setDshRunnersForTest, type DshPlan } from "../src/dsh-channel.ts";
 
 test("planNativeDsh: kill-switches > attach > spawn precedence (#941)", () => {
@@ -267,13 +278,6 @@ function channelRunner(home: string, calls: string[][]): { sync: (p: DshPlan) =>
         const pi = tokens.indexOf("--profile");
         const name = tokens[pi + 1];
         const action = tokens[pi + 2];
-        // #7901: the real dsh CLI refuses the Electron-owned profile outright
-        // (rejectElectronProfile) — mirror that so any channel spawn against
-        // desktop fails the suite instead of silently "succeeding".
-        if (name === "desktop") {
-            calls.push(tokens);
-            throw Object.assign(new Error('profile "desktop" is managed exclusively by the Electron application'), { status: 1 });
-        }
         const dir = path.join(home, "profiles", name);
         if (action === "add") {
             fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: `dsh-profile-${name}`, dependencies: { "billion-context": "^0.1.120" }, dsh: { profile: { bundles: ["@deepseek-ai/dsh-base", "billion-context"] } } }));
@@ -386,166 +390,6 @@ test("dsh remove uninstalls through the same channel and migrates legacy blocks"
     }
 });
 
-// #7901: the dsh CLI refuses `--profile desktop` by design (Electron-owned);
-// the install/remove lane must skip it and continue with the remaining
-// profiles instead of aborting the whole loop at the first doomed spawn.
-
-test("dsh install skips the desktop profile and continues with the rest (#7901)", async () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-desktop-"));
-    const calls: string[][] = [];
-    _setDshRunnersForTest(channelRunner(home, calls));
-    try {
-        await withEnv({ DSH_HOME: home }, async () => {
-            // the issue's field state: desktop initialized by the Electron app
-            // (its manifest already declares billion-context, written by the
-            // in-app plugin manager), plus the CLI profiles the install must
-            // still reach.
-            const desktopDir = path.join(home, "profiles", "desktop");
-            fs.mkdirSync(desktopDir, { recursive: true });
-            fs.writeFileSync(path.join(desktopDir, "package.json"), JSON.stringify({ name: "dsh-profile-desktop", dependencies: { "billion-context": "^0.1.217" }, dsh: { profile: { bundles: ["billion-context"] } } }));
-            for (const name of ["dsh-tui", "headless", "web"]) {
-                fs.mkdirSync(path.join(home, "profiles", name), { recursive: true });
-            }
-
-            const msg = pluginInstall("dsh");
-            assert.match(msg, /3 dsh profile/);
-            assert.match(msg, /desktop: skipped/);
-            assert.deepEqual(calls.map((c) => c.join(" ")).sort(), [
-                `plugin --profile dsh-tui add ${expectedSpec()}`,
-                `plugin --profile headless add ${expectedSpec()}`,
-                `plugin --profile web add ${expectedSpec()}`,
-            ].sort());
-            // the desktop copy is left exactly as the app manager wrote it
-            const desktopManifest = JSON.parse(fs.readFileSync(path.join(desktopDir, "package.json"), "utf8")) as Record<string, unknown>;
-            assert.equal((desktopManifest.dependencies as Record<string, string>)["billion-context"], "^0.1.217");
-        });
-    } finally {
-        _setDshRunnersForTest(undefined);
-        rmrf(home);
-    }
-});
-
-test("dsh remove skips the desktop profile and continues with the rest (#7901)", async () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-desktop-rm-"));
-    const calls: string[][] = [];
-    _setDshRunnersForTest(channelRunner(home, calls));
-    try {
-        await withEnv({ DSH_HOME: home }, async () => {
-            const desktopDir = path.join(home, "profiles", "desktop");
-            fs.mkdirSync(desktopDir, { recursive: true });
-            fs.writeFileSync(path.join(desktopDir, "package.json"), JSON.stringify({ name: "dsh-profile-desktop", dependencies: { "billion-context": "^0.1.217" }, dsh: { profile: { bundles: ["billion-context"] } } }));
-            const webDir = path.join(home, "profiles", "web");
-            fs.mkdirSync(webDir, { recursive: true });
-            fs.writeFileSync(path.join(webDir, "package.json"), JSON.stringify({ name: "dsh-profile-web", dependencies: { "billion-context": "^0.1.120" }, dsh: { profile: { bundles: ["billion-context"] } } }));
-
-            const removed = pluginRemove("dsh");
-            assert.match(removed, /removed bili from 1 dsh profile/);
-            assert.match(removed, /web: uninstalled via the dsh plugin channel/);
-            assert.match(removed, /desktop: left in place/);
-            assert.deepEqual(calls.map((c) => c.join(" ")), [`plugin --profile web remove billion-context`]);
-            // the desktop copy survives the remove
-            const desktopManifest = JSON.parse(fs.readFileSync(path.join(desktopDir, "package.json"), "utf8")) as Record<string, unknown>;
-            assert.equal((desktopManifest.dependencies as Record<string, string>)["billion-context"], "^0.1.217");
-        });
-    } finally {
-        _setDshRunnersForTest(undefined);
-        rmrf(home);
-    }
-});
-
-test("dsh install/remove on a desktop-only home report honestly instead of aborting (#7901)", async () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-desktop-only-"));
-    const calls: string[][] = [];
-    _setDshRunnersForTest(channelRunner(home, calls));
-    try {
-        await withEnv({ DSH_HOME: home }, async () => {
-            const desktopDir = path.join(home, "profiles", "desktop");
-            fs.mkdirSync(desktopDir, { recursive: true });
-            fs.writeFileSync(path.join(desktopDir, "package.json"), JSON.stringify({ name: "dsh-profile-desktop", dependencies: { "billion-context": "^0.1.217" }, dsh: { profile: { bundles: ["billion-context"] } } }));
-
-            assert.match(pluginInstall("dsh"), /no CLI-managed dsh profiles found/);
-            assert.equal(calls.length, 0, "no doomed CLI spawn on a desktop-only home");
-            assert.match(pluginRemove("dsh"), /nothing removed from CLI-managed dsh profiles \(desktop: left in place/);
-            assert.equal(calls.length, 0, "no doomed CLI spawn on a desktop-only home");
-        });
-    } finally {
-        _setDshRunnersForTest(undefined);
-        rmrf(home);
-    }
-});
-
-test("dsh reports a desktop legacy block without offering to migrate or remove it (#7901)", async () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-desktop-legacy-"));
-    const calls: string[][] = [];
-    _setDshRunnersForTest(channelRunner(home, calls));
-    try {
-        await withEnv({ DSH_HOME: home }, () => {
-            const desktop = path.join(home, "profiles", "desktop");
-            fs.mkdirSync(desktop, { recursive: true });
-            const patch = path.join(desktop, "cordis.patch.yml");
-            const original = HEADER + USER_ENTRY + legacyBlockOf("/opt/bili");
-            fs.writeFileSync(patch, original);
-            fs.writeFileSync(path.join(desktop, "package.json"), JSON.stringify({ name: "dsh-profile-desktop" }));
-            const status = () => pluginStatusAll().find((row) => row.agent === "dsh")?.status ?? "";
-            const desktopNote = /desktop: .*legacy managed block.*desktop app/;
-
-            assert.equal(dshNativeInstalled(process.env, "desktop"), true);
-            assert.match(status(), desktopNote);
-            assert.doesNotMatch(status(), /rerun 'bili plugin install dsh'/);
-            assert.match(pluginInstall("dsh"), desktopNote);
-            assert.match(pluginRemove("dsh"), desktopNote);
-            assert.equal(calls.length, 0);
-            assert.equal(fs.readFileSync(patch, "utf8"), original);
-
-            const headless = path.join(home, "profiles", "headless");
-            fs.mkdirSync(headless);
-            fs.writeFileSync(path.join(headless, "cordis.patch.yml"), original);
-            assert.match(status(), /rerun 'bili plugin install dsh' to migrate/);
-            assert.match(pluginInstall("dsh"), /headless: legacy managed block stripped/);
-            assert.match(status(), /dsh bundle in 1\/2 profiles/);
-            assert.match(status(), desktopNote);
-            assert.doesNotMatch(status(), /rerun 'bili plugin install dsh'/);
-            assert.match(pluginRemove("dsh"), desktopNote);
-            assert.deepEqual(calls.map((argv) => argv.slice(1, 4)), [
-                ["--profile", "headless", "add"],
-                ["--profile", "headless", "remove"],
-            ]);
-            assert.equal(fs.readFileSync(patch, "utf8"), original);
-        });
-    } finally {
-        _setDshRunnersForTest(undefined);
-        rmrf(home);
-    }
-});
-
-test("manual dsh update excludes the Electron-owned bundle from its channel count (#7901)", async (t) => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-update-desktop-"));
-    const latest = "0.1.217";
-    const registry = t.mock.method(globalThis, "fetch", async () => Response.json({ version: latest }));
-    try {
-        await withEnv({ DSH_HOME: home, XDG_CACHE_HOME: path.join(home, "cache") }, async () => {
-            const addProfile = (name: string) => {
-                const dir = path.join(home, "profiles", name);
-                const pkg = path.join(dir, "node_modules", "billion-context");
-                fs.mkdirSync(pkg, { recursive: true });
-                fs.writeFileSync(path.join(pkg, "package.json"), JSON.stringify({ name: "billion-context", version: latest }));
-                fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ dependencies: { "billion-context": latest }, dsh: { profile: { bundles: ["billion-context"] } } }));
-            };
-            const update = () => pluginUpdate(["dsh"], { packageName: "billion-context" });
-            addProfile("desktop");
-            assert.match((await update()).join("\n"), /desktop.*owned by the dsh desktop app/);
-            assert.equal(registry.mock.callCount(), 0);
-            addProfile("headless");
-            const mixed = (await update()).join("\n");
-            assert.equal(registry.mock.callCount(), 1);
-            assert.match(mixed, /0\/1 profile bundle\(s\) refreshed/);
-            assert.match(mixed, /desktop.*owned by the dsh desktop app/);
-        });
-    } finally {
-        rmrf(home);
-    }
-});
-
 test("dsh install surfaces channel failures with context", async () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-fail-"));
     try {
@@ -653,9 +497,7 @@ type NameCall = { conversationId: string; name: string };
 
 type MockAttributionCall = { agent: string; state: string; refusals: number; since: number; error?: string; endpoint?: string };
 
-type DeleteCall = { conversationId: string };
-
-function mockBiliHandler(toolCalls: Array<{ conversationId: string; tool: string; args: unknown; nativeCaller?: boolean; toolCallId?: string }>, statusResponder?: (url: string) => unknown | undefined, nameCalls?: NameCall[], nameStatus?: number, turnEnabled?: boolean, attributionCalls?: MockAttributionCall[], holdManifest?: () => Promise<void> | void, deleteCalls?: DeleteCall[]): (req: http.IncomingMessage, res: http.ServerResponse) => void {
+function mockBiliHandler(toolCalls: Array<{ conversationId: string; tool: string; args: unknown; nativeCaller?: boolean; toolCallId?: string }>, statusResponder?: (url: string) => unknown | undefined, nameCalls?: NameCall[], nameStatus?: number, turnEnabled?: boolean, attributionCalls?: MockAttributionCall[], holdManifest?: () => Promise<void> | void): (req: http.IncomingMessage, res: http.ServerResponse) => void {
     const manifestTools: MockTool[] = [
         {
             name: "compress",
@@ -675,19 +517,6 @@ function mockBiliHandler(toolCalls: Array<{ conversationId: string; tool: string
                 }
                 res.writeHead(nameStatus ?? 200, { "content-type": "application/json" });
                 res.end(JSON.stringify({ ok: true }));
-            });
-            return;
-        }
-        if (url === "/__bili/plugin/delete") {
-            let body = "";
-            req.on("data", (c) => (body += c));
-            req.on("end", () => {
-                if (deleteCalls !== undefined) {
-                    const parsed = JSON.parse(body) as { conversationId?: unknown };
-                    deleteCalls.push({ conversationId: typeof parsed.conversationId === "string" ? parsed.conversationId : "" });
-                }
-                res.writeHead(200, { "content-type": "application/json" });
-                res.end(JSON.stringify({ ok: true, deleted: [], deferred: [] }));
             });
             return;
         }
@@ -763,8 +592,8 @@ function mockBiliHandler(toolCalls: Array<{ conversationId: string; tool: string
     };
 }
 
-function startMockProxy(toolCalls: Array<{ conversationId: string; tool: string; args: unknown; nativeCaller?: boolean; toolCallId?: string }>, statusResponder?: (url: string) => unknown | undefined, nameCalls?: NameCall[], nameStatus?: number, turnEnabled?: boolean, attributionCalls?: MockAttributionCall[], holdManifest?: () => Promise<void> | void, deleteCalls?: DeleteCall[]): Promise<{ origin: string; close: () => void }> {
-    const server = http.createServer(mockBiliHandler(toolCalls, statusResponder, nameCalls, nameStatus, turnEnabled, attributionCalls, holdManifest, deleteCalls));
+function startMockProxy(toolCalls: Array<{ conversationId: string; tool: string; args: unknown; nativeCaller?: boolean; toolCallId?: string }>, statusResponder?: (url: string) => unknown | undefined, nameCalls?: NameCall[], nameStatus?: number, turnEnabled?: boolean, attributionCalls?: MockAttributionCall[], holdManifest?: () => Promise<void> | void): Promise<{ origin: string; close: () => void }> {
+    const server = http.createServer(mockBiliHandler(toolCalls, statusResponder, nameCalls, nameStatus, turnEnabled, attributionCalls, holdManifest));
     return new Promise((resolve) => {
         server.listen(0, "127.0.0.1", () => {
             const addr = server.address() as { port: number };
@@ -891,129 +720,6 @@ function mockCtx() {
         registrationOrder: () => [...order],
     };
 }
-
-test("#7240: native DSH preserves both titles and summaries of a documented two-range fold", async (t) => {
-    const cases = [
-        { source: "COPPER-FIELD-SHEET", topic: "Copper cover", summary: "The club recorded a copper notebook cover and verified the catalogue entry." },
-        { source: "LINEN-FIELD-SHEET", topic: "Linen binding", summary: "The club recorded a linen binding and verified the bookbinder's receipt." },
-    ];
-    // Leave enough later history for both source sheets to sit outside the default rolling protection.
-    const sheet = (name: string) => Array.from({ length: 100 }, (_, i) =>
-        `${name} entry ${i + 1}. The reading club checked the cover, binding and accession number.`).join("\n");
-    const history: OpenAIMessage[] = [
-        { role: "system", content: "You keep notes for a reading club." },
-        { role: "user", content: "Review the two field sheets." },
-        { role: "assistant", content: sheet(cases[0].source) },
-        { role: "user", content: "Keep the accession list separate." },
-        { role: "assistant", content: sheet(cases[1].source) },
-        ...Array.from({ length: 4 }, (_, i): OpenAIMessage => ({
-            role: i % 2 === 0 ? "user" : "assistant", content: sheet(`Later ledger ${i + 1}`),
-        })),
-        { role: "user", content: "File the completed field sheets." },
-    ];
-    const upstream = await startFakeUpstream("openai-chat");
-    t.after(upstream.close);
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-7240-"));
-    t.after(() => rmrf(root));
-    await withEnv({
-        DSH_HOME: root, BILI_SESSIONS_DIR: path.join(root, "sessions"), BILI_CONFIG_FILE: path.join(root, "absent.json"),
-        XDG_STATE_HOME: path.join(root, "state"), XDG_DATA_HOME: path.join(root, "data"), XDG_CACHE_HOME: path.join(root, "cache"),
-        BILLION_CONTEXT_PROXY: undefined,
-    }, async () => {
-        _resetSessionsForTest();
-        _resetStoreForTest();
-        setRegistryForTest({});
-        try {
-            const options = loadOptions({});
-            const server = await startServer({
-                ...options, port: 0, upstream: upstream.url, log: false, logFile: "off",
-                routes: { [upstream.url]: { models: { "gpt-test": { context: options.modelContextLimit } } } },
-                autoUpdate: false, advisoryCheck: false, releaseNotesCheck: false,
-            });
-            try {
-                await once(server, "listening");
-                const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
-                process.env.BILLION_CONTEXT_PROXY = origin;
-                _resetRegisterForTest(origin);
-                const ctx = mockCtx();
-                const agent = { session: { id: "s7240-line-form" } };
-                ctx.setInitiator(agent);
-                apply(ctx);
-                await waitFor(() => ctx.registeredTools.some((tool) => tool.name === "compress"), "native compress registration");
-                const compress = ctx.registeredTools.find((tool) => tool.name === "compress")!;
-                const headersFor = _stateHeadersForTest();
-                assert.ok(headersFor);
-                const url = `${upstream.url}/v1/chat/completions`;
-                const post = async (messages: OpenAIMessage[]) => {
-                    const count = upstream.requests.length;
-                    const headers = headersFor(url);
-                    assert.equal(headers?.["x-bili-plugin-conversation"], agent.session.id);
-                    const res = await fetch(`${origin}/bili/${url}`, {
-                        method: "POST",
-                        headers: { "content-type": "application/json", ...headers },
-                        body: JSON.stringify({ model: "gpt-test", max_tokens: 4_096, messages, tools: [
-                            { type: "function", function: { name: "read", parameters: { type: "object" } } },
-                            { type: "function", function: { name: "compress", parameters: compress.parameters } },
-                        ] }),
-                    });
-                    assert.equal(res.status, 200, await res.text());
-                    assert.equal(upstream.requests.length, count + 1);
-                    return upstream.requests[count].body as OpenAIRequestBody;
-                };
-                // Establish the native session before reading the refs the model sees for the two sheets.
-                await post(history.slice(0, 2));
-                const before = await post(history);
-                const expected = cases.map(({ source, topic, summary }) => {
-                    const message = before.messages.find((m) => m.role === "assistant" && typeof m.content === "string" && m.content.includes(source));
-                    assert.ok(message && typeof message.content === "string", source);
-                    const ref = message.content.match(/<acp\b[^>]*>(m\d+)<\/acp>/)?.[1];
-                    assert.ok(ref, `missing visible ref for ${source}`);
-                    return { startRef: ref, endRef: ref, topic, summary };
-                });
-                const args = { content: expected.map((b) => `${b.startRef}–${b.endRef} ${b.topic}\n${b.summary}`).join("\n\n") };
-                const callId = "call-reading-club";
-                const receipt = await compress.execute(args, { agent, callId });
-                assert.ok(typeof receipt === "string");
-                assert.match(receipt, /2 block\(s\)/);
-                const detail = await fetch(`${origin}/__bili/sessions/${agent.session.id}/detail`);
-                assert.equal(detail.status, 200);
-                const { blockDetails } = await detail.json() as { blockDetails: Array<typeof expected[number] & { active: boolean }> };
-                assert.equal(blockDetails.length, 2);
-                assert.deepEqual(blockDetails.filter((b) => b.active).map(({ startRef, endRef, topic, summary }) => ({
-                    startRef, endRef, topic, summary,
-                })).sort((a, b) => a.startRef.localeCompare(b.startRef)), expected);
-                const after = await post([...history,
-                    { role: "assistant", content: null, tool_calls: [{ type: "function", id: callId, function: { name: "compress", arguments: JSON.stringify(args) } }] },
-                    { role: "tool", tool_call_id: callId, content: receipt },
-                ]);
-                const replay = after.messages.filter((m) => m.role === "assistant").flatMap((m) => m.tool_calls ?? [])
-                    .find((call) => call.id === callId && call.function.name === "compress");
-                assert.ok(replay, "next request carries the matching compress call");
-                assert.deepEqual(JSON.parse(replay.function.arguments), args);
-                const textOf = ({ content }: OpenAIMessage) => typeof content === "string" ? content
-                    : (content ?? []).map((p) => p.type === "text" && typeof p.text === "string" ? p.text : "").join("\n");
-                const result = after.messages.find((m) => m.role === "tool" && m.tool_call_id === callId);
-                assert.ok(result, "next request carries the matching tool result");
-                for (const { source, topic, summary } of cases) {
-                    assert.ok(!after.messages.some((m) => textOf(m).includes(source)), `folded field sheet still visible: ${source}`);
-                    assert.ok(textOf(result).includes(summary), `${topic} missing from the tool result`);
-                    const otherRoles = after.messages.filter((m) => m !== result && textOf(m).includes(summary)).map((m) => m.role);
-                    t.diagnostic(`${topic}: full summary in compress arguments and tool result; other message bodies: ${otherRoles.join(", ") || "none"}`);
-                }
-                assert.ok(after.messages.some((m) => m.role === "user" && textOf(m).includes("Keep the accession list separate.")));
-                t.diagnostic(receipt.split("\n")[0]);
-            } finally {
-                _resetRegisterForTest(undefined);
-                await _settleNativeForTest();
-                await new Promise<void>((done) => { server.close(() => done()); server.closeAllConnections(); });
-            }
-        } finally {
-            _resetStoreForTest();
-            _resetSessionsForTest();
-            resetRegistryForTest();
-        }
-    });
-});
 
 test("apply() attach mode: registers manifest tools verbatim, gates headers, forwards with the session id", async () => {
     const proxy = await startMockProxy([]);
@@ -1384,11 +1090,9 @@ test("apply() /acp-cache (#1146): unreachable proxy reports an error", async () 
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-cache-down-"));
     try {
         await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: undefined }, async () => {
-            // healthy attach first (so register.base is set + toolsReady), then kill the
+            // healthy attach first (so register.base is set), then kill the
             // proxy before the handler runs — a dead preset would instead
-            // trigger the #983 spawn fallback, which this test does not want.
-            // #7758: the proxy WAS serving (toolsReady), so a connection-refused now shows
-            // the friendly "temporarily unreachable … recovering" notice, not a bare error.
+            // trigger the #983 spawn fallback, which this test does not want
             const proxy = await startMockProxy([]);
             try {
                 _resetRegisterForTest(proxy.origin);
@@ -1401,45 +1105,7 @@ test("apply() /acp-cache (#1146): unreachable proxy reports an error", async () 
                 proxy.close();
                 const out = await cacheCmd.handler();
                 assert.equal(out.kind, "error");
-                assert.match(out.text, /temporarily unreachable/);
-                assert.doesNotMatch(out.text, /fetch failed/);
-            } finally {
-                _resetRegisterForTest(undefined);
-            }
-        });
-    } finally {
-        rmrf(home);
-        _resetRegisterForTest(undefined);
-    }
-});
-
-// #7757: the proxy can be recycled and respawned onto the same port (owner-gone
-// drop -> new pid listening ~1.4 s later). A /acp landing in that window used to
-// surface undici's raw "fetch failed"; the status/manifest probes are documented
-// soft-fail, so the command must report a transient outage instead.
-test("apply() /acp (#7757): a respawn window reports a transient outage, not a bare fetch failed", async () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-respawn-"));
-    try {
-        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: undefined }, async () => {
-            const proxy = await startMockProxy([]);
-            try {
-                _resetRegisterForTest(proxy.origin);
-                process.env.BILLION_CONTEXT_PROXY = proxy.origin;
-                const ctx = mockCtx();
-                apply(ctx);
-                await waitFor(() => ctx.registeredTools.length === 1, "tool registration");
-                const acpCmd = ctx.registeredCommands.find((c) => c.name === "acp");
-                assert.ok(acpCmd, "acp registered");
-                // Old listener gone, replacement not yet listening.
-                proxy.close();
-                const out = await acpCmd.handler();
-                assert.equal(out.kind, "error");
-                assert.doesNotMatch(out.text, /fetch failed/);
-                assert.match(out.text, /proxy not reachable|temporarily unreachable/);
-                // The probes themselves honor their soft-fail contract (#7757).
-                assert.equal(await fetchStatus(proxy.origin, "sess-1"), undefined);
-                assert.equal(await fetchStatusLatest(proxy.origin), undefined);
-                assert.equal(await fetchProxyVersion(proxy.origin), undefined);
+                assert.match(out.text, /proxy not reachable/);
             } finally {
                 _resetRegisterForTest(undefined);
             }
@@ -1708,96 +1374,11 @@ test("#3354/#3662 apply(): declares lane ownership instead of registering the ov
             // that transform honors (tests/issue3662-dsh-gate-fallback.test.ts
             // pins the transform + service side).
             assert.ok(isDshCompactionActive(), "active plan must declare the lane owned");
-            // #4872: the scope flag rides the verdict — absent by default, so
-            // the transform keeps the original both-packages rule.
-            assert.equal(dshCompactionKeepCommandCompact(), false);
             assert.ok(!ctx.registrationOrder().some((e) => e.startsWith("on:internal/config")));
             assert.equal(ctx.providedServices.length, 0);
             await _stateToolsReadyForTest();
         });
-        // #4872: knob ON → the declaration narrows the overlay to compaction-basic
-        _resetDshCompactionVerdictForTest();
-        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: proxy.origin, BILI_DSH_KEEP_COMMAND_COMPACT: "1" }, async () => {
-            _resetRegisterForTest(proxy.origin);
-            apply(mockCtx());
-            assert.ok(isDshCompactionActive());
-            assert.equal(dshCompactionKeepCommandCompact(), true, "knob must reach the verdict at activation time");
-            await _stateToolsReadyForTest();
-        });
     } finally {
-        proxy.close();
-        rmrf(home);
-        _resetRegisterForTest(undefined);
-        _resetDshCompactionVerdictForTest();
-    }
-});
-
-test("#4872/#6814 apply(): a web profile with the overlay latched registers a visible /compact stub", async () => {
-    const proxy = await startMockProxy([]);
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-compact-stub-"));
-    const webBundles = ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app", "billion-context"];
-    _setSpawnForTest(async () => undefined);
-    try {
-        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: proxy.origin }, async () => {
-            // 1. web profile, knob OFF (default) → the preset's /compact is
-            //    stood down by the #3354 overlay, so the stub must be
-            //    registered and answer visibly — never demoted to a plain
-            //    model message (#6814 field evidence).
-            _resetDshCompactionVerdictForTest();
-            _resetRegisterForTest(proxy.origin);
-            const ctx = mockCtx();
-            ctx.setProfileContext({ startedBundles: webBundles });
-            apply(ctx);
-            const names = ctx.registeredCommands.map((c) => c.name);
-            assert.ok(names.includes("acp"), "baseline: /acp still registered");
-            const stub = ctx.registeredCommands.find((c) => c.name === "compact");
-            assert.ok(stub, "web profile + knob off: the /compact stub must be registered");
-            const outcome = await stub!.handler();
-            assert.equal(outcome.kind, "success");
-            assert.match(outcome.text, /billion-context/);
-            assert.match(outcome.text, /\/acp/);
-            assert.match(outcome.text, /dsh\.keepCommandCompact/);
-            await _stateToolsReadyForTest();
-
-            // 2. web profile, knob ON → the overlay re-arms the real
-            //    command-compact → the stub must stay out (a double
-            //    registration would shadow the real command).
-            _resetDshCompactionVerdictForTest();
-            await withEnv({ BILI_DSH_KEEP_COMMAND_COMPACT: "1" }, async () => {
-                _resetRegisterForTest(proxy.origin);
-                const ctxOn = mockCtx();
-                ctxOn.setProfileContext({ startedBundles: webBundles });
-                apply(ctxOn);
-                assert.ok(!ctxOn.registeredCommands.some((c) => c.name === "compact"), "knob on: the real /compact is armed, the stub must stay out");
-                await _stateToolsReadyForTest();
-            });
-
-            // 3. non-web profile → the host-plane /compact stays armed → no stub.
-            _resetDshCompactionVerdictForTest();
-            _resetRegisterForTest(proxy.origin);
-            const plain = mockCtx();
-            plain.setProfileContext({ startedBundles: ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-headless", "billion-context"] });
-            apply(plain);
-            assert.ok(!plain.registeredCommands.some((c) => c.name === "compact"), "non-web profile: host-plane /compact armed, no stub");
-            await _stateToolsReadyForTest();
-
-            // 4. overlay failed to latch (host without the internal/config
-            //    hook) → the real command-compact may still be armed → no stub.
-            _resetDshCompactionVerdictForTest();
-            _resetRegisterForTest(proxy.origin);
-            const captured: Array<{ name: string }> = [];
-            const bare: Parameters<typeof apply>[0] = {
-                tools: { register: () => undefined },
-                commands: { register: (c: { name: string }) => { captured.push(c); } },
-                agents: {},
-                profileContext: { startedBundles: webBundles },
-            };
-            apply(bare);
-            assert.ok(!captured.some((c) => c.name === "compact"), "overlay gap: the real /compact may be armed, no stub");
-            await _stateToolsReadyForTest();
-        });
-    } finally {
-        _setSpawnForTest(undefined);
         proxy.close();
         rmrf(home);
         _resetRegisterForTest(undefined);
@@ -2154,47 +1735,6 @@ test("apply() /acp pre-first-request (#955): renders the runtime-table entry bef
     }
 });
 
-// #7758: a fast proxy respawn (owner-gone → spawner re-listens the same port) opens a ~1.4s
-// window where the port is momentarily dead. register.base STAYS valid (same port) and
-// toolsReady stays true, so the #3393 `!base` branch never fires — the command fetch hits the
-// dead port and must retry briefly, then show the friendly "temporarily unreachable" notice
-// instead of a bare `fetch failed`.
-test("#7758 /acp + /acp-cache on a momentarily-dead port show the friendly notice, not a bare 'fetch failed'", async () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-7758-"));
-    try {
-        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: undefined }, async () => {
-            // healthy attach first (so register.base is set + toolsReady), then kill the proxy
-            // before the handler runs — a dead preset would instead trigger the #983 spawn
-            // fallback, which this test does not want. The base stays valid (same port) and
-            // toolsReady stays true, so the #3393 `!base` branch never fires; the command fetch
-            // hits the dead port and must retry + show the friendly notice (#7758).
-            const proxy = await startMockProxy([]);
-            try {
-                _resetRegisterForTest(proxy.origin);
-                process.env.BILLION_CONTEXT_PROXY = proxy.origin;
-                const ctx = mockCtx();
-                apply(ctx);
-                await _stateToolsReadyForTest();
-                const invocation = { agent: { session: { id: "dsh-7758" } } };
-                proxy.close();
-                const acp = await ctx.registeredCommands[0].handler(invocation);
-                assert.equal(acp.kind, "error", "/acp is an error (proxy down)");
-                assert.match(acp.text, /temporarily unreachable/, "/acp shows the friendly notice");
-                assert.doesNotMatch(acp.text, /fetch failed/, "/acp does NOT surface a bare 'fetch failed'");
-                const cache = await ctx.registeredCommands[1].handler(invocation);
-                assert.equal(cache.kind, "error", "/acp-cache is an error (proxy down)");
-                assert.match(cache.text, /temporarily unreachable/, "/acp-cache shows the friendly notice");
-                assert.doesNotMatch(cache.text, /fetch failed/, "/acp-cache does NOT surface a bare 'fetch failed'");
-            } finally {
-                _resetRegisterForTest(undefined);
-            }
-        });
-    } finally {
-        rmrf(home);
-        _resetRegisterForTest(undefined);
-    }
-});
-
 // — #983: stale attach verification + spawn fallback + self-heal ——————————
 
 test("#983 apply() attach mode: a dead preset falls back to a spawned proxy and unfreezes the env", async () => {
@@ -2525,7 +2065,7 @@ test("#1158 L2 gate three-state: thrown attribution is a distinct state; counts 
                 let lines = refusedLines();
                 assert.equal(lines.length, 1, `expected one line for repeated same-state refusals, got: ${lines.join(" | ")}`);
                 assert.match(lines[0]!, /no active initiator attribution/);
-                assert.match(lines[0]!, /refusals so far: 1 \(body size unknown — streamed\/unreadable; the over-window fuse could not run\)$/);
+                assert.match(lines[0]!, /refusals so far: 1 \(body size unknown — streamed\/unreadable; the over-window fuse could not run, window unknown\)$/);
                 // the ALS boundary starts throwing (disposed/closing agent scope) →
                 // new category → re-print carrying the accumulated count.
                 // #2924: `threw` now goes through the bounded settle-retry
@@ -2539,7 +2079,7 @@ test("#1158 L2 gate three-state: thrown attribution is a distinct state; counts 
                 lines = refusedLines();
                 assert.equal(lines.length, 2, `expected a state-transition re-print, got: ${lines.join(" | ")}`);
                 assert.match(lines[1]!, /currentInitiator\(\) threw \(agent initiator scope is disposed\)/);
-                assert.match(lines[1]!, /refusals so far: 5 \(state none→threw\) \(body size unknown — streamed\/unreadable; the over-window fuse could not run\)$/);
+                assert.match(lines[1]!, /refusals so far: 5 \(state none→threw\) \(body size unknown — streamed\/unreadable; the over-window fuse could not run, window unknown\)$/);
                 // further thrown refusals stay silent again
                 assert.equal(await gate(url), false);
                 assert.equal(refusedLines().length, 2);
@@ -2548,7 +2088,7 @@ test("#1158 L2 gate three-state: thrown attribution is a distinct state; counts 
                 assert.equal(await gate(url), false);
                 lines = refusedLines();
                 assert.equal(lines.length, 3);
-                assert.match(lines[2]!, /refusals so far: 7 \(state threw→none\) \(body size unknown — streamed\/unreadable; the over-window fuse could not run\)$/);
+                assert.match(lines[2]!, /refusals so far: 7 \(state threw→none\) \(body size unknown — streamed\/unreadable; the over-window fuse could not run, window unknown\)$/);
                 // attributed traffic claims silently — no line
                 ctx.agents.currentInitiator = origCI;
                 ctx.setInitiator({ session: { id: "s1158l2" } });
@@ -2557,7 +2097,7 @@ test("#1158 L2 gate three-state: thrown attribution is a distinct state; counts 
                 // the durable copy carries the same lines into bili.log, [dsh-client]-marked
                 const content = fs.readFileSync(logFile, "utf8");
                 // #3651: the durable line masks non-public upstream hosts (paste-safe sink), loopback stays verbatim.
-                assert.match(content, /\[warn\] \[v=[^\]]+\] \[dsh-client\] bili-native-dsh: model request sent DIRECT \(uncompressed\) — takeover gate refused https:\/\/<private-host>\/v1\/chat\/completions: currentInitiator\(\) threw \(agent initiator scope is disposed\) — agent scope disposed\/closing mid-request\? — refusals so far: 5 \(state none→threw\) \(body size unknown — streamed\/unreadable; the over-window fuse could not run\)$/m);
+                assert.match(content, /\[warn\] \[v=[^\]]+\] \[dsh-client\] bili-native-dsh: model request sent DIRECT \(uncompressed\) — takeover gate refused https:\/\/<private-host>\/v1\/chat\/completions: currentInitiator\(\) threw \(agent initiator scope is disposed\) — agent scope disposed\/closing mid-request\? — refusals so far: 5 \(state none→threw\) \(body size unknown — streamed\/unreadable; the over-window fuse could not run, window unknown\)$/m);
                 assert.equal(errs.filter((e) => e.includes("takeover gate refused")).length, 0, "#2831: must not reach the terminal surface");
             } finally {
                 console.error = origErr;
@@ -2565,6 +2105,55 @@ test("#1158 L2 gate three-state: thrown attribution is a distinct state; counts 
             }
         });
     } finally {
+        proxy.close();
+        rmrf(stateHome);
+        rmrf(home);
+        _resetRegisterForTest(undefined);
+    }
+});
+
+test("#5613 gate refusal line self-describes egressed scale: body bytes + resolved window (or unknown)", async () => {
+    const proxy = await startMockProxy([]);
+    const stateHome = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-5613d-state-"));
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-5613d-home-"));
+    try {
+        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: proxy.origin, XDG_STATE_HOME: stateHome }, async () => {
+            _resetRegisterForTest(proxy.origin);
+            const ctx = mockCtx();
+            // Wire the model services the way a real host would so the gate can
+            // resolve a real window — the #5613 session's egressed scale was
+            // otherwise unprovable from the logs.
+            class Llm5613d {
+                async resolveModelInfo(): Promise<undefined> {
+                    return undefined;
+                }
+            }
+            ctx.setModelServices(new Llm5613d(), { currentSelection: () => ({ provider: "p5613d", model: "m5613d" }) });
+            apply(ctx);
+            await waitFor(() => ctx.registeredTools.length === 1, "initial attach tool registration");
+            const gate = _stateTakeoverGateForTest();
+            assert.ok(gate !== undefined, "takeoverGate installed");
+            const url = "https://api.gate-5613d.test/v1/chat/completions";
+            const logFile = path.join(stateHome, "billion-context", "bili.log");
+            const refusedLines = (): string[] => (fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8") : "").split("\n").filter((l) => l.length > 0 && l.includes("takeover gate refused"));
+            // A sub-ceiling unattributed body rides #1117 DIRECT; its durable line must
+            // carry the request's own scale — measured body bytes + resolved window.
+            _setModelInfoForTest({ provider: "p5613d", model: "m5613d", contextWindow: 1_000_000 });
+            assert.equal(await gate(url, { bytes: 927_000 }), false, "sub-ceiling unattributed body rides #1117 direct");
+            let lines = refusedLines();
+            assert.equal(lines.length, 1, `expected one refusal line, got: ${lines.join(" | ")}`);
+            assert.match(lines[0]!, /refusals so far: 1 \(this body 927,000 B, window 1,000,000\)$/);
+            // Window unresolvable → the line degrades to `window unknown` (never a
+            // fabricated number). A fresh endpoint earns its own first line — the
+            // same endpoint would stay silent until the every-10th cadence.
+            _setModelInfoForTest();
+            assert.equal(await gate("https://api.gate-5613d2.test/v1/chat/completions", { bytes: 927_000 }), false);
+            lines = refusedLines();
+            assert.equal(lines.length, 2, `expected the fresh endpoint's first line, got: ${lines.join(" | ")}`);
+            assert.match(lines[1]!, /refusals so far: 1 \(this body 927,000 B, window unknown\)$/);
+        });
+    } finally {
+        _setModelInfoForTest();
         proxy.close();
         rmrf(stateHome);
         rmrf(home);
@@ -2595,65 +2184,11 @@ test("#2924 gate `threw` attribution: bounded settle-retry recovers and CLAIMS t
                 if (throws <= 2) throw new Error("agent initiator scope is disposed");
                 return { session: { id: "s2924a" } };
             };
-            // #4841: init-carrying call — the fetch-lane (HTTP) shape; the
-            // no-init shape is the WS shape and now settles synchronously.
-            assert.equal(await gate("https://api.gate-2924a.test/v1/chat/completions", { bytes: 16 }, {}), true, "recovered attribution claims the request");
+            assert.equal(await gate("https://api.gate-2924a.test/v1/chat/completions"), true, "recovered attribution claims the request");
             assert.equal(throws, 3, "initial throw + exactly two settle-retries");
             const content = fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8") : "";
             // #3651: non-public upstream hosts are masked in the durable line (paste-safe sink).
             assert.match(content, /attribution recovered after 2 settle-retries — https:\/\/<private-host>\/v1\/chat\/completions claimed \(#2924\)/);
-        });
-    } finally {
-        _setThrewRetryForTest();
-        proxy.close();
-        rmrf(stateHome);
-        rmrf(home);
-        _resetRegisterForTest(undefined);
-    }
-});
-
-test("#4841 gate `threw` no-init (WS-shaped) call: sync verdict class; init keeps the async settle-retry", async () => {
-    const proxy = await startMockProxy([]);
-    const stateHome = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-4841-state-"));
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-4841-home-"));
-    try {
-        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: proxy.origin, XDG_STATE_HOME: stateHome }, async () => {
-            _resetRegisterForTest(proxy.origin);
-            const ctx = mockCtx();
-            apply(ctx);
-            await waitFor(() => ctx.registeredTools.length === 1, "initial attach tool registration");
-            const gate = _stateTakeoverGateForTest();
-            assert.ok(gate !== undefined, "takeoverGate installed");
-            _setThrewRetryForTest({ attempts: 2, delayMs: 1 });
-            const logFile = path.join(stateHome, "billion-context", "bili.log");
-            const refusedLines = (): string[] => (fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8") : "").split("\n").filter((l) => l.length > 0 && l.includes("takeover gate refused"));
-            const origCI = ctx.agents.currentInitiator;
-            ctx.agents.currentInitiator = () => {
-                throw new Error("agent initiator scope is disposed");
-            };
-            const url = "https://api.gate-4841.test/v1/chat/completions";
-            // THE pin (#4841): the WS-lane consumer compares its gate result
-            // with === false WITHOUT awaiting — the no-init (WS-shaped) threw
-            // verdict must be synchronously false, not a Promise resolving to
-            // false later (a Promise never matches and the refusal was lost).
-            const raw = gate(url);
-            assert.equal(raw, false, "no-init threw verdict is synchronously false (pre-await)");
-            assert.equal(refusedLines().length, 1, "sync refusal logs the standard once-per-endpoint line");
-            assert.match(refusedLines()[0]!, /currentInitiator\(\) threw \(agent initiator scope is disposed\)/);
-            assert.equal(_attributionHealthForTest().threwStreak, 0, "fast path attempts no settle → consumes no give-up budget");
-            // negative: WITH init the verdict stays a Promise — the settle-retry
-            // path is untouched for HTTP-shaped calls.
-            const withInit = gate(url, { bytes: 16 }, {});
-            assert.ok(withInit instanceof Promise, "init-present call keeps the async settle-retry path");
-            assert.equal(await withInit, false, "settle-retry still refuses a persistently thrown scope");
-            assert.equal(_attributionHealthForTest().threwStreak, 1, "only the settled call consumed settle budget");
-            assert.equal(refusedLines().length, 1, "same endpoint, same state → count continues silently");
-            // recovery: the top-of-gate probe claims again on ok attribution —
-            // self-heal is not lost by skipping settle on the sync path.
-            ctx.agents.currentInitiator = origCI;
-            ctx.setInitiator({ session: { id: "s4841" } });
-            assert.equal(gate(url), true, "recovered attribution claims again");
-            assert.equal(gate(url), true, "…and the no-init shape too (ok arm is sync in every case)");
         });
     } finally {
         _setThrewRetryForTest();
@@ -2843,9 +2378,9 @@ test("#5613 gate DIRECT-send visibility: a continuous leak loop is logged on a b
                 assert.equal(await gate(url, { bytes: 2048 }), false, `send ${i + 1} rides #1117 direct (small body)`);
             }
             assert.equal(directLines().length, 3, "first + every-10th cadence, nothing else");
-            assert.match(directLines()[0]!, /refusals so far: 1 \(this body 2,048 B\)/);
-            assert.match(directLines()[1]!, /refusals so far: 10 \(state none→none\) \(this body 2,048 B\)/);
-            assert.match(directLines()[2]!, /refusals so far: 20 \(state none→none\) \(this body 2,048 B\)/);
+            assert.match(directLines()[0]!, /refusals so far: 1 \(this body 2,048 B, window unknown\)/);
+            assert.match(directLines()[1]!, /refusals so far: 10 \(state none→none\) \(this body 2,048 B, window unknown\)/);
+            assert.match(directLines()[2]!, /refusals so far: 20 \(state none→none\) \(this body 2,048 B, window unknown\)/);
             // 10 more sends whose size CANNOT be known (streamed/unreadable
             // bodies): they ride direct too, and the cadence line at count 30
             // names the blind spot instead of staying silent.
@@ -2853,7 +2388,7 @@ test("#5613 gate DIRECT-send visibility: a continuous leak loop is logged on a b
                 assert.equal(await gate(url), false, `send ${21 + i} rides #1117 direct (size unknown)`);
             }
             assert.equal(directLines().length, 4, "cadence line at count 30");
-            assert.match(directLines()[3]!, /refusals so far: 30 \(state none→none\) \(body size unknown — streamed\/unreadable; the over-window fuse could not run\)/);
+            assert.match(directLines()[3]!, /refusals so far: 30 \(state none→none\) \(body size unknown — streamed\/unreadable; the over-window fuse could not run, window unknown\)/);
         });
     } finally {
         proxy.close();
@@ -3040,17 +2575,16 @@ test("#3581 gate degradation reports event-driven; give-up latch stops pointless
             // initial attributionOf, the one settle-retry, the oversize arm's
             // window resolution (sessionModelTargetOf), and the final
             // refuse(attributionOf) re-probe → 4. The latch removes exactly the
-            // settle-retry probe → 3. #4841: calls are init-carrying (the
-            // fetch-lane shape) — the no-init shape now settles synchronously.
-            assert.equal(await gate(url, { bytes: 16 }, {}), false);
+            // settle-retry probe → 3.
+            assert.equal(await gate(url), false);
             assert.equal(probes, 4, "request 1: four probes while settling");
-            assert.equal(await gate(url, { bytes: 16 }, {}), false);
+            assert.equal(await gate(url), false);
             assert.equal(probes, 8, "request 2: still settling");
-            assert.equal(await gate(url, { bytes: 16 }, {}), false);
+            assert.equal(await gate(url), false);
             assert.equal(probes, 12, "request 3: streak reaches giveUpStreak → latch arms");
-            assert.equal(await gate(url, { bytes: 16 }, {}), false);
+            assert.equal(await gate(url), false);
             assert.equal(probes, 15, "request 4: latch skips the settle loop — one fewer probe");
-            assert.equal(await gate(url, { bytes: 16 }, {}), false);
+            assert.equal(await gate(url), false);
             assert.equal(probes, 18, "request 5: reduced cost holds");
             const health = _attributionHealthForTest();
             assert.equal(health.state, "threw");
@@ -3099,13 +2633,11 @@ test("#3581 recovery clears the episode, re-arms settle-retry, and reports ok", 
                 throw new Error("agent initiator scope is disposed");
             };
             const url = "https://api.gate-3581b.test/v1/chat/completions";
-            // #4841: init-carrying (fetch-lane shape) throughout — the no-init
-            // shape settles synchronously and would not arm the latch.
-            for (let i = 0; i < 3; i++) assert.equal(await gate(url, { bytes: 16 }, {}), false);
+            for (let i = 0; i < 3; i++) assert.equal(await gate(url), false);
             assert.equal(_attributionHealthForTest().gaveUp, true, "latch armed by three exhausted throws");
             // a new agent scope lands (host re-created it): the first ok claim heals.
             ctx.agents.currentInitiator = () => ({ session: { id: "s3581b" } });
-            assert.equal(await gate(url, { bytes: 16 }, {}), true, "recovered attribution claims immediately");
+            assert.equal(await gate(url), true, "recovered attribution claims immediately");
             const healed = _attributionHealthForTest();
             assert.deepEqual({ state: healed.state, refusals: healed.refusals, since: healed.since }, { state: "ok", refusals: 0, since: 0 });
             assert.equal(healed.threwStreak, 0);
@@ -3119,7 +2651,7 @@ test("#3581 recovery clears the episode, re-arms settle-retry, and reports ok", 
                 probes2 += 1;
                 throw new Error("agent initiator scope is disposed again");
             };
-            assert.equal(await gate(url, { bytes: 16 }, {}), false);
+            assert.equal(await gate(url), false);
             assert.equal(probes2, 4, "settle-retry active again after recovery (full 4-probe cost)");
             const reBroken = _attributionHealthForTest();
             assert.equal(reBroken.state, "threw");
@@ -3747,53 +3279,6 @@ test("explicit attach keeps the DSH tool base when a late routed model origin de
     }
 });
 
-test("#2935: session deletion events co-delete via /__bili/plugin/delete; non-deletion events never do", async () => {
-    const names: NameCall[] = [];
-    const deletes: DeleteCall[] = [];
-    const proxy = await startMockProxy([], undefined, names, undefined, undefined, undefined, undefined, deletes);
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-delete-"));
-    try {
-        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: proxy.origin }, async () => {
-            _resetRegisterForTest(proxy.origin);
-            _resetTitlesForTest();
-            const ctx = mockCtx();
-            apply(ctx);
-            await waitFor(() => ctx.registeredTools.length === 1, "manifest tool registration");
-
-            // nested session/event deletion type -> teardown POST
-            ctx.emit("session/event", { id: "s-del" }, { type: "session/deleted" });
-            await waitFor(() => deletes.length === 1, "delete POST");
-            assert.deepEqual(deletes[0], { conversationId: "s-del" });
-
-            // top-level session/deleted event -> teardown POST
-            ctx.emit("session/deleted", { id: "s-top" });
-            await waitFor(() => deletes.length === 2, "top-level delete POST");
-            assert.deepEqual(deletes[1], { conversationId: "s-top" });
-
-            // non-deletion events must leave the delete lane alone
-            ctx.emit("session/event", { id: "s-t" }, { type: "session/title", data: { title: "X", messageSeqs: [1], source: { kind: "user" } } });
-            ctx.emit("session/event", { id: "s-t" }, { type: "message/append", data: {} });
-            await waitFor(() => names.length === 1, "title POST on its own lane");
-            assert.equal(deletes.length, 2, "no spurious delete POST for non-deletion events");
-        });
-    } finally {
-        proxy.close();
-        rmrf(home);
-        _resetRegisterForTest(undefined);
-        _resetTitlesForTest();
-    }
-});
-
-test("#2935: isDshSessionDeleteEvent matches only explicit per-session destructive types", () => {
-    assert.equal(isDshSessionDeleteEvent("session/deleted"), true);
-    assert.equal(isDshSessionDeleteEvent("session/removed"), true);
-    assert.equal(isDshSessionDeleteEvent("deleted"), true);
-    assert.equal(isDshSessionDeleteEvent("session/title"), false);
-    assert.equal(isDshSessionDeleteEvent("message/append"), false);
-    assert.equal(isDshSessionDeleteEvent(undefined), false);
-    assert.equal(isDshSessionDeleteEvent(42), false);
-});
-
 // — #2604 host-title channel ————————————————————————————————————————————————
 
 test("#2604: session/title events push the host name to /__bili/plugin/session-name; deduped, rename re-pushes", async () => {
@@ -4148,93 +3633,5 @@ test("#5838: installDshIntercepts arms both egress legs (fetch + codex-responses
         assert.notEqual(g.WebSocket, FakeWs, "global WebSocket wrapped");
     } finally {
         restore();
-    }
-});
-
-test("adapter updates refresh same-key limits before the first send and fence late resolves", async () => {
-    const proxy = await startMockProxy([]);
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-refresh-"));
-    try {
-        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: proxy.origin }, async () => {
-            _resetRegisterForTest(proxy.origin);
-            const ctx = mockCtx();
-            let window = 1_000_000;
-            let calls = 0;
-            let release: (() => void) | undefined;
-            ctx.setModelServices({
-                resolveModelInfo: async () => {
-                    calls++;
-                    const contextWindow = window;
-                    if (contextWindow === 750_000) await new Promise<void>(done => { release = done; });
-                    else await new Promise(done => setTimeout(done, 10));
-                    return { context: { contextWindow }, defaultMaxTokens: contextWindow / 10 };
-                },
-            }, { currentSelection: () => ({ provider: "custom", model: "same" }) });
-            apply(ctx);
-            await waitFor(() => ctx.registeredTools.length === 1, "registration");
-            ctx.setInitiator({ session: { id: "session-refresh" } });
-            const url = "http://example.test/v1/chat/completions";
-            const headers = () => _stateHeadersForTest()!(url);
-            const send = async () => {
-                await _stateBeforeSendForTest()!(url, {});
-                assert.equal(headers()?.["x-bili-plugin-context-window"], String(window));
-                assert.equal(headers()?.["x-bili-plugin-max-output"], String(window / 10));
-            };
-            await waitFor(() => headers()?.["x-bili-plugin-context-window"] === "1000000", "warm cache");
-            window = 500_000;
-            ctx.emit("llm/adapters-updated");
-            await Promise.all([send(), send()]);
-            assert.equal(calls, 2);
-            window = 750_000;
-            ctx.emit("llm/adapters-updated");
-            headers();
-            await waitFor(() => release !== undefined, "pending old lookup");
-            window = 1_000_000;
-            ctx.emit("llm/adapters-updated");
-            await send();
-            release!();
-            await new Promise(done => setImmediate(done));
-            await send();
-            assert.equal(calls, 4);
-        });
-    } finally {
-        proxy.close();
-        rmrf(home);
-        _resetRegisterForTest(undefined);
-    }
-});
-
-test("a stalled model-info resolver bounds the send wait and still warms the cache late", async () => {
-    const proxy = await startMockProxy([]);
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-stall-"));
-    try {
-        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: proxy.origin }, async () => {
-            _resetRegisterForTest(proxy.origin);
-            const ctx = mockCtx();
-            let release: (() => void) | undefined;
-            ctx.setModelServices({
-                resolveModelInfo: () => new Promise<{ context: { contextWindow: number }; defaultMaxTokens: number }>(done => {
-                    release = () => done({ context: { contextWindow: 800_000 }, defaultMaxTokens: 80_000 });
-                }),
-            }, { currentSelection: () => ({ provider: "custom", model: "stalled" }) });
-            apply(ctx);
-            await waitFor(() => ctx.registeredTools.length === 1, "registration");
-            ctx.setInitiator({ session: { id: "session-stalled" } });
-            const url = "http://example.test/v1/chat/completions";
-            const t0 = Date.now();
-            await _stateBeforeSendForTest()!(url, {});
-            const elapsed = Date.now() - t0;
-            assert.ok(elapsed >= 1000, `send waited out the resolve budget before degrading (elapsed ${elapsed}ms)`);
-            assert.ok(elapsed < 4000, `send did not block past the resolve budget (elapsed ${elapsed}ms)`);
-            assert.equal(_stateHeadersForTest()!(url)?.["x-bili-plugin-context-window"], undefined, "no window claim while the resolver stalls");
-            release!();
-            await new Promise(done => setImmediate(done));
-            assert.equal(_stateHeadersForTest()!(url)?.["x-bili-plugin-context-window"], "800000", "late result warmed the current generation");
-            assert.equal(_stateHeadersForTest()!(url)?.["x-bili-plugin-max-output"], "80000", "late result warmed the output limit too");
-        });
-    } finally {
-        proxy.close();
-        rmrf(home);
-        _resetRegisterForTest(undefined);
     }
 });

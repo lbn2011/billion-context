@@ -378,7 +378,7 @@ function loadTranscriptBase(session: Session): TranscriptBase | { reason: string
 /** Anchor synthesis + covered-suppression merge shared by both renderers;
  *  d = number of prefix rows rendered, tailMsgs ride verbatim after them.
  *  null = an uncovered row has no bytes (never render a hole). */
-function assembleView(rows: ViewRow[], blockSeeds: { blockId: string; seqs: Set<number>; retired?: boolean }[], coveredSeqUnion: Set<number>, d: number, tailMsgs: BiliMessage[]): BiliMessage[] | null {
+function assembleView(rows: ViewRow[], blockSeeds: { blockId: string; seqs: Set<number>; retired?: boolean }[], coveredSeqUnion: Set<number>, d: number, tailMsgs: BiliMessage[], evidenced?: Set<number>): BiliMessage[] | null {
     const anchors: { at: number; msg: BiliMessage }[] = [];
     for (const { blockId, seqs: blockSeqs, retired } of blockSeeds) {
         if (retired) continue; // #5765: no summary anchor — covered rows stay suppressed
@@ -408,6 +408,8 @@ function assembleView(rows: ViewRow[], blockSeeds: { blockId: string; seqs: Set<
     for (let i = 0; i < d; i++) {
         while (ai < anchors.length && anchors[ai].at === i) merged.push(anchors[ai++].msg);
         if (coveredSeqUnion.has(rows[i].seq)) continue;
+        // #4126: a complete chain excludes rows the current client no longer claims.
+        if (evidenced && !evidenced.has(i)) continue;
         const m = rows[i].msg;
         if (!m) return null;
         merged.push(m);
@@ -429,6 +431,8 @@ function buildView(session: Session, clientMsgs: BiliMessage[]): ViewResult {
     // unmatched client message bounds the client tail.
     let joinRow = -1; // view index of the TOPMOST matched row — the join point
     let clientJoin = clientMsgs.length; // first client index of the tail
+    const evidenced = new Set<number>(); // #4126: view indices the client's CURRENT view claims (every post-start chain match)
+    let walkComplete = true; // false once the seam breaks mid-history (#4052): rows below the break are unvisited, not unclaimed
     {
         const byId = new Map<string, number>(); // msgId -> view index (last occurrence)
         for (let i = 0; i < rows.length; i++) byId.set(rows[i].msgId, i);
@@ -488,7 +492,7 @@ function buildView(session: Session, clientMsgs: BiliMessage[]): ViewResult {
                 // carries it below an already-observed question). A second
                 // consecutive unmatched message ends the chain (contiguity).
                 if (started) {
-                    if (gapped) break;
+                    if (gapped) { walkComplete = false; break; }
                     gapped = true;
                     continue;
                 }
@@ -503,6 +507,7 @@ function buildView(session: Session, clientMsgs: BiliMessage[]): ViewResult {
             run++;
             if (hitById) idAnchor = true;
             cursor = hit;
+            evidenced.add(hit);
         }
         if (!started) return { ok: false, reason: "chain-not-started" }; // nothing chains: epoch-like rewrite, legacy
         // #3812: a lone match — however it matched — is not a seam. The classic
@@ -525,7 +530,8 @@ function buildView(session: Session, clientMsgs: BiliMessage[]): ViewResult {
             return { ok: false, reason: "seam-unverified-depth" };
     }
     const d = joinRow + 1; // prefix = rows[0..d) — everything up to the join; rows beyond (rewound-away tails) never render
-    const merged = assembleView(rows, blockSeeds, coveredSeqUnion, d, clientMsgs.slice(clientJoin));
+    const evidenceGate = walkComplete && clientMsgs.length <= MAX_CHAIN_WALK;
+    const merged = assembleView(rows, blockSeeds, coveredSeqUnion, d, clientMsgs.slice(clientJoin), evidenceGate ? evidenced : undefined);
     if (merged === null) return { ok: false, reason: "row-unparsable" };
 
     // #4241 tailStart is recorded in VIEW domain: the judge indexes its

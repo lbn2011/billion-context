@@ -24,14 +24,27 @@ import { listSessions } from "../src/session.ts";
 // (dedicated summarization calls sized to fit the smaller window), then
 // rebuild and forward a payload that fits.
 //
+// #6430: the usage baseline is scoped to the MODEL that measured it — a
+// cross-model baseline (same route) is demoted, so after the switch the
+// session carries no current-model upstream evidence. The #2313 forward-once
+// escape then applies: the FIRST request after the switch is forwarded to
+// acquire the new model's usage/overflow evidence (in the real world the
+// over-window forward 400s and arms the overflow baseline instead), and the
+// SECOND request folds. This test pins that two-request self-heal.
+//
 // Scenario:
 //   1. Request 1 on claude-big (400k window), upstream reports
-//      input_tokens=300000 → session.lastInputTokens = 300000.
-//   2. Request 2 on claude-small (12k window) with a ~13k-token
-//      conversation: the payload itself overflows → preflight fires: the
-//      oldest compressible ranges are summarized (non-streaming JSON calls
-//      to the upstream) and folded into blocks; the rebuilt payload (recent
-//      protected messages + summaries) is forwarded and gets a 200.
+//      input_tokens=300000 → session.lastInputTokens = 300000 (model
+//      claude-big).
+//   2. Request 2 on claude-small (12k window) with a ~19k-token
+//      conversation: the cross-model 300k baseline is demoted (#6430) → the
+//      trigger fires on the payload's own estimate, but the #2313
+//      forward-once escape forwards it for evidence — NO summarization call;
+//      the successful turn settles a fresh claude-small usage baseline.
+//   3. Request 3 on claude-small with the same conversation: the fresh
+//      same-model baseline is trusted, preflight folds BEFORE forwarding
+//      (non-streaming JSON summarization calls, blocks), and the rebuilt
+//      payload (recent protected messages + summaries) is forwarded with 200.
 
 const SUMMARY_TEXT =
     "PREFLIGHT SUMMARY: the segment covered a multi-step debugging session. " +
@@ -62,6 +75,7 @@ function bigConversation(): Array<{ role: string; content: string }> {
 test("e2e: model switch to a smaller window → preflight compresses before forward", async () => {
     const calls: Array<{ stream: boolean; body: string }> = [];
     let streamCalls = 0;
+    const billedCalls: number[] = [];
     const upstream = http.createServer((req, res) => {
         const chunks: Buffer[] = [];
         req.on("data", (c: Buffer) => chunks.push(c));
@@ -73,10 +87,16 @@ test("e2e: model switch to a smaller window → preflight compresses before forw
             if (parsed.stream) {
                 // The real forward: normal 200 SSE. The first forward (big
                 // model) reports a 300k-token context; later ones (small
-                // model, post-preflight) report 1000.
+                // model, post-preflight) bill at chars/4 (billing caliber) so
+                // the report tracks the rebuilt payload's scale — the #4425
+                // non-main settle gate rejects reports an order of magnitude
+                // below the established session load, and a constant tiny
+                // mock would read as aux-shaped against the 300k incumbent.
                 streamCalls += 1;
+                const inputTokens = streamCalls === 1 ? 300_000 : Math.round(raw.length / 4);
+                if (streamCalls > 1) billedCalls.push(inputTokens);
                 res.writeHead(200, { "content-type": "text/event-stream" });
-                res.end(okSse(streamCalls === 1 ? 300_000 : 1000));
+                res.end(okSse(inputTokens));
             } else {
                 // A preflight summarization call: non-streaming JSON message.
                 res.writeHead(200, { "content-type": "application/json" });
@@ -146,7 +166,10 @@ test("e2e: model switch to a smaller window → preflight compresses before forw
         assert.equal(s1.stats.lastInputTokens, 300_000, "session context is 300k tokens");
         assert.equal(calls.filter((c) => !c.stream).length, 0, "no summarization on the first request");
 
-        // --- Request 2: switch to the 260k model with a long conversation ---
+        // --- Request 2: switch to claude-small with a long conversation ---
+        // #6430: the cross-model 300k baseline is demoted → the trigger fires
+        // on the payload's own estimate, but the #2313 forward-once escape
+        // forwards it for evidence — NO summarization call this turn.
         const r2 = await fetch(`http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1/messages`, {
             method: "POST",
             headers,
@@ -155,14 +178,39 @@ test("e2e: model switch to a smaller window → preflight compresses before forw
         assert.equal(r2.status, 200, "the switched-model request succeeds (no context-full error)");
         await r2.text();
 
+        assert.equal(calls.filter((c) => !c.stream).length, 0, "forward-once: no summarization on the first switched-model request");
+        const s2 = listSessions().find((x) => x.id === s1.id);
+        assert.equal((s2?.state.blocks ?? []).filter((b) => b.active).length, 0, "no compression block on the forward-once turn");
+        // The forwarded payload is the ORIGINAL (not rebuilt): the oldest
+        // messages are still in the payload because nothing was folded.
+        const f2 = calls.filter((c) => c.stream);
+        assert.ok(f2[f2.length - 1]!.body.includes("MARKER_1_"), "forward-once sends the original payload (oldest messages intact)");
+        // The successful turn settled a fresh claude-small usage baseline.
+        assert.ok(billedCalls.length >= 1, "the first switched-model forward was billed");
+        assert.equal(s2?.stats.lastInputTokens, billedCalls[billedCalls.length - 1], "fresh claude-small baseline matches this payload bill");
+        assert.equal(s2?.stats.lastInputTokensModel, "claude-small", "baseline is scoped to the new model");
+
+        // --- Request 3: same model, same conversation → preflight folds ---
+        // The fresh same-model baseline is trusted; the trigger fires and the
+        // forward-once escape no longer applies (baselineFloor > 0) → the
+        // oldest compressible ranges are summarized and folded BEFORE the
+        // rebuilt payload is forwarded.
+        const r3 = await fetch(`http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1/messages`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ model: "claude-small", max_tokens: 1024, stream: true, messages: bigConversation() }),
+        });
+        assert.equal(r3.status, 200, "the third request succeeds after the fold");
+        await r3.text();
+
         const summaryCalls = calls.filter((c) => !c.stream);
         assert.ok(summaryCalls.length >= 1, `preflight made summarization call(s) before forwarding (got ${summaryCalls.length})`);
         for (const c of summaryCalls) {
             assert.ok(c.body.includes("Compression") || c.body.includes("compress"), "summarization call carries the compression rules");
         }
 
-        const s2 = listSessions().find((x) => x.id === s1.id);
-        const activeBlocks = (s2?.state.blocks ?? []).filter((b) => b.active);
+        const s3 = listSessions().find((x) => x.id === s1.id);
+        const activeBlocks = (s3?.state.blocks ?? []).filter((b) => b.active);
         assert.ok(activeBlocks.length >= 1, `preflight created compression block(s) (got ${activeBlocks.length})`);
         assert.ok(activeBlocks.every((b) => b.summary === SUMMARY_TEXT), "blocks hold the upstream-written summaries");
 
@@ -179,8 +227,12 @@ test("e2e: model switch to a smaller window → preflight compresses before forw
         assert.ok(lastForward.body.includes("MARKER_11_"), "recent protected messages remain in the payload");
         assert.ok(lastForward.body.includes(SUMMARY_TEXT), "the preflight summary is in the rebuilt payload");
 
-        // The successful turn's usage report overwrote the 300k figure.
-        assert.equal(s2?.stats.lastInputTokens, 1000);
+        // The third turn's usage report supersedes the second turn's bill — it
+        // bills far below the incumbent but matches the prepared body it
+        // bills, so the #4425 gate admits it as this request's own report.
+        assert.ok(billedCalls.length >= 1, "a post-preflight forward was billed");
+        assert.equal(s3?.stats.lastInputTokensSource, "usage", "the baseline grade is the real report's, not the stale big-model one");
+        assert.equal(s3?.stats.lastInputTokens, billedCalls[billedCalls.length - 1], "the successful turn's usage report overwrote the 300k figure");
     } finally {
         proxy.close();
         proxy.closeIdleConnections?.();
@@ -284,6 +336,7 @@ test("e2e: no preflight when the context fits the (small) model window", async (
 
 test("e2e: fresh session (lastInputTokens=0) whose raw history overflows the window → preflight compresses", async () => {
     const calls: Array<{ stream: boolean; body: string }> = [];
+    const billedCalls: number[] = [];
     const upstream = http.createServer((req, res) => {
         const chunks: Buffer[] = [];
         req.on("data", (c: Buffer) => chunks.push(c));
@@ -293,8 +346,13 @@ test("e2e: fresh session (lastInputTokens=0) whose raw history overflows the win
             try { parsed = JSON.parse(raw); } catch { /* keep {} */ }
             calls.push({ stream: !!parsed.stream, body: raw });
             if (parsed.stream) {
+                // Billing caliber (chars/4 of the forwarded body): see the
+                // switch-test handler above for why a constant tiny mock
+                // would read as aux-shaped under the #4425 settle gate.
+                const inputTokens = Math.round(raw.length / 4);
+                billedCalls.push(inputTokens);
                 res.writeHead(200, { "content-type": "text/event-stream" });
-                res.end(okSse(1000));
+                res.end(okSse(inputTokens));
             } else {
                 res.writeHead(200, { "content-type": "application/json" });
                 res.end(JSON.stringify({
@@ -377,8 +435,12 @@ test("e2e: fresh session (lastInputTokens=0) whose raw history overflows the win
 
         // The session's input baseline is corrected from 0 to the real
         // (small) post-fold size via the usage report — the next turn is not
-        // stuck on a stale figure.
-        assert.equal(s?.stats.lastInputTokens, 1000);
+        // stuck on a stale figure. (The rebuilt-payload estimate written by
+        // the post-preflight re-anchor is overwritten: the report matches the
+        // prepared body it bills, so the #4425 gate admits it.)
+        assert.ok(billedCalls.length >= 1, "the post-preflight forward was billed");
+        assert.equal(s?.stats.lastInputTokensSource, "usage", "the baseline grade is the real report's, not the local estimate");
+        assert.equal(s?.stats.lastInputTokens, billedCalls[billedCalls.length - 1], "baseline corrected from 0 to the real post-fold size via the usage report");
     } finally {
         proxy.close();
         proxy.closeIdleConnections?.();

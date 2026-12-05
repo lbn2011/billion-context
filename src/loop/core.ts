@@ -3,13 +3,13 @@ import {
     type CompressionCore,
     type Config,
     type CoreMessage,
-    type NudgeDecision,
 } from "acp-kernel";
 import type { HandoffReply } from "../server/handoff-response.js";
-import { calibratedImageTextSide } from "../server/budget.js";
+import { estimateCoreMessages } from "../preflight.js";
+import { estimateWireOverhead } from "../server/budget.js";
 import { handleAcpStatus } from "../acp-status.js";
 import { STATUS_REPORT_CLOSE, STATUS_REPORT_OPEN } from "../acp-panel.js";
-import { credentialFingerprint, generationParamFp, handleAcpCache, lastForwardedBody, noteForwardedBody, noteForwardedImageFacts, settleUsageReport, toolsArrayFps } from "../cache-ledger.js";
+import { credentialFingerprint, generationParamFp, handleAcpCache, lastForwardedBody, noteForwardedBody, noteForwardedImageFacts, settleUsageReport } from "../cache-ledger.js";
 import { billOutputUsage } from "../billing.js";
 import { maybeJudgeContinuity } from "../invariant-judge.js";
 import type { SeparatorSlot } from "../server/responses-ordering.js";
@@ -26,33 +26,30 @@ import {
 } from "../compress-tool.js";
 import { effectiveAbsorbConfig, executeAbsorb, isProxyToolFor } from "../absorb.js";
 import { effectiveRulesEnabled, executeRule } from "../rules-feature.js";
-import { imageRescaleToolArmed } from "../store.js";
+import { ccrEnabled, drainPendingRetrievals, executeRetrieve, imageRescaleToolArmed, retrieveToolName } from "../store.js";
 import { applyImageRescalePass, executeReadOriginalImage } from "../image-rescale.js";
 import { recordThreadTail } from "../server/thread-tracking.js";
 import { applyRanges } from "../stream.js";
 import { applyConfiguredCompression } from "../external-summary-compress.js";
 import { executeAcpRetire, executeAcpRestore, executeAcpRewrite, effectiveBlockOpsConfig } from "../acp-block-ops.js";
 import { executeSearchContextTarget, resolveDecompress } from "../decompress-shared.js";
-import { toolFail, toolOk, type ProxyToolResult, type ToolOutcomeKind } from "../proxy-tool-result.js";
+import { toolFail, toolOk, type ProxyToolResult } from "../proxy-tool-result.js";
 import { fetchWithRetry, UpstreamHttpError } from "../fetch-util.js";
 import { noteUpstreamThrottle429, noteUpstreamThrottleResolved, throttle429ModelScope } from "../upstream-throttle.js";
-import { classifyUpstreamFailure, wantsCertProbe, type SkippedProxyInfo, type UpstreamFailureKind } from "../upstream-fail.js";
-import { recordUpstreamAlert, recordUpstreamCircuitFailure } from "../upstream-alerts.js";
+import { classifyUpstreamFailure, type SkippedProxyInfo, type UpstreamFailureKind } from "../upstream-fail.js";
 import { formatUpstreamError, proxyDispatcher } from "../upstream-proxy.js";
-import { scheduleCertProbe } from "../upstream-cert-probe.js";
 import { warnCacheCollapse } from "../cache-warn.js";
 import { dumpRejectedBody } from "../error-dump.js";
 import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
-import { bodyDumpEnabled as knobBodyDumpEnabled, imageRescaleMaxDim, renderNone as knobRenderNone } from "../knobs.js";
+import { bodyDumpEnabled as knobBodyDumpEnabled, imageRescaleMaxDim } from "../knobs.js";
 import { dumpsDir } from "../paths.js";
-import { isReasoningEchoForbiddenReject, isStrictReasoningEcho, modelIdOf, normalizeStrictEchoBody } from "../strict-echo.js";
+import { isStrictReasoningEcho, modelIdOf, normalizeStrictEchoBody } from "../strict-echo.js";
 import { log as loggerLog } from "../logger.js";
-import { classifyStructuredOverflow, parseContentRejection, promptInputTotal, type ContentRejection, type WireProtocol } from "../util.js";
-import { armSessionOverflow } from "../overflow-arm.js";
+import { promptInputTotal, type WireProtocol } from "../util.js";
 import { DEGENERATE_RETRY_NUDGE } from "../degenerate-retry.js";
 import { endsWithAnnouncement, endsWithDraftClose, lastUserSummaryInstruction, requestExpectsProseSummary } from "../degenerate-turn.js";
 import { safePrefix, safeSuffix, scrubLoneSurrogateEscapesOnJson } from "../text-safe.js";
-import { ECHOED_TOOL_RESULT_TEXT, isRenderTagToolName } from "./tag-echo-filter.js";
+import type { VisibilityMode } from "../compress-settings.js";
 
 export const MAX_LOOP_ROUNDS = 10;
 
@@ -87,29 +84,13 @@ export function failedCallSignature(name: string, argsJson: string): string {
     return `${name}:${norm}`;
 }
 
-// #8032: map a proxy tool's machine-readable outcome to the marker's failed
-// flag. "refused" (compress) and "failure" (every other tool) are the only
-// failure outcomes; "applied"/"partial"/"success" are not. An undefined outcome
-// yields undefined so the marker falls back to its status-line heuristic
-// instead of guessing success.
-export function outcomeToFailedFlag(outcome?: ToolOutcomeKind): boolean | undefined {
-    if (outcome === undefined) return undefined;
-    return outcome === "refused" || outcome === "failure";
-}
-
-export function buildVisibilityMarker(toolName: string, result: string, failed?: boolean): string {
+export function buildVisibilityMarker(toolName: string, result: string): string {
     const lines = result.split("\n").map((l) => l.trim()).filter((l) => l.length > 0);
-    // #8032: the icon reflects the tool's REAL outcome, not a text scan of the
-    // receipt. The receipt's later fingerprint lines quote the model-authored
-    // summary (head/tail excerpts) and its first line may quote user speech
-    // (Last-user anchor warning) — both can legitimately carry "not found" /
-    // "is required" / "FAILED", which flipped a successful compress to ❌. When
-    // the caller knows the outcome (toolOk/toolFail/compressResult), `failed`
-    // is authoritative. Otherwise fall back to the STATUS LINE only (never the
-    // excerpt lines), and a `[Compressed …` receipt is a success by definition.
-    const head = lines[0] ?? "";
-    const isFailed = failed ?? (!head.startsWith("[Compressed ")
-        && (head.includes("FAILED") || head.includes("not found") || head.includes("is required")));
+    const failed = lines.some((l) =>
+        l.includes("FAILED")
+        || l.includes("not found")
+        || l.includes("is required")
+    );
     const icons: Record<string, string> = {
         compress: "📦",
         decompress: "📤",
@@ -120,7 +101,7 @@ export function buildVisibilityMarker(toolName: string, result: string, failed?:
         acp_rewrite: "✂️",
         absorb: "🫧",
     };
-    const icon = isFailed ? "❌" : (icons[toolName] ?? "📦");
+    const icon = failed ? "❌" : (icons[toolName] ?? "📦");
 
     if (toolName === "acp_status") {
         // #2789: the status report is multi-line BY DESIGN — wrap the body in
@@ -214,18 +195,11 @@ function isReasoningRequiredError(e: unknown): boolean {
     return e instanceof UpstreamHttpError && /must be passed back/i.test(e.body);
 }
 
-function proxyToolResultFailed(pr: { name: string; outcome?: ToolOutcomeKind; result: string }): boolean {
-    // #5383: the structured outcome is authoritative when the dispatcher carries
-    // it — a compress is "failed" only when refused (applied/partial both folded
-    // something); every other tool fails on "failure". Only when no outcome is
-    // present do we fall back to the first status line: a successful compression
-    // receipt embeds the model-authored summary in later fingerprint lines, which
-    // may legitimately quote an earlier FAILED result, so the whole body is not
-    // authoritative for whether this call itself failed.
-    if (pr.outcome !== undefined) {
-        return pr.name === "compress" ? pr.outcome === "refused" : pr.outcome === "failure";
-    }
-    return (pr.result.trimStart().split("\n", 1)[0] ?? "").includes("FAILED");
+function proxyToolResultFailed(result: string): boolean {
+    // A successful compression receipt embeds the model-authored summary in later fingerprint
+    // lines. That summary may legitimately quote an earlier FAILED tool result; only the status
+    // line is authoritative for whether this tool call itself failed.
+    return (result.trimStart().split("\n", 1)[0] ?? "").includes("FAILED");
 }
 
 // #1453 client-facing labels for transport failures that end the turn in-band.
@@ -263,52 +237,22 @@ const MALFORMED_PROXY_TOOL_ARGS_REPLAY = '{"_bili":"model produced non-JSON tool
 export interface LoopCtx {
     core: CompressionCore;
     config: Config;
-    /** Degenerate-turn (#732/#821) and draft-tail (#2303) continuation
-     *  retries armed for this loop run? Opt-in switch, default OFF — the
-     *  relay passes its resolved `degenerateRetry` here (see src/config.ts).
-     *  When false/undefined a degenerate terminal round passes through to
-     *  the client unchanged (one info log names the switch). Cut-recovery
-     *  retries (#2171 truncation re-send, #413-followup visible continuation)
-     *  are NOT governed by this switch — they never inject a nudge. */
-    degenerateRetry?: boolean;
     messages: CoreMessage[];
     /** View handed to applyCompression (see RewriteCtx.compressMessages). */
     compressMessages?: CoreMessage[];
-    /** #2404: this request's prepare-time nudge — the pre-fold offer the model
-     *  acted on. postCompressTail bases "remaining ranges" on it (minus the
-     *  just-folded spans) instead of a post-fold recompute, which would advance
-     *  the protection window and leak newly-de-protected ranges into the receipt
-     *  (zero-growth chained folds + prefix-cache thrash). The plugin lane stores
-     *  this in transient.pluginMessages (rememberPluginMessages) and now passes
-     *  it through here; lanes without one fall back to the live recompute. */
-    lastNudge?: NudgeDecision;
-    /** View the block-content ORIGINAL cache is built from (see
-     *  RewriteCtx.blockContentSource). */
-    blockContentSource?: CoreMessage[];
     session: Session;
     reply?: HandoffReply;
     log: (msg: string) => void;
-    lastNudge?: NudgeDecision;
     proxyUrl?: string;
     /** #2809: diagnostic-only — the proxy the auto chain would have picked
      *  while default-direct mode ran this session's upstream directly. Names
      *  itself in re-request transport-failure logs like the outer forward does. */
     skippedProxy?: SkippedProxyInfo;
-    /** #8230: diagnostic-only — the config tier that won the proxy decision.
-     *  Named in re-request transport-failure logs like the outer forward does. */
-    proxySource?: string;
-    /** #8230: diagnostic-only — the provider route key when proxySource is
-     *  "provider"/"provider-direct". */
-    proxyRouteKey?: string;
     /** #1536: origin (scheme://host) of the LLM endpoint this loop forwards to
      *  — part of the cache-invalidation target identity (rotating relays busts
      *  the prefix even for the same model+wire). Distinct from proxyUrl, which
      *  is the routing CONNECT-proxy, not the target. */
     upstreamOrigin?: string;
-    /** #5257: operator strict-echo verdict resolved at the loop-construction
-     *  site (the loop has no route table) — passed to isStrictReasoningEcho
-     *  so a per-provider/per-model opt-out survives into loop re-requests. */
-    strictEchoConfigured?: boolean;
     textProtocol?: boolean;
     debug?: boolean;
     /** #422: host hook that re-runs the kernel fold (processTurn) on the
@@ -331,11 +275,16 @@ export interface LoopCtx {
     // compute the true context total correctly (Anthropic reports
     // input_tokens as NEW-only; OpenAI/Responses report the TOTAL).
     protocol?: WireProtocol;
-    /** #862: when `false`, suppress the 📦/❌ ACP visibility markers emitted
-     *  after proxy tool executions — both the marker line streamed to the
-     *  client (`emitMarker`) and the orphan marker message re-injected into
-     *  rebuilt history. Default (undefined) keeps markers on. Paired
-     *  tool-call/tool-result messages are unaffected. */
+    /** #862/#1701: visibility-marker delivery mode (resolved upstream via
+     *  resolveVisibilityMode; legacy booleans normalize there). `stream`
+     *  (default/undefined): the marker line is streamed to the client AND the
+     *  orphan marker message is re-injected into rebuilt history. `model-only`:
+     *  model-side injection on, client stream silent — a terminal compression
+     *  failure (retry exhaustion) still surfaces as one visible ❌ line.
+     *  `off`: both suppressed. Paired tool-call/tool-result messages are
+     *  unaffected in every mode. */
+    visibilityMode?: VisibilityMode;
+    /** Legacy direct loop callers: false maps to off. */
     visibilityMarkers?: boolean;
     /** #1455: tee loop-originated upstream responses (re-request and every
      *  retry fetch) to raw SSE files — the outer request's ACP_DUMP_SSE tee
@@ -348,10 +297,6 @@ export interface LoopCtx {
      *  host = upstream hostname, fp = `${billing}:${cap}` fingerprint. When
      *  present, each sent round captures its image facts alongside the body. */
     imageLearn?: { host: string; fp: string };
-    /** #4397: the per-request render-tag strategy that produced this loop's outbound
-     *  bodies (the global knob can diverge — compaction-trigger requests force "none").
-     *  Stamps noteForwardedBody's rt flag; undefined falls back to the knob. */
-    renderTags?: "text-only" | "none";
 }
 
 export interface RequestOptions {
@@ -429,7 +374,7 @@ export type ParsedStreamEvent =
     // (e.g. Anthropic's safeguard_results) — the loop replaces that frame with
     // a synthetic completion, so anything not carried here vanishes from the
     // client's view.
-    | { kind: "done"; finishReason?: string; suppressCompletion?: boolean; truncated?: boolean; thinking?: boolean; terminalExtra?: Record<string, unknown>; upstreamError?: { code?: string; message?: string } }
+    | { kind: "done"; finishReason?: string; suppressCompletion?: boolean; truncated?: boolean; thinking?: boolean; terminalExtra?: Record<string, unknown> }
     | { kind: "error"; message: string }
 | { kind: "diag"; level: "info" | "warn"; message: string }
     // #1455: stateless marks an inert keep-alive frame (anthropic ping) whose
@@ -490,11 +435,9 @@ export interface CompressLoopAdapter {
     emitText(delta: string): Buffer;
     emitReasoning?(delta: string): Buffer;
     emitToolCall(call: ToolCallEmit): Buffer;
-    // #8032: `failed` is the executed tool's real outcome (see outcomeToFailedFlag);
-    // undefined lets the marker fall back to its status-line heuristic.
-    emitMarker(toolName: string, result: string, failed?: boolean): Buffer;
+    emitMarker(toolName: string, result: string): Buffer;
     emitCompletion(opts?: EmitCompletionOpts): Buffer;
-    emitError(message: string, rejection?: ContentRejection): Buffer;
+    emitError(message: string): Buffer;
     extractTextTriggers?(text: string): ExtractedTextTriggers;
     // #2701 (anthropic Threads only): the id of the LATEST upstream response
     // observed on the wire — the thread tail a re-request must continue from.
@@ -569,6 +512,9 @@ export function executeProxyTool(
     if (effectiveRulesEnabled(ctx.session, ctx.config) && toolName === RULE_TOOL_NAME) {
         return executeRule(args, ctx);
     }
+    if (ccrEnabled(ctx.session) && toolName === retrieveToolName(ctx.session)) {
+        return executeRetrieve(args, ctx.session);
+    }
     return toolFail(`[Unknown proxy tool: ${toolName}]`);
 }
 
@@ -605,78 +551,6 @@ function recordUsage(
     }
 }
 
-// #3254: wrapper that lets the model-content deadline KILL a body stream from
-// the outside. Plain ReadableStream.cancel() is unusable here: the adapter's
-// SSE iterator holds the only reader, and cancel() on a LOCKED stream rejects
-// with "Invalid state: ReadableStream is locked" (verified empirically on
-// Node 22/24), silently no-oping the kill. So the wrapper owns its own
-// controller — kill() errors it (the pending/next read rejects) and releases
-// the inner body through ITS OWN reader.cancel (the legal path). Pull-driven
-// passthrough keeps backpressure intact (one outstanding inner read).
-function interruptibleBody(src: ReadableStream<Uint8Array>): { stream: ReadableStream<Uint8Array>; kill: () => void } {
-    let innerReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
-    let outerController: ReadableStreamDefaultController<Uint8Array> | null = null;
-    let killed = false;
-    const killReason = new Error("bili model-content deadline (#3254)");
-    const stream = new ReadableStream<Uint8Array>({
-        start(c) {
-            outerController = c;
-            innerReader = src.getReader();
-        },
-        async pull(c) {
-            if (killed) { c.error(killReason); return; }
-            try {
-                const r = await innerReader!.read();
-                if (killed) return;
-                if (r.done) c.close();
-                else c.enqueue(r.value);
-            } catch (e) {
-                if (!killed) c.error(e instanceof Error ? e : new Error("upstream body read failed"));
-            }
-        },
-        cancel(reason) {
-            void innerReader?.cancel(reason).catch(() => {});
-        },
-    });
-    return {
-        stream,
-        kill: () => {
-            if (killed) return;
-            killed = true;
-            outerController?.error(killReason);
-            void innerReader?.cancel(killReason).catch(() => {});
-        },
-    };
-}
-
-// #3254 follow-up: per-route healthy-latency samples live in session
-// metadata (persisted with the session record) so adaptive deadlines
-// survive restarts. One row per route key; each phase keeps its own window.
-const FC_SAMPLES_META_KEY = "firstContentSamples";
-
-export function readFcSamples(session: Session, routeKey: string): { init: number[]; gap: number[] } | undefined {
-    const table = session.metadata[FC_SAMPLES_META_KEY] as Record<string, { init?: unknown; gap?: unknown }> | undefined;
-    const row = table?.[routeKey];
-    if (!row) return undefined;
-    const clean = (v: unknown): number[] => Array.isArray(v) ? v.filter((x): x is number => typeof x === "number" && Number.isFinite(x) && x >= 0) : [];
-    return { init: clean(row.init), gap: clean(row.gap) };
-}
-
-export function recordFcSample(session: Session, routeKey: string, initMs: number, gapMs?: number): void {
-    const table = (session.metadata[FC_SAMPLES_META_KEY] ?? {}) as Record<string, { init: number[]; gap: number[] }>;
-    const row = table[routeKey] ?? { init: [], gap: [] };
-    if (initMs >= 0) {
-        row.init.push(initMs);
-        if (row.init.length > FC_ADAPTIVE_WINDOW) row.init.shift();
-    }
-    if (gapMs !== undefined && gapMs >= 0) {
-        row.gap.push(gapMs);
-        if (row.gap.length > FC_ADAPTIVE_WINDOW) row.gap.shift();
-    }
-    table[routeKey] = row;
-    session.metadata[FC_SAMPLES_META_KEY] = table;
-}
-
 export async function* runCompressLoop(
     upstream: ReadableStream<Uint8Array>,
     ctx: LoopCtx,
@@ -706,74 +580,14 @@ export async function* runCompressLoop(
     // client can see.
     let continuationRetried = false;
     let degenerateRetried = false;
-    // #4950: an explicit structured context-overflow error riding a 200 stream
-    // arms the same emergency-shrink evidence as the relay paths, so the next
-    // turn's preflight compresses instead of re-probing with the same doomed
-    // bytes (#2313 probe loop). One-shot per request; never re-fetches here.
-    let overflowArmedHere = false;
     // #1029: a retry storm re-executes the same failing proxy call every round;
     // re-streaming the identical status marker each time only accumulates noise
     // in client-stored history (incoming-history stripping removes it next turn,
     // but one copy per request is enough signal for humans).
     const seenMarkers = new Set<string>();
-    // #3254: model-content deadline. Byte-level silence is already bounded by
-    // the upstream idle timer, but SSE keep-alive comments/pings keep it armed
-    // forever — without this bound a relay that streams pings for 13 minutes
-    // per attempt leaves the CLIENT's content watchdog as the de-facto circuit
-    // breaker (the incident: 775s + 773s + 27s). Firing kills the wrapped body
-    // stream (interruptibleBody: controller.error rejects the pending read;
-    // every adapter's SSE iterator swallows that rejection as EOF, so the
-    // consumption loop below exits cleanly) and the turn ends
-    // with ONE clean in-band error — deliberately NO internal refetch
-    // (#3254 decision C-rejected: an in-band error fails the turn cleanly and
-    // lets clients that HAVE a retry ladder back off and retry, instead of
-    // hammering the same stalled slot; clients without one simply stop).
-    let activeKill: (() => void) | null = null;
-    let contentDeadlineTimer: ReturnType<typeof setTimeout> | null = null;
-    let contentDeadlineArmedAt = 0;
-    let contentDeadlineInfo: { ms: number; phase: "initial" | "gap"; round: number; source: "config" | "adaptive" | "builtin" } | null = null;
-    let contentDeadlineKilled = false;
-    let contentDeadlineSettled = true;
-    let upstreamAttemptNo = 0;
-    // #3254 follow-up: per-attempt healthy-latency sampling for the route's
-    // adaptive deadline (recorded only when a request completes cleanly).
-    let fcAttemptStartAt = 0;
-    let fcFirstContentAt = 0;
-    let fcLastContentAt = 0;
-    let fcWorstGapMs = 0;
-    let fcGapMeasured = false;
-    const deadlineHost = (() => { try { return new URL(requestOptions.url).host; } catch { return requestOptions.url; } })();
-    const clearContentDeadline = () => {
-        if (contentDeadlineTimer) {
-            clearTimeout(contentDeadlineTimer);
-            contentDeadlineTimer = null;
-        }
-    };
-    const fireContentDeadline = () => {
-        contentDeadlineTimer = null;
-        if (contentDeadlineSettled || !contentDeadlineInfo) return;
-        contentDeadlineKilled = true;
-        const info = contentDeadlineInfo;
-        const waitedMs = Date.now() - contentDeadlineArmedAt;
-        const line = `content-deadline fired: no model content for ${waitedMs}ms (limit ${info.ms}ms, phase=${info.phase}, source=${info.source}, upstream attempt ${upstreamAttemptNo}, round ${info.round}) — aborting stalled upstream stream (#3254)`;
-        ctx.log(`[acp-proxy: ${line}]`);
-        loggerLog("warn", `[acp-loop] session ${ctx.session.id} ${line}`);
-        activeKill?.();
-    };
-    const armContentDeadline = (ms: number, phase: "initial" | "gap", roundNo: number, source: "config" | "adaptive" | "builtin") => {
-        clearContentDeadline();
-        contentDeadlineInfo = { ms, phase, round: roundNo, source };
-        contentDeadlineArmedAt = Date.now();
-        contentDeadlineSettled = false;
-        contentDeadlineTimer = setTimeout(fireContentDeadline, ms);
-    };
-    // #3254: wrap the initial body so the deadline can kill it from outside
-    // (see interruptibleBody for why plain stream.cancel() cannot do this).
-    if (ctx.firstContentDeadline !== undefined) {
-        const wrapped = interruptibleBody(upstream);
-        activeKill = wrapped.kill;
-        currentUpstream = wrapped.stream;
-    }
+    const visibilityMode = ctx.visibilityMode ?? (ctx.visibilityMarkers === false ? "off" : "stream");
+    const clientMarkers = visibilityMode === "stream";
+    const modelMarkers = visibilityMode !== "off";
 
     const fetchUpstream = async (body: Record<string, unknown>) => {
         // #1592-family seam forensics: remember the body actually sent so the
@@ -822,9 +636,7 @@ export async function* runCompressLoop(
         // noteForwardedBody is a string-only forensics sink; an opaque egress
         // envelope (Buffer) is lossy-converted — advisory pairing only, and the
         // provenance judge below already skips when the body was rewritten.
-        // #4397: stamp whether bili's render tags were active on THIS body (the #2483 suspect flag)
-        // — per-request strategy via ctx (see LoopCtx.renderTags), knob fallback where absent.
-        noteForwardedBody(ctx.session, typeof wireBodyStr === "string" ? wireBodyStr : wireBodyStr.toString("utf8"), wireArr !== undefined ? wireArr.length : null, credentialFingerprint(requestOptions.headers), generationParamFp(wireObj), ctx.renderTags !== undefined ? ctx.renderTags !== "none" : !knobRenderNone());
+        noteForwardedBody(ctx.session, typeof wireBodyStr === "string" ? wireBodyStr : wireBodyStr.toString("utf8"), wireArr !== undefined ? wireArr.length : null, credentialFingerprint(requestOptions.headers), generationParamFp(wireObj));
         // #564/#2627: provenance is resolved against the array that belongs to
         // `wireBodyStr`. A rewrite makes the body opaque, so the pre-rewrite
         // `wireArr` no longer describes it; rather than map stale indexes (which
@@ -849,10 +661,7 @@ export async function* runCompressLoop(
             if (nImages > 0) {
                 noteForwardedImageFacts(ctx.session, {
                     nImages,
-                    // #7621: k̂-calibrated (billing caliber) so the settle's
-                    // observed = billedTotal - textSide does not mis-attribute the
-                    // tokenizer gap to the images on k̂>1 routes.
-                    textSide: calibratedImageTextSide(ctx.session, ctx.protocol, coreMessages, wireBodyStr, ctx.upstreamOrigin),
+                    textSide: estimateCoreMessages(coreMessages) + estimateWireOverhead(ctx.protocol, wireBodyStr),
                     host: ctx.imageLearn.host,
                     fp: ctx.imageLearn.fp,
                 });
@@ -925,15 +734,6 @@ export async function* runCompressLoop(
         // consumer parses — the dump twin above keeps RAW upstream bytes,
         // mirroring the outer request's pre-unwrap tee order in relay.ts.
         if (body && requestOptions.responseStreamTransform) body = requestOptions.responseStreamTransform(body);
-        // #3254: wrap the post-#3280-unwrap stream as the OUTERMOST body so
-        // the deadline kill errors exactly the reads parseStream is making
-        // and the cancel propagates down through the unwrap transform to the
-        // raw body (a tee dump branch dying early is acceptable).
-        if (ctx.firstContentDeadline !== undefined) {
-            const wrapped = interruptibleBody(body);
-            activeKill = wrapped.kill;
-            return wrapped.stream;
-        }
         return body;
     };
 
@@ -964,7 +764,7 @@ export async function* runCompressLoop(
         strictEchoOrigin = undefined;
     }
     const withStrictEchoRepair = (body: Record<string, unknown>): Record<string, unknown> =>
-        normalizeStrictEchoBody(body, isStrictReasoningEcho(ctx.session, strictEchoOrigin, modelIdOf(requestBody), ctx.strictEchoConfigured), (level, msg) => loggerLog(level, `[acp-loop] ${msg}`), ctx.session.id ?? "unknown");
+        normalizeStrictEchoBody(body, isStrictReasoningEcho(ctx.session, strictEchoOrigin, modelIdOf(requestBody)), (level, msg) => loggerLog(level, `[acp-loop] ${msg}`), ctx.session.id ?? "unknown");
 
     // #1766: accumulated across rounds — every upstream terminal frame is
     // replaced by the final synthetic completion, so each round's unmodeled
@@ -1062,11 +862,6 @@ export async function* runCompressLoop(
     };
 
     try {
-        // #6465: whether ANY round of this turn produced assistant text. The
-        // loop-cap / failed-only early-exit paths must surface an interrupted
-        // outcome (not a fake success) when the turn is internal-only — no
-        // assistant final message reached the client.
-        let sawAssistantTextThisTurn = false;
         for (let round = 1; round <= MAX_LOOP_ROUNDS; round++) {
             if (signal?.aborted) break;
             let assistantText = "";
@@ -1112,11 +907,11 @@ export async function* runCompressLoop(
             // recordUsage below runs once per ROUND, but a successful retry re-fetches within
             // the same round and the top-of-loop `usage = {}` reset drops the replaced attempt's
             // usage before it is ever recorded — billed tokens vanish from the internal ledger.
-            // Settle before a successful retry replaces this attempt, or a terminal rejection
-            // returns before the round-level settlement. Other failed retries fall through
-            // to recordUsage below. Each branch records only the measured original attempt,
-            // never usage for an HTTP rejection. The client-facing completion still carries
-            // only the FINAL attempt's usage (emitCompletion reads `usage`, unchanged here), so the
+            // Called on the success path only: each upstream attempt is accounted exactly once.
+            // A FAILED retry never reaches these call sites (it catches and falls through to
+            // break), so the surviving original attempt is settled once by recordUsage — no
+            // double counting. The client-facing completion still carries only the FINAL
+            // attempt's usage (emitCompletion reads `usage`, which this never mutates), so the
             // internal ledger and the response's usage representation stay separate.
             const settleAttemptUsage = (): void => {
                 if (
@@ -1147,20 +942,6 @@ export async function* runCompressLoop(
                 sawSignedThinkingThisAttempt = false;
                 fwdBytes = 0;
 
-                // #3254: arm this attempt's initial-phase model-content deadline
-                // (gap-only configs arm nothing until first content arrives).
-                upstreamAttemptNo += 1;
-                contentDeadlineKilled = false;
-                fcAttemptStartAt = Date.now();
-                fcFirstContentAt = 0;
-                fcLastContentAt = 0;
-                fcWorstGapMs = 0;
-                fcGapMeasured = false;
-                if (ctx.firstContentDeadline?.initialMs !== undefined && ctx.firstContentDeadline.initialMs > 0) {
-                    armContentDeadline(ctx.firstContentDeadline.initialMs, "initial", round, ctx.firstContentDeadline.initialSource ?? "config");
-                } else {
-                    clearContentDeadline();
-                }
                 // round2-hold: round ≥ 2 is bili's OWN re-request — the client cannot
                 // replay it (round 1 already put its own bytes on the client's wire),
                 // so a truncation there is recoverable only by the loop's blind
@@ -1169,46 +950,10 @@ export async function* runCompressLoop(
                 // sign thinking, so it can keep round-2 thinking off the wire until
                 // the signature makes it valid (see ParseStreamOpts).
                 const parseOpts: ParseStreamOpts = { upstreamSignsThinking: historyHasSignedThinking || sawSignedThinkingThisTurn };
-                // Observe structured failure evidence without changing terminal
-                // frame forwarding, streamError, or the retry decisions below.
-                const noteOverflow = (fields: { code?: string; message?: string }): void => {
-                    const oinfo = classifyStructuredOverflow(fields);
-                    if (!oinfo.isOverflow || overflowArmedHere) return;
-                    overflowArmedHere = true;
-                    const sentFull = lastForwardedBody(ctx.session)?.full;
-                    try {
-                        armSessionOverflow(
-                            ctx.session, oinfo, requestOptions.url,
-                            sentFull === undefined || sentFull === null ? undefined : typeof sentFull === "string" ? sentFull : sentFull.toString("utf8"),
-                            loggerLog,
-                        );
-                    } catch {
-                        // Evidence persistence must not break the error path.
-                    }
-                    ctx.log(`[acp-loop] round ${round}: in-band context overflow classified — armed emergency shrink (#4950)`);
-                };
                 for await (const ev of adapter.parseStream(currentUpstream, round, parseOpts)) {
                     if (signal?.aborted) break;
-                    // #3254: any MODEL CONTENT event re-arms the inter-content
-                    // deadline (owner-tiered like the client's own watchdog);
-                    // pings/comments/meta/usage/diag never count as content.
-                    const fcHasContent = (ev.kind === "text" || ev.kind === "reasoning") ? ev.delta.length > 0
-                        : ev.kind === "tool_call" || ev.kind === "redacted_thinking" || ev.kind === "standalone_signature";
-                    if (fcHasContent && ctx.firstContentDeadline !== undefined) {
-                        const now = Date.now();
-                        if (fcFirstContentAt === 0) fcFirstContentAt = now;
-                        else {
-                            fcWorstGapMs = Math.max(fcWorstGapMs, now - fcLastContentAt);
-                            fcGapMeasured = true;
-                        }
-                        fcLastContentAt = now;
-                    }
-                    if (fcHasContent && ctx.firstContentDeadline?.gapMs !== undefined && ctx.firstContentDeadline.gapMs > 0) {
-                        armContentDeadline(ctx.firstContentDeadline.gapMs, "gap", round, ctx.firstContentDeadline.gapSource ?? "config");
-                    }
                     if (ev.kind === "text") {
                         assistantText += ev.delta;
-                        if (ev.delta.length > 0) sawAssistantTextThisTurn = true;
                         let tp = roundParts[roundParts.length - 1];
                         if (!tp || tp.kind !== "text" || tp.rawGooglePart !== undefined || ev.rawGooglePart !== undefined) {
                             tp = { kind: "text", text: "", ...(ev.rawGooglePart ? { rawGooglePart: ev.rawGooglePart } : {}) };
@@ -1276,7 +1021,6 @@ export async function* runCompressLoop(
                             contextTokens: ev.contextTokens,
                         };
                     } else if (ev.kind === "done") {
-                        if (ev.upstreamError) noteOverflow(ev.upstreamError);
                         sawDone = true;
                         finishReason = ev.finishReason;
                         suppressCompletion = ev.suppressCompletion === true;
@@ -1290,16 +1034,6 @@ export async function* runCompressLoop(
                         // Preserve it as an error path; never let the absence of
                         // choices fall through to a synthetic successful stop.
                     streamError = ev.message;
-                        // #4950: classify BEFORE anything else touches the
-                        // message — an explicit structured context-overflow
-                        // error is real evidence even though it rode a 200
-                        // stream; arm the shared emergency-shrink baseline so
-                        // the next turn's preflight compresses instead of
-                        // re-probing with the same over-limit bytes (#2313).
-                        // Generic failures stay un-armed (#570 discipline);
-                        // no re-fetch here — the zero-side-effect retry path
-                        // below is untouched.
-                        noteOverflow({ message: ev.message });
                 } else if (ev.kind === "diag") {
                     ctx.log(ev.message);
                     if (ev.level === "warn") loggerLog("warn", `[${ctx.session.id}] ${ev.message}`);
@@ -1312,38 +1046,6 @@ export async function* runCompressLoop(
                             yield fwd(ev.chunk, false, ev.stateless === true);
                         }
                     }
-                }
-                // #3254: if WE cancelled the body, every adapter's SSE iterator
-                // swallowed the read rejection as EOF and the loop exited
-                // cleanly — end in-band exactly once, BEFORE any retry gate:
-                // a deadline kill must never trigger an internal refetch
-                // (#3254 decision C-rejected; the client's ladder re-arms).
-                contentDeadlineSettled = true;
-                clearContentDeadline();
-                if (contentDeadlineKilled && !signal?.aborted) {
-                    // explicit assertion: TS flow analysis does not see the
-                    // closure reassignment inside armContentDeadline, so without
-                    // it the read below is narrowed to the `null` initializer
-                    const info = contentDeadlineInfo as { ms: number; phase: "initial" | "gap"; round: number } | null;
-                    const sec = Math.max(1, Math.round((info?.ms ?? 0) / 1000));
-                    const phaseDesc = info?.phase === "gap"
-                        ? `no model content for ${sec}s between content events`
-                        : `no model content within ${sec}s of the response starting`;
-                    const msg = `model content deadline exceeded — upstream ${deadlineHost} produced ${phaseDesc} (limit ${info?.ms ?? "?"}ms); your context is intact, resend your last message to continue`;
-                    ctx.log(`[acp-proxy: ${msg}]`);
-                    loggerLog("warn", `[acp-loop] session ${ctx.session.id} content-deadline reached (upstream attempt ${upstreamAttemptNo}, round ${info?.round ?? "?"}); ending turn in-band instead of stalling the client's watchdog (#3254)`);
-                    yield adapter.emitError(msg);
-                    return;
-                }
-                // #3254 follow-up: a cleanly completed attempt (done, not
-                // truncated, not deadline-killed, produced content) is a
-                // HEALTHY sample of this route's normal latency — feed the
-                // per-route ring that drives adaptive deadlines later.
-                if (ctx.fcRouteKey !== undefined && ctx.firstContentDeadline !== undefined
-                    && sawDone && !truncatedDone && fcFirstContentAt > 0) {
-                    // A measured sub-millisecond duration is a legitimate fast
-                    // sample — record it; only unmeasured phases are omitted.
-                    recordFcSample(ctx.session, ctx.fcRouteKey, fcFirstContentAt - fcAttemptStartAt, fcGapMeasured ? fcWorstGapMs : undefined);
                 }
 
                 // Parsing may stop on an in-band error before HTTP EOF. Release
@@ -1450,13 +1152,6 @@ export async function* runCompressLoop(
                         settleAttemptUsage();
                         continue;
                     } catch (e) {
-                        const rejection = e instanceof UpstreamHttpError ? parseContentRejection(e.status, e.body, e.requestId) : null;
-                        if (rejection) {
-                            settleAttemptUsage();
-                            ctx.log("[acp-loop] recovery rejected for content; ending the turn with the original diagnostic");
-                            yield adapter.emitError(rejection.message, rejection);
-                            return;
-                        }
                         if (e instanceof UpstreamHttpError) {
                             const suffix = e.attempts > 1 ? ` after ${e.attempts} attempt(s)` : "";
                             ctx.log(`[acp-loop] round ${round}: truncation retry failed (upstream error ${e.status}${suffix}: ${e.body.slice(0, 200)})`);
@@ -1523,13 +1218,6 @@ export async function* runCompressLoop(
                         settleAttemptUsage();
                         continue;
                     } catch (e) {
-                        const rejection = e instanceof UpstreamHttpError ? parseContentRejection(e.status, e.body, e.requestId) : null;
-                        if (rejection) {
-                            settleAttemptUsage();
-                            ctx.log("[acp-loop] recovery rejected for content; ending the turn with the original diagnostic");
-                            yield adapter.emitError(rejection.message, rejection);
-                            return;
-                        }
                         if (e instanceof UpstreamHttpError) {
                             ctx.log(`[acp-loop] round ${round}: continuation retry failed (upstream error ${e.status}: ${e.body.slice(0, 200)}); falling back to the truncation error`);
                         } else {
@@ -1539,21 +1227,8 @@ export async function* runCompressLoop(
                     }
                 }
 
-                // #7235: background-event exemption — compute the probe once from
-                // the outgoing request body. A pure background-event request (last
-                // user message is a task-notification / system-reminder) is an
-                // intentional no-op; the empty turn is the correct answer. The
-                // probe is computed from requestBody (the ORIGINAL request, not
-                // roundBody, which may carry a continuation nudge from a prior
-                // retry).
-                const isBackgroundEvent = ctx.protocol
-                    ? isBackgroundEventRequestFromParsed(ctx.protocol, requestBody, resolveExemptEnvelopes())
-                    : false;
                 // #732 (completes the auto-retry groundwork of #673/#674), extended by #821: a reasoning model can end a turn with ONLY a thinking block — zero visible text, zero tool calls, status completed — most often right after a post-compress re-request, where it sees the freshly-shrunk context and "wraps up" into a silent thought. The client then receives an empty completed turn and stalls until manually nudged. Retriable when no VISIBLE output reached the client yet (!forwardedVisible): on Responses rounds the framing is suppressed so nothing was forwarded at all; on openai/anthropic a thinking-only prefix WAS streamed verbatim, but it is invisible to host turn semantics and its chunks carry no finish_reason, so appending the retry's content to the same stream is safe. Re-fetch once with a continuation nudge (a plain re-fetch reproduces the same silent output deterministically). One-shot per request. `sawThinking` is mandatory so a genuinely empty (no-reasoning) terminal turn is left untouched — only the "silent thought" shape retries.
-                // Opt-in gate: degenerateRetry (default OFF, relay passes it
-                // through LoopCtx). Not armed → the empty terminal turn passes
-                // through unchanged; one info log names the switch.
-                const degenerateZeroOutput =
+                if (
                     !degenerateRetried &&
                     sawDone &&
                     sawThinking &&
@@ -1569,17 +1244,11 @@ export async function* runCompressLoop(
                     // forwardedVisible: they need forwarded-not-parsed semantics.)
                     assistantText.trim().length === 0 &&
                     calls.length === 0 &&
-                    !signal?.aborted &&
-                    // #7235: a background-event request is an intentional no-op —
-                    // the empty turn is the correct answer, do not nudge.
-                    !isBackgroundEvent;
-                if (degenerateZeroOutput && ctx.degenerateRetry === true) {
+                    !signal?.aborted
+                ) {
                     degenerateRetried = true;
-                    const userCat = ctx.protocol
-                        ? lastUserMessageCategoryFromParsed(ctx.protocol, requestBody, resolveExemptEnvelopes())
-                        : "non-text";
-                    ctx.log(`[acp-loop] round ${round}: degenerate terminal turn (completed, zero visible output); retrying once with continuation nudge (last-user-msg=${userCat}) (#732/#821)`);
-                    loggerLog("warn", `[acp-loop] degenerate-turn auto-retry round ${round} (session ${ctx.session.id}, last-user-msg=${userCat})`);
+                    ctx.log(`[acp-loop] round ${round}: degenerate terminal turn (completed, zero visible output); retrying once with continuation nudge (#732/#821)`);
+                    loggerLog("warn", `[acp-loop] degenerate-turn auto-retry round ${round} (session ${ctx.session.id})`);
                     const nudge: CoreMessage = {
                         id: `acp_degenerate_retry_r${round}`,
                         role: "user",
@@ -1598,13 +1267,6 @@ export async function* runCompressLoop(
                         settleAttemptUsage();
                         continue;
                     } catch (e) {
-                        const rejection = e instanceof UpstreamHttpError ? parseContentRejection(e.status, e.body, e.requestId) : null;
-                        if (rejection) {
-                            settleAttemptUsage();
-                            ctx.log("[acp-loop] recovery rejected for content; ending the turn with the original diagnostic");
-                            yield adapter.emitError(rejection.message, rejection);
-                            return;
-                        }
                         if (e instanceof UpstreamHttpError) {
                             ctx.log(`[acp-loop] round ${round}: degenerate retry failed (upstream error ${e.status}: ${e.body.slice(0, 200)}); passing the empty turn through`);
                         } else {
@@ -1612,8 +1274,6 @@ export async function* runCompressLoop(
                         }
                         loggerLog("warn", `[acp-loop] degenerate-turn auto-retry failed round ${round}: ${e instanceof Error ? e.message : String(e)}`);
                     }
-                } else if (degenerateZeroOutput) {
-                    ctx.log(`[acp-loop] round ${round}: degenerate terminal turn (completed, zero visible output); continuation retry not armed on this lane — passing the empty turn through (enable with degenerateRetry: true / BILI_DEGENERATE_RETRY=1)`);
                 }
 
                 // #2303 / #3905: classify the terminal tail shape. Both shapes are
@@ -1623,15 +1283,14 @@ export async function* runCompressLoop(
                 const stalledTail: "draft" | "announce" | null =
                     assistantText.length === 0 || calls.length > 0
                         ? null
-                        : isDraftDump(assistantText)
+                        : endsWithDraftClose(assistantText)
                           ? "draft"
                           : endsWithAnnouncement(assistantText)
                             ? "announce"
                             : null;
-                // #2303: a terminal turn that DID deliver visible prose but carries a
-                // compression-draft dump (tail close form, or the analysis-to-summary
-                // envelope mid-text, #5175) and no tool call — the model wrote a
-                // handoff/compression draft in prose
+                // #2303: a terminal turn that DID deliver visible prose but ends with a
+                // compression-draft closing tag (summary/analysis close forms) and no
+                // tool call — the model wrote a handoff/compression draft in prose
                 // instead of issuing the action it described, most often after the
                 // upstream cut the final tool call out of the step (149 silent stops /
                 // 70 sessions, DSH native). Same non-convergence as the zero-visible
@@ -1641,7 +1300,7 @@ export async function* runCompressLoop(
                 // framing-dedup boundary as #413-follow-up). Reuses degenerateRetried
                 // as its budget: a draft-tail retry that degenerates again falls
                 // through to the plain completion, exactly like the #732 twin.
-                const draftTailShape =
+                if (
                     !degenerateRetried &&
                     sawDone &&
                     !truncatedDone &&
@@ -1654,34 +1313,28 @@ export async function* runCompressLoop(
                     !ctx.textProtocol &&
                     assistantText.length > 0 &&
                     calls.length === 0 &&
-                    stalledTail !== null &&
+                    (stalledTail === "draft" || stalledTail === "announce") &&
                     // #2612: the client's own compaction request instructs the
                     // model to answer with a plain-text summary block and no
                     // tool call — that compliant reply is a draft tail by
                     // design, not a stalled handoff; retrying it breaks the
                     // compaction (the retry complies too → #870 error).
                     !requestExpectsProseSummary(lastUserSummaryInstruction(coreMessages)) &&
-                    !requestExpectsProseSummaryShape(lastUserSummaryInstruction(coreMessages)) &&
-                    !signal?.aborted;
-                // Opt-in gate: same degenerateRetry switch as the #732/#821 shape
-                // above — default OFF, pass through with one info log.
-                if (draftTailShape && ctx.degenerateRetry === true) {
+                    !signal?.aborted
+                ) {
                     degenerateRetried = true;
-                    const tailKind = draftTailKind(assistantText) ?? "complete";
                     if (stalledTail === "announce") {
                         ctx.log(`[acp-loop] round ${round}: terminal turn is a bare announcement (ends mid-promise, no tool call); retrying once with continuation nudge (#3905)`);
                         loggerLog("warn", `[acp-loop] announcement-tail auto-retry round ${round} (session ${ctx.session.id})`);
                     } else {
-                        ctx.log(`[acp-loop] round ${round}: terminal turn ends with a compression-draft closing tag (${tailKind === "truncated" ? "draft cut off before the summary" : "complete draft written as prose"}) and no tool call; retrying once with the compress-naming continuation nudge (#2303/#4764)`);
-                        loggerLog("warn", `[acp-loop] draft-tail auto-retry round ${round} kind=${tailKind} (session ${ctx.session.id})`);
+                        ctx.log(`[acp-loop] round ${round}: terminal turn ends with a compression-draft closing tag and no tool call; retrying once with continuation nudge (#2303)`);
+                        loggerLog("warn", `[acp-loop] draft-tail auto-retry round ${round} (session ${ctx.session.id})`);
                     }
                     const nudge: CoreMessage = {
                         id: `acp_draft_tail_retry_r${round}`,
                         role: "user",
                         contentType: "text",
-                        text: stalledTail === "announce"
-                            ? DEGENERATE_RETRY_NUDGE
-                            : (tailKind === "truncated" ? DRAFT_TAIL_RETRY_NUDGE_TRUNCATED : DRAFT_TAIL_RETRY_NUDGE_COMPLETE),
+                        text: DEGENERATE_RETRY_NUDGE,
                     };
                     try {
                         const retryBody = await buildLoopRequestBody([nudge]);
@@ -1695,13 +1348,6 @@ export async function* runCompressLoop(
                         settleAttemptUsage();
                         continue;
                     } catch (e) {
-                        const rejection = e instanceof UpstreamHttpError ? parseContentRejection(e.status, e.body, e.requestId) : null;
-                        if (rejection) {
-                            settleAttemptUsage();
-                            ctx.log("[acp-loop] recovery rejected for content; ending the turn with the original diagnostic");
-                            yield adapter.emitError(rejection.message, rejection);
-                            return;
-                        }
                         if (e instanceof UpstreamHttpError) {
                             ctx.log(`[acp-loop] round ${round}: stalled-tail retry failed (upstream error ${e.status}: ${e.body.slice(0, 200)}); passing the turn through`);
                         } else {
@@ -1709,8 +1355,6 @@ export async function* runCompressLoop(
                         }
                         loggerLog("warn", `[acp-loop] stalled-tail auto-retry failed round ${round}: ${e instanceof Error ? e.message : String(e)}`);
                     }
-                } else if (draftTailShape) {
-                    ctx.log(`[acp-loop] round ${round}: terminal turn ends with a compression-draft closing tag and no tool call; continuation retry not armed on this lane — passing the turn through (enable with degenerateRetry: true / BILI_DEGENERATE_RETRY=1)`);
                 }
                 break;
             }
@@ -1768,7 +1412,7 @@ export async function* runCompressLoop(
 
             let realCalls = 0;
             const realToolCalls: ToolCallEmit[] = [];
-            const proxyResults: { name: string; callId: string; result: string; arguments: string; wireArguments: string; signature?: string; outcome?: ToolOutcomeKind; image?: { base64: string; mediaType: string } }[] = [];
+            const proxyResults: { name: string; callId: string; result: string; arguments: string; wireArguments: string; signature?: string; image?: { base64: string; mediaType: string } }[] = [];
             // #5220: the marker lines ACTUALLY streamed to the client this round
             // (deduped, same order as the stream). On a failed-only round this IS
             // the recovery receipt the retry body must carry — reconstructing it
@@ -1786,18 +1430,6 @@ export async function* runCompressLoop(
                     loggerLog("warn", `[acp-loop] round ${round}: dropping nameless tool call (session ${ctx.session.id}, id=${call.callId || "-"}, argsLen=${call.arguments.length}) (#1484)`);
                     continue;
                 }
-                if (isRenderTagToolName(call.name)) {
-                    // #5440: the model echoed a render tag into the tool call's NAME
-                    // (e.g. `acp tokens=`). No host has such a tool — forwarding it
-                    // guarantees an UNKNOWN_TOOL failure and a full-context recovery
-                    // step. Answer it in-proxy with a canned result and re-request,
-                    // exactly like a proxy tool: the client never sees the bogus call,
-                    // and the model keeps its chance to continue.
-                    ctx.log(`[acp-loop] round ${round}: answering echoed render-tag tool name "${call.name}" in-proxy (id=${call.callId || "-"}) — no host tool by that name (#5440)`);
-                    loggerLog("warn", `[acp-loop] round ${round}: echoed render-tag tool name "${call.name}" (session ${ctx.session.id}, id=${call.callId || "-"}) answered in-proxy (#5440)`);
-                    proxyResults.push({ name: call.name, callId: call.callId, result: ECHOED_TOOL_RESULT_TEXT, arguments: call.arguments, wireArguments: call.arguments });
-                    continue;
-                }
                 if (isProxyToolFor(call.name, ctx.session, ctx.config)) {
                     let parsedArgs: Record<string, unknown>;
                     let rawArgs: string | undefined;
@@ -1811,15 +1443,15 @@ export async function* runCompressLoop(
                         parsedArgs = {};
                     }
                     const result = await withSessionLock(ctx.session, () => executeProxyToolAsync(call.name, parsedArgs, ctx, call.callId, rawArgs, signal));
-                    proxyResults.push({ name: call.name, callId: call.callId, result: result.text, arguments: call.arguments, wireArguments: rawArgs === undefined ? call.arguments : MALFORMED_PROXY_TOOL_ARGS_REPLAY, signature: call.signature, outcome: result.outcome, ...(result.image ? { image: result.image } : {}) });
-                    if (ctx.visibilityMarkers !== false) {
+                    proxyResults.push({ name: call.name, callId: call.callId, result: result.text, arguments: call.arguments, wireArguments: rawArgs === undefined ? call.arguments : MALFORMED_PROXY_TOOL_ARGS_REPLAY, signature: call.signature, ...(result.image ? { image: result.image } : {}) });
+                    if (clientMarkers) {
                         const markerKey = `${call.name}\u0000${result.text}`;
                         if (seenMarkers.has(markerKey)) {
                             ctx.log(`[acp-loop] suppressed duplicate ${call.name} status marker (identical failure repeated this request)`);
                         } else {
                             seenMarkers.add(markerKey);
-                            yield adapter.emitMarker(call.name, result.text, outcomeToFailedFlag(result.outcome));
-                            streamedMarkers.push(buildVisibilityMarker(call.name, result.text, outcomeToFailedFlag(result.outcome)));
+                            yield adapter.emitMarker(call.name, result.text);
+                            streamedMarkers.push(buildVisibilityMarker(call.name, result.text));
                         }
                     }
                 } else {
@@ -1985,12 +1617,12 @@ export async function* runCompressLoop(
                             coreMessages.push(carrierMsg);
                             if (threadContinue) threadDelta.push(carrierMsg);
                         }
-                    } else if (ctx.visibilityMarkers !== false) {
+                    } else if (modelMarkers) {
                         coreMessages.push({
                             id: `acp_loop_r${round}_marker_${pr.callId}`,
                             role: "system",
                             contentType: "text",
-                            text: buildVisibilityMarker(pr.name, pr.result, outcomeToFailedFlag(pr.outcome)),
+                            text: buildVisibilityMarker(pr.name, pr.result),
                         });
                         // #2701: visibility markers are CLIENT-side noise; they
                         // are streamed to the client (emitMarker) and deliberately
@@ -1998,11 +1630,21 @@ export async function* runCompressLoop(
                         // append-only and would carry them forever.
                     }
                 }
+                // #1097: retrieval injections ride the same re-request channel
+                // as the ack pairs above — ack first, full text second. Their
+                // ids (acp_retrieved_*) are structurally excluded from ref
+                // assignment, so they never consume message numbers.
+                for (const injection of drainPendingRetrievals(ctx.session)) {
+                    coreMessages.push(injection);
+                    // #2701: retrieval injections carry full retrieved text the
+                    // model must see — deliverable on a threads turn via the delta.
+                    if (threadContinue) threadDelta.push(injection);
+                }
                 const anyCompressFailed = proxyResults.some(
-                    (pr) => (pr.name === "compress" || pr.name === "decompress") && proxyToolResultFailed(pr),
+                    (pr) => (pr.name === "compress" || pr.name === "decompress") && proxyToolResultFailed(pr.result),
                 );
                 if (!ctx.textProtocol && !anyCompressFailed) {
-                    const hidden = hideConsumedCompressCalls(ctx.session.state, coreMessages, ctx.config.isCompressTool, ctx.config.strandedProtectedPredecessor);
+                    const hidden = hideConsumedCompressCalls(ctx.session.state, coreMessages, ctx.config.isCompressTool);
                     if (hidden.hidden > 0) {
                         ctx.log(`[acp-loop] round ${round} hideConsumed hid ${hidden.hidden} compress record(s)`);
                         replaceMessages(coreMessages, hidden.messages);
@@ -2019,7 +1661,7 @@ export async function* runCompressLoop(
                 const absorbName = activeAbsorbToolName(ctx.session, ctx.config);
                 if (
                     ctx.refreshFolded &&
-                    proxyResults.some((pr) => (pr.name === "compress" || pr.name === absorbName) && !proxyToolResultFailed(pr))
+                    proxyResults.some((pr) => (pr.name === "compress" || pr.name === absorbName) && !proxyToolResultFailed(pr.result))
                 ) {
                     try {
                         const refreshed = await ctx.refreshFolded(coreMessages);
@@ -2078,23 +1720,16 @@ export async function* runCompressLoop(
                 return;
             }
 
-            // Termination at the loop limit. #6465: an internal-only turn (no
-            // assistant text in any round) must surface an interrupted outcome,
-            // not a fake success — a `response.completed` / "length" finish with
-            // no assistant final message reads as a clean turn to clients (Codex
-            // records completed, no error) and silently drops the user's intent.
-            // A turn that DID produce assistant text keeps the graceful
-            // completion: the client has the text and can continue.
+            // Graceful termination at the loop limit — NEVER a degenerate empty
+            // completion; surface whatever text/markers were produced this round.
             if (round >= MAX_LOOP_ROUNDS) {
-                if (!sawAssistantTextThisTurn) {
-                    const msg = `internal operation loop hit the safety limit (${MAX_LOOP_ROUNDS} rounds) without an assistant final message — the turn was interrupted; resend your last message to continue`;
-                    ctx.log(`[acp-loop] round ${round} hit MAX_LOOP_ROUNDS with no assistant text; surfacing an interrupted outcome (#6465)`);
-                    loggerLog("warn", `[acp-loop] loop limit (${MAX_LOOP_ROUNDS}) reached with no assistant final; emitting error (#6465)`);
-                    yield adapter.emitError(msg);
-                    return;
-                }
                 ctx.log(`[acp-loop] round ${round} hit MAX_LOOP_ROUNDS; completing gracefully`);
                 loggerLog("warn", `[acp-loop] loop limit (${MAX_LOOP_ROUNDS}) reached; completing gracefully`);
+                // #1701: in model-only mode every intermediate ❌ stayed client-silent, so a terminal failure would otherwise leave zero trace — surface exactly one.
+                if (visibilityMode === "model-only") {
+                    const terminal = [...proxyResults].reverse().find((pr) => (pr.name === "compress" || pr.name === "decompress") && pr.result.includes("FAILED"));
+                    if (terminal) yield adapter.emitMarker(terminal.name, terminal.result);
+                }
                 yield adapter.emitCompletion({ finishReason: "length", usage, terminalExtra });
                 return;
             }
@@ -2120,7 +1755,7 @@ export async function* runCompressLoop(
             // carry server-invisible bytes upstream — exactly the seam #4186
             // forbids.
             const failedMutating = proxyResults.filter(
-                (pr) => (pr.name === "compress" || pr.name === "decompress") && proxyToolResultFailed(pr),
+                (pr) => (pr.name === "compress" || pr.name === "decompress") && proxyToolResultFailed(pr.result),
             );
 
             if (!probeWarned) {
@@ -2135,23 +1770,17 @@ export async function* runCompressLoop(
             if (reRequest && failedMutating.length > 0 && failedMutating.length === proxyResults.length) {
                 const sigs = failedMutating.map((pr) => failedCallSignature(pr.name, pr.arguments));
                 const stuck = sigs.every((s) => failedSigs.has(s));
-                const receiptable = !stuck && ctx.visibilityMarkers !== false && !threadContinue;
+                const receiptable = !stuck && clientMarkers && !threadContinue;
                 if (!receiptable) {
                     const why = stuck
                         ? "every failing signature already failed in an earlier round"
-                        : "receipt channel unavailable (" + ([threadContinue ? "threads-delta" : null, ctx.visibilityMarkers === false ? "visibility markers off" : null].filter(Boolean).join(", ")) + ")";
-                    // #6465: same interrupted-outcome contract as the loop cap —
-                    // an internal-only turn (no assistant text) must not read as
-                    // a clean "length" completion to the client.
-                    if (!sawAssistantTextThisTurn) {
-                        const msg = `internal operation loop broke early (${why}) without an assistant final message — the turn was interrupted; resend your last message to continue`;
-                        ctx.log(`[acp-loop] round ${round}: failed-only mutating round (${why}); no assistant text — surfacing an interrupted outcome (#6465)`);
-                        loggerLog("warn", `[acp-loop] failed compress/decompress round at round ${round}; breaking early with no assistant final; emitting error (${why}) (#156/#4186/#5220/#6465)`);
-                        yield adapter.emitError(msg);
-                        return;
-                    }
+                        : "receipt channel unavailable (" + ([threadContinue ? "threads-delta" : null, !clientMarkers ? "visibility markers off" : null].filter(Boolean).join(", ")) + ")";
                     ctx.log(`[acp-loop] round ${round}: failed-only mutating round (${why}); completing after ${round} round(s) instead of re-requesting (#156/#4186/#5220)`);
                     loggerLog("warn", `[acp-loop] failed compress/decompress round at round ${round}; breaking early (${why}) (#156/#4186/#5220)`);
+                    if (visibilityMode === "model-only") {
+                        const terminal = failedMutating[failedMutating.length - 1];
+                        yield adapter.emitMarker(terminal.name, terminal.result);
+                    }
                     yield adapter.emitCompletion({ finishReason: "length", usage, terminalExtra });
                     return;
                 }
@@ -2184,24 +1813,6 @@ export async function* runCompressLoop(
                     // prose, stays cache-clean, and the signature breaker /
                     // MAX_LOOP_ROUNDS bound any resulting ping-pong.
                     ctx.log(`[acp-loop] round ${round}: failed-only mutating round; all markers deduped (nothing new reached the client), re-requesting without a receipt (#5220)`);
-                }
-                // #5604: the re-request must NEVER end on an assistant turn —
-                // Anthropic rejects that shape ("final assistant content cannot end
-                // with trailing whitespace" when the joined markers end in \n;
-                // outright "assistant message prefill not supported" on Claude 5
-                // models) and the 400 kills the turn, so a subagent dies with
-                // "Agent terminated early due to an API error". The receipt above is
-                // assistant-role BY DESIGN — its bytes mirror what emitMarker already
-                // streamed, so the client echoes them back as assistant content and
-                // the frozen prefix never diverges (#5220 cache invariant); flipping
-                // it to user would break that. When the receipt is present it is the
-                // final message, and even without it a round that opened with model
-                // prose leaves an assistant tail. Cap with a thin user nudge so the
-                // outbound request always ends on a user turn. Ephemeral like the
-                // receipt: never streamed, never persisted, dies with this invocation
-                // → the client never sees it, so no cross-turn seam.
-                if (coreMessages.length > 0 && coreMessages[coreMessages.length - 1].role === "assistant") {
-                    coreMessages.push({ id: `acp_loop_r${round}_rcpt_go`, role: "user", contentType: "text", text: "[bili] The context-management call above did not complete; its result is shown above. Continue the task." });
                 }
             }
 
@@ -2236,17 +1847,11 @@ export async function* runCompressLoop(
                     // verify signatures. #5495: same fatality on an Anthropic-wire
                     // upstream that makes thinking mandatory WITHOUT signing it —
                     // a "must be passed back" 400 must propagate, not strip-retry.
-                    // #6964: the strip-retry recovers a 400 that rejected the replayed
-                    // thinking — nothing else. A 401/403/404/429 (an expired OAuth
-                    // Bearer mid-turn, a forbidden route, a rate-limit) is NOT a
-                    // thinking-replay rejection; stripping and re-sending the SAME
-                    // doomed credentials only burns a second request before surfacing
-                    // the same error. Gate the retry to 400 exactly.
                     if (
                         !(e instanceof UpstreamHttpError) ||
-                        e.status !== 400 ||
+                        e.status < 400 ||
+                        e.status >= 500 ||
                         degradedRetried ||
-                        parseContentRejection(e.status, e.body, e.requestId) !== null ||
                         isThinkingModifiedError(e) ||
                         isReasoningRequiredError(e) ||
                         (ctx.protocol !== "anthropic" && ctx.protocol !== "google") ||
@@ -2275,20 +1880,20 @@ export async function* runCompressLoop(
                         let committedTokens = 0;
                         let committedBlocks = 0;
                         for (const pr of proxyResults) {
-                            if (pr.name === "compress" && !proxyToolResultFailed(pr)) {
+                            if (pr.name === "compress" && !proxyToolResultFailed(pr.result)) {
                                 const saved = /~(\d[\d,]*) tokens saved/.exec(pr.result);
                                 if (saved) committedTokens += Number(saved[1]!.replace(/,/g, ""));
                                 const blocks = /(\d+) block\(s\)/.exec(pr.result);
                                 if (blocks) committedBlocks += Number(blocks[1]);
                             }
                         }
-                        const absorbed = proxyResults.some((pr) => pr.name === activeAbsorbToolName(ctx.session, ctx.config) && !proxyToolResultFailed(pr));
+                        const absorbed = proxyResults.some((pr) => pr.name === activeAbsorbToolName(ctx.session, ctx.config) && !proxyToolResultFailed(pr.result));
                         const note = committedTokens > 0
                             ? `compression committed (~${committedTokens.toLocaleString("en-US")} tokens saved${committedBlocks > 0 ? ` in ${committedBlocks} block(s)` : ""}); `
                             : absorbed ? "context work committed; " : "";
                         const msg = `${note}the follow-up request to the model failed (${TRANSPORT_FAILURE_LABELS[kind]}) before any response — your context is intact, resend your last message to continue`;
                         ctx.log(`[acp-loop] round ${round}: re-request transport failure (${kind}); ending turn in-band instead of throwing (#1453)`);
-                        loggerLog("error", `[acp-loop] re-request transport failure after ${round} round(s): ${formatUpstreamError(e, requestOptions.url, ctx.proxyUrl, ctx.skippedProxy, ctx.proxySource, ctx.proxyRouteKey)}`);
+                        loggerLog("error", `[acp-loop] re-request transport failure after ${round} round(s): ${formatUpstreamError(e, requestOptions.url, ctx.proxyUrl, ctx.skippedProxy)}`);
                         yield adapter.emitError(msg);
                         return;
                     }
@@ -2301,38 +1906,14 @@ export async function* runCompressLoop(
                 // #2169: match BOTH field spellings — the chat wire says
                 // reasoning_content, DeepSeek's Responses wire says reasoning_text.
                 // #5495: DeepSeek's Anthropic-wire endpoint spells it content[].thinking.
-                // #5260: mirror image of the learn below — a 4xx that rejects the
-                // echo field AS EXTRA proves this gateway forbids the field bili
-                // injected (Mistral serving deepseek-named models); veto strict
-                // echo for the session so the next re-request goes out clean.
-                // Demand-class evidence below clears the veto again.
-                // Terminal content verdicts do not establish reasoning schema constraints.
-                if (parseContentRejection(e.status, e.body, e.requestId) === null && isReasoningEchoForbiddenReject(e.status, e.body)) {
-                    if (ctx.session.metadata.strictReasoningEchoVeto !== true) {
-                        ctx.session.metadata.strictReasoningEchoVeto = true;
-                        ctx.log(`[acp-loop] upstream ${e.status} rejects the reasoning echo field as extra — vetoed strict reasoning echo for this session (#5260)`);
-                        loggerLog("warn", `[acp-loop] vetoed strictReasoningEcho (session ${ctx.session.id}); blank-echo injection disabled until opposite evidence (#5260)`);
-                    }
-                } else if (
+                if (
                     e.status === 400 &&
-                    parseContentRejection(e.status, e.body, e.requestId) === null &&
-                    /reasoning_(?:content|text)|content\[\]\.thinking/i.test(e.body)
+                    /reasoning_(?:content|text)|content\[\]\.thinking/i.test(e.body) &&
+                    ctx.session.metadata.strictReasoningEcho !== true
                 ) {
-                    if (ctx.session.metadata.strictReasoningEcho !== true) {
-                        ctx.session.metadata.strictReasoningEcho = true;
-                        ctx.log(`[acp-loop] 400 mentions a reasoning echo field — learned strict reasoning echo for this session; #651 reasoning-drop disabled (#684/#2169)`);
-                        loggerLog("warn", `[acp-loop] learned strictReasoningEcho (session ${ctx.session.id}); reasoning-drop disabled (#684)`);
-                    }
-                    // #5260 review: the veto clear is its OWN transition — folding
-                    // it into the flag-flip condition above would leave a session
-                    // that learned ON and was later vetoed stuck vetoed forever
-                    // (demand evidence arriving while the flag is already true
-                    // cleared nothing → permanent 400 loop in the opposite direction).
-                    if (ctx.session.metadata.strictReasoningEchoVeto === true) {
-                        delete ctx.session.metadata.strictReasoningEchoVeto;
-                        ctx.log(`[acp-loop] 400 demands the reasoning echo field again — cleared strict reasoning echo veto (#5260)`);
-                        loggerLog("warn", `[acp-loop] cleared strictReasoningEchoVeto (session ${ctx.session.id}) on demand-class evidence (#5260)`);
-                    }
+                    ctx.session.metadata.strictReasoningEcho = true;
+                    ctx.log(`[acp-loop] 400 mentions a reasoning echo field — learned strict reasoning echo for this session; #651 reasoning-drop disabled (#684/#2169)`);
+                    loggerLog("warn", `[acp-loop] learned strictReasoningEcho (session ${ctx.session.id}); reasoning-drop disabled (#684)`);
                 }
                 // #762: persist the exact re-requested body on 4xx (env-gated: BILI_DUMP_4XX=1).
                 if (e.status >= 400 && e.status < 500) {
@@ -2341,8 +1922,7 @@ export async function* runCompressLoop(
                 const suffix = e.attempts > 1 ? ` after ${e.attempts} attempt(s)` : "";
                 ctx.log(`[acp-proxy: compress loop upstream error ${e.status}${suffix}: ${e.body.slice(0, 200)}]`);
                 loggerLog("error", `[acp-loop] upstream error ${e.status}${suffix}: ${e.body.slice(0, 200)}`);
-                const rejection = parseContentRejection(e.status, e.body, e.requestId);
-                yield adapter.emitError(rejection?.message ?? `upstream error ${e.status}${suffix}: ${e.body.slice(0, 200)}`, rejection ?? undefined);
+                yield adapter.emitError(`upstream error ${e.status}${suffix}: ${e.body.slice(0, 200)}`);
                 return;
             }
 
@@ -2371,7 +1951,6 @@ export async function* runCompressLoop(
                 recordThreadTail(ctx.session, id);
             }
         }
-        clearContentDeadline();
         if (activeClearTimer) {
             activeClearTimer();
             activeClearTimer = null;

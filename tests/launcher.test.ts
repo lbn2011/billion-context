@@ -4639,6 +4639,68 @@ test("parseHermesYaml: top-level base_url next to provider: is the stock config 
     assert.deepEqual(Object.keys(dup.providers).sort(), ["alpha"]);
 });
 
+test("parseHermesYaml: model: block nests the active endpoint (Hermes 0.23+, #7063)", () => {
+    // Hermes 0.23+ shape: no providers map — provider + endpoint nested under model:.
+    const modelOnly = parseHermesYaml([
+        "model:",
+        "  provider: Deepseek",
+        "  base_url: https://api.deepseek.com/v1",
+    ].join("\n"));
+    assert.equal(modelOnly.providers.Deepseek?.api, "https://api.deepseek.com/v1",
+        "model block base_url attributes to the model's provider");
+
+    // No provider in the block → synthetic "model" entry.
+    const unnamed = parseHermesYaml("model:\n  base_url: https://m.example.com/v1\n");
+    assert.equal(unnamed.providers["model"]?.api, "https://m.example.com/v1");
+
+    // A scalar `model: <name>` (bare model name) is not a block — the top-level
+    // base_url still answers, and no synthetic model entry appears.
+    const scalar = parseHermesYaml([
+        "model: deepseek-flash",
+        "provider: deepseek",
+        "base_url: https://api.deepseek.com/v1",
+    ].join("\n"));
+    assert.equal(scalar.providers.deepseek?.api, "https://api.deepseek.com/v1",
+        "scalar model: is not a block; top-level base_url attributes to provider");
+    assert.equal(scalar.providers["model"], undefined, "no synthetic model entry for a scalar");
+
+    // Coexists with a providers map: keep BOTH hosts routable (a missing entry = blind tunnel).
+    const mixed = parseHermesYaml([
+        "providers:",
+        "  beta:",
+        "    base_url: https://beta.example.com/v1",
+        "model:",
+        "  provider: deepseek",
+        "  base_url: https://api.deepseek.com/v1",
+    ].join("\n"));
+    assert.equal(mixed.providers.beta?.api, "https://beta.example.com/v1");
+    assert.equal(mixed.providers.deepseek?.api, "https://api.deepseek.com/v1",
+        "model block URL lands under the model's provider name");
+
+    // Model provider DOES have an entry with a different URL: never overwrite.
+    const both = parseHermesYaml([
+        "providers:",
+        "  deepseek:",
+        "    base_url: https://map.example.com/v1",
+        "model:",
+        "  provider: deepseek",
+        "  base_url: https://model.example.com/v1",
+    ].join("\n"));
+    assert.equal(both.providers.deepseek?.api, "https://map.example.com/v1", "existing entry survives");
+    assert.equal(both.providers["model"]?.api, "https://model.example.com/v1");
+
+    // Same URL in both shapes → deduped to one entry.
+    const dup = parseHermesYaml([
+        "providers:",
+        "  deepseek:",
+        "    base_url: https://same.example.com/v1",
+        "model:",
+        "  provider: deepseek",
+        "  base_url: https://same.example.com/v1",
+    ].join("\n"));
+    assert.deepEqual(Object.keys(dup.providers).sort(), ["deepseek"]);
+});
+
 test("parseHermesYaml: quoted endpoint values survive (new URL() rejects quotes)", () => {
     const q = parseHermesYaml([
         "providers:",
@@ -8697,14 +8759,22 @@ test("default attach diagnostics go to the log file, never the terminal (#3200)"
             },
         );
         assert.equal(inst, undefined, "incompatible candidate stays skipped");
-        assert.equal(stderrWrites.length, 0, `terminal got bytes: ${JSON.stringify(stderrWrites)}`);
+        // #8006: the per-poll info skip stays file-only (#3200), but the NEW
+        // one-shot actionable stale-instance warn rides the visible channel
+        // (failure-path console.error, like #5103 / gate refusals — #3404
+        // keeps those visible). Assert the two channels separately.
+        assert.ok(!stderrWrites.some((w) => w.includes("native-attach: skip")), "per-poll info stays file-only; terminal got: " + JSON.stringify(stderrWrites));
+        assert.ok(stderrWrites.some((w) => w.includes("different-build bili instance is still serving")), "the actionable stale warn is visible; terminal got: " + JSON.stringify(stderrWrites));
         const logFile = path.join(process.env.XDG_STATE_HOME!, "billion-context", "bili.log");
         const content = fs.readFileSync(logFile, "utf8");
         assert.ok(content.includes("native-attach: skip"), `log was: ${content}`);
         assert.ok(content.includes("code-fingerprint-mismatch"), `log was: ${content}`);
 
         // explicit debug: one controlled stderr copy, same head format as the
-        // legacy teeLog line, file record still written
+        // legacy teeLog line, file record still written. #8006: the actionable
+        // warn also fires on the visible channel (fresh bring-up), so reset the
+        // capture and assert the debug copy of the per-poll info separately.
+        stderrWrites.length = 0;
         const dbg = await findLiveAttachableInstance(
             { host: "127.0.0.1", port: 0, passthrough: false, debug: true },
             {
@@ -8714,9 +8784,10 @@ test("default attach diagnostics go to the log file, never the terminal (#3200)"
             },
         );
         assert.equal(dbg, undefined);
-        assert.equal(stderrWrites.length, 1, `debug stderr was: ${JSON.stringify(stderrWrites)}`);
-        assert.ok(stderrWrites[0]!.includes("code-fingerprint-mismatch"), stderrWrites[0]);
-        assert.ok(/^\d{4}-\d{2}-\d{2}T[\d:.]+ \[info\] \[v=\d+\.\d+\.\d+\] native-attach: skip /.test(stderrWrites[0]!), `head format: ${stderrWrites[0]}`);
+        assert.ok(stderrWrites.some((w) => w.includes("different-build bili instance is still serving")), "warn visible in debug too; stderr was: " + JSON.stringify(stderrWrites));
+        const dbgCopy = stderrWrites.find((w) => w.includes("native-attach: skip"));
+        assert.ok(dbgCopy, "debug copy of the per-poll info is visible; stderr was: " + JSON.stringify(stderrWrites));
+        assert.ok(/^\d{4}-\d{2}-\d{2}T[\d:.]+ \[info\] \[v=\d+\.\d+\.\d+\] native-attach: skip /.test(dbgCopy!), `head format: ${dbgCopy}`);
         const content2 = fs.readFileSync(logFile, "utf8");
         assert.equal(content2.split("code-fingerprint-mismatch").length - 1, 2, "one file line per run");
     } finally {
@@ -8775,7 +8846,12 @@ test("ensureProxyRunning non-debug: incompatible candidate skipped silently, rea
         );
         assert.equal(spawned, 1, "no attach target → fresh proxy spawned");
         assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(handle.origin), `origin: ${handle.origin}`);
-        assert.equal(stderrWrites.length, 0, `terminal got bytes: ${JSON.stringify(stderrWrites)}`);
+        // #8006: the per-poll info skip stays file-only (#3200), but the NEW
+        // one-shot actionable stale-instance warn rides the visible channel
+        // (failure-path console.error, like #5103 / gate refusals — #3404
+        // keeps those visible). Assert the two channels separately.
+        assert.ok(!stderrWrites.some((w) => w.includes("native-attach: skip")), "per-poll info stays file-only; terminal got: " + JSON.stringify(stderrWrites));
+        assert.ok(stderrWrites.some((w) => w.includes("different-build bili instance is still serving")), "the actionable stale warn is visible; terminal got: " + JSON.stringify(stderrWrites));
         const content = fs.readFileSync(path.join(process.env.XDG_STATE_HOME!, "billion-context", "bili.log"), "utf8");
         assert.ok(content.includes("native-attach: skip"), `log was: ${content}`);
         assert.ok(content.includes("code-fingerprint-mismatch"), `log was: ${content}`);

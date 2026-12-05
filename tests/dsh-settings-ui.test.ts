@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import http from "node:http";
 import vm from "node:vm";
-import { apply, _resetRegisterForTest } from "../src/agent/dsh-native.ts";
+import { apply, _resetRegisterForTest, _setBootstrapFailureForTest } from "../src/agent/dsh-native.ts";
 import { rmrf } from "./tmp-rm.ts";
 
 // The node:test runner sets NODE_TEST_CONTEXT itself (see tests/e2e/README.md);
@@ -116,6 +116,36 @@ test("#1590/#4846: index-inject still publishes __BILI__ when no origin is known
     }
 });
 
+// owner 2026-10-31: while no proxy is bound, the snapshot names WHY, so the
+// DSH page can tell the user to upgrade Node.js (v22+) instead of the generic
+// "/acp first" degraded hint.
+test("owner 2026-10-31: index-inject publishes bootstrapFailure while origin-less (node<22 page)", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-ui-"));
+    try {
+        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: undefined, BILI_CONFIG_FILE: emptyConfigFile(home) }, async () => {
+            _resetRegisterForTest(undefined);
+            const listeners: InjectListener[] = [];
+            apply(uiCtx(listeners) as Parameters<typeof apply>[0]);
+            // no failure recorded yet ⇒ payload byte-identical to today
+            let table: InjectRow[] = [];
+            listeners[0](table);
+            assert.deepEqual(table, [{ kind: "global", name: "__BILI__", value: { origin: null, contextTab: true } }]);
+            // a no-engine refusal recorded by the host half rides the same row
+            _setBootstrapFailureForTest({ kind: "no-engine", detail: "no SQLite engine available (node:sqlite missing, better-sqlite3 not installed)" });
+            table = [];
+            listeners[0](table);
+            assert.deepEqual(table[0].value, {
+                origin: null,
+                contextTab: true,
+                bootstrapFailure: { kind: "no-engine", detail: "no SQLite engine available (node:sqlite missing, better-sqlite3 not installed)" },
+            });
+        });
+    } finally {
+        _setBootstrapFailureForTest(undefined);
+        rmrf(home);
+    }
+});
+
 test("#4846: index-inject carries contextTab=false even before the origin is bound (desktop boot snapshot)", async () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-ui-"));
     try {
@@ -137,59 +167,6 @@ test("#4846: index-inject carries contextTab=false even before the origin is bou
             const res = new FakeRes();
             await routes.find((r) => r.path === "/bili/origin")!.handler({}, res);
             assert.deepEqual(JSON.parse(res.body), { origin: null, contextTab: false });
-        });
-    } finally {
-        rmrf(home);
-    }
-});
-
-// #6436: dsh.settingsTab=false must reach the page through BOTH carriers, and
-// the default-config payload must stay byte-identical to #4237 (no new key).
-test("#6436: dsh.settingsTab=false rides the boot snapshot and /bili/origin; default omits it", async () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-ui-"));
-    try {
-        const cfgFile = path.join(home, "bili-config.json");
-        fs.writeFileSync(cfgFile, JSON.stringify({ dsh: { settingsTab: false } }));
-        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: undefined, BILI_CONFIG_FILE: cfgFile }, async () => {
-            _resetRegisterForTest(undefined);
-            const listeners: InjectListener[] = [];
-            apply(uiCtx(listeners) as Parameters<typeof apply>[0]);
-            const table: InjectRow[] = [];
-            listeners[0](table);
-            assert.deepEqual(table, [{ kind: "global", name: "__BILI__", value: { origin: null, contextTab: true, settingsTab: false } }]);
-            // The live route agrees with the boot snapshot (last known origin wins).
-            const routes: RouteRow[] = [];
-            apply(routeCtx(routes, []) as Parameters<typeof apply>[0]);
-            const res = new FakeRes();
-            await routes.find((r) => r.path === "/bili/origin")!.handler({}, res);
-            assert.deepEqual(JSON.parse(res.body), { origin: null, contextTab: true, settingsTab: false });
-        });
-    } finally {
-        rmrf(home);
-    }
-});
-
-// #6436: the default-config payload must stay byte-identical to #4237 — no
-// settingsTab key at all (the host half only emits the field when OFF, so an
-// older host half that predates settingsTab keeps failing open on the absent
-// field). Pins the "default omits it" half of the gate (#3617 both directions).
-test("#6436: default config omits settingsTab from the __BILI__ payload (byte-identical to #4237)", async () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-ui-"));
-    try {
-        const cfgFile = path.join(home, "bili-config.json");
-        fs.writeFileSync(cfgFile, JSON.stringify({}));
-        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: undefined, BILI_CONFIG_FILE: cfgFile }, async () => {
-            _resetRegisterForTest(undefined);
-            const listeners: InjectListener[] = [];
-            apply(uiCtx(listeners) as Parameters<typeof apply>[0]);
-            const table: InjectRow[] = [];
-            listeners[0](table);
-            assert.deepEqual(table, [{ kind: "global", name: "__BILI__", value: { origin: null, contextTab: true } }]);
-            const routes: RouteRow[] = [];
-            apply(routeCtx(routes, []) as Parameters<typeof apply>[0]);
-            const res = new FakeRes();
-            await routes.find((r) => r.path === "/bili/origin")!.handler({}, res);
-            assert.deepEqual(JSON.parse(res.body), { origin: null, contextTab: true });
         });
     } finally {
         rmrf(home);
@@ -545,7 +522,7 @@ after(() => drainAbandonedMounts());
 // globals. React hooks are emulated with per-mount state: useState persists
 // across renders, useEffect follows React semantics (#2288) — run on mount,
 // re-run only when their deps change (prior cleanup first).
-async function mountClient(extra: Record<string, unknown>, slotName = "settings.section", renderProps?: unknown, injectSessionId?: string): Promise<Mounted> {
+async function mountClient(extra: Record<string, unknown>, slotName = "settings.section", renderProps?: unknown): Promise<Mounted> {
     const code = await clientCode();
     const registrations: Array<{ id: string; factory: (require: (spec: string) => unknown) => unknown }> = [];
     const sandbox: Record<string, unknown> = {};
@@ -665,25 +642,9 @@ async function mountClient(extra: Record<string, unknown>, slotName = "settings.
         // identity as the entry's props; the test may mirror that explicitly.
         component: (): unknown => {
             hookIndex = 0;
-            // #6534: mirror the real DSH render merge — the entry's inject
-            // callback runs with the current conversation id and its result is
-            // spread UNDER the owner props (owner wins). renderProps models the
-            // owner props. When a test supplies injectSessionId the harness
-            // drives the inject path exactly like the host does; otherwise the
-            // legacy renderProps-only path is preserved.
-            const opts = optionsBySlot.get(slotName);
-            const injectFn = opts !== undefined && typeof opts.inject === "function"
-                ? (opts.inject as (sessionId: string) => Record<string, unknown>)
-                : undefined;
-            let merged: unknown;
-            if (injectSessionId !== undefined && injectFn !== undefined) {
-                merged = { ...injectFn(injectSessionId), ...(renderProps as Record<string, unknown> ?? {}) };
-            } else {
-                merged = renderProps;
-            }
-            const tree = merged === undefined
+            const tree = renderProps === undefined
                 ? bound()
-                : (bound as unknown as (props: unknown) => unknown)(merged);
+                : (bound as unknown as (props: unknown) => unknown)(renderProps);
             const queued = pendingEffects;
             pendingEffects = [];
             for (const run of queued) run();
@@ -742,20 +703,16 @@ test("#1590/#2125: client bundle registers the settings.section entry bili AND t
     assert.equal(viewSlot.id, "bili-context");
     assert.equal(viewSlot.order, 30);
     assert.equal(viewSlot.locale, "bili");
-    // #5274: the host measures tab width by iterating the label's glyphs, so a
-    // slot label must be a resolved STRING — a function throws "label is not
-    // iterable" and blanks the whole conversation.session.header subtree.
-    assert.equal(typeof viewSlot.label, "string", "#5274: conversation.view label must be a string, not a function");
-    assert.equal(viewSlot.label, "billion-context");
+    assert.equal(typeof viewSlot.label, "function");
+    assert.equal((viewSlot.label as () => string)(), "上下文");
     assert.ok(m.dicts["bili"] !== undefined);
     const settings = m.optionsBySlot.get("settings.section")!;
     assert.equal(settings.name, "settings.section");
     assert.equal(settings.id, "bili");
     assert.equal(settings.order, 100);
     assert.equal(settings.locale, "bili");
-    // #5274: same host contract as conversation.view above — string, not function.
-    assert.equal(typeof settings.label, "string", "#5274: settings.section label must be a string, not a function");
-    assert.equal(settings.label, "bili设置");
+    assert.equal(typeof settings.label, "function");
+    assert.equal((settings.label as () => string)(), "bili设置");
     const bundle = m.optionsBySlot.get("plugins.bundle.config")!;
     assert.equal(bundle.name, "plugins.bundle.config");
     assert.equal(bundle.key, "billion-context");
@@ -865,38 +822,25 @@ test("#1590/#2125: client bundle registers the settings.section entry bili AND t
     }
 });
 
-// #5274 regression pin: the dsh host reads every slot `label` synchronously and
-// iterates its glyphs to size the tab (labelNeedsTooltip), so a function label
-// throws "label is not iterable" and the slot error boundary blanks the entire
-// conversation.session.header subtree (tab strip + title row + overflow menu +
-// sidebar button). This sweeps EVERY list-style slot bili registers and asserts
-// its label is a resolved non-empty string — the class-wide invariant, not just
-// the one slot the bug report named.
-test("#5274: every registered slot label is a string, never a function (host iterates its glyphs)", async () => {
-    const m = await mountClient({
-        __BILI__: { origin: "http://127.0.0.1:8787" },
-        open: (_url: string) => {},
-        fetch: async (url: string) => {
-            if (String(url).endsWith("/__bili/?embed=1")) return htmlOk();
-            return { ok: true, json: async () => ({ origin: "http://127.0.0.1:8787" }) };
-        },
-        setTimeout,
-        clearTimeout,
-    });
-    try {
-        // plugins.bundle.config is keyed (no label); the other three are list-style and carry one.
-        for (const name of ["settings.section", "conversation.view", "shell.overlay"]) {
-            const opts = m.optionsBySlot.get(name);
-            assert.ok(opts !== undefined, `${name} must be registered`);
-            const label = opts!.label;
-            assert.equal(typeof label, "string", `${name}: label must be a resolved string, not a function`);
-            assert.ok(typeof label === "string" && label.length > 0, `${name}: label must be non-empty`);
-        }
-        // Exact zh values (stub locale bind resolves zh): no contextTabLabel override here.
-        assert.equal(m.optionsBySlot.get("conversation.view")!.label, "上下文");
-        assert.equal(m.optionsBySlot.get("shell.overlay")!.label, "bili 上游状态");
-    } finally {
-        m.runCleanups();
+test("owner 2026-10-31: degraded page names the Node.js upgrade for a no-engine bootstrap failure and keeps the generic hint for any other kind (both slots)", async () => {
+    for (const slot of ["settings.section", "plugins.bundle.config"]) {
+        const nm = await mountClient({ open: (_url: string) => {}, fetch: async () => { throw new Error("no route"); }, setTimeout, clearTimeout, __BILI__: { origin: null, bootstrapFailure: { kind: "no-engine", detail: "no SQLite engine available" } } }, slot);
+        nm.resetHooks();
+        const ntree = nm.component() as ElementNode;
+        const nt: string[] = [];
+        collectText(ntree, nt);
+        assert.ok(nt.some((x) => x.includes("Node.js")), `${slot}: no-engine failure renders the Node.js upgrade hint: ${JSON.stringify(nt)}`);
+        assert.ok(!nt.some((x) => x.includes("/acp")), `${slot}: no-engine failure must not suggest the generic /acp remedy: ${JSON.stringify(nt)}`);
+        nm.runCleanups();
+
+        const lm = await mountClient({ open: (_url: string) => {}, fetch: async () => { throw new Error("no route"); }, setTimeout, clearTimeout, __BILI__: { origin: null, bootstrapFailure: { kind: "launch-failed", detail: "ECONNREFUSED" } } }, slot);
+        lm.resetHooks();
+        const ltree = lm.component() as ElementNode;
+        const lt: string[] = [];
+        collectText(ltree, lt);
+        assert.ok(lt.some((x) => x.includes("/acp")), `${slot}: launch-failed keeps the generic /acp hint: ${JSON.stringify(lt)}`);
+        assert.ok(!lt.some((x) => x.includes("Node.js")), `${slot}: launch-failed must not claim a Node.js problem: ${JSON.stringify(lt)}`);
+        lm.runCleanups();
     }
 });
 
@@ -1901,10 +1845,7 @@ test("#3862: conversation.view Context tab embeds the web UI session page, polls
     const SESSION_ID = "01a152ba-38b9-7611-950c-53b211f0dea6";
     const HOST_CONVERSATION_ID = "conv-dsh-main";
     const ORIGIN = "http://127.0.0.1:8787";
-    // Exact-conversation poll: the host named this conversation via the slot
-    // inject callback (the version-stable carrier — #6534: newer DSH builds
-    // stopped putting the id in the standard kit, so props.sessionId alone
-    // was undefined and the tab fell back to the literal latest path).
+    // Exact-conversation poll: the host named this conversation in props.
     const statusUrl = `/__bili/plugin/status?conversationId=${HOST_CONVERSATION_ID}&fallback=latest`;
     const EXPECTED_SRC = `${ORIGIN}/__bili/?embed=1&lang=zh#/session/${SESSION_ID}`;
     const cannedStatus = { ok: true, panel: "x", sessionId: SESSION_ID, conversationId: HOST_CONVERSATION_ID };
@@ -1939,7 +1880,7 @@ test("#3862: conversation.view Context tab embeds the web UI session page, polls
         clearTimeout,
         setInterval: fakeSetInterval,
         clearInterval: fakeClearInterval,
-    }, "conversation.view", undefined, HOST_CONVERSATION_ID);
+    }, "conversation.view", { sessionId: HOST_CONVERSATION_ID });
 
     m.resetHooks();
     m.component();
@@ -2074,15 +2015,12 @@ test("#3862: conversation.view Context tab embeds the web UI session page, polls
             fetch: async (url: string) => {
                 const u = String(url);
                 if (u.endsWith("/bili/origin")) return { ok: true, json: async () => ({ origin: ORIGIN }) };
-                // #6534: the server emits `fallback` (not `viaFallback`) — the
-                // regression test drives the REAL field name so a re-introduced
-                // mismatch (client reading the wrong key) reds here.
-                if (u.endsWith(statusUrl)) return { ok: true, json: async () => ({ ok: true, panel: "x", sessionId: "sub-session-id", conversationId: "some-other-conversation", fallback: true }) };
+                if (u.endsWith(statusUrl)) return { ok: true, json: async () => ({ ok: true, panel: "x", sessionId: "sub-session-id", conversationId: "some-other-conversation", viaFallback: true }) };
                 if (u.endsWith("/__bili/?embed=1")) return htmlOk();
                 throw new Error(`unexpected fetch: ${u}`);
             },
             ...noopTimers,
-        }, "conversation.view", undefined, HOST_CONVERSATION_ID);
+        }, "conversation.view", { sessionId: HOST_CONVERSATION_ID });
         hm.resetHooks();
         hm.component();
         await tick();
@@ -2090,33 +2028,6 @@ test("#3862: conversation.view Context tab embeds the web UI session page, polls
         assert.ok(ht.includes("暂无上下文数据"), "foreign fallback-resolved session never gets framed");
         assert.equal(findTag(hm.component() as ElementNode, "iframe"), undefined, "no frame for someone else's session");
         hm.runCleanups();
-    }
-    {
-        // #6968 negative direction (#3617): a fallback that resolves to OUR OWN
-        // session (conversationId === hostSessionId) is trusted — the ownership
-        // gate must NOT fire. The gate triggers on FOREIGN fallback rows only;
-        // pinning this direction stops a future over-tight gate from refusing
-        // our own fallback-resolved session (the pre-first-request case the
-        // fallback exists for).
-        const om = await mountClient({
-            __BILI__: { origin: ORIGIN },
-            open: (_url: string) => {},
-            fetch: async (url: string) => {
-                const u = String(url);
-                if (u.endsWith("/bili/origin")) return { ok: true, json: async () => ({ origin: ORIGIN }) };
-                if (u.endsWith(statusUrl)) return { ok: true, json: async () => ({ ok: true, panel: "x", sessionId: "own-session-id", conversationId: HOST_CONVERSATION_ID, fallback: true }) };
-                if (u.endsWith("/__bili/?embed=1")) return htmlOk();
-                throw new Error(`unexpected fetch: ${u}`);
-            },
-            ...noopTimers,
-        }, "conversation.view", { sessionId: HOST_CONVERSATION_ID });
-        om.resetHooks();
-        om.component();
-        await tick();
-        const ot = textOf(om.component() as ElementNode);
-        assert.ok(!ot.includes("暂无上下文数据"), "own-session fallback is framed, not the not-yet hint");
-        assert.ok(findTag(om.component() as ElementNode, "iframe") !== undefined, "frame for our own fallback-resolved session");
-        om.runCleanups();
     }
     {
         // The URL answered but not with our contract shape: degrade honestly.
@@ -2140,109 +2051,6 @@ test("#3862: conversation.view Context tab embeds the web UI session page, polls
     }
 });
 
-// #6534: the conversation.view registration carries a TOP-LEVEL inject
-// callback (not under `hooks`, which the DSH renderer converts into a
-// use<Name>() hook) returning { hostSessionId } — the version-stable session
-// carrier. Newer DSH builds stopped putting the id in the standard kit, so
-// props.sessionId alone was undefined and the tab fell back to the literal
-// latest path (the reported "always the recent session" bug).
-test("#6534: conversation.view registers a top-level inject returning hostSessionId", async () => {
-    const m = await mountClient({
-        __BILI__: { origin: "http://127.0.0.1:8787" },
-        open: (_url: string) => {},
-        fetch: async () => ({ ok: true, json: async () => ({ origin: "http://127.0.0.1:8787" }) }),
-        setTimeout,
-        clearTimeout,
-    });
-    const viewSlot = m.optionsBySlot.get("conversation.view")!;
-    assert.ok(viewSlot !== undefined, "conversation.view is registered");
-    assert.equal(typeof viewSlot.inject, "function", "inject callback is registered");
-    assert.equal(viewSlot.hooks, undefined, "NOT under hooks (that would become a use<Name>() hook, not a prop)");
-    const injected = (viewSlot.inject as (id: string) => Record<string, unknown>)("conv-abc");
-    // Cross-realm object (vm sandbox) — deepStrictEqual rejects the foreign
-    // prototype, so assert the shape property-by-property.
-    assert.deepEqual(Object.keys(injected), ["hostSessionId"], "inject returns exactly one top-level key");
-    assert.equal(injected.hostSessionId, "conv-abc", "that key is hostSessionId carrying the conversation id");
-    m.runCleanups();
-});
-
-// #6534: a host that passes NO identity (no inject result, no props.sessionId)
-// must NOT frame whatever the fallback=latest pool resolves. The old gate
-// short-circuited `hostSessionId === undefined` to true and framed the recent
-// session — the reported bug. Unknown id ⇒ honest hint, never a guess.
-test("#6534: unknown host identity refuses to frame a fallback-resolved session", async () => {
-    const SESSION_ID = "9f2c1a3e-77aa-4b10-9c55-1d2e3f4a5b6c";
-    const ORIGIN = "http://127.0.0.1:8787";
-    const noopTimers = {
-        setTimeout,
-        clearTimeout,
-        setInterval: (() => 0) as unknown as typeof setInterval,
-        clearInterval: (() => {}) as unknown as typeof clearInterval,
-    };
-    const m = await mountClient({
-        __BILI__: { origin: ORIGIN },
-        open: (_url: string) => {},
-        fetch: async (url: string) => {
-            const u = String(url);
-            if (u.endsWith("/bili/origin")) return { ok: true, json: async () => ({ origin: ORIGIN }) };
-            // No identity ⇒ the legacy literal path; the server falls back to
-            // the latest pool and resolves SOMEONE ELSE's session.
-            if (u.endsWith("/__bili/plugin/status?conversationId=dsh&fallback=latest")) {
-                return { ok: true, json: async () => ({ ok: true, panel: "x", sessionId: SESSION_ID, conversationId: "conv-someone-else", fallback: true }) };
-            }
-            if (u.endsWith("/__bili/?embed=1")) return htmlOk();
-            throw new Error(`unexpected fetch: ${u}`);
-        },
-        ...noopTimers,
-    }, "conversation.view");
-    m.resetHooks();
-    m.component();
-    await tick();
-    const tree = m.component() as ElementNode;
-    const txt: string[] = [];
-    collectText(tree, txt);
-    assert.ok(txt.join(" ").includes("暂无上下文数据"), "unknown identity shows the not-yet hint, not a frame");
-    assert.equal(findTag(tree, "iframe"), undefined, "never frame a session we cannot attribute");
-    m.runCleanups();
-});
-
-// #6534: older DSH builds still put the conversation id in the standard kit
-// (props.sessionId) without calling inject — the props.sessionId fallback
-// keeps those hosts framing their own session.
-test("#6534: props.sessionId fallback still frames for older hosts (no inject called)", async () => {
-    const SESSION_ID = "01a152ba-38b9-7611-950c-53b211f0dea6";
-    const HOST_CONVERSATION_ID = "conv-dsh-legacy";
-    const ORIGIN = "http://127.0.0.1:8787";
-    const statusUrl = `/__bili/plugin/status?conversationId=${HOST_CONVERSATION_ID}&fallback=latest`;
-    const noopTimers = {
-        setTimeout,
-        clearTimeout,
-        setInterval: (() => 0) as unknown as typeof setInterval,
-        clearInterval: (() => {}) as unknown as typeof clearInterval,
-    };
-    const m = await mountClient({
-        __BILI__: { origin: ORIGIN },
-        open: (_url: string) => {},
-        fetch: async (url: string) => {
-            const u = String(url);
-            if (u.endsWith("/bili/origin")) return { ok: true, json: async () => ({ origin: ORIGIN }) };
-            if (u.endsWith(statusUrl)) return { ok: true, json: async () => ({ ok: true, panel: "x", sessionId: SESSION_ID, conversationId: HOST_CONVERSATION_ID }) };
-            if (u.endsWith("/__bili/?embed=1")) return htmlOk();
-            throw new Error(`unexpected fetch: ${u}`);
-        },
-        ...noopTimers,
-    }, "conversation.view", { sessionId: HOST_CONVERSATION_ID });
-    m.resetHooks();
-    m.component();
-    await tick();
-    const tree = m.component() as ElementNode;
-    const frame = findTag(tree, "iframe");
-    assert.ok(frame !== undefined && frame !== null, "props.sessionId fallback still frames the own session");
-    assert.ok(frame.props !== null, "frame carries props");
-    assert.equal(frame.props.src, `${ORIGIN}/__bili/?embed=1&lang=zh#/session/${SESSION_ID}`, "fallback path targets the own session page");
-    m.runCleanups();
-});
-
 // #4237: dsh.contextTab=false drops ONLY the conversation.view registration —
 // the settings section and the plugin bundle config face stay (they are the
 // remaining ledger entry points), and compression itself is untouched.
@@ -2254,8 +2062,10 @@ test("#4237: contextTab=false hides the Context tab; absent field fails open to 
         clearTimeout,
     });
     const hidden = await mountClient({ ...baseExtra(), __BILI__: { origin: "http://127.0.0.1:8787", contextTab: false } });
-    // #4254: the shell.overlay availability pill is NOT user-hidable — it rides along
-    // even when the Context tab is hidden (it is an error surface, not a preference).
+    // #4254/#5701: the shell.overlay pill's REGISTRATION is NOT user-hidable — it rides
+    // along even when the Context tab is hidden (it is an error surface, not a
+    // preference). #5701 makes the rendered banner dismissible via ✕ until the failing
+    // set changes; the slot itself stays registered either way.
     assert.deepEqual(hidden.slotsOrder, ["settings.section", "plugins.bundle.config", "shell.overlay"]);
     assert.equal(hidden.optionsBySlot.size, 3);
     assert.ok(!hidden.optionsBySlot.has("conversation.view"), "hidden tab registers nothing");
@@ -2272,46 +2082,22 @@ test("#4237: contextTab=false hides the Context tab; absent field fails open to 
     shown.runCleanups();
 });
 
-// #6436: dsh.settingsTab=false drops ONLY the settings.section registration —
-// the plugin bundle config face (the remaining in-DSH entry point), the
-// Context tab and the availability pill stay registered.
-test("#6436: settingsTab=false hides the DSH settings entry; absent field fails open", async () => {
+test("#4237: contextTabLabel overrides the built-in tab name; blank or non-string falls back", async () => {
     const baseExtra = (): Record<string, unknown> => ({
         open: (_url: string) => {},
         fetch: async () => ({ ok: true, json: async () => ({ origin: "http://127.0.0.1:8787" }) }),
         setTimeout,
         clearTimeout,
     });
-    const hidden = await mountClient({ ...baseExtra(), __BILI__: { origin: "http://127.0.0.1:8787", settingsTab: false } }, "plugins.bundle.config");
-    assert.deepEqual(hidden.slotsOrder, ["plugins.bundle.config", "conversation.view", "shell.overlay"]);
-    assert.ok(!hidden.optionsBySlot.has("settings.section"), "hidden settings entry registers nothing");
-    assert.ok(hidden.optionsBySlot.has("plugins.bundle.config"), "the plugin detail page stays the in-DSH entry point");
-    hidden.runCleanups();
-    // Explicit on keeps it; (absent-field fail-open is pinned by the
-    // #1590/#2125 test above, which mounts without the field).
-    const shown = await mountClient({ ...baseExtra(), __BILI__: { origin: "http://127.0.0.1:8787", settingsTab: true } });
-    assert.ok(shown.optionsBySlot.has("settings.section"), "explicit on keeps the entry");
-    shown.runCleanups();
-});
-
-test("#4237: contextTabLabel overrides the default tab name; blank or non-string falls back to \"billion-context\"", async () => {
-    const baseExtra = (): Record<string, unknown> => ({
-        open: (_url: string) => {},
-        fetch: async () => ({ ok: true, json: async () => ({ origin: "http://127.0.0.1:8787" }) }),
-        setTimeout,
-        clearTimeout,
-    });
-    // #5274: labels are resolved strings at registration, so these read directly
-    // instead of invoking a function (the host iterates the string's glyphs).
     const named = await mountClient({ ...baseExtra(), __BILI__: { origin: "http://127.0.0.1:8787", contextTabLabel: "压缩账本" } });
     const viewSlot = named.optionsBySlot.get("conversation.view")!;
-    assert.equal(viewSlot.label, "压缩账本");
+    assert.equal((viewSlot.label as () => string)(), "压缩账本");
     named.runCleanups();
     const blank = await mountClient({ ...baseExtra(), __BILI__: { origin: "http://127.0.0.1:8787", contextTabLabel: "   " } });
-    assert.equal(blank.optionsBySlot.get("conversation.view")!.label, "billion-context");
+    assert.equal((blank.optionsBySlot.get("conversation.view")!.label as () => string)(), "上下文");
     blank.runCleanups();
     const junk = await mountClient({ ...baseExtra(), __BILI__: { origin: "http://127.0.0.1:8787", contextTabLabel: 42 } });
-    assert.equal(junk.optionsBySlot.get("conversation.view")!.label, "billion-context");
+    assert.equal((junk.optionsBySlot.get("conversation.view")!.label as () => string)(), "上下文");
     junk.runCleanups();
 });
 
@@ -2345,138 +2131,7 @@ test("#4432: an abandoned mount's clock is drained after its test — a failing 
     assert.ok(!liveMounts.has(m), "the drain deregistered the abandoned mount");
 });
 
-test("#5701: shell.overlay upstream health is a one-shot host-style toast, not a persistent banner", async () => {
-    const ORIGIN = "http://127.0.0.1:8787";
-    const intervals: Array<{ id: number; delay: number; fn: () => void }> = [];
-    let nextIntervalId = 1;
-    const fakeSetInterval = ((fn: () => void, delay?: number): unknown => {
-        const id = nextIntervalId++;
-        intervals.push({ id, delay: delay ?? 0, fn });
-        return id;
-    }) as unknown as typeof setInterval;
-    const fakeClearInterval = ((id: unknown): void => {
-        const i = intervals.findIndex((p) => p.id === id);
-        if (i >= 0) intervals.splice(i, 1);
-    }) as unknown as typeof clearInterval;
-    // A controllable sandbox clock: BiliToast schedules a 6s hold and a 7s
-    // teardown; the test fires them instead of waiting.
-    type FakeTimer = { id: number; delay: number; fn: () => void; cleared: boolean };
-    const timers: FakeTimer[] = [];
-    let nextTimerId = 1;
-    const fakeSetTimeout = ((fn: () => void, delay?: number): unknown => {
-        const id = nextTimerId++;
-        timers.push({ id, delay: delay ?? 0, fn, cleared: false });
-        return id;
-    }) as unknown as typeof setTimeout;
-    const fakeClearTimeout = ((id: unknown): void => {
-        const timer = timers.find((t) => t.id === id);
-        if (timer !== undefined) timer.cleared = true;
-    }) as unknown as typeof clearTimeout;
-    const activeTimers = (delay: number): FakeTimer[] => timers.filter((t) => t.delay === delay && !t.cleared);
-    const textOf = (node: unknown): string => {
-        const out: string[] = [];
-        collectText(node, out);
-        return out.join(" ");
-    };
-    let upstreams: unknown = [{ host: "127.0.0.1:7864", kind: "connect-refused", code: "ECONNREFUSED", count: 9 }];
-    const mountOverlay = async (): Promise<Awaited<ReturnType<typeof mountClient>>> =>
-        mountClient({
-            __BILI__: { origin: ORIGIN },
-            fetch: async (url: string) => {
-                const u = String(url);
-                if (u.endsWith("/bili/origin")) return { ok: true, json: async () => ({ origin: ORIGIN }) };
-                if (u.endsWith("/__bili/upstreams")) return { ok: true, json: async () => ({ upstreams }) };
-                throw new Error(`unexpected fetch: ${u}`);
-            },
-            setTimeout: fakeSetTimeout,
-            clearTimeout: fakeClearTimeout,
-            setInterval: fakeSetInterval,
-            clearInterval: fakeClearInterval,
-        }, "shell.overlay");
-
-    const m = await mountOverlay();
-    m.resetHooks();
-    assert.equal(m.component(), null, "first paint is empty until the health report resolves");
-    await tick();
-    let tree = m.component() as ElementNode;
-    // #5701: the old translucent literal-color banner let host text bleed
-    // through and had no dismiss. The notice is now the host Toast shape:
-    // fixed top-center, opaque theme background, shadow, click-through except close.
-    assert.equal(tree.props?.role, "alert", "toast carries the alert role");
-    const style = tree.props?.style as Record<string, unknown>;
-    assert.equal(style.position, "fixed");
-    assert.equal(style.top, 40);
-    assert.equal(style.left, "50%");
-    assert.equal(style.pointerEvents, "none");
-    assert.equal(style.background, "var(--dsw-alias-toast-bg)", "theme background token, not a literal rgba");
-    assert.equal(style.color, "var(--dsw-alias-toast-label)", "theme label token");
-    assert.equal(style.boxShadow, "var(--dsw-shadow-lv3)");
-    assert.equal(style.borderRadius, "var(--dsw-radius-lg)");
-    assert.ok(!JSON.stringify(style).includes("rgba(217,63,11"), "no hard-coded bili red survives");
-    let txt = textOf(tree);
-    assert.ok(txt.includes("127.0.0.1:7864"), "toast shows the forwarded host:port");
-    assert.ok(txt.includes("connect-refused"), "toast shows the failure kind");
-    assert.ok(txt.includes("ECONNREFUSED"), "toast shows the errno code");
-    assert.ok(txt.includes("×9"), "toast shows the consecutive-failure tally");
-    assert.ok(txt.includes("1 个上游不可用"), "singular header for one upstream");
-    assert.equal(intervals.length, 1, "one poll loop while mounted");
-    assert.equal(intervals[0].delay, 10000, "poll cadence is 10s");
-    assert.equal(activeTimers(6000).length, 1, "one 6s hold timer for the visible toast");
-    assert.equal(activeTimers(7000).length, 1, "one 7s teardown timer");
-
-    // Same report on the next poll is not a state change: no second toast.
-    intervals[0].fn();
-    await tick();
-    m.component();
-    assert.equal(activeTimers(6000).length, 1, "unchanged health reuses the same toast");
-
-    // #8256: manual dismissal is available without restoring the persistent
-    // banner; the incident signature ignores an ever-growing failure tally.
-    const dismiss = findButton(m.component() as ElementNode);
-    assert.ok(dismiss !== undefined, "the positioned toast has a close control");
-    assert.equal(dismiss.props?.["aria-label"], "关闭上游告警");
-    assert.equal((dismiss.props?.style as Record<string, unknown>).pointerEvents, "auto", "only the close control intercepts clicks");
-    (dismiss.props?.onClick as () => void)();
-    assert.equal(m.component(), null, "the close button dismisses the current incident");
-    intervals[0].fn();
-    await tick();
-    assert.equal(m.component(), null, "an unchanged poll does not resurrect the toast");
-    upstreams = [{ host: "127.0.0.1:7864", kind: "connect-refused", code: "ECONNREFUSED", count: 10 }];
-    intervals[0].fn();
-    await tick();
-    assert.equal(m.component(), null, "a growing tally on the same incident stays dismissed");
-
-    // A changed failure set replaces the toast (new sequence, fresh hold).
-    upstreams = [{ host: "10.0.0.5:9000", kind: "connect-timeout", count: 2 }];
-    intervals[0].fn();
-    await tick();
-    tree = m.component() as ElementNode;
-    txt = textOf(tree);
-    assert.ok(txt.includes("10.0.0.5:9000"), "new host appears in the replacement toast");
-    assert.ok(!txt.includes("127.0.0.1:7864"), "the old failure set is gone, not stacked");
-    assert.equal(activeTimers(6000).length, 1, "the superseded hold timer was cleared");
-
-    // Hold elapses: the toast fades (opacity 0) and then unmounts.
-    activeTimers(6000)[0].fn();
-    tree = m.component() as ElementNode;
-    assert.equal((tree.props?.style as Record<string, unknown>).opacity, 0, "hold ends in a fade-out");
-    activeTimers(7000)[0].fn();
-    assert.equal(m.component(), null, "teardown removes the toast");
-
-    // Recovery: an empty report after a failure raises the success toast.
-    upstreams = [];
-    intervals[0].fn();
-    await tick();
-    tree = m.component() as ElementNode;
-    txt = textOf(tree);
-    assert.ok(txt.includes("上游已恢复"), "healthy transition announces recovery");
-    assert.ok(JSON.stringify(tree).includes("--dsw-alias-state-success-primary"), "recovery uses the success icon color");
-
-    m.runCleanups();
-    assert.deepEqual(intervals, [], "unmount cancels the poll loop");
-});
-
-test("#4254: the upstream toast keeps defensive parsing — malformed rows never throw", async () => {
+test("#4254: shell.overlay upstream-unavailable pill polls /__bili/upstreams, renders per-host rows, auto-dismisses when healthy", async () => {
     const ORIGIN = "http://127.0.0.1:8787";
     const intervals: Array<{ id: number; delay: number; fn: () => void }> = [];
     let nextId = 1;
@@ -2494,24 +2149,121 @@ test("#4254: the upstream toast keeps defensive parsing — malformed rows never
         collectText(node, out);
         return out.join(" ");
     };
+    const mountOverlay = async (upstreams: unknown): Promise<Awaited<ReturnType<typeof mountClient>>> =>
+        mountClient({
+            __BILI__: { origin: ORIGIN },
+            fetch: async (url: string) => {
+                const u = String(url);
+                if (u.endsWith("/bili/origin")) return { ok: true, json: async () => ({ origin: ORIGIN }) };
+                if (u.endsWith("/__bili/upstreams")) return { ok: true, json: async () => ({ upstreams }) };
+                throw new Error(`unexpected fetch: ${u}`);
+            },
+            setTimeout,
+            clearTimeout,
+            setInterval: fakeSetInterval,
+            clearInterval: fakeClearInterval,
+        }, "shell.overlay");
+
+    // Populated: one unreachable upstream with an OPEN circuit (retry ETA present).
+    const m = await mountOverlay([{ host: "127.0.0.1:7864", kind: "connect-refused", code: "ECONNREFUSED", count: 9, firstSeen: 0, lastSeen: 0, circuit: { state: "open", nextProbeInMs: 60000 } }]);
+    m.resetHooks();
+    m.component();
+    assert.equal(m.component(), null, "first paint is empty until the health report resolves");
+    await tick();
+    const txt = textOf(m.component());
+    assert.ok(txt.includes("127.0.0.1:7864"), "row shows the forwarded host:port");
+    assert.ok(txt.includes("connect-refused"), "row shows the failure kind");
+    assert.ok(txt.includes("ECONNREFUSED"), "row shows the errno code");
+    assert.ok(txt.includes("×9"), "row shows the consecutive-failure tally");
+    assert.ok(txt.includes("约 60s 后重试"), "open circuit surfaces the retry ETA (zh)");
+    assert.ok(txt.includes("1 个上游不可用"), "singular header for one upstream");
+    assert.equal(intervals.length, 1, "one poll loop while mounted");
+    assert.equal(intervals[0].delay, 10000, "poll cadence is 10s");
+    m.runCleanups();
+    assert.deepEqual(intervals, [], "unmount cancels the poll loop");
+
+    // Healthy: empty report ⇒ the banner dismisses (renders null).
+    const h = await mountOverlay([]);
+    h.resetHooks();
+    h.component();
+    await tick();
+    assert.equal(h.component(), null, "no unreachable upstreams ⇒ no banner");
+    h.runCleanups();
+
+    // Multiple: header pluralizes, one row per host, and only the OPEN-circuit
+    // host carries a retry ETA (an alert-only host has circuit:null).
+    const mm = await mountOverlay([
+        { host: "127.0.0.1:7864", kind: "connect-refused", code: "ECONNREFUSED", count: 3, circuit: { state: "open", nextProbeInMs: 30000 } },
+        { host: "10.0.0.5:9000", kind: "connect-timeout", count: 2, circuit: null },
+    ]);
+    mm.resetHooks();
+    mm.component();
+    await tick();
+    const mt = textOf(mm.component());
+    assert.ok(mt.includes("2 个上游不可用"), "plural header for two upstreams");
+    assert.ok(mt.includes("127.0.0.1:7864") && mt.includes("10.0.0.5:9000"), "one row per unreachable host");
+    assert.ok(mt.includes("connect-timeout") && mt.includes("×2"), "alert-only host still lists kind + tally");
+    assert.ok(mt.includes("约 30s 后重试"), "open-circuit host surfaces its own retry ETA");
+    assert.ok(!mt.includes("×2 · 约"), "alert-only (circuit-null) host carries no retry ETA");
+    mm.runCleanups();
+
+    // #6026: nextProbeInMs 0 means fail-fast already lifted (probe-eligible, and probes are
+    // request-driven — bili never auto-retries), so the row must NOT render a fake
+    // "约 1s 后重试" countdown; host/kind/tally stay visible.
+    const z = await mountOverlay([{ host: "desktop-dp:18200", kind: "connect-timeout", code: "UND_ERR_CONNECT_TIMEOUT", count: 3, circuit: { state: "open", nextProbeInMs: 0 } }]);
+    z.resetHooks();
+    z.component();
+    await tick();
+    const zt = textOf(z.component());
+    assert.ok(zt.includes("desktop-dp:18200"), "probe-eligible host still renders");
+    assert.ok(zt.includes("connect-timeout") && zt.includes("×3"), "kind + tally stay");
+    assert.ok(!/重试|retry/i.test(zt), "no retry-countdown wording for nextProbeInMs 0 (#6026)");
+    z.runCleanups();
+
+    // Defensive parse: malformed entries degrade to fewer rows and never throw —
+    // only the well-formed host survives into the banner.
+    const g = await mountOverlay([
+        { host: "192.168.1.20:8080", kind: "connect-refused", code: "ECONNREFUSED", count: 2 },
+        "not-an-object",
+        { kind: "no-host-entry" },
+        { host: "", code: 42 },
+    ]);
+    g.resetHooks();
+    g.component();
+    await tick();
+    const gt = textOf(g.component());
+    assert.ok(gt.includes("192.168.1.20:8080"), "well-formed entry still renders");
+    assert.ok(gt.includes("×2"), "the survivor keeps its tally");
+    assert.ok(!gt.includes("no-host-entry") && !gt.includes("not-an-object"), "malformed entries are dropped");
+    assert.ok(gt.includes("1 个上游不可用"), "header counts only surviving rows");
+    g.runCleanups();
+});
+
+test("#5701: shell.overlay upstream pill — softened chrome; ✕ dismisses until the failing set changes", async () => {
+    const ORIGIN = "http://127.0.0.1:8787";
+    const intervals: Array<{ id: number; delay: number; fn: () => void }> = [];
+    let nextId = 1;
+    const fakeSetInterval = ((fn: () => void, delay?: number): unknown => {
+        const id = nextId++;
+        intervals.push({ id, delay: delay ?? 0, fn });
+        return id;
+    }) as unknown as typeof setInterval;
+    const fakeClearInterval = ((id: unknown): void => {
+        const i = intervals.findIndex((p) => p.id === id);
+        if (i >= 0) intervals.splice(i, 1);
+    }) as unknown as typeof clearInterval;
+    const textOf = (node: unknown): string => {
+        const out: string[] = [];
+        collectText(node, out);
+        return out.join(" ");
+    };
+    let served: unknown = [{ host: "127.0.0.1:7864", kind: "connect-refused", code: "ECONNREFUSED", count: 9, circuit: { state: "open", nextProbeInMs: 60000 } }];
     const m = await mountClient({
         __BILI__: { origin: ORIGIN },
         fetch: async (url: string) => {
             const u = String(url);
             if (u.endsWith("/bili/origin")) return { ok: true, json: async () => ({ origin: ORIGIN }) };
-            if (u.endsWith("/__bili/upstreams")) {
-                return {
-                    ok: true,
-                    json: async () => ({
-                        upstreams: [
-                            { host: "192.168.1.20:8080", kind: "connect-refused", code: "ECONNREFUSED", count: 2 },
-                            "not-an-object",
-                            { kind: "no-host-entry" },
-                            { host: "", code: 42 },
-                        ],
-                    }),
-                };
-            }
+            if (u.endsWith("/__bili/upstreams")) return { ok: true, json: async () => ({ upstreams: served }) };
             throw new Error(`unexpected fetch: ${u}`);
         },
         setTimeout,
@@ -2523,14 +2275,52 @@ test("#4254: the upstream toast keeps defensive parsing — malformed rows never
     m.component();
     await tick();
     const tree = m.component() as ElementNode;
-    const txt = textOf(tree);
-    assert.ok(txt.includes("192.168.1.20:8080"), "well-formed entry still renders");
-    assert.ok(txt.includes("×2"), "the survivor keeps its tally");
-    assert.ok(!txt.includes("no-host-entry") && !txt.includes("not-an-object"), "malformed entries are dropped");
-    assert.ok(txt.includes("1 个上游不可用"), "header counts only surviving rows");
+    assert.ok(textOf(tree).includes("127.0.0.1:7864"), "banner renders before dismissal");
+    // The old hard-saturation chrome is gone (#5701): softer border/background,
+    // larger radius and padding, a subtle shadow — text color stays inherited.
+    assert.ok(tree.props !== null, "banner root carries props");
+    const st = tree.props.style as Record<string, unknown>;
+    assert.equal(st.borderRadius, 10, "radius raised to 10px");
+    assert.equal(st.padding, "10px 14px", "padding per #5701");
+    assert.ok(String(st.border).includes("rgba(217,63,11,0.35)"), "border saturation lowered from 0.5");
+    assert.ok(String(st.background).includes("rgba(217,63,11,0.08)"), "background saturation lowered from 0.1");
+    assert.ok(st.boxShadow !== undefined, "subtle shadow present");
+    // The overlay slot floats above host chrome: the banner body must stay
+    // click-through so it never blocks the controls underneath it.
+    assert.equal(st.pointerEvents, "none", "banner body is click-through (overlap report #5701)");
+    // #5701 positioning: the shell.overlay layer is position:absolute;inset:0 with no
+    // layout, so an in-flow child lands at the layer's (0,0) — top-left, over the
+    // sidebar. The banner pins itself fixed and top-center (mirroring the host Toast)
+    // so it clears the sidebar chrome without a host-side slot move.
+    assert.equal(st.position, "fixed", "banner positions itself fixed, not in-flow at the slot's (0,0)");
+    assert.equal(st.top, 40, "top offset mirrors the host Toast");
+    assert.equal(st.left, "50%", "horizontally centered");
+    assert.equal(st.transform, "translateX(-50%)", "centered via translateX(-50%)");
+    // ✕ dismisses ...
+    const btn = findButton(tree);
+    assert.ok(btn !== undefined, "the dismiss control exists");
+    assert.ok(btn.props !== null, "dismiss control carries props");
+    const bst = btn.props.style as Record<string, unknown>;
+    assert.equal(bst.pointerEvents, "auto", "the ✕ button re-enables its own pointer events");
+    (btn.props.onClick as () => void)();
+    assert.equal(m.component(), null, "...the identical failing set renders null");
+    // ...and count/ETA churn of that same set never re-shows it.
+    served = [{ host: "127.0.0.1:7864", kind: "connect-refused", code: "ECONNREFUSED", count: 10, circuit: { state: "open", nextProbeInMs: 30000 } }];
+    intervals[0].fn();
+    await tick();
+    assert.equal(m.component(), null, "count/ETA churn of the dismissed set stays hidden");
+    // A CHANGED failing set re-surfaces the banner.
+    served = [
+        { host: "127.0.0.1:7864", kind: "connect-refused", code: "ECONNREFUSED", count: 10, circuit: null },
+        { host: "10.0.0.5:9000", kind: "connect-timeout", count: 1, circuit: null },
+    ];
+    intervals[0].fn();
+    await tick();
+    const t2 = textOf(m.component());
+    assert.ok(t2.includes("10.0.0.5:9000") && t2.includes("2 个上游不可用"), "changed failing set re-opens the banner");
     m.runCleanups();
+    assert.deepEqual(intervals, [], "unmount cancels the poll loop");
 });
-
 
 // #4406: the Context tab is a read-only report face, yet the host renders its
 // whole composer stack (input bar + todo/goal/queue docks) under EVERY

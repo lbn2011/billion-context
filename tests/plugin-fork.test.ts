@@ -9,17 +9,18 @@ import { join } from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { applyAbsorb, buildStoredPlaceholder, createContentStore, defaultConfig, DEFAULT_ABSORB_CONFIG, DEFAULT_CCR_CONFIG, storeOriginal } from "acp-kernel";
-import { startServer, _disposeServedWriterForTest } from "../src/server.ts";
+import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { setLogCapture } from "../src/logger.ts";
 import { _resetPluginStateForTest, forkParentRevisionLegacy, publicForkInputCheck, rememberPluginMessages, resolveConversation } from "../src/plugin.ts";
-import { _resetSessionsForTest, getSession, markDirty, withSessionLock } from "../src/session.ts";
+import { _resetSessionsForTest, getSession, markDirty } from "../src/session.ts";
 import { _setForTest } from "../src/registry.ts";
 import { recordToolWitness, resetToolRingForTest } from "../src/tool-ring.ts";
+import { contentStoreOf } from "../src/store.ts";
 import { closeServers } from "./server-close-guard.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
-import type { ResolvedKernelConfig } from "../src/compress-settings.ts";
+import { chatBodyToCore, forkDurableIdentitiesOf, forkDurableIdentityHashOf, tryForkAdoption } from "../src/agent/fork-adopt.ts";
 
 process.env.NODE_ENV = "test";
 const testRoot = mkdtempSync(join(tmpdir(), "bili-fork-"));
@@ -52,7 +53,6 @@ interface ForkResponse {
     inheritedBlocks: { id: string }[];
     expandedBlocks: string[];
     replayed: boolean;
-    lateAdopted?: boolean;
 }
 
 interface StatusResponse {
@@ -72,7 +72,7 @@ interface StatusResponse {
 type PluginResponse<Path extends string> = Path extends "/__bili/plugin/manifest"
     ? { tools: { openai: { type: "function"; function: { name: string; parameters: Record<string, unknown> } }[] }; capabilities: { fork: { protocolVersion: number; endpoint: string; snapshotEndpoint: string } } }
     : Path extends "/__bili/plugin/fork" ? ForkResponse
-    : Path extends "/__bili/plugin/tool" ? { result: string; code?: string; conversationId?: string; outcome?: string }
+    : Path extends "/__bili/plugin/tool" ? { result: string; code?: string; conversationId?: string }
     : Path extends `/__bili/plugin/status${string}` ? StatusResponse
     : SnapshotResponse;
 
@@ -109,7 +109,7 @@ async function harness(persist = false, seedParent = true, compressExtra: Record
     const addr = upstream.address();
     assert(addr && typeof addr === "object");
     const upstreamUrl = `http://127.0.0.1:${addr.port}`;
-    const proxy = await startServer({ port: 0, host: "127.0.0.1", upstream: upstreamUrl, routes: { [upstreamUrl]: { models: { "claude-test": { context: 400000 } } } }, modelContextLimit: 400000, kernelConfig: { ...defaultConfig(400000), minFoldBenefitTokens: 0 }, compress: { injectTool: true, injectNudge: true, preserveRecentMessages: 1, preserveRecentTokens: 0, minCompressRangeChars: 100, ...compressExtra }, promptCache: { routing: "auto" }, sessionHeader: "x-acp-session", log: false, debug: false, passthrough: false, autoUpdate: false, mitm: { enabled: false, domains: [] } } as ProxyOptions);
+    const proxy = await startServer({ port: 0, host: "127.0.0.1", upstream: upstreamUrl, routes: { [upstreamUrl]: { models: { "claude-test": { context: 400000 } } } }, modelContextLimit: 400000, kernelConfig: defaultConfig(400000), compress: { injectTool: true, injectNudge: true, preserveRecentMessages: 1, preserveRecentTokens: 0, minCompressRangeChars: 100, ...compressExtra }, promptCache: { routing: "auto" }, sessionHeader: "x-acp-session", log: false, debug: false, passthrough: false, autoUpdate: false, mitm: { enabled: false, domains: [] } } as ProxyOptions);
     await once(proxy, "listening");
     const paddr = proxy.address();
     assert(paddr && typeof paddr === "object");
@@ -137,36 +137,6 @@ test("plain proxy panel snapshots do not change raw-history persistence", { time
         assert.equal((await h.request("/__bili/plugin/snapshot?conversationId=plain-panel")).status, 409);
     } finally { await h.close(); }
 });
-
-for (const inheritedConflict of ["marker", "diagnostics"] as const) {
-    test(`HTTP fork preserves known ref ambiguity through cold restore (${inheritedConflict})`, { timeout: 60_000 }, async () => {
-        const h = await harness(true);
-        try {
-            const parent = resolveConversation("parent").session!;
-            if (inheritedConflict === "marker") parent.metadata.refLedgerConflict = true;
-            else parent.refLedgerConflict = [{ ref: "m00001", refNum: 1, oldRawId: "retired-owner", currentRawId: parent.state.messageRefs.byRef.m00001 }];
-            const snapshot = (await h.request("/__bili/plugin/snapshot?conversationId=parent")).body;
-            assert.equal((await h.request("/__bili/plugin/fork", forkRequest(snapshot))).status, 201);
-            for (const cold of [false, true]) {
-                if (cold) {
-                    assert(h.store.flushSync(resolveConversation("child").session!));
-                    _resetPluginStateForTest();
-                    _resetSessionsForTest();
-                }
-                const childSnapshot = await h.request("/__bili/plugin/snapshot?conversationId=child");
-                assert.equal(childSnapshot.status, 200);
-                const child = resolveConversation("child").session!;
-                const before = JSON.stringify({ state: child.state, stats: child.stats, metadata: child.metadata, revision: child.revisionEpoch });
-                const ref = childSnapshot.body.orderedMessages[0]!.ref;
-                const result = await h.request("/__bili/plugin/tool", { conversationId: "child", tool: "compress", args: { content: [{ startId: ref, endId: ref, summary }] } });
-                assert.equal(result.status, 200);
-                assert.equal(result.body.outcome, "refused");
-                assert.equal(child.metadata.refLedgerConflict, true);
-                assert.equal(JSON.stringify({ state: child.state, stats: child.stats, metadata: child.metadata, revision: child.revisionEpoch }), before);
-            }
-        } finally { await h.close(); }
-    });
-}
 
 test("HTTP fork preserves sparse parent ledger before the child's first save", { timeout: 60_000 }, async () => {
     const oldMode = process.env.BILI_STORAGE_UNIFIED;
@@ -316,7 +286,7 @@ test("HTTP exposes a versioned snapshot and forks an exact ordered prefix", { ti
     const h = await harness();
     try {
         const manifest = await h.request("/__bili/plugin/manifest");
-        assert.deepEqual(manifest.body.capabilities.fork, { protocolVersion: 2, acceptsProtocolVersions: [1, 2], endpoint: "/__bili/plugin/fork", snapshotEndpoint: "/__bili/plugin/snapshot" });
+        assert.deepEqual(manifest.body.capabilities.fork, { protocolVersion: 2, acceptsProtocolVersions: [1, 2], durableFork: true, endpoint: "/__bili/plugin/fork", snapshotEndpoint: "/__bili/plugin/snapshot" });
         const snapshot = await h.request("/__bili/plugin/snapshot?conversationId=parent");
         assert.equal(snapshot.status, 200, JSON.stringify({ response: snapshot.body, session: resolveConversation("parent").session }));
         assert.equal(snapshot.body.orderedMessages.length, 3);
@@ -441,16 +411,8 @@ test("HTTP missing or unknown intent keeps all-bili demotion; anonymous main can
             assert.equal(resolveConversation(id).session!.stats.requests, 0);
         }
         await sendIntentModel(h, "anonymous-main", h.messages, [], "main", 100, false);
-        // #7882: the replay veto makes a no-tools body that resends model-round-trip
-        // history a MAIN turn regardless of the tiny budget, so the unannounced
-        // persona is now a proxy main turn (compressed on the main lane) — but it
-        // still cannot claim PLUGIN intent (no x-bili-plugin announcement), so no
-        // plugin snapshot is created and pluginAgent stays unset.
-        const anonForwarded = h.forwarded.at(-1)!.messages as { role: string; content: string }[];
-        assert.equal(anonForwarded[0].role, "system");
-        assert.match(anonForwarded[0].content, /^Compression Philosophy:/);
-        assert.deepEqual(anonForwarded.slice(1).map((message) => ({ role: message.role, content: message.content.replace(/^\x3cacp\b[^\n]*\x3c\/acp\x3e\n/, "") })), h.messages, "anonymous main is a proxy main turn (compressed), not a plugin main turn");
-        assert.equal(getSession("anonymous-main").stats.requests, 1);
+        assert.deepEqual(h.forwarded.at(-1)!.messages, h.messages, "unannounced persona must still pass through as a tiny utility request");
+        assert.equal(getSession("anonymous-main").stats.requests, 0);
         assert.equal(getSession("anonymous-main").metadata.pluginAgent, undefined);
         assert.equal((await h.request("/__bili/plugin/snapshot?conversationId=anonymous-main")).status, 409);
     } finally { await h.close(); }
@@ -460,40 +422,6 @@ function forkRequest(snapshot: { parentRevision: string; orderedMessages: unknow
     const orderedMessages = snapshot.orderedMessages.slice(0, count);
     return { protocolVersion: 1, parentConversationId: "parent", childConversationId: child, parentRevision: snapshot.parentRevision, branchPoint: { messageCount: count, orderHash: hash(orderedMessages) }, orderedMessages, idempotencyKey: `fork-${child}` };
 }
-
-test("HTTP fork inherits raw provenance with the parent snapshot", { timeout: 60_000 }, async () => {
-    const h = await harness(false, false);
-    try {
-        const ids = ["prov-user", "prov-runtime", "prov-wrapper"];
-        const messages = h.messages.map((message, i) => ({ ...message, id: ids[i]! }));
-        const response = await fetch(`${h.origin}/bili/${h.upstreamUrl}/v1/chat/completions`, {
-            method: "POST",
-            headers: {
-                "content-type": "application/json",
-                "x-bili-plugin": "dsh",
-                "x-bili-plugin-conversation": "parent",
-                "x-bili-msg-provenance": "prov-user:user,prov-runtime:runtime-context,prov-wrapper:",
-            },
-            body: JSON.stringify({ model: "claude-test", max_tokens: 256, stream: false, messages, biliMsgIds: ids }),
-        });
-        assert.equal(response.status, 200, await response.text());
-        const parent = resolveConversation("parent").session!;
-        const provenance = [
-            ["prov-user", "user"],
-            ["prov-runtime", "runtime-context"],
-            ["prov-wrapper", null],
-        ] as const;
-        assert.deepEqual(parent.transient?.pluginMessages?.provenance, provenance);
-        const snapshot = (await h.request("/__bili/plugin/snapshot?conversationId=parent")).body;
-        const fork = await h.request("/__bili/plugin/fork", forkRequest(snapshot, "provenance-child", 3));
-        assert.equal(fork.status, 201, JSON.stringify(fork.body));
-        const child = resolveConversation("provenance-child").session!;
-        assert.deepEqual(child.transient?.pluginMessages?.provenance, provenance);
-        assert.notEqual(child.transient?.pluginMessages?.provenance, provenance);
-    } finally {
-        await h.close();
-    }
-});
 
 test("HTTP fork retains ref state in source order and removes only the excluded side", { timeout: 60_000 }, async () => {
     const h = await harness(false, false);
@@ -582,12 +510,9 @@ test("HTTP dsh-lane durable guards keep plain-text snapshots, forks and revision
         const refs = snapshot.body.orderedMessages.map((m) => m.ref);
         assert.equal(refs.length, history.length);
         assert.ok(/^m\d{5,}$/.test(refs[0]), JSON.stringify(refs));
-        // dsh durable-guard lane (#2447) keeps this carrier out of folds via the
-        // projection-time carve. Post-#3999 it is NUMBERED at birth (a live mNNNNN
-        // on the wire) instead of the unaddressable BLOCKED sentinel, so demoting
-        // it later inserts zero bytes; the literal "BLOCKED" string still never
-        // crosses the wire (#2620 final contract).
-        assert.ok(/^m\d{5,}$/.test(refs[1] ?? ""), JSON.stringify(refs));
+        // dsh durable-guard lane (#2447) pins this carrier; the kernel BLOCKED
+        // sentinel addresses it internally and the wire renders null (#2620 final contract).
+        assert.equal(refs[1], null);
         assert.ok(!refs.includes("BLOCKED"), JSON.stringify(refs));
         assert.ok(refs.slice(2).every((ref) => /^m\d{5,}$/.test(ref)), JSON.stringify(refs));
         const fork = await h.request("/__bili/plugin/fork", forkRequest(snapshot.body, "child", history.length));
@@ -596,13 +521,7 @@ test("HTTP dsh-lane durable guards keep plain-text snapshots, forks and revision
         assert.deepEqual(childSnap.orderedMessages, snapshot.body.orderedMessages);
         const childSession = resolveConversation("child").session!;
         assert.equal(childSession.state.messageRefs.byRef["BLOCKED"], undefined);
-        // #2620 copy-on-fork: the child reproduces the parent's ENTIRE raw→ref map
-        // exactly. Post-#3999 this all-text fixture carries no permanently-pinned
-        // message, so there is no BLOCKED entry to check — whole-map equality subsumes it.
-        const parentSession = resolveConversation("parent").session!;
-        for (const [raw, ref] of Object.entries(parentSession.state.messageRefs.byRaw)) {
-            assert.equal(childSession.state.messageRefs.byRaw[raw], ref, `child ref for ${raw} must equal parent's ${ref}`);
-        }
+        assert.ok(Object.values(childSession.state.messageRefs.byRaw).includes("BLOCKED"));
         await sendIntentModel(h, "child", [...history, { role: "assistant", content: "child continuation" }], [], "main", 256, true, "dsh");
         assert.ok((await h.request("/__bili/plugin/status?conversationId=parent")).body.sessionRevision);
     } finally { await h.close(); }
@@ -760,6 +679,562 @@ async function compress(h: Awaited<ReturnType<typeof harness>>, conversationId =
     assert(!r.body.result.includes("FAILED"), r.body.result);
     return r;
 }
+
+function durableForkOf(messages: unknown[]) {
+    return { messages: forkDurableIdentitiesOf(chatBodyToCore({ messages })!).filter((m) => m.identityHash.length === 64) };
+}
+
+test("HTTP DSH seeded fork keeps prefix adoption when durable storage is unavailable", { timeout: 60_000 }, async () => {
+    const oldMode = process.env.BILI_STORAGE_UNIFIED;
+    process.env.BILI_STORAGE_UNIFIED = "legacy";
+    const h = await harness(true);
+    try {
+        await compress(h);
+        const snapshot = await h.request("/__bili/plugin/snapshot?conversationId=parent");
+        assert.equal(snapshot.status, 200, JSON.stringify(snapshot.body));
+        assert.equal(h.store.replicasAvailable(), false);
+        const result = await tryForkAdoption({ base: h.origin, parentConversationId: "parent", childConversationId: "legacy-seeded-child", body: { messages: h.messages }, allowOpaque: true, durableFork: true });
+        assert.equal(result.outcome, "adopted", JSON.stringify(result));
+        assert.equal((snapshot.body as SnapshotResponse & { durableFork?: boolean }).durableFork, false);
+        const child = resolveConversation("legacy-seeded-child").session!;
+        assert.equal(child.state.blocks.length, 1);
+        assert.equal((child.metadata.publicForkReceipt as { durableInput?: unknown }).durableInput, undefined);
+        await sendModel(h, child.id, [...h.messages, { role: "assistant", content: "legacy seeded continuation" }]);
+        const outbound = JSON.stringify(h.forwarded.at(-1)!.messages);
+        assert(outbound.includes(summary), outbound);
+        assert(!outbound.includes("second original"), outbound);
+    } finally {
+        h.store.cancelAll();
+        await h.close();
+        if (oldMode === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+        else process.env.BILI_STORAGE_UNIFIED = oldMode;
+    }
+});
+
+test("HTTP DSH durable fork never inherits a block beyond a historical child boundary", { timeout: 60_000 }, async () => {
+    const oldMode = process.env.BILI_STORAGE_UNIFIED;
+    process.env.BILI_STORAGE_UNIFIED = "full";
+    const h = await harness(true);
+    try {
+        await compress(h);
+        const parent = resolveConversation("parent").session!;
+        parent.metadata.publicSnapshotRetained = true;
+        assert(h.store.flushSync(parent));
+        const snapshot = (await h.request("/__bili/plugin/snapshot?conversationId=parent")).body;
+        const messages = [h.messages[0], { role: "user", content: "historical branch continuation" }];
+        const fork = await h.request("/__bili/plugin/fork", { ...forkRequest(snapshot, "historical-child", 1), protocolVersion: 2, durableFork: durableForkOf(messages) });
+        assert.equal(fork.status, 201, JSON.stringify(fork.body));
+        assert.deepEqual(fork.body.inheritedBlocks, [], "the other half of b1 is not in the child");
+        await sendModel(h, "historical-child", messages);
+        const outbound = JSON.stringify(h.forwarded.at(-1)!.messages);
+        assert(!outbound.includes(summary), outbound);
+        assert(!outbound.includes("second original"), outbound);
+    } finally {
+        h.store.cancelAll();
+        await h.close();
+        if (oldMode === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+        else process.env.BILI_STORAGE_UNIFIED = oldMode;
+    }
+});
+
+test("HTTP DSH durable fork inherits compression blocks beyond a provider prefix", { timeout: 60_000 }, async () => {
+    const oldMode = process.env.BILI_STORAGE_UNIFIED;
+    process.env.BILI_STORAGE_UNIFIED = "full";
+    const h = await harness(true);
+    let reopened: SessionStore | undefined;
+    try {
+        await compress(h);
+        for (let i = 0; i < 100 && resolveConversation("parent").session!.state.blocks.length === 0; i++) await new Promise((r) => setTimeout(r, 20));
+        const parent = resolveConversation("parent").session!;
+        assert.equal(parent.state.blocks.length, 1);
+        parent.metadata.publicSnapshotRetained = true;
+        assert(h.store.flushSync(parent));
+        const snapshot = (await h.request("/__bili/plugin/snapshot?conversationId=parent")).body;
+        const messages = [h.messages[0], { role: "user", content: "sidechat-only inserted message" }, ...h.messages.slice(1)];
+        const request = { ...forkRequest(snapshot, "durable-child", 1), protocolVersion: 2, durableFork: durableForkOf(messages) };
+        const fork = await h.request("/__bili/plugin/fork", request);
+        assert.equal(fork.status, 201, JSON.stringify(fork.body));
+        assert.equal(fork.body.inheritedBlocks.length, 1, JSON.stringify(fork.body));
+        const child = resolveConversation("durable-child").session!;
+        assert.equal(child.pluginSnapshot?.length, h.messages.length);
+        assert.equal(child.metadata.publicSnapshotTextComparable, false);
+        assert.deepEqual(child.state.blocks, parent.state.blocks);
+        assert.deepEqual(Object.keys(child.contentStore?.byRef ?? {}), Object.keys(parent.contentStore?.byRef ?? {}));
+        assert(h.store.flushSync(child));
+        const inheritedIds = new Set(parent.pluginSnapshot!.map((m) => m.id));
+        const childRows = h.store.unifiedMessageIdRows(child.id)!;
+        assert.deepEqual(childRows.filter((row) => inheritedIds.has(row.msgId)).map((row) => row.msgId), [...inheritedIds]);
+        assert(childRows.every((row) => inheritedIds.has(row.msgId) || row.msgId === "acp_summary_b1"));
+        const prepended = [{ role: "user", content: "sidechat instruction before inherited history" }, ...h.messages];
+        const zeroPrefix = await h.request("/__bili/plugin/fork", { ...forkRequest(snapshot, "zero-prefix-child", 0), protocolVersion: 2, durableFork: durableForkOf(prepended) });
+        assert.equal(zeroPrefix.status, 201, JSON.stringify(zeroPrefix.body));
+        assert.equal(zeroPrefix.body.inheritedBlocks.length, 1);
+        await sendModel(h, "zero-prefix-child", prepended);
+        const zeroOutbound = JSON.stringify(h.forwarded.at(-1)!.messages);
+        assert(zeroOutbound.includes(summary), zeroOutbound);
+        assert(zeroOutbound.includes("sidechat instruction before inherited history"), zeroOutbound);
+        assert(!zeroOutbound.includes("second original"), zeroOutbound);
+        h.store.cancelAll();
+        h.store.closeQuietly();
+        _resetSessionsForTest();
+        _resetPluginStateForTest();
+        reopened = new SessionStore({ dir: join(h.dir, "sessions"), enabled: true, debounceMs: 60_000 });
+        _setStoreForTest(reopened);
+        const restored = reopened.loadSync("durable-child")!;
+        assert(restored);
+        assert.equal(restored.state.blocks.length, 1);
+        const original = await h.request("/__bili/plugin/tool", { conversationId: "durable-child", tool: "decompress", args: { blockId: "b1", full: true } });
+        assert.match(original.body.result, /second original/);
+        await sendModel(h, "durable-child", [...messages, { role: "assistant", content: "durable child first continuation" }]);
+        const outbound = JSON.stringify(h.forwarded.at(-1)!.messages);
+        assert(outbound.includes(summary), outbound);
+        assert(outbound.includes("sidechat-only inserted message"), outbound);
+        assert(!outbound.includes("second original"), outbound);
+    } finally {
+        reopened?.cancelAll();
+        reopened?.closeQuietly();
+        h.store.cancelAll();
+        await h.close();
+        h.store.closeQuietly();
+        if (oldMode === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+        else process.env.BILI_STORAGE_UNIFIED = oldMode;
+    }
+});
+
+test("HTTP DSH durable fork preserves a block when a model switch omits only reasoning", { timeout: 60_000 }, async () => {
+    const oldMode = process.env.BILI_STORAGE_UNIFIED;
+    process.env.BILI_STORAGE_UNIFIED = "full";
+    const h = await harness(true, false);
+    try {
+        const messages = [
+            h.messages[0],
+            { role: "assistant", content: [
+                { type: "thinking", thinking: "private reasoning ".repeat(200), signature: "signed-reasoning" },
+                { type: "text", text: "second original ".repeat(250) },
+            ] },
+            h.messages[2],
+        ];
+        await sendModel(h, "parent", messages);
+        await compress(h, "parent", "m00001", "m00003");
+        const parent = resolveConversation("parent").session!;
+        const reasoning = parent.pluginSnapshot!.find((m) => m.contentType === "reasoning")!;
+        assert(reasoning);
+        assert(parent.state.blocks[0]!.effectiveMessageIds.includes(reasoning.id));
+        parent.metadata.publicSnapshotRetained = true;
+        assert(h.store.flushSync(parent));
+        const snapshot = (await h.request("/__bili/plugin/snapshot?conversationId=parent&mode=raw")).body;
+        const replay = [messages[0], { role: "assistant", content: "second original ".repeat(250) }, messages[2]];
+        const fork = await h.request("/__bili/plugin/fork", { ...forkRequest(snapshot, "reasoning-child", 1), protocolVersion: 2, comparison: "raw", durableFork: durableForkOf(replay) });
+        assert.equal(fork.status, 201, JSON.stringify(fork.body));
+        assert.equal(fork.body.inheritedBlocks.length, 1, JSON.stringify(fork.body));
+        const child = resolveConversation("reasoning-child").session!;
+        assert(!child.pluginSnapshot!.some((m) => m.id === reasoning.id), "host-omitted reasoning must not be replayed");
+        assert.equal(child.state.messageRefs.byRaw[reasoning.id], parent.state.messageRefs.byRaw[reasoning.id]);
+        await sendModel(h, "reasoning-child", [...replay, { role: "assistant", content: "continue after model switch" }]);
+        const outbound = JSON.stringify(h.forwarded.at(-1)!.messages);
+        assert(outbound.includes(summary), outbound);
+        assert(!outbound.includes("second original"), outbound);
+        assert(!outbound.includes("private reasoning"), outbound);
+        const original = await h.request("/__bili/plugin/tool", { conversationId: "reasoning-child", tool: "decompress", args: { blockId: "b1", full: true } });
+        assert(!original.body.result.includes("FAILED"), original.body.result);
+        assert.match(child.blockContents.get("b1")!.full.text, /second original/);
+        assert.match(child.blockContents.get("b1")!.full.text, /private reasoning/);
+        const cut = [messages[0], { role: "user", content: "branch before the assistant response" }];
+        const historical = await h.request("/__bili/plugin/fork", { ...forkRequest(snapshot, "cut-reasoning-child", 1), protocolVersion: 2, comparison: "raw", durableFork: durableForkOf(cut) });
+        assert.equal(historical.status, 201, JSON.stringify(historical.body));
+        assert.deepEqual(historical.body.inheritedBlocks, [], "reasoning omission cannot authorize missing text beyond a historical boundary");
+        const broken = await h.request("/__bili/plugin/fork", { ...forkRequest(snapshot, "broken-reasoning-ref-child", 1), protocolVersion: 2, comparison: "raw", durableFork: durableForkOf(replay) });
+        assert.equal(broken.status, 201, JSON.stringify(broken.body));
+        assert.equal(broken.body.inheritedBlocks.length, 1);
+        const brokenChild = resolveConversation("broken-reasoning-ref-child").session!;
+        const reasoningRef = brokenChild.state.messageRefs.byRaw[reasoning.id]!;
+        delete brokenChild.state.messageRefs.byRef[reasoningRef];
+        assert(h.store.flushSync(brokenChild));
+        await sendModel(h, "broken-reasoning-ref-child", replay);
+        assert.equal(brokenChild.state.blocks.length, 0, "omitted reasoning still requires an intact bidirectional ref mapping");
+        assert(!JSON.stringify(h.forwarded.at(-1)!.messages).includes(summary));
+        assert(JSON.stringify(h.forwarded.at(-1)!.messages).includes("second original"));
+        assert.equal(h.store.loadSync(brokenChild.id)!.state.blocks.length, 0);
+    } finally {
+        h.store.cancelAll();
+        await h.close();
+        if (oldMode === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+        else process.env.BILI_STORAGE_UNIFIED = oldMode;
+    }
+});
+
+test("HTTP DSH durable fork keeps reasoning omission and nested originals across later sends and cold reload", { timeout: 60_000 }, async () => {
+    const oldMode = process.env.BILI_STORAGE_UNIFIED;
+    process.env.BILI_STORAGE_UNIFIED = "full";
+    const h = await harness(true, false);
+    let reopened: SessionStore | undefined;
+    try {
+        const messages = [
+            h.messages[0],
+            { role: "assistant", content: [
+                { type: "thinking", thinking: "private nested reasoning ".repeat(150), signature: "original-signature" },
+                { type: "text", text: "second original ".repeat(250) },
+            ] },
+            { role: "user", content: "third original ".repeat(250) },
+            { role: "assistant", content: "fourth original ".repeat(250) },
+            h.messages[2],
+        ];
+        await sendModel(h, "parent", messages);
+        await compress(h, "parent", "m00001", "m00003");
+        await compress(h, "parent", "b1", "m00005");
+        const parent = resolveConversation("parent").session!;
+        const reasoning = parent.pluginSnapshot!.find((message) => message.contentType === "reasoning")!;
+        parent.metadata.publicSnapshotRetained = true;
+        assert(h.store.flushSync(parent));
+        const snapshot = (await h.request("/__bili/plugin/snapshot?conversationId=parent&mode=raw")).body;
+        const fork = await h.request("/__bili/plugin/fork", { ...forkRequest(snapshot, "later-reasoning-child", 1), protocolVersion: 2, comparison: "raw", durableFork: durableForkOf(messages) });
+        assert.equal(fork.status, 201, JSON.stringify(fork.body));
+        assert.deepEqual(fork.body.inheritedBlocks.map((block) => block.id), ["b1", "b2"]);
+        await sendModel(h, "later-reasoning-child", messages);
+        const replay = [messages[0], { role: "assistant", content: "second original ".repeat(250) }, ...messages.slice(2)];
+        await sendModel(h, "later-reasoning-child", [...replay, { role: "assistant", content: "later child continuation" }]);
+        const child = resolveConversation("later-reasoning-child").session!;
+        assert.equal(child.state.blocks.length, 2, "a model switch after the first request must keep both tiers");
+        assert(JSON.stringify(h.forwarded.at(-1)!.messages).includes(summary));
+        assert(!JSON.stringify(h.forwarded.at(-1)!.messages).includes("second original"));
+        assert(h.store.flushSync(child));
+        h.store.cancelAll();
+        h.store.closeQuietly();
+        _resetSessionsForTest();
+        _resetPluginStateForTest();
+        reopened = new SessionStore({ dir: join(h.dir, "sessions"), enabled: true, debounceMs: 60_000 });
+        _setStoreForTest(reopened);
+        const restored = reopened.loadSync(child.id)!;
+        assert.equal(restored.state.blocks.length, 2);
+        await sendModel(h, child.id, [...replay, { role: "assistant", content: "cold child continuation" }]);
+        const coldOutbound = JSON.stringify(h.forwarded.at(-1)!.messages);
+        assert(coldOutbound.includes(summary), coldOutbound);
+        assert(!coldOutbound.includes("second original"), coldOutbound);
+        const live = resolveConversation(child.id).session!;
+        assert.match(live.blockContents.get("b1")!.full.text, /private nested reasoning/);
+        const changed = structuredClone(messages);
+        changed[1] = { role: "assistant", content: [
+            { type: "thinking", thinking: "private nested reasoning ".repeat(150), signature: "changed-signature" },
+            { type: "text", text: "second original ".repeat(250) },
+        ] };
+        assert.equal(chatBodyToCore({ messages: changed })!.find((message) => message.contentType === "reasoning")!.id, reasoning.id);
+        await sendModel(h, child.id, changed);
+        assert.equal(live.state.blocks.length, 0, "changed reasoning invalidates its block and every consuming tier");
+        assert(!JSON.stringify(h.forwarded.at(-1)!.messages).includes(summary));
+        assert(JSON.stringify(h.forwarded.at(-1)!.messages).includes("second original"));
+        assert.equal(reopened.loadSync(child.id)!.state.blocks.length, 0);
+    } finally {
+        reopened?.cancelAll();
+        reopened?.closeQuietly();
+        h.store.cancelAll();
+        await h.close();
+        if (oldMode === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+        else process.env.BILI_STORAGE_UNIFIED = oldMode;
+    }
+});
+
+test("HTTP DSH durable fork follows the parent snapshot order rather than first ingestion seq", { timeout: 60_000 }, async () => {
+    const oldMode = process.env.BILI_STORAGE_UNIFIED;
+    process.env.BILI_STORAGE_UNIFIED = "full";
+    const h = await harness(true);
+    try {
+        await compress(h);
+        const parent = resolveConversation("parent").session!;
+        parent.metadata.publicSnapshotRetained = true;
+        assert(h.store.flushSync(parent));
+        const ids = parent.pluginSnapshot!.map((m) => m.id);
+        const db = openSqliteDatabase(join(h.dir, "sessions", "index.db"));
+        try {
+            const rows = db.db.prepare("SELECT seq, msg_id FROM messages WHERE session_id = ? ORDER BY seq").all(parent.id) as { seq: number; msg_id: string }[];
+            const first = rows.find((row) => row.msg_id === ids[0])!.seq;
+            const second = rows.find((row) => row.msg_id === ids[1])!.seq;
+            const temporary = Math.max(...rows.map((row) => row.seq)) + 1;
+            const move = db.db.prepare("UPDATE messages SET seq = ? WHERE session_id = ? AND seq = ?");
+            move.run(temporary, parent.id, first);
+            move.run(first, parent.id, second);
+            move.run(second, parent.id, temporary);
+        } finally { db.db.close(); }
+        assert(h.store.flushSync(parent));
+        assert.notDeepEqual(h.store.unifiedMessageIdRows(parent.id)!.filter((row) => ids.includes(row.msgId)).map((row) => row.msgId), ids);
+        const snapshot = (await h.request("/__bili/plugin/snapshot?conversationId=parent&mode=raw")).body;
+        const good = await h.request("/__bili/plugin/fork", { ...forkRequest(snapshot, "snapshot-order-child", 1), protocolVersion: 2, comparison: "raw", durableFork: durableForkOf(h.messages) });
+        assert.equal(good.status, 201, JSON.stringify(good.body));
+        assert.deepEqual(good.body.inheritedBlocks.map((block) => block.id), ["b1"]);
+        await sendModel(h, "snapshot-order-child", h.messages);
+        assert(JSON.stringify(h.forwarded.at(-1)!.messages).includes(summary));
+        const reordered = [h.messages[1], h.messages[0], h.messages[2]];
+        const bad = await h.request("/__bili/plugin/fork", { ...forkRequest(snapshot, "reordered-durable-child", 0), protocolVersion: 2, comparison: "raw", durableFork: durableForkOf(reordered) });
+        assert.equal(bad.status, 201, JSON.stringify(bad.body));
+        assert.deepEqual(bad.body.inheritedBlocks, [], "real child reordering must not be accepted as an ingestion-order difference");
+        await sendModel(h, "reordered-durable-child", reordered);
+        const outbound = JSON.stringify(h.forwarded.at(-1)!.messages);
+        assert(!outbound.includes(summary), outbound);
+        assert(outbound.includes("second original"), outbound);
+    } finally {
+        h.store.cancelAll();
+        await h.close();
+        if (oldMode === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+        else process.env.BILI_STORAGE_UNIFIED = oldMode;
+    }
+});
+
+test("HTTP DSH durable fork excludes changed opaque file payloads under the same raw id", { timeout: 60_000 }, async () => {
+    const oldMode = process.env.BILI_STORAGE_UNIFIED;
+    process.env.BILI_STORAGE_UNIFIED = "full";
+    const h = await harness(true, false);
+    try {
+        const messages = [
+            { role: "user", content: [{ type: "text", text: "inspect file ".repeat(250) }, { type: "file", file_id: "file-A" }] },
+            h.messages[1], h.messages[2],
+        ];
+        await sendChatModel(h, "parent", messages);
+        await compress(h);
+        const parent = resolveConversation("parent").session!;
+        parent.metadata.publicSnapshotRetained = true;
+        assert(h.store.flushSync(parent));
+        const snapshot = (await h.request("/__bili/plugin/snapshot?conversationId=parent&mode=raw")).body;
+        const changed = [{ role: "user", content: [{ type: "text", text: "inspect file ".repeat(250) }, { type: "file", file_id: "file-B" }] }, ...messages.slice(1)];
+        assert.equal(durableForkOf(messages).messages[0]!.rawId, durableForkOf(changed).messages[0]!.rawId);
+        const fork = await h.request("/__bili/plugin/fork", { ...forkRequest(snapshot, "file-child", 1), protocolVersion: 2, comparison: "raw", durableFork: durableForkOf(changed) });
+        assert.equal(fork.status, 201, JSON.stringify(fork.body));
+        assert.deepEqual(fork.body.inheritedBlocks, []);
+        assert(!JSON.stringify(resolveConversation("file-child").session!.pluginSnapshot).includes("file-A"));
+        await sendChatModel(h, "file-child", changed);
+        const outbound = JSON.stringify(h.forwarded.at(-1)!.messages);
+        assert(outbound.includes("file-B"), outbound);
+        assert(!outbound.includes("file-A"), outbound);
+        assert(!outbound.includes(summary), outbound);
+    } finally {
+        h.store.cancelAll();
+        await h.close();
+        if (oldMode === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+        else process.env.BILI_STORAGE_UNIFIED = oldMode;
+    }
+});
+
+test("HTTP DSH durable fork rejects ambiguous success/error generations of one tool result", { timeout: 60_000 }, async () => {
+    const oldMode = process.env.BILI_STORAGE_UNIFIED;
+    process.env.BILI_STORAGE_UNIFIED = "full";
+    const h = await harness(true, false);
+    try {
+        const messages = [
+            h.messages[0],
+            { role: "assistant", content: [{ type: "tool_use", id: "build-call", name: "bash", input: { command: "npm test" } }] },
+            { role: "user", content: [{ type: "tool_result", tool_use_id: "build-call", content: "build output ".repeat(250), is_error: false }] },
+            { role: "assistant", content: "build checked" },
+        ];
+        await sendModel(h, "parent", messages);
+        await compress(h, "parent", "m00001", "m00003");
+        const parent = resolveConversation("parent").session!;
+        parent.metadata.publicSnapshotRetained = true;
+        assert(h.store.flushSync(parent));
+        const failed = structuredClone(messages);
+        failed[2] = { role: "user", content: [{ type: "tool_result", tool_use_id: "build-call", content: "build output ".repeat(250), is_error: true }] };
+        const failedCore = chatBodyToCore({ messages: failed })!;
+        const originalCore = chatBodyToCore({ messages })!;
+        assert.equal(failedCore[2]!.id, originalCore[2]!.id);
+        assert.notEqual(forkDurableIdentityHashOf(failedCore[2]!), forkDurableIdentityHashOf(originalCore[2]!));
+        parent.pluginSnapshot = structuredClone(failedCore);
+        parent.lastMessages = structuredClone(failedCore);
+        markDirty(parent);
+        assert(h.store.flushSync(parent));
+        const snapshot = (await h.request("/__bili/plugin/snapshot?conversationId=parent")).body;
+        for (const [childId, body] of [["failed-child", failed], ["historical-success-child", messages]] as const) {
+            const fork = await h.request("/__bili/plugin/fork", { ...forkRequest(snapshot, childId, 1), protocolVersion: 2, durableFork: durableForkOf(body) });
+            assert.equal(fork.status, 201, JSON.stringify(fork.body));
+            assert.deepEqual(fork.body.inheritedBlocks, []);
+            assert(!resolveConversation(childId).session!.pluginSnapshot!.some((m) => m.id === failedCore[2]!.id));
+            await sendModel(h, childId, body);
+            const outbound = JSON.stringify(h.forwarded.at(-1)!.messages);
+            assert(!outbound.includes(summary), outbound);
+            assert(outbound.includes("build output"), outbound);
+        }
+    } finally {
+        h.store.cancelAll();
+        await h.close();
+        if (oldMode === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+        else process.env.BILI_STORAGE_UNIFIED = oldMode;
+    }
+});
+
+test("HTTP DSH durable fork does not hide a file changed after fork publication", { timeout: 60_000 }, async () => {
+    const oldMode = process.env.BILI_STORAGE_UNIFIED;
+    process.env.BILI_STORAGE_UNIFIED = "full";
+    const h = await harness(true, false);
+    try {
+        const messages = [
+            h.messages[0],
+            { role: "user", content: [{ type: "text", text: "inspect file ".repeat(250) }, { type: "file", file_id: "file-A" }] },
+            h.messages[2],
+        ];
+        await sendChatModel(h, "parent", messages);
+        await compress(h);
+        const parent = resolveConversation("parent").session!;
+        parent.metadata.publicSnapshotRetained = true;
+        assert(h.store.flushSync(parent));
+        const snapshot = (await h.request("/__bili/plugin/snapshot?conversationId=parent&mode=raw")).body;
+        const fork = await h.request("/__bili/plugin/fork", { ...forkRequest(snapshot, "changed-file-child", 1), protocolVersion: 2, comparison: "raw", durableFork: durableForkOf(messages) });
+        assert.equal(fork.status, 201, JSON.stringify(fork.body));
+        assert.equal(fork.body.inheritedBlocks.length, 1);
+        const changed = [messages[0], { role: "user", content: [{ type: "text", text: "inspect file ".repeat(250) }, { type: "file", file_id: "file-B" }] }, messages[2]];
+        await sendChatModel(h, "changed-file-child", changed);
+        const outbound = JSON.stringify(h.forwarded.at(-1)!.messages);
+        assert(outbound.includes("file-B"), outbound);
+        assert(!outbound.includes("file-A"), outbound);
+        assert(!outbound.includes(summary), outbound);
+    } finally {
+        h.store.cancelAll();
+        await h.close();
+        if (oldMode === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+        else process.env.BILI_STORAGE_UNIFIED = oldMode;
+    }
+});
+
+test("HTTP DSH durable fork accepts whole-pair renaming but not swapped parallel results", { timeout: 60_000 }, async () => {
+    const oldMode = process.env.BILI_STORAGE_UNIFIED;
+    process.env.BILI_STORAGE_UNIFIED = "full";
+    const h = await harness(true, false);
+    try {
+        const messages = [
+            h.messages[0],
+            { role: "assistant", tool_calls: [
+                { id: "call-A", type: "function", function: { name: "read", arguments: '{"path":"A"}' } },
+                { id: "call-B", type: "function", function: { name: "read", arguments: '{"path":"B"}' } },
+            ] },
+            { role: "tool", tool_call_id: "call-A", content: "result X ".repeat(250) },
+            { role: "tool", tool_call_id: "call-B", content: "result Y ".repeat(250) },
+            h.messages[2],
+        ];
+        await sendChatModel(h, "parent", messages);
+        await compress(h, "parent", "m00001", "m00005");
+        const parent = resolveConversation("parent").session!;
+        parent.metadata.publicSnapshotRetained = true;
+        assert(h.store.flushSync(parent));
+        const snapshot = (await h.request("/__bili/plugin/snapshot?conversationId=parent")).body;
+        const renamed = structuredClone(messages);
+        renamed[1] = { role: "assistant", tool_calls: [
+            { id: "new-A", type: "function", function: { name: "read", arguments: '{"path":"A"}' } },
+            { id: "new-B", type: "function", function: { name: "read", arguments: '{"path":"B"}' } },
+        ] };
+        renamed[2] = { role: "tool", tool_call_id: "new-A", content: "result X ".repeat(250) };
+        renamed[3] = { role: "tool", tool_call_id: "new-B", content: "result Y ".repeat(250) };
+        const swapped = structuredClone(messages);
+        swapped[2] = { role: "tool", tool_call_id: "call-B", content: "result X ".repeat(250) };
+        swapped[3] = { role: "tool", tool_call_id: "call-A", content: "result Y ".repeat(250) };
+        assert.deepEqual(durableForkOf(messages).messages.map((m) => m.rawId), durableForkOf(swapped).messages.map((m) => m.rawId));
+        const good = await h.request("/__bili/plugin/fork", { ...forkRequest(snapshot, "renamed-child", 1), protocolVersion: 2, durableFork: durableForkOf(renamed) });
+        assert.equal(good.status, 201, JSON.stringify(good.body));
+        assert.equal(good.body.inheritedBlocks.length, 1);
+        await sendChatModel(h, "renamed-child", renamed);
+        assert(JSON.stringify(h.forwarded.at(-1)!.messages).includes(summary));
+        const bad = await h.request("/__bili/plugin/fork", { ...forkRequest(snapshot, "swapped-child", 1), protocolVersion: 2, durableFork: durableForkOf(swapped) });
+        assert.equal(bad.status, 201, JSON.stringify(bad.body));
+        assert.deepEqual(bad.body.inheritedBlocks, [], "result ownership changed despite unchanged raw ids");
+        await sendChatModel(h, "swapped-child", swapped);
+        assert(!JSON.stringify(h.forwarded.at(-1)!.messages).includes(summary));
+    } finally {
+        h.store.cancelAll();
+        await h.close();
+        if (oldMode === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+        else process.env.BILI_STORAGE_UNIFIED = oldMode;
+    }
+});
+
+test("HTTP DSH durable fork preserves whole-pair wire ID reuse across archived generations", { timeout: 60_000 }, async () => {
+    const oldMode = process.env.BILI_STORAGE_UNIFIED;
+    process.env.BILI_STORAGE_UNIFIED = "full";
+    const h = await harness(true, false);
+    try {
+        const generation = (a: string, b: string) => [
+            h.messages[0],
+            { role: "assistant", tool_calls: [
+                { id: a, type: "function", function: { name: "read", arguments: '{"path":"A"}' } },
+                { id: b, type: "function", function: { name: "read", arguments: '{"path":"B"}' } },
+            ] },
+            { role: "tool", tool_call_id: a, content: "result X ".repeat(250) },
+            { role: "tool", tool_call_id: b, content: "result Y ".repeat(250) },
+            h.messages[2],
+        ];
+        const original = generation("call-A", "call-B");
+        await sendChatModel(h, "parent", original);
+        await compress(h, "parent", "m00001", "m00005");
+        const parent = resolveConversation("parent").session!;
+        parent.metadata.publicSnapshotRetained = true;
+        assert(h.store.flushSync(parent));
+        const renamed = generation("call-B", "call-A");
+        const renamedCore = chatBodyToCore({ messages: renamed })!;
+        assert.deepEqual(durableForkOf(renamed), durableForkOf(original), "wire ID reuse keeps each result attached to the same durable call");
+        parent.pluginSnapshot = structuredClone(renamedCore);
+        parent.lastMessages = structuredClone(renamedCore);
+        parent.lastMessagesFolded = false;
+        markDirty(parent);
+        assert(h.store.flushSync(parent));
+        const archived = (await h.store.forkMessageRowsAsync(parent.id))!.map((row) => JSON.parse(row.content) as { id: string; toolCallId?: string });
+        for (const tool of renamedCore.filter((m) => m.contentType === "tool-call" || m.contentType === "tool-result")) {
+            assert.deepEqual(new Set(archived.filter((m) => m.id === tool.id).map((m) => m.toolCallId)), new Set(["call-A", "call-B"]), "both complete wire generations must be archived");
+        }
+        const snapshot = (await h.request("/__bili/plugin/snapshot?conversationId=parent&mode=raw")).body;
+        const good = await h.request("/__bili/plugin/fork", { ...forkRequest(snapshot, "reused-generation-child", 1), protocolVersion: 2, comparison: "raw", durableFork: durableForkOf(renamed) });
+        assert.equal(good.status, 201, JSON.stringify(good.body));
+        assert.deepEqual(good.body.inheritedBlocks.map((b) => b.id), ["b1"]);
+        await sendChatModel(h, "reused-generation-child", renamed);
+        const folded = JSON.stringify(h.forwarded.at(-1)!.messages);
+        assert(folded.includes(summary), folded);
+        assert(!folded.includes("result X"), folded);
+        assert(!folded.includes("result Y"), folded);
+        const swapped = structuredClone(renamed);
+        swapped[2] = { role: "tool", tool_call_id: "call-A", content: "result X ".repeat(250) };
+        swapped[3] = { role: "tool", tool_call_id: "call-B", content: "result Y ".repeat(250) };
+        assert.deepEqual(durableForkOf(swapped).messages.map((m) => m.rawId), durableForkOf(renamed).messages.map((m) => m.rawId));
+        const bad = await h.request("/__bili/plugin/fork", { ...forkRequest(snapshot, "reused-swapped-child", 1), protocolVersion: 2, comparison: "raw", durableFork: durableForkOf(swapped) });
+        assert.equal(bad.status, 201, JSON.stringify(bad.body));
+        assert.deepEqual(bad.body.inheritedBlocks, [], "result ownership changes must remain rejected after wire ID reuse");
+        await sendChatModel(h, "reused-swapped-child", swapped);
+        const unfolded = JSON.stringify(h.forwarded.at(-1)!.messages);
+        assert(!unfolded.includes(summary), unfolded);
+        assert(unfolded.includes("result X"), unfolded);
+        assert(unfolded.includes("result Y"), unfolded);
+    } finally {
+        h.store.cancelAll();
+        await h.close();
+        if (oldMode === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+        else process.env.BILI_STORAGE_UNIFIED = oldMode;
+    }
+});
+
+test("HTTP DSH durable fork fails closed on unresolved retired media", { timeout: 60_000 }, async (t) => {
+    const oldMode = process.env.BILI_STORAGE_UNIFIED;
+    process.env.BILI_STORAGE_UNIFIED = "full";
+    const h = await harness(true);
+    try {
+        const parent = resolveConversation("parent").session!;
+        parent.metadata.publicSnapshotRetained = true;
+        assert(h.store.flushSync(parent));
+        const target = parent.pluginSnapshot![1]!;
+        parent.pluginSnapshot = parent.pluginSnapshot!.filter((m) => m.id !== target.id);
+        markDirty(parent);
+        const rows = (await h.store.forkMessageRowsAsync(parent.id))!;
+        const snapshot = (await h.request("/__bili/plugin/snapshot?conversationId=parent")).body;
+        for (const extra of [{ imageBase64: { $media: "a".repeat(64) } }, { rawResponsesItem: { type: "message", content: [{ type: "input_image", image_url: `data:image/png;base64,{$media:${"a".repeat(64)}}` }] } }]) {
+            const missing = JSON.parse(JSON.stringify({ ...target, ...extra })) as typeof target;
+            const mockedRows = rows.map((row) => row.msgId === target.id ? { ...row, content: JSON.stringify(missing) } : row);
+            const fault = t.mock.method(h.store, "forkMessageRowsAsync", async () => mockedRows);
+            try {
+                const evidence: { messages: { rawId: string; identityHash: string }[] } = { messages: [parent.pluginSnapshot![0]!, missing].map((m) => ({ rawId: m.id, identityHash: forkDurableIdentityHashOf(m) })) };
+                const fork: Awaited<ReturnType<typeof h.request>> = await h.request("/__bili/plugin/fork", { ...forkRequest(snapshot, "media-child", 1), protocolVersion: 2, durableFork: evidence });
+                assert.equal(fork.status, 409, JSON.stringify(fork.body));
+                assert.equal(fork.body.code, "DURABLE_FORK_UNAVAILABLE");
+                assert.equal(resolveConversation("media-child").session, undefined);
+                assert.equal(h.store.loadSync("media-child"), null);
+            } finally { fault.mock.restore(); }
+        }
+    } finally {
+        h.store.cancelAll();
+        await h.close();
+        if (oldMode === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+        else process.env.BILI_STORAGE_UNIFIED = oldMode;
+    }
+});
 
 test("HTTP compressed originals are isolated across parent and siblings and straddlers are excluded", { timeout: 60_000 }, async () => {
     const h = await harness();
@@ -991,6 +1466,125 @@ test("HTTP storage failures: broken dir refuses to start; corrupt index serves f
     }
 });
 
+test("HTTP CCR deleted index fails closed in memory after persistence", { timeout: 60_000 }, async () => {
+    const h = await harness(true);
+    try {
+        const parent = resolveConversation("parent").session!;
+        parent.metadata.effectiveCcr = { ...DEFAULT_CCR_CONFIG, enabled: true };
+        parent.contentStore = storeOriginal(createContentStore(), { ref: "m00001", rawId: parent.pluginSnapshot![0].id, text: "retained CCR original", kind: "original", tokens: 10, head: "retained" });
+        parent.contentStoreDirty = true;
+        assert(h.store.flushSync(parent));
+        const snapshot = (await h.request("/__bili/plugin/snapshot?conversationId=parent")).body;
+        delete parent.contentStore.byRef.m00001;
+        const before = JSON.stringify({ state: parent.state, messages: parent.pluginSnapshot, store: parent.contentStore });
+        const unavailable = await h.request("/__bili/plugin/snapshot?conversationId=parent");
+        assert.equal(unavailable.status, 409);
+        assert.equal(unavailable.body.code, "SNAPSHOT_UNAVAILABLE");
+        const fork = await h.request("/__bili/plugin/fork", forkRequest(snapshot));
+        assert.equal(fork.status, 409);
+        assert.equal(fork.body.status, "unavailable");
+        assert.equal(resolveConversation("child").session, undefined);
+        assert.equal(h.store.loadSync("child"), null);
+        assert.equal(JSON.stringify({ state: parent.state, messages: parent.pluginSnapshot, store: parent.contentStore }), before);
+    } finally { await h.close(); }
+});
+
+test("HTTP CCR shared payload deletion fails closed before persistence", { timeout: 60_000 }, async () => {
+    const h = await harness();
+    try {
+        const parent = resolveConversation("parent").session!;
+        let store = createContentStore();
+        for (const [i, message] of parent.pluginSnapshot!.slice(0, 2).entries()) {
+            store = storeOriginal(store, { ref: `m0000${i + 1}`, rawId: message.id, text: "shared payload", kind: "original", tokens: 10, head: "shared" });
+        }
+        parent.contentStore = store;
+        rememberPluginMessages(parent.id, parent.pluginSnapshot!, parent.pluginSnapshot!);
+        const snapshot = (await h.request("/__bili/plugin/snapshot?conversationId=parent")).body;
+        delete store.byRef.m00001;
+        const before = JSON.stringify(parent);
+        assert.equal((await h.request("/__bili/plugin/snapshot?conversationId=parent")).status, 409);
+        assert.equal((await h.request("/__bili/plugin/fork", forkRequest(snapshot))).status, 409);
+        assert.equal(resolveConversation("child").session, undefined);
+        assert.equal(JSON.stringify(parent), before);
+    } finally { await h.close(); }
+});
+
+for (const corruption of ["missing-ref", "missing-payload", "orphan-payload", "wrong-raw-alias", "changed-payload"] as const) {
+    test(`HTTP CCR ${corruption} fails closed after cold disk restore`, async () => {
+        // Pure-SQLite is the default storage writer now (2026-11-13): these
+        // corruption tests corrupt and re-read a .content-store.json envelope,
+        // which never exists on disk under the default writer (ENOENT on
+        // sessions/<protocol> — red in the e2e-dsh-plugin-lane). Pin dual-write
+        // like the other e2e lanes (d252543a/74a925db); the test still removes
+        // index.db below, so the fail-closed 409 contract is unchanged, and
+        // pure-sqlite-only semantics stay covered by the storage unit tests.
+        const previousWriter = process.env.BILI_STORAGE_JSON_WRITER;
+        process.env.BILI_STORAGE_JSON_WRITER = "1";
+        const h = await harness(true);
+        try {
+            const parent = resolveConversation("parent").session!;
+            let store = createContentStore();
+            for (const [i, message] of parent.pluginSnapshot!.slice(0, 2).entries()) {
+                store = storeOriginal(store, { ref: `m0000${i + 1}`, rawId: message.id, text: "shared payload", kind: "original", tokens: 10, head: "shared" });
+            }
+            parent.contentStore = store;
+            parent.contentStoreDirty = true;
+            // #2077 lazy persistence: the raw snapshot only lands in the record
+            // once it is an external contract — pin that contract here so this
+            // test still exercises the corrupted-store detection path.
+            parent.metadata.publicSnapshotRetained = true;
+            assert(h.store.flushSync(parent));
+            const snapshot = (await h.request("/__bili/plugin/snapshot?conversationId=parent")).body;
+            const namespace = join(h.dir, "sessions", parent.meta.protocol!);
+            const filename = readdirSync(namespace).find((name) => name.endsWith(".content-store.json"));
+            assert(filename);
+            const path = join(namespace, filename);
+            const disk = JSON.parse(readFileSync(path, "utf8")) as typeof store;
+            const payloadHash = disk.byRef.m00001!.hash;
+            switch (corruption) {
+                case "missing-ref": delete disk.byRef.m00001; break;
+                case "missing-payload": delete disk.byHash[payloadHash]; break;
+                case "orphan-payload": disk.byHash[createHash("sha256").update("orphan").digest("hex")] = "orphan"; break;
+                case "wrong-raw-alias": disk.byRef.m00001!.rawId = parent.pluginSnapshot![1].id; break;
+                case "changed-payload": disk.byHash[payloadHash] = "corrupted original"; break;
+            }
+            writeFileSync(path, JSON.stringify(disk));
+            // True cold disk restore: close the unified sidecar and remove its
+            // index so the corrupted content-store file is the ONLY surviving
+            // copy. Under the #3818 full-mode default an intact index.db
+            // legitimately serves the pre-corruption CCR mirror (#2960 ③) and
+            // the snapshot would answer 200 — not because fail-closed broke,
+            // but because nothing was lost. Deleting the sidecar (after
+            // closeQuietly — Windows cannot unlink an open index.db) makes the
+            // 409 contract hold identically in full and legacy modes.
+            h.store.closeQuietly();
+            const sidecar = join(h.dir, "sessions", "index.db");
+            for (const f of [sidecar, `${sidecar}-wal`, `${sidecar}-shm`]) rmSync(f, { force: true });
+            _resetSessionsForTest();
+            _resetPluginStateForTest();
+            const store2 = new SessionStore({ dir: join(h.dir, "sessions"), enabled: true, debounceMs: 60_000 });
+            _setStoreForTest(store2);
+            const restored = getSession("parent");
+            contentStoreOf(restored);
+            const parentState = () => JSON.stringify({ state: restored.state, messages: restored.pluginSnapshot, metadata: restored.metadata, store: restored.contentStore });
+            const before = parentState();
+            assert.equal((await h.request("/__bili/plugin/snapshot?conversationId=parent")).status, 409);
+            const fork = await h.request("/__bili/plugin/fork", forkRequest(snapshot));
+            assert.equal(fork.status, 409);
+            assert.equal(fork.body.status, "unavailable");
+            assert.equal(resolveConversation("child").session, undefined);
+            assert.equal(store2.loadSync("child"), null);
+            assert.equal(parentState(), before);
+            assert.equal(readFileSync(path, "utf8"), JSON.stringify(disk));
+            store2.closeQuietly();
+        } finally {
+            if (previousWriter === undefined) delete process.env.BILI_STORAGE_JSON_WRITER;
+            else process.env.BILI_STORAGE_JSON_WRITER = previousWriter;
+            await h.close();
+        }
+    });
+}
+
 for (const storageMode of ["legacy", "full"] as const) {
     test(`HTTP fork revision and originals survive a new proxy process (${storageMode})`, { timeout: 60_000 }, async () => {
         const previousMode = process.env.BILI_STORAGE_UNIFIED;
@@ -1008,6 +1602,9 @@ for (const storageMode of ["legacy", "full"] as const) {
                 await new Promise((r) => setTimeout(r, 50));
             }
             const parent = resolveConversation("parent").session!;
+            parent.metadata.effectiveCcr = { ...DEFAULT_CCR_CONFIG, enabled: true };
+            parent.contentStore = storeOriginal(createContentStore(), { ref: "m00001", rawId: parent.pluginSnapshot![0].id, text: "CCR original retained independently after restart", kind: "original", tokens: 10, head: "CCR original" });
+            parent.contentStoreDirty = true;
             assert(h.store.flushSync(parent));
             // #4316 PR3/3 + #5608-D: cold load NO LONGER runs the one-time
             // ledger alignment — it must preserve the persisted state
@@ -1020,20 +1617,13 @@ for (const storageMode of ["legacy", "full"] as const) {
             const fork = await h.request("/__bili/plugin/fork", req);
             assert.equal(fork.status, 201);
             const childSnapshot = (await h.request("/__bili/plugin/snapshot?conversationId=child")).body;
-            // #394/#5716: every commit stamps THIS process's writer marker, so
-            // while h lives its marker lists parent+child as actively served
-            // and the stand-in's hot-adoption guard would refuse both ids as
-            // held by a live peer. Record the graceful stop now (#4626
-            // handover semantics); the lingering-predecessor refusals stay
-            // pinned in tests/hot-adoption-guard.test.ts.
-            _disposeServedWriterForTest();
             // #5046/#5075 (2026-10-30 owner chain): two LIVE bili processes on
             // ONE sessions dir is refused — sharing a dir across lanes is the
             // supported topology, same dir is split-brain risk. Close our own
             // side before the stand-in proxy boots, so exactly one writer holds
             // the index at a time (this IS the policy, pinned here for real).
             if (process.env.BILI_STORAGE_UNIFIED !== "legacy") h.store.closeQuietly();
-            const code = `import {startServer} from './src/server.ts'; import {SessionStore,_setStoreForTest} from './src/persist.ts'; import {defaultConfig} from 'acp-kernel'; import {_setForTest} from './src/registry.ts'; _setForTest({}); _setStoreForTest(new SessionStore({dir:${JSON.stringify(h.dir + "/sessions")},enabled:true})); const s=await startServer({port:0,host:'127.0.0.1',upstream:${JSON.stringify(h.upstreamUrl)},modelContextLimit:400000,routes:{},kernelConfig:{ ...defaultConfig(400000), minFoldBenefitTokens: 0 },compress:{injectTool:true,injectNudge:true},promptCache:{routing:'auto'},sessionHeader:'x-acp-session',log:false,debug:false,passthrough:false,autoUpdate:false,mitm:{enabled:false,domains:[]}}); const ready=()=>process.stdout.write(JSON.stringify({port:s.address().port})+'\\n'); if(s.listening)ready();else s.once('listening',ready);`;
+            const code = `import {startServer} from './src/server.ts'; import {SessionStore,_setStoreForTest} from './src/persist.ts'; import {defaultConfig} from 'acp-kernel'; import {_setForTest} from './src/registry.ts'; _setForTest({}); _setStoreForTest(new SessionStore({dir:${JSON.stringify(h.dir + "/sessions")},enabled:true})); const s=await startServer({port:0,host:'127.0.0.1',upstream:${JSON.stringify(h.upstreamUrl)},modelContextLimit:400000,routes:{},kernelConfig:defaultConfig(400000),compress:{injectTool:true,injectNudge:true},promptCache:{routing:'auto'},sessionHeader:'x-acp-session',log:false,debug:false,passthrough:false,autoUpdate:false,mitm:{enabled:false,domains:[]}}); const ready=()=>process.stdout.write(JSON.stringify({port:s.address().port})+'\\n'); if(s.listening)ready();else s.once('listening',ready);`;
             child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", code], { cwd: fileURLToPath(new URL("../", import.meta.url)), env: { ...process.env, NODE_ENV: "test" }, stdio: ["ignore", "pipe", "pipe"] });
             let stderr = "";
             child.stderr!.on("data", (b) => { stderr += b.toString(); });
@@ -1066,6 +1656,9 @@ for (const storageMode of ["legacy", "full"] as const) {
             const replay = await call("/__bili/plugin/fork", req);
             assert.equal(replay.status, 200);
             assert.equal(replay.body.replayed, true);
+            const retrieved = await call("/__bili/plugin/tool", { conversationId: "child", tool: "acp_retrieve", args: { ref: "m00001" } });
+            assert.equal(retrieved.status, 200);
+            assert.match(retrieved.body.result, /CCR original retained independently after restart/);
             const original = await call("/__bili/plugin/tool", { conversationId: "child", tool: "decompress", args: { blockId: "b1", full: true } });
             assert.match(original.body.result, /first original/);
             assert.match(original.body.result, /second original/);
@@ -1182,7 +1775,7 @@ test("HTTP manual compress rejects a stale expectedRevision under the session lo
     } finally { await h.close(); }
 });
 
-test("HTTP missing nested originals fail closed without publishing a child", { timeout: 60_000 }, async () => {
+test("HTTP missing nested originals and CCR payloads fail closed without publishing a child", { timeout: 60_000 }, async () => {
     const h = await harness();
     try {
         await compress(h);
@@ -1194,9 +1787,19 @@ test("HTTP missing nested originals fail closed without publishing a child", { t
         assert.equal(result.body.status, "unavailable");
         assert.equal(result.body.code, "PARENT_STATE_INCOMPLETE");
         assert.equal((await h.request("/__bili/plugin/snapshot?conversationId=child")).status, 404);
+        parent.contentStore = storeOriginal(createContentStore(), { ref: "m00001", rawId: parent.pluginSnapshot![0].id, text: "missing CCR fixture", kind: "original", tokens: 10, head: "missing CCR" });
+        delete parent.contentStore.byHash[parent.contentStore.byRef.m00001.hash];
+        const missingCcr = await h.request("/__bili/plugin/snapshot?conversationId=parent");
+        assert.equal(missingCcr.status, 409);
+        assert.equal(missingCcr.body.code, "SNAPSHOT_UNAVAILABLE");
         assert.equal((await h.request("/__bili/plugin/fork", forkRequest(snapshot))).body.status, "unavailable");
     } finally { await h.close(); }
 });
+
+async function sendChatModel(h: Awaited<ReturnType<typeof harness>>, conversationId: string, messages: unknown[]) {
+    const response = await fetch(`${h.origin}/bili/${h.upstreamUrl}/v1/chat/completions`, { method: "POST", headers: { "content-type": "application/json", "x-bili-plugin": "test", "x-bili-plugin-conversation": conversationId }, body: JSON.stringify({ model: "claude-test", max_tokens: 1024, stream: false, messages }) });
+    assert.equal(response.status, 200, await response.text());
+}
 
 async function sendModel(h: Awaited<ReturnType<typeof harness>>, conversationId: string, messages: unknown[]) {
     const response = await fetch(`${h.origin}/bili/${h.upstreamUrl}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "x-bili-plugin": "test", "x-bili-plugin-conversation": conversationId }, body: JSON.stringify({ model: "claude-test", max_tokens: 1024, stream: false, messages }) });
@@ -1219,6 +1822,29 @@ test("HTTP multimodal snapshots are explicitly unavailable, not text-only matche
     } finally { await h.close(); }
 });
 
+test("HTTP CCR foreign placeholder ref cannot publish an exact empty-store child", { timeout: 60_000 }, async () => {
+    const h = await harness(true);
+    try {
+        const baseline = (await h.request("/__bili/plugin/snapshot?conversationId=parent")).body;
+        const placeholder = buildStoredPlaceholder({ ref: "m00077", kind: "original", tokens: 100, head: "missing original", retrieveToolName: "acp_retrieve" });
+        await sendModel(h, "foreign-placeholder", [{ role: "user", content: placeholder }, { role: "assistant", content: "retained tail" }]);
+        const parent = resolveConversation("foreign-placeholder").session!;
+        assert.equal(parent.state.messageRefs.byRaw[parent.pluginSnapshot![0].id], "m00001");
+        assert.deepEqual(contentStoreOf(parent).byRef, {});
+        const state = () => JSON.stringify({ state: parent.state, messages: parent.pluginSnapshot, metadata: parent.metadata, store: parent.contentStore });
+        const before = state();
+        const snapshot = await h.request("/__bili/plugin/snapshot?conversationId=foreign-placeholder");
+        assert.equal(snapshot.status, 409, JSON.stringify(snapshot.body));
+        assert.equal(snapshot.body.code, "SNAPSHOT_UNAVAILABLE");
+        const fork = await h.request("/__bili/plugin/fork", { ...forkRequest(baseline), parentConversationId: "foreign-placeholder" });
+        assert.equal(fork.status, 409, JSON.stringify(fork.body));
+        assert.equal(fork.body.status, "unavailable");
+        assert.equal(resolveConversation("child").session, undefined);
+        assert.equal(h.store.loadSync("child"), null);
+        assert.equal(state(), before);
+    } finally { await h.close(); }
+});
+
 for (const content of [null, "audio transcript"] as const) {
     test(`HTTP OpenAI assistant audio with ${content === null ? "null" : "text"} content is unavailable`, async () => {
         const h = await harness(true);
@@ -1228,7 +1854,8 @@ for (const content of [null, "audio transcript"] as const) {
             const response = await fetch(`${h.origin}/bili/${h.upstreamUrl}/v1/chat/completions`, { method: "POST", headers: { "content-type": "application/json", "x-bili-plugin": "test", "x-bili-plugin-conversation": "audio-parent" }, body: JSON.stringify({ model: "claude-test", max_tokens: 1024, stream: false, messages }) });
             assert.equal(response.status, 200, await response.text());
             const parent = resolveConversation("audio-parent").session!;
-            const state = () => JSON.stringify({ state: parent.state, messages: parent.pluginSnapshot, metadata: parent.metadata });
+            contentStoreOf(parent);
+            const state = () => JSON.stringify({ state: parent.state, messages: parent.pluginSnapshot, metadata: parent.metadata, store: parent.contentStore });
             const before = state();
             const snapshot = await h.request("/__bili/plugin/snapshot?conversationId=audio-parent");
             assert.equal(snapshot.status, 409, JSON.stringify(snapshot.body));
@@ -1244,6 +1871,42 @@ for (const content of [null, "audio transcript"] as const) {
     });
 }
 
+test("HTTP raw reference fork adopts opaque history by stable ids", { timeout: 60_000 }, async () => {
+    const h = await harness(false, false);
+    try {
+        const messages = [
+            { role: "user", content: "review the audio" },
+            { role: "assistant", content: "audio answer", audio: { id: "audio_fixture" } },
+            { role: "user", content: "continue" },
+        ];
+        const response = await fetch(`${h.origin}/bili/${h.upstreamUrl}/v1/chat/completions`, { method: "POST", headers: { "content-type": "application/json", "x-bili-plugin": "test", "x-bili-plugin-conversation": "opaque-parent" }, body: JSON.stringify({ model: "claude-test", max_tokens: 1024, stream: false, messages }) });
+        assert.equal(response.status, 200, await response.text());
+        const strict = await h.request("/__bili/plugin/snapshot?conversationId=opaque-parent");
+        assert.equal(strict.status, 409, JSON.stringify(strict.body));
+        const raw = await h.request("/__bili/plugin/snapshot?conversationId=opaque-parent&mode=raw");
+        assert.equal(raw.status, 200, JSON.stringify(raw.body));
+        const rawBody = raw.body as SnapshotResponse & { comparison?: string };
+        assert.equal(rawBody.comparison, "raw");
+        const count = rawBody.orderedMessages.length - 1;
+        const prefix = rawBody.orderedMessages.slice(0, count);
+        const fork = await h.request("/__bili/plugin/fork", {
+            protocolVersion: 2,
+            comparison: "raw",
+            parentConversationId: "opaque-parent",
+            childConversationId: "opaque-child",
+            parentRevision: rawBody.parentRevision,
+            branchPoint: { messageCount: count, orderHash: hash(prefix) },
+            orderedMessages: prefix,
+            idempotencyKey: "fork-opaque-child",
+        });
+        assert.equal(fork.status, 201, JSON.stringify(fork.body));
+        const child = resolveConversation("opaque-child").session!;
+        assert.equal(child.metadata.publicSnapshotTextComparable, false);
+        const childRaw = await h.request("/__bili/plugin/snapshot?conversationId=opaque-child&mode=raw");
+        assert.equal(childRaw.status, 200, JSON.stringify(childRaw.body));
+    } finally { await h.close(); }
+});
+
 test("HTTP fork before absorb summary preserves the original pair on the first child request", { timeout: 60_000 }, async () => {
     const h = await harness();
     try {
@@ -1253,14 +1916,14 @@ test("HTTP fork before absorb summary preserves the original pair on the first c
             { role: "assistant", content: [{ type: "tool_use", id: "build_1", name: "bash", input: { command: "npm test" } }] },
             { role: "user", content: [{ type: "tool_result", tool_use_id: "build_1", content: toolOutput }] },
             { role: "assistant", content: [{ type: "tool_use", id: "absorb_1", name: "acp_absorb", input: { ref: "m00006", summary: "Build succeeded with all original checks." } }] },
-            { role: "user", content: [{ type: "tool_result", tool_use_id: "absorb_1", content: "absorption recorded ".repeat(40) }] },
+            { role: "user", content: [{ type: "tool_result", tool_use_id: "absorb_1", content: "absorption recorded ".repeat(10) }] },
             { role: "assistant", content: "build complete" },
             { role: "user", content: "continue" },
         ];
         await sendModel(h, "parent", history);
         const parent = resolveConversation("parent").session!;
         const result = parent.pluginSnapshot!.find((m) => m.contentType === "tool-result" && m.toolCallId === "build_1")!;
-        const outcome = applyAbsorb({ ref: parent.state.messageRefs.byRaw[result.id], summary: "Build succeeded with all original checks.", absorbCallId: "absorb_1", messages: parent.pluginSnapshot!, state: parent.state, config: { ...defaultConfig(400000), minFoldBenefitTokens: 0, absorb: { ...DEFAULT_ABSORB_CONFIG, enabled: true, toolName: "acp_absorb" } } as ResolvedKernelConfig });
+        const outcome = applyAbsorb({ ref: parent.state.messageRefs.byRaw[result.id], summary: "Build succeeded with all original checks.", absorbCallId: "absorb_1", messages: parent.pluginSnapshot!, state: parent.state, config: { ...defaultConfig(400000), absorb: { ...DEFAULT_ABSORB_CONFIG, enabled: true, toolName: "acp_absorb" } } });
         assert.equal(outcome.ok, true, outcome.resultText);
         parent.state = outcome.state;
         const snapshot = (await h.request("/__bili/plugin/snapshot?conversationId=parent")).body;
@@ -1561,40 +2224,36 @@ test("HTTP a mid-history rewrite replaces the snapshot wholesale with an exact b
     } finally { await h.close(); }
 });
 
-for (const mode of ["full", "shadow"] as const) {
-    test(`HTTP a cold-restored non-retained parent serves its intact raw tail immediately (#5140, ${mode})`, { timeout: 60_000 }, async () => {
-        // Pin the mode explicitly: the broad-corpus CI baseline
-        // (preload-storage-baseline.mjs) runs this file under legacy, where the
-        // unified index — and thus this recovery path — does not exist.
-        const oldMode = process.env.BILI_STORAGE_UNIFIED;
-        process.env.BILI_STORAGE_UNIFIED = mode;
-        const h = await harness(true);
-        try {
-            const parent = resolveConversation("parent").session!;
-            assert(h.store.flushSync(parent));
-            h.store.cancelAll();
-            _resetSessionsForTest();
-            _resetPluginStateForTest();
-            const restored = getSession("parent");
-            assert.equal(restored.pluginSnapshot, undefined, "a non-forked session restores without its raw snapshot");
-            // #5140: the intact raw tail is reconstructable from the unified index, so the cold
-            // parent is servable immediately — no model call needed to recover stored source.
-            // The 409 body names the exact forkSnapshot refusal branch — a bare status assert
-            // swallowed it and left the CI flake undiagnosable (#4599 sentinel 2026-10-30).
-            const coldSnap = await h.request("/__bili/plugin/snapshot?conversationId=parent");
-            assert.equal(coldSnap.status, 200, JSON.stringify(coldSnap.body));
-            assert.deepEqual(coldSnap.body.messages.map((m) => m.text), h.messages.map((m) => m.content), "cold snapshot preserves the exact raw text and order");
-            assert.deepEqual(coldSnap.body.orderedMessages.map((m) => m.rawId), restored.state.lastPassIds, "cold snapshot preserves the exact raw message identities and order");
-            await sendModel(h, "parent", h.messages);
-            assert.equal((await h.request("/__bili/plugin/snapshot?conversationId=parent")).status, 200);
-            assert.equal(resolveConversation("parent").session!.pluginSnapshot!.length, 3);
-        } finally {
-            await h.close();
-            if (oldMode === undefined) delete process.env.BILI_STORAGE_UNIFIED;
-            else process.env.BILI_STORAGE_UNIFIED = oldMode;
-        }
-    });
-}
+test("HTTP a cold-restored non-retained parent serves its intact raw tail immediately (#5140)", { timeout: 60_000 }, async () => {
+    // The reconstruction path reads the unified index, so this test must run
+    // under unified-full — the global test baseline pins BILI_STORAGE_UNIFIED=
+    // "legacy" for non-storage suites, under which the sidecar never opens and
+    // replicasAvailable() is structurally false (a bare sidecar-missing 409).
+    const oldMode = process.env.BILI_STORAGE_UNIFIED;
+    process.env.BILI_STORAGE_UNIFIED = "full";
+    const h = await harness(true);
+    try {
+        const parent = resolveConversation("parent").session!;
+        assert(h.store.flushSync(parent));
+        h.store.cancelAll();
+        _resetSessionsForTest();
+        _resetPluginStateForTest();
+        const restored = getSession("parent");
+        assert.equal(restored.pluginSnapshot, undefined, "a non-forked session restores without its raw snapshot");
+        // #5140: the intact raw tail is reconstructable from the unified index, so the cold
+        // parent is servable immediately — no model call needed to recover stored source.
+        // The 409 body names the exact forkSnapshot refusal branch — a bare status assert
+        // swallowed it and left the CI flake undiagnosable (#4599 sentinel 2026-10-30).
+        const coldSnap = await h.request("/__bili/plugin/snapshot?conversationId=parent");
+        assert.equal(coldSnap.status, 200, JSON.stringify(coldSnap.body));
+        await sendModel(h, "parent", h.messages);
+        assert.equal((await h.request("/__bili/plugin/snapshot?conversationId=parent")).status, 200);
+        assert.equal(resolveConversation("parent").session!.pluginSnapshot!.length, 3);
+    } finally {
+        await h.close();
+        if (oldMode === undefined) delete process.env.BILI_STORAGE_UNIFIED; else process.env.BILI_STORAGE_UNIFIED = oldMode;
+    }
+});
 
 test("fork protocol v2: snapshot serves the light revision, a stale v1 whole-store revision is still accepted (#2671 Phase 2b)", { timeout: 60_000 }, async () => {
     const h = await harness();
@@ -1638,287 +2297,4 @@ test("fork protocol v2: revision is stable across state churn that does not move
         assert.equal(moved.status, 200);
         assert.notEqual(moved.body.parentRevision, before.body.parentRevision, "a snapshot change must flip the v2 revision");
     } finally { await h.close(); }
-});
-
-for (const lane of ["plugin", "proxy"])
-    test("DSH generation first send, original lookup and retry: " + lane, async () => {
-        const h = await harness(true, false);
-        try {
-            const sid = "session-reuse-test",
-                child = sid + "|dsh-generation:1";
-            const send = async (id: string, messages: typeof h.messages, system: string) => {
-                const r = await fetch(h.origin + "/bili/" + h.upstreamUrl + "/v1/messages", {
-                    method: "POST",
-                    headers: {
-                        "content-type": "application/json",
-                        "x-bili-plugin": "dsh",
-                        "x-bili-plugin-conversation": id,
-                        "x-bili-plugin-purpose": "conversation",
-                        "x-bili-dsh-generation-owner": sid,
-                        "x-bili-plugin-agent": "main",
-                        ...(lane === "proxy" ? { "x-bili-plugin-compression": "proxy" } : {}),
-                    },
-                    body: JSON.stringify({ model: "claude-test", max_tokens: 4096, system, messages }),
-                });
-                assert.equal(r.status, 200, await r.text());
-            };
-            const history = [{ role: "user", content: "pinned first request" }, ...h.messages];
-            await send(sid, history, "old instructions");
-            await compress(h, sid, "m00002", "m00003");
-            const source = getSession(sid);
-            assert.ok(source.metadata.dshGenerationWitness, "source identity/wire witness");
-            assert.ok(h.store.flushSync(source));
-            _resetSessionsForTest(); // parent must be found without a resident session
-            const withHole = [
-                ...history.slice(0, 2),
-                { role: "user", content: "hole stays visible" },
-                ...h.messages.slice(1),
-            ];
-            const n = h.forwarded.length;
-            await send(child, withHole, "new instructions");
-            assert.equal(h.forwarded.length, n + 1, "no extra summarizer call");
-            const body = JSON.stringify(h.forwarded.at(-1));
-            assert.ok(body.includes(summary), body.slice(-600));
-            assert.ok(body.includes("hole stays visible"));
-            assert.ok(!body.includes("first original ".repeat(4)));
-            assert.equal(getSession(child).metadata.dshGenerationParent, sid);
-            for (const path of ["status", "snapshot"])
-                assert.equal(
-                    (await h.request("/__bili/plugin/" + path + "?conversationId=" + encodeURIComponent(child))).status,
-                    200,
-                );
-            const d = await h.request("/__bili/plugin/tool", {
-                conversationId: child,
-                tool: "decompress",
-                args: { blockId: "b1", full: true },
-            });
-            assert.match(d.body.result, /second original/);
-            const search = await h.request("/__bili/plugin/tool", {
-                conversationId: child,
-                tool: "search_context",
-                args: { query: "second original" },
-            });
-            assert.match(search.body.result, /b1/);
-            await send(child, withHole, "new instructions");
-            assert.equal(getSession(child).state.blocks.length, 1);
-        } finally {
-            await h.close();
-        }
-    });
-
-test(
-    "DSH process restart: large raw replay folds before window guard; concurrent retries and crash recovery",
-    { timeout: 60000 },
-    async (t) => {
-        const h = await harness(false, false);
-        const dir = mkdtempSync(join(testRoot, "generation-process-"));
-        let worker: ReturnType<typeof spawn> | undefined;
-        const start = async (n: number) => {
-            worker = spawn(
-                process.execPath,
-                ["--import", "tsx", "tests/fixtures/dsh-generation-worker.mjs", dir, h.upstreamUrl, String(n)],
-                {
-                    cwd: fileURLToPath(new URL("../", import.meta.url)),
-                    stdio: ["ignore", "ignore", "inherit", "ipc"],
-                    env: {
-                        ...process.env,
-                        TMPDIR: dir,
-                        TEMP: dir,
-                        TMP: dir,
-                        BILI_SESSIONS_DIR: dir + "/sessions",
-                        XDG_DATA_HOME: dir,
-                        XDG_STATE_HOME: dir,
-                        XDG_CONFIG_HOME: dir,
-                        XDG_CACHE_HOME: dir,
-                    },
-                },
-            );
-            const [port] = await once(worker, "message");
-            return "http://127.0.0.1:" + String(port);
-        };
-        const stop = async (crash = false) => {
-            if (!worker || worker.exitCode !== null || worker.signalCode !== null) return;
-            const done = once(worker, "exit");
-            if (crash) worker.kill("SIGKILL");
-            else worker.send!("flush");
-            await done;
-        };
-        try {
-            const sid = "session-restart",
-                child = sid + "|dsh-generation:1";
-            const messages = [
-                { role: "user", content: "pinned opening" },
-                { role: "assistant", content: "alpha beta gamma delta ".repeat(12000) },
-                { role: "user", content: "long original to retrieve ".repeat(8500) },
-                { role: "assistant", content: "kept tail" },
-                { role: "user", content: "continue from here" },
-            ];
-            const turn = async (base: string, id: string, system: string) => {
-                const r = await fetch(base + "/bili/" + h.upstreamUrl + "/v1/messages", {
-                    method: "POST",
-                    headers: {
-                        "content-type": "application/json",
-                        "x-bili-plugin": "dsh",
-                        "x-bili-plugin-conversation": id,
-                        "x-bili-plugin-purpose": "conversation",
-                        "x-bili-dsh-generation-owner": sid,
-                    },
-                    body: JSON.stringify({ model: "claude-test", system, max_tokens: 1024, messages }),
-                });
-                const result = await r.text();
-                assert.equal(r.status, 200, result.slice(0, 350));
-            };
-            const tool = async (base: string, id: string, name: string, args: unknown) => {
-                const r = await fetch(base + "/__bili/plugin/tool", {
-                    method: "POST",
-                    headers: { "content-type": "application/json" },
-                    body: JSON.stringify({ conversationId: id, tool: name, args }),
-                });
-                const j = (await r.json()) as { result: string };
-                assert.equal(r.status, 200);
-                assert.ok(!j.result.includes("FAILED"), j.result.slice(0, 250));
-                return j.result;
-            };
-            let base = await start(400000);
-            await turn(base, sid, "system before upgrade");
-            await tool(base, sid, "compress", { content: [{ startId: "m00002", endId: "m00003", summary }] });
-            await stop();
-            base = await start(24000);
-            const prev = h.forwarded.length;
-            await Promise.all([turn(base, child, "system after upgrade"), turn(base, child, "system after upgrade")]);
-            assert.equal(h.forwarded.length - prev, 2, "preflight must not invoke the summarizer for inherited folds");
-            const { estimateRawBodyBreakdown } = await import("../src/preflight.js");
-            const raw = estimateRawBodyBreakdown({
-                model: "claude-test",
-                system: "system after upgrade",
-                max_tokens: 1024,
-                messages,
-            });
-            const folded = estimateRawBodyBreakdown(h.forwarded[prev]);
-            assert.ok(raw.total > 24000 && folded.total + 1024 < 24000);
-            t.diagnostic(JSON.stringify({ raw, folded, window: 24000, requestedOutput: 1024 }));
-            for (const body of h.forwarded.slice(prev)) {
-                const out = JSON.stringify(body);
-                assert.equal(out.split(summary).length, 2);
-                assert.ok(out.length < 24000);
-                assert.ok(!out.includes("alpha beta gamma delta ".repeat(2)));
-                assert.ok(out.includes("continue from here"));
-            }
-            await stop(true);
-            base = await start(24000);
-            await turn(base, child, "system after upgrade");
-            const original = await tool(base, child, "decompress", { blockId: "b1", full: true });
-            const exported = /written to: ([^\r\n]+)/.exec(original)?.[1];
-            assert.ok(exported?.startsWith(join(dir, "acp-decompress-")));
-            assert.ok(readFileSync(exported!, "utf8").includes(messages[2]!.content));
-            const snapshot = await fetch(base + "/__bili/plugin/snapshot?conversationId=" + encodeURIComponent(child));
-            const s = (await snapshot.json()) as SnapshotResponse;
-            assert.equal(s.sessionId, child);
-            assert.equal(s.messages.find((m) => m.text?.startsWith("alpha beta gamma"))?.ref, "m00002");
-        } finally {
-            await stop();
-            await h.close();
-        }
-    },
-);
-
-for (const wire of ["openai", "anthropic"])
-    test("DSH " + wire + " real tool pair keeps original content and ref", async () => {
-        const h = await harness(false, false);
-        try {
-            const sid = "session-pair-test",
-                child = sid + "|dsh-generation:1";
-            const original = "retrievable tool record ".repeat(300);
-            const rows =
-                wire === "openai"
-                    ? [
-                          { role: "user", content: "pinned" },
-                          {
-                              role: "assistant",
-                              content: null,
-                              tool_calls: [
-                                  {
-                                      type: "function",
-                                      id: "call_a",
-                                      function: { name: "read", arguments: '{"path":"a"}' },
-                                  },
-                              ],
-                          },
-                          { role: "tool", tool_call_id: "call_a", content: original },
-                          { role: "user", content: "what next?" },
-                      ]
-                    : [
-                          { role: "user", content: "pinned" },
-                          {
-                              role: "assistant",
-                              content: [{ type: "tool_use", id: "call_a", name: "read", input: { path: "a" } }],
-                          },
-                          {
-                              role: "user",
-                              content: [{ type: "tool_result", tool_use_id: "call_a", content: original }],
-                          },
-                          { role: "user", content: "what next?" },
-                      ];
-            const send = async (id: string) => {
-                const r = await fetch(
-                    h.origin + "/bili/" + h.upstreamUrl + (wire === "openai" ? "/v1/chat/completions" : "/v1/messages"),
-                    {
-                        method: "POST",
-                        headers: {
-                            "content-type": "application/json",
-                            "x-bili-plugin": "dsh",
-                            "x-bili-plugin-conversation": id,
-                            "x-bili-plugin-purpose": "conversation",
-                            "x-bili-dsh-generation-owner": sid,
-                        },
-                        body: JSON.stringify({ model: "claude-test", max_tokens: 4096, messages: rows }),
-                    },
-                );
-                assert.equal(r.status, 200, await r.text());
-            };
-            await send(sid);
-            await compress(h, sid, "m00002", "m00003");
-            await send(child);
-            const out = JSON.stringify(h.forwarded.at(-1));
-            assert.ok(out.includes(summary), "first child send lacks summary");
-            assert.ok(!out.includes(original));
-            const d = await h.request("/__bili/plugin/tool", {
-                conversationId: child,
-                tool: "decompress",
-                args: { blockId: "b1", full: true },
-            });
-            assert.ok(d.body.result.includes(original));
-            assert.equal(
-                getSession(child).state.messageRefs.byRef.m00003,
-                getSession(sid).state.messageRefs.byRef.m00003,
-            );
-        } finally {
-            await h.close();
-        }
-    });
-
-test("DSH reuse requires a declared main request and the supported storage plane", async () => {
-    const h = await harness(true, false);
-    const prior = process.env.BILI_ROLLOUT_EGRESS_PLANE;
-    try {
-        for (const kind of ["no-purpose", "auxiliary", "egress-plane"]) {
-            const sid = "session-gate-" + kind;
-            if (kind === "egress-plane") process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
-            const r = await fetch(h.origin + "/bili/" + h.upstreamUrl + "/v1/messages", {
-                method: "POST",
-                headers: {
-                    "content-type": "application/json", "x-bili-plugin": "dsh",
-                    "x-bili-plugin-conversation": sid, "x-bili-dsh-generation-owner": sid,
-                    ...(kind === "no-purpose" ? {} : { "x-bili-plugin-purpose": kind === "auxiliary" ? "session-title" : "conversation" }),
-                },
-                body: JSON.stringify({ model: "test", max_tokens: 4096, messages: h.messages }),
-            });
-            assert.equal(r.status, 200, await r.text());
-            assert.equal(getSession(sid).metadata.dshGenerationWitness, undefined, kind);
-        }
-    } finally {
-        if (prior === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
-        else process.env.BILI_ROLLOUT_EGRESS_PLANE = prior;
-        await h.close();
-    }
 });

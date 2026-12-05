@@ -306,11 +306,7 @@ export const WEB_CLIENT = `(function () {
         // as an unexplained rewrite (warned-on-impact policy, #2912).
         const confirmedNativeN = kinds["native-compaction-inferred"] || 0;
         const handledNativeN = kinds["native-compaction"] || 0;
-        // #5786: cross-build id re-mint that fold-reconcile fully RE-ANCHORED (#4131/#3642) —
-        // bili's own recovery, no compaction boundary marked. Recovered stock like
-        // handledNativeN: not a landed-unrecovered signal, so it must not light the alarm.
-        const churnAdoptN = kinds["id-churn-adoption"] || 0;
-        const signalN = Math.max(0, c.events - pluginN - confirmedNativeN - handledNativeN - churnAdoptN);
+        const signalN = Math.max(0, c.events - pluginN - confirmedNativeN - handledNativeN);
         const whatParts = [];
         if (confirmedTpN > 0) whatParts.push(t("conflict.what_plugin"));
         if (suspectedN > 0) whatParts.push(t("conflict.what_suspected"));
@@ -344,7 +340,7 @@ export const WEB_CLIENT = `(function () {
         // #2430/#2545: a ledger naming ONLY bili's own siblings or verified read-only viewers
         // stands down completely — compatible family / non-compressors, not conflicts.
         const siblingOnly = !hasConfirmed && suspectedN === 0 && signalN === 0 && siblingN > 0;
-        const neutralOnly = !hasConfirmed && suspectedN === 0 && signalN === 0 && (siblingN + displayOnlyN + handledNativeN + churnAdoptN) > 0; // #2912/#5786: fully-handled (recovered-native / adopted-id-churn-only) ledger also stands down
+        const neutralOnly = !hasConfirmed && suspectedN === 0 && signalN === 0 && (siblingN + displayOnlyN + handledNativeN) > 0; // #2912: fully-handled (recovered-native-only) ledger also stands down
         // #3235 owner rule: the banner is an ALARM for interception FAILURE — evidence a
         // history rewrite actually LANDED unrecovered (confirmed third-party / inferred
         // native landing / unexplained rewrite signal). Co-residence alone (suspected
@@ -394,8 +390,6 @@ export const WEB_CLIENT = `(function () {
             case "codex": return t("conflict.hint.codex");
             case "pi": return t("conflict.hint.pi");
             case "omp": return t("conflict.hint.omp");
-            case "antigravity": return t("conflict.hint.antigravity");
-            case "hermes": return t("conflict.hint.hermes");
             default: return t("conflict.hint.generic");
         }
     }
@@ -730,13 +724,24 @@ export const WEB_CLIENT = `(function () {
         }
     }
 
+    // #4776: a markup-shaped derived title (a host XML wrapper captured before the #4776 skip
+    // rule shipped) identifies nothing — treat it as absent so the label / firstBlockHint
+    // fallbacks can show instead of being shadowed forever. The raw stored title stays visible
+    // in the detail KV row; self-healing re-derivation fixes the data itself on next request.
+    function effectiveSessionName(d) {
+        const raw = d && typeof d.title === "string" ? d.title : "";
+        const title = /^\s*</.test(raw) ? "" : raw;
+        return title || (d && d.label) || (d && d.firstBlockHint) || "";
+    }
+
     function sessionTitleCell(s) {
         // #1426: title falls back to an "untitled" placeholder and the FULL session id is always
         // shown underneath so rows stay identifiable. Disk-restored pool entries read as history,
         // not live.
-        const named = Boolean(s.title || s.label || s.firstBlockHint);
-        const name = s.title || s.label || s.firstBlockHint || t("ses.no_title");
-        const live = s.live;
+        const name0 = effectiveSessionName(s);
+        const named = Boolean(name0);
+        const name = name0 || t("ses.no_title");
+        const live = s.live && !s.restored;
         // Only actively running sessions get a status tag; disk/restored rows carry none.
         // The whole cell is a real hash anchor: plain clicks route inside the SPA exactly as
         // before (the row handler bails on <a>), while Ctrl/Cmd+click or middle-click opens
@@ -746,9 +751,7 @@ export const WEB_CLIENT = `(function () {
             + (live ? ' <span class="badge live" title="' + escapeHtml(t("ses.badge_live_tip")) + '">' + t("common.live") + "</span>" : "")
             + (s.parentSessionId ? ' <span class="badge proto" title="' + escapeHtml(t("ses.badge_child_tip")) + '">' + t("ses.badge_child") + "</span>" : "")
             + (s.selfHeal ? ' <span class="badge live" style="background:#8a6d3b" title="' + escapeHtml(t("det.self_heal_tip")) + '">' + t("det.self_heal_short") + "</span>" : "")
-            + (s.netProgress ? ' <span class="badge live" style="background:#8a3b3b" title="' + escapeHtml(t("det.net_progress_tip")) + '">' + t("det.net_progress_short") + "</span>" : "")
             + (s.autoModeForge ? ' <span class="badge live" style="background:#6d3b8a" title="' + escapeHtml(t("det.auto_mode_forge_tip")) + '">' + t("det.auto_mode_forge_short") + "</span>" : "")
-            + (s.sizePressure && s.sizePressure.warn ? ' <span class="badge warn" title="' + escapeHtml(t("det.size_pressure_tip", { r: s.sizePressure.ratio.toFixed(1) })) + '">' + t("det.size_pressure_short") + " " + Math.round(s.sizePressure.ratio) + "×</span>" : "")
 + (s.keepalive ? ' <span class="badge live" style="background:#3b6d8a" title="' + escapeHtml(t("det.keepalive_tip") + " · " + s.keepalive.tierLabel + " · " + (s.keepalive.cadenceMs >= 60_000 ? Math.round(s.keepalive.cadenceMs / 60_000) + "min" : Math.round(s.keepalive.cadenceMs / 1000) + "s") + (s.keepalive.lastHitAt ? " · " + t("det.keepalive_last_hit") + " " + timeAgo(new Date(s.keepalive.lastHitAt).toISOString()) : "")) + '">' + t("det.keepalive_short") + "×" + s.keepalive.pingCount + "</span>" : "")
             // #5796: long-running session — host-side history only grows, per-step cost climbs; badge points at the actionable exit.
             + (s.slowSession ? ' <span class="badge live" style="background:#8a3b3b" title="' + escapeHtml(t("ses.slow_tip", { n: fmtW(s.slowSession.requests) })) + '">' + t("ses.slow_short") + "</span>" : "")
@@ -757,24 +760,14 @@ export const WEB_CLIENT = `(function () {
     // SAVED column prefers ledger-derived net savings; pre-tagging sessions fall back
     // to the local tokensSaved estimate; neither present => honest dash, never fake 0.
     function savedTd(x) {
-        // #2478 round 2: tokens stay primary (money is a list-price estimate —
-        // owner keeps both calibers); priced sessions get a small "≈$X" line
-        // under the figure with the price source in the tooltip.
         const v = x.netSaved != null ? x.netSaved : (x.tokensSaved || 0);
-        const priced = x.netSavedUsd != null;
-        const usdLine = priced ? '<br><span class="dim small">≈' + fmtUsd(x.netSavedUsd) + "</span>" : "";
         // #2202: name the frozen share in the tooltip when any fold lost
         // coverage — the number is honest now, but the operator must see it.
         const clTip = x.coverageLostFolds
-            ? t("ses.covlost_tip", { n: x.coverageLostFolds, x: fmtW(x.coverageLostFrozenTokens || 0) })
+            ? ' title="' + escapeHtml(t("ses.covlost_tip", { n: x.coverageLostFolds, x: fmtW(x.coverageLostFrozenTokens || 0) })) + '"'
             : "";
-        const usdTip = priced
-            ? [x.priceSource ? t("ses.saved_usd_tip", { s: x.priceSource }) : t("ses.saved_usd_tip_plain"), (v < 0 || x.netSavedUsd < 0) ? t("ov.saved_neg_usd_tip") : ""].filter(Boolean).join(" ")
-            : "";
-        const tips = [usdTip, clTip].filter(Boolean);
-        const tip = tips.length ? ' title="' + escapeHtml(tips.join(" ")) + '"' : "";
-        if (v > 0) return '<td class="num good-num"' + tip + ">" + fmtW(v) + (moneySub(x) || usdLine) + "</td>";
-        if (v) return '<td class="num"' + (tip || ' title="' + escapeHtml(t("ov.saved_neg_tip")) + '"') + ">" + fmtW(v) + (moneySub(x) || usdLine) + "</td>";
+        if (v > 0) return '<td class="num good-num"' + clTip + ">" + fmtW(v) + moneySub(x) + "</td>";
+        if (v) return '<td class="num"' + (clTip || ' title="' + escapeHtml(t("ov.saved_neg_tip")) + '"') + ">" + fmtW(v) + moneySub(x) + "</td>";
         return '<td class="num dim">' + t("common.none") + "</td>";
     }
     // #4899: small $ line under the saved-tokens number — priced folds only
@@ -830,16 +823,9 @@ export const WEB_CLIENT = `(function () {
             const laneChip = s.engineLane === "inline"
                 ? ' <span class="badge proto" title="' + escapeHtml(t("det.engine_lane_inline")) + '">inline</span>'
                 : s.engineLane === "server" ? ' <span class="badge proto dim" title="' + escapeHtml(t("det.engine_lane_server")) + '">srv</span>' : "";
-            // #7876: child (:side:/:sub:) sessions are one-shot auxiliary calls —
-            // mark them so the row reads as a sub-call, not a top-level session.
-            // Declared-lineage children (parentSessionId) already carry the
-            // title-cell "child" badge — no second badge.
-            const childChip = s.child && !s.parentSessionId
-                ? ' <span class="badge child" title="' + escapeHtml(t("ses.badge_aux_tip")) + '">' + t("ses.badge_aux") + "</span>"
-                : "";
             const clientCell = clientHint
-                ? '<span class="mono small clip w-client" title="' + escapeHtml(clientHint) + '">' + escapeHtml(clientHint) + "</span>" + laneChip + childChip
-                : '<span class="dim">' + t("common.none") + "</span>" + laneChip + childChip;
+                ? '<span class="mono small clip w-client" title="' + escapeHtml(clientHint) + '">' + escapeHtml(clientHint) + "</span>" + laneChip
+                : '<span class="dim">' + t("common.none") + "</span>" + laneChip;
             tr.innerHTML = "<td>" + sessionTitleCell(s) + '</td><td class="client-cell">' + clientCell + '</td><td>' + protoBadge(s.protocol) + '</td><td><span class="mono dim small clip w-up">' + escapeHtml(hostOf(s.upstreamOrigin)) + '</td><td class="num">' + (s.requests ? s.requests : t("common.none")) + '</td><td class="num">' + fmtW(s.contextBest ? s.contextBest.tokens : s.contextTokens) + '</td><td class="num">' + (s.inputTokens ? fmtW(s.inputTokens) : '<span class="dim">' + t("common.none") + "</span>") + "</td>" + savedTd(s) + hitTd(s) + switchTd(s) + '<td class="num">' + (s.foldCount || 0) + '</td><td class="num">' + (s.blocks || 0) + '</td><td class="dim">' + timeAgo(s.lastSeen) + "</td>";
         }
         let navTimer = null;
@@ -1318,12 +1304,6 @@ function changelogCatOf(rawLine) {
             $("st-sessions").textContent = String(total);
             $("st-sessions-sub").textContent = liveN + " " + t("ov.live_now") + " · " + Math.max(0, total - liveN) + " " + t("ov.hist");
             $("st-reqs").textContent = o.requests ? fmtW(o.requests) : t("common.none");
-            // #2478 round 2: token figures stay the headline (owner keeps both
-            // calibers; money is a list-price estimate) — priced sessions add an
-            // "≈$X" clause to the sub-line instead of replacing the tokens.
-            const grossSubPrized = o.netSavedUsdTotal != null
-                ? "≈" + fmtUsd(o.grossSavedUsdTotal || 0) + " · " + t("ov.gross_priced", { n: o.pricedSessions || 0 })
-                : "";
             const grossEl = $("st-gross");
             grossEl.textContent = o.grossSavedTotal ? fmtW(o.grossSavedTotal) : t("common.none");
             grossEl.title = o.grossSavedTotal ? String(Math.round(Number(o.grossSavedTotal))) : "";
@@ -1335,12 +1315,11 @@ function changelogCatOf(rawLine) {
             $("st-gross-sub").textContent = t("ov.gross_note") + ((o.savedEstimated || 0) > 0 ? " · " + t("ov.saved_from_legacy", { n: fmtW(o.savedEstimated) }) : "")
                 + (o.savedUsdGrossTotal
                     ? " · " + (mra ? t("ov.gross_formula", { f: o.foldsTotal, g: fmtW(o.grossSavedTotal), r: mra.r, n: fmtUsd(o.savedUsdGrossTotal) }) : t("ov.money_eq", { n: fmtUsd(o.savedUsdGrossTotal) }))
-                    : (grossSubPrized ? " · " + grossSubPrized : ""))
-                + (o.savingsEstimated ? " · " + t("ov.est_mark") : "");
+                    : "");
             const netEl = $("st-netsaved");
             netEl.textContent = o.hasFoldData ? ((o.netSavedTotal || 0) < 0 ? "-" : "") + fmtW(Math.abs(o.netSavedTotal || 0)) : t("common.none");
             netEl.title = o.hasFoldData && o.netSavedTotal ? String(Math.round(Number(o.netSavedTotal))) : "";
-            $("st-net-sub").textContent = o.hasFoldData ? t("ov.sub_repay", { r: fmtW(o.repayTotal || 0), s: fmtW(o.summaryCostTotal || 0) }) + ((o.savedEstimated || 0) > 0 ? " · " + t("ov.net_excl") : "") + ((o.coverageLostFrozenTotal || 0) > 0 ? " · " + t("ov.covlost_note", { n: o.coverageLostFoldTotal || 0, x: fmtW(o.coverageLostFrozenTotal) }) : "") + ((o.blockDeadFrozenTotal || 0) > 0 ? " · " + t("ov.blockdead_note", { n: o.blockDeadFoldTotal || 0, x: fmtW(o.blockDeadFrozenTotal) }) : "") : "";
+            $("st-net-sub").textContent = o.hasFoldData ? t("ov.sub_repay", { r: fmtW(o.repayTotal || 0), s: fmtW(o.summaryCostTotal || 0) }) + ((o.savedEstimated || 0) > 0 ? " · " + t("ov.net_excl") : "") + ((o.coverageLostFrozenTotal || 0) > 0 ? " · " + t("ov.covlost_note", { n: o.coverageLostFoldTotal || 0, x: fmtW(o.coverageLostFrozenTotal) }) : "") : "";
             if (o.hasFoldData && o.savedUsdTotal) $("st-net-sub").textContent += " · " + t("ov.money_eq", { n: fmtUsd(o.savedUsdTotal) }) + (mra ? " " + t("ov.net_rates", mra) : "");
             $("st-hitpct").textContent = o.hitPct == null ? t("common.none") : o.hitPct.toFixed(1) + "%";
             // #4899: fleet money totals — only priced sessions contribute; no
@@ -1530,9 +1509,6 @@ function changelogCatOf(rawLine) {
                 attEl.innerHTML = "<strong>" + escapeHtml(t("sys.attribution_broken", { agent: agent, n: entry.refusals })) + "</strong>"
                     + (entry.error ? '<div class="mono">' + escapeHtml(t("sys.attribution_error", { err: String(entry.error) })) + "</div>" : "")
                     + "<div>" + escapeHtml(t("sys.attribution_impact", { since: sinceText })) + "</div>"
-                    // #5066: scope-dead + over-window = every retry stays locally
-                    // refused until the host restarts — name it and the escape.
-                    + (entry.wedged === true ? "<div>" + escapeHtml(t("sys.attribution_wedged")) + "</div>" : "")
                     + '<div style="margin-top:8px;display:flex;gap:8px">'
                     + '<button id="report-copy-btn" class="btn sm">' + t("sys.report_copy") + "</button>"
                     + '<a id="report-issue-link" class="btn sm" target="_blank" rel="noopener noreferrer" href="#">' + t("sys.report_issue") + "</a>"
@@ -1542,31 +1518,6 @@ function changelogCatOf(rawLine) {
                 attEl.hidden = true;
                 attEl.classList.remove("show");
                 attEl.innerHTML = "";
-            }
-        }
-        // #3714: direct-through-unrecognized-endpoint notice. Unlike the takeover
-        // banner above it is NOT gated on live===0: other channels may be compressing
-        // fine (live sessions) while these specific endpoints still go direct.
-        const urEl = $("unrouted-banner");
-        if (urEl) {
-            const ur = d.unrouted;
-            const flat = [];
-            if (ur && typeof ur === "object") {
-                for (const list of Object.values(ur)) {
-                    if (Array.isArray(list)) for (const p of list) if (typeof p === "string" && p.length > 0) flat.push(p);
-                }
-            }
-            const uniq = [...new Set(flat)];
-            const shown = uniq.slice(0, 3);
-            const more = uniq.length > 3 ? " (+more)" : "";
-            if (shown.length > 0) {
-                urEl.hidden = false;
-                urEl.classList.add("show");
-                urEl.innerHTML = "<strong>" + escapeHtml(t("sys.unrouted_direct", { list: shown.join(", ") + more })) + "</strong>";
-            } else {
-                urEl.hidden = true;
-                urEl.classList.remove("show");
-                urEl.innerHTML = "";
             }
         }
         const sb = $("storage-degraded-banner");
@@ -1748,9 +1699,9 @@ function changelogCatOf(rawLine) {
                 ab.hidden = false;
                 ab.classList.add("show");
                 if (a.pendingRestart) {
-                    ab.innerHTML = '<strong>' + t("advisory.on") + '</strong> <span class="mono">[' + escapeHtml(a.id) + "]</span> " + t("advisory.restartDesc") + "<span>" + escapeHtml(a.reason || "") + "</span>" + t("advisory.restartHint");
+                    ab.innerHTML = '<strong>' + t("advisory.on") + '</strong> <span class="mono">[' + a.id + "]</span> " + t("advisory.restartDesc") + "<span>" + (a.reason || "") + "</span>" + t("advisory.restartHint");
                 } else {
-                    ab.innerHTML = '<strong>' + t("advisory.on") + '</strong> <span class="mono">[' + escapeHtml(a.id) + "]</span> " + t("advisory.desc") + "<span>" + escapeHtml(a.reason || "") + "</span>" + t("advisory.hint") + '<span class="mono">npm install -g billion-context@' + escapeHtml(a.targetFailed ? "latest" : a.target || "latest") + "</span>";
+                    ab.innerHTML = '<strong>' + t("advisory.on") + '</strong> <span class="mono">[' + a.id + "]</span> " + t("advisory.desc") + "<span>" + (a.reason || "") + "</span>" + t("advisory.hint") + '<span class="mono">npm install -g billion-context@' + (a.targetFailed ? "latest" : a.target || "latest") + "</span>";
                 }
             } else {
                 ab.hidden = true;
@@ -1766,8 +1717,7 @@ function changelogCatOf(rawLine) {
             if (w && w.tripped) {
                 wb.hidden = false;
                 wb.classList.add("show");
-                const hint = (w.coldStartHosts && w.coldStartHosts.length > 0) ? t("wedge.hintColdStart") : t("wedge.hint");
-                wb.innerHTML = '<strong>' + t("wedge.on") + '</strong> <span class="mono">' + w.hosts.join(", ") + '</span>' + t("wedge.desc") + hint;
+                wb.innerHTML = '<strong>' + t("wedge.on") + '</strong> <span class="mono">' + w.hosts.join(", ") + '</span>' + t("wedge.desc") + t("wedge.hint");
             } else {
                 wb.hidden = true;
                 wb.classList.remove("show");
@@ -2000,15 +1950,12 @@ function changelogCatOf(rawLine) {
         const client = filterValue("ses-client");
         const state = filterValue("ses-state");
         const kind = filterValue("ses-kind");
-        const childrenEl = $("ses-children");
-        const showChildren = Boolean(childrenEl && childrenEl.checked);
         return API_ROOT + "/sessions?page=" + page + "&pageSize=" + SES_PAGE_SIZE +
             (q ? "&q=" + encodeURIComponent(q) : "") +
             (protocol ? "&protocol=" + encodeURIComponent(protocol) : "") +
             (client ? "&client=" + encodeURIComponent(client) : "") +
             (state ? "&state=" + encodeURIComponent(state) : "") +
-            (kind ? "&kind=" + encodeURIComponent(kind) : "") +
-            (showChildren ? "&children=1" : "");
+            (kind ? "&kind=" + encodeURIComponent(kind) : "");
     }
     function filterValue(id) {
         const el = $(id);
@@ -2050,8 +1997,7 @@ function changelogCatOf(rawLine) {
     }
     function hasActiveFilters() {
         const q = (($("ses-search") && $("ses-search").value) || "").trim();
-        const childrenEl = $("ses-children");
-        return Boolean(q || filterValue("ses-protocol") || filterValue("ses-client") || filterValue("ses-state") || filterValue("ses-kind") || (childrenEl && childrenEl.checked));
+        return Boolean(q || filterValue("ses-protocol") || filterValue("ses-client") || filterValue("ses-state") || filterValue("ses-kind"));
     }
     function updatePager() {
         const prev = $("ses-prev");
@@ -2080,8 +2026,6 @@ function changelogCatOf(rawLine) {
         const search = $("ses-search");
         if (search) search.value = "";
         ["ses-protocol", "ses-client", "ses-state", "ses-kind"].forEach((id) => { const el = $(id); if (el) el.value = ""; });
-        const childrenEl = $("ses-children");
-        if (childrenEl) childrenEl.checked = false;
         return refreshSessions(false, 1);
     }
     function renderSessionTable() {
@@ -2699,12 +2643,11 @@ function changelogCatOf(rawLine) {
             providerTtl: { count: (raw.providerTtl && Number(raw.providerTtl.count)) || 0, missed: (raw.providerTtl && Number(raw.providerTtl.missed)) || 0 },
             rewinds: { count: (raw.rewinds && Number(raw.rewinds.count)) || 0, missed: (raw.rewinds && Number(raw.rewinds.missed)) || 0 },
             client: { count: (raw.client && Number(raw.client.count)) || 0, missed: (raw.client && Number(raw.client.missed)) || 0 },
-            tools: { count: (raw.tools && Number(raw.tools.count)) || 0, missed: (raw.tools && Number(raw.tools.missed)) || 0 },
             abortCorrelated: Number(raw.abortCorrelated) || 0,
         };
     }
     function detailSeamActive(seam) {
-        return !!(seam && (seam.suspects > 0 || seam.missed > 0 || seam.events.length > 0 || seam.providerSide.count > 0 || seam.rewinds.count > 0 || seam.client.count > 0 || seam.tools.count > 0 || seam.abortCorrelated > 0));
+        return !!(seam && (seam.suspects > 0 || seam.missed > 0 || seam.events.length > 0 || seam.providerSide.count > 0 || seam.rewinds.count > 0 || seam.client.count > 0 || seam.abortCorrelated > 0));
     }
     // #2489/#3484: zoom-to-selection over the detail charts. The data is already
     // client-side, so zooming re-renders the SAME renderer over a filtered slice — no
@@ -2896,7 +2839,7 @@ function changelogCatOf(rawLine) {
         return plain.length > 48 ? plain.slice(0, 48) + "…" : plain || b.blockId;
     }
     function detailBadges(d) {
-        const live = d.live;
+        const live = d.live && !d.restored;
         let html = "";
         if (live) html = '<span class="badge live" title="' + escapeHtml(t("ses.badge_live_tip")) + '">' + t("common.live") + "</span>";
         if (d.protocol) html += (html ? " " : "") + protoBadge(d.protocol);
@@ -2907,7 +2850,7 @@ function changelogCatOf(rawLine) {
     function toolChipCls(name) {
         if (name === "bash" || name === "shell" || name === "run_command") return "t-shell";
         if (name === "read" || name === "write" || name === "edit" || name === "ls" || name === "glob" || name === "note") return "t-file";
-        if (name === "grep" || name === "search_context" || name === "decompress" || name === "acp_rule") return "t-seek";
+        if (name === "grep" || name === "search_context" || name === "decompress" || name === "acp_retrieve") return "t-seek";
         if (name === "compress" || name === "acp_status" || name === "acp_cache" || name === "acp_retire" || name === "acp_restore" || name === "acp_rewrite") return "t-fold";
         return "";
     }
@@ -3418,13 +3361,11 @@ function changelogCatOf(rawLine) {
     }
 
 
-    function buildTreePane(blocks, authoredCheckpointLanded) {
+    function buildTreePane(blocks) {
         const parts = [];
         parts.push('<div class="card"><div class="card-h"><span>' + t("det.blocks_title") + '</span><span class="hint">' + t("det.blocks_count", { total: blocks.length, active: blocks.filter(function (b) { return b.active; }).length }) + '</span></div><div class="card-b">');
         if (!blocks.length) {
-            // #7788: after an authored-checkpoint rebase the blocks are wiped by
-            // design — explain it instead of letting "0" read as data loss.
-            parts.push('<div class="dim small" style="padding:8px 0">' + t(authoredCheckpointLanded ? "det.blocks_empty_rebased" : "det.blocks_empty") + "</div></div></div>");
+            parts.push('<div class="dim small" style="padding:8px 0">' + t("det.blocks_empty") + "</div></div></div>");
             return parts.join("");
         }
         window.__biliDetailBlocks = blocks; // consumed by bindTreeModeActions() after insertion
@@ -3470,7 +3411,8 @@ function changelogCatOf(rawLine) {
         // array (originally declared further down, inside the tree pane).
         const blocks = d.blockDetails || [];
         parts.push('<a class="btn sm" href="#/sessions">' + t("common.back") + "</a>");
-        parts.push('<div class="page-head"><div><h1 title="' + escapeHtml(d.title || d.label || d.id) + '">' + escapeHtml(d.title || d.label || d.id.slice(0, 16)) + '</h1><div class="sub mono">' + escapeHtml(d.id) + "</div></div><div>" + detailBadges(d) + "</div></div>");
+        const headName = effectiveSessionName(d) || d.id.slice(0, 16);
+        parts.push('<div class="page-head"><div><h1 title="' + escapeHtml(effectiveSessionName(d) || d.id) + '">' + escapeHtml(headName) + '</h1><div class="sub mono">' + escapeHtml(d.id) + "</div></div><div>" + detailBadges(d) + "</div></div>");
         parts.push('<div style="display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap"><span class="dim small">' + t("det.report_note") + '</span><button id="sessrpt-md" class="btn sm">' + t("det.report_md") + '</button><button id="sessrpt-png" class="btn sm">' + t("det.report_png") + '</button></div>');
         // #3917: the detail page splits into panes — overview (identity, usage,
         // cache economics), the compression tree, and the handoff document. The
@@ -3490,7 +3432,6 @@ function changelogCatOf(rawLine) {
         // #4571: engine lane — in-process (inline) vs standalone proxy process.
         kv(parts, t("det.engine_lane"), d.engineLane === "inline" ? t("det.engine_lane_inline") : d.engineLane === "server" ? t("det.engine_lane_server") : null, true);
         if (d.selfHeal) kv(parts, t("det.self_heal"), (d.selfHeal.action === "degrade-to-proxy" ? t("det.self_heal_degrade_to_proxy") : t("det.self_heal_suppress_nudge")) + " · " + d.selfHeal.detected + " · " + timeAgo(d.selfHeal.since), true);
-        if (d.netProgress) kv(parts, t("det.net_progress"), t("det.net_progress_armed") + " · " + timeAgo(d.netProgress.since), true);
         // #2740: session-level notice — auto-mode verdicts here are bili-local, not model judgments.
         if (d.autoModeForge) kv(parts, t("det.auto_mode_forge"), t("det.auto_mode_forge_local") + " · " + d.autoModeForge.count + "×" + (d.autoModeForge.lastVariant || "?") + " · " + timeAgo(d.autoModeForge.lastAt), true);
 if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + (d.keepalive.cadenceMs >= 60_000 ? Math.round(d.keepalive.cadenceMs / 60_000) + "min" : Math.round(d.keepalive.cadenceMs / 1000) + "s") + " · " + t("det.keepalive_pings") + " " + d.keepalive.pingCount + (d.keepalive.lastHitAt ? " · " + t("det.keepalive_last_hit") + " " + timeAgo(new Date(d.keepalive.lastHitAt).toISOString()) : ""), true);
@@ -3554,11 +3495,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         const dSavedV = d.netSaved != null ? d.netSaved : d.tokensSaved;
         // #4899: money faces — saved-$ rides the saved-tokens card as the sub
         // line; spend gets its own card with the input/cache/output breakdown.
-        const savedUsdSub = [
-            d.savedUsd != null ? t("ov.money_saved", { n: fmtUsd(d.savedUsd) })
-                : (d.netSavedUsd != null ? "≈" + fmtUsd(d.netSavedUsd) + " · " + t("ov.net_priced_cost", { c: fmtUsd(d.oneTimeCostUsd || 0) }) : ""),
-            d.priceSource ? t("ses.saved_usd_tip", { s: d.priceSource }) : "",
-        ].filter(Boolean).join(" · ");
+        const savedUsdSub = d.savedUsd != null ? t("ov.money_saved", { n: fmtUsd(d.savedUsd) }) : "";
         mini(parts, t("ov.tokens_saved"), dSavedV ? fmtW(dSavedV) : null, dSavedV > 0,
             d.coverageLostFolds ? t("det.covlost_sub", { n: d.coverageLostFolds, x: fmtW(d.coverageLostFrozenTokens || 0) }) : savedUsdSub);
         // #4899 v3: the honest question — did this session's folding pay back?
@@ -3624,7 +3561,9 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         } else {
             parts.push('<div class="dim small" style="margin-top:10px">' + t("common.context") + ctxMark + ": " + fmtW(ctxVal) + "</div>");
         }
+        if ((d.retrieveCalls || 0) > 0) parts.push('<div class="dim small" style="margin-top:10px">' + t("det.ccr") + ' · <span class="mono">' + t("det.ccr_detail", { calls: d.retrieveCalls, hits: d.retrieveHits || 0, misses: d.retrieveMisses || 0 }) + "</span></div>");
         if ((d.wholeBlockRestores || 0) > 0 || (d.rangeRestores || 0) > 0) parts.push('<div class="dim small" style="margin-top:4px">' + t("det.decompress") + ' · <span class="mono">' + t("det.decompress_detail", { blocks: d.wholeBlockRestores || 0, precise: d.wholeBlockRestoresPreciseAvailable || 0, ranges: d.rangeRestores || 0 }) + "</span></div>");
+        if ((d.storedBytes || 0) > 0) parts.push('<div class="dim small" style="margin-top:4px">' + t("det.store") + ' · <span class="mono">' + fmtB(d.storedBytes) + ((d.storeBytesSaved || 0) > 0 ? " / " + fmtB(d.storeBytesSaved) + " " + t("common.saved") : "") + "</span></div>");
         parts.push("</div></div>");
         const ledger = d.ledger || {};
         const lines = ledger.lines || [];
@@ -3658,7 +3597,6 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
                 if (seam.providerSide.count > 0) sub.push(legendItem("background:#f0883e", t("det.leg_pside")));
                 if (seam.rewinds.count > 0) sub.push(legendItem("background:#57606a", t("det.leg_rewind")));
                 if (seam.client.count > 0) sub.push(legendItem("background:#0969da", t("det.leg_client")));
-                if (seam.tools.count > 0) sub.push(legendItem("background:#0e7490", t("det.leg_tools")));
                 sub.push(legendItem("background:#9aa1a8", t("det.leg_rest")));
                 parts.push('<span style="display:inline-flex;align-items:center;gap:8px;border:1px solid #d0d7de;border-radius:6px;padding:2px 8px;margin:2px 0">'
                     + legendItem("background:#8250df", t("det.cause_unattrib"))
@@ -3822,16 +3760,15 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             // tile (label · value · then the parts, top to bottom) — containment
             // rendered as layout, not as a caption floating beside the tiles.
             const plainUnattrib = () => '<div class="stat"><div class="k">' + t("det.ce_ttl") + '</div><div class="v mono">' + fmtW(tot.ttlRepay || 0) + pctIn(tot.ttlRepay || 0) + "</div></div>";
-            if (seam && (seam.missed > 0 || seam.providerTtl.count > 0 || seam.providerSide.count > 0 || seam.rewinds.count > 0 || seam.client.count > 0 || seam.tools.count > 0)) {
+            if (seam && (seam.missed > 0 || seam.providerTtl.count > 0 || seam.providerSide.count > 0 || seam.rewinds.count > 0 || seam.client.count > 0)) {
                 var uChips = [];
                 if (seam.missed > 0 || seam.suspects > 0) uChips.push('<span style="color:#cf222e" title="' + escapeHtml(t("det.attr_seam_tip")) + '">' + t("det.attr_seam") + " " + fmtW(seam.missed) + (seam.suspects > 0 ? " ×" + seam.suspects : "") + pctU(seam.missed) + "</span>");
                 if (seam.providerTtl.missed > 0 || seam.providerTtl.count > 0) uChips.push('<span style="color:#1a7f37" title="' + escapeHtml(t("det.attr_ttl_tip")) + '">' + t("det.attr_ttl") + " " + fmtW(seam.providerTtl.missed) + (seam.providerTtl.count > 0 ? " ×" + seam.providerTtl.count : "") + pctU(seam.providerTtl.missed) + "</span>");
                 if (seam.providerSide.missed > 0 || seam.providerSide.count > 0) uChips.push('<span style="color:#f0883e" title="' + escapeHtml(t("det.attr_provider_tip")) + '">' + t("det.attr_provider") + " " + fmtW(seam.providerSide.missed) + (seam.providerSide.count > 0 ? " ×" + seam.providerSide.count : "") + pctU(seam.providerSide.missed) + "</span>");
                 if (seam.rewinds.missed > 0 || seam.rewinds.count > 0) uChips.push('<span style="color:#57606a" title="' + escapeHtml(t("det.attr_rewind_tip")) + '">' + t("det.attr_rewind") + " " + fmtW(seam.rewinds.missed) + (seam.rewinds.count > 0 ? " ×" + seam.rewinds.count : "") + pctU(seam.rewinds.missed) + "</span>");
                 if (seam.client.missed > 0 || seam.client.count > 0) uChips.push('<span style="color:#0969da" title="' + escapeHtml(t("det.attr_client_tip")) + '">' + t("det.attr_client") + " " + fmtW(seam.client.missed) + (seam.client.count > 0 ? " ×" + seam.client.count : "") + pctU(seam.client.missed) + "</span>");
-                if (seam.tools.missed > 0 || seam.tools.count > 0) uChips.push('<span style="color:#0e7490" title="' + escapeHtml(t("det.attr_tools_tip")) + '">' + t("det.attr_tools") + " " + fmtW(seam.tools.missed) + (seam.tools.count > 0 ? " ×" + seam.tools.count : "") + pctU(seam.tools.missed) + "</span>");
                 if (seam.abortCorrelated > 0) uChips.push('<span style="color:#d4a72c" title="' + escapeHtml(t("det.attr_abort_tip")) + '">' + t("det.attr_abort") + " ×" + seam.abortCorrelated + "</span>");
-                var uRest = Math.max(0, (tot.ttlRepay || 0) - seam.missed - seam.providerTtl.missed - seam.providerSide.missed - seam.rewinds.missed - seam.client.missed - seam.tools.missed);
+                var uRest = Math.max(0, (tot.ttlRepay || 0) - seam.missed - seam.providerTtl.missed - seam.providerSide.missed - seam.rewinds.missed - seam.client.missed);
                 if (uRest > 8192) uChips.push('<span style="color:#9aa1a8" title="' + escapeHtml(t("det.attr_rest_tip")) + '">' + t("det.attr_rest", { x: fmtW(uRest) }) + pctU(uRest) + "</span>");
                 if (uChips.length) {
                     parts.push('<div class="stat"><div class="k">' + t("det.ce_ttl") + '</div><div class="v mono">' + fmtW(tot.ttlRepay || 0) + pctIn(tot.ttlRepay || 0) + '</div>'
@@ -3890,7 +3827,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             parts.push("</div></div>");
         }
         parts.push("</div>");
-        parts.push('<div class="det-pane" data-pane="blocks" hidden>' + buildTreePane(blocks, !!d.authoredCheckpointLanded) + "</div>");
+        parts.push('<div class="det-pane" data-pane="blocks" hidden>' + buildTreePane(blocks) + "</div>");
         parts.push('<div class="det-pane" data-pane="handoff" hidden>');
         parts.push('<div class="card"><div class="card-h"><span>' + t("det.handoff") + '</span><span class="hint">' + t("det.handoff_hint") + '</span></div><div class="card-b">');
         // #1426: copy / download actions over the rendered handoff document
@@ -4035,63 +3972,12 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         d.blockDetails.forEach((b) => { L.push(""); L.push(buildBlockMd(b)); });
         return L.join("\\n");
     }
-    // #7233: every web-panel export goes through this one saver. It prefers the
-    // File System Access API (Chromium on loopback is a secure context, so
-    // showSaveFilePicker is available) so the file lands where the user picks
-    // it; when the API is absent (Firefox/Safari, or a remote panel that is not
-    // a secure context) or the user closes the picker, it falls back to the
-    // plain blob download — byte-identical to the previous behavior.
-    async function saveBlob(blob, name) {
-        if (typeof window.showSaveFilePicker === "function") {
-            const opts = { suggestedName: name };
-            const dot = name.lastIndexOf(".");
-            if (dot > 0) {
-                const ext = "." + name.slice(dot + 1);
-                opts.types = [{ description: "File", accept: { [blob.type || "application/octet-stream"]: [ext] } }];
-            }
-            try {
-                const handle = await window.showSaveFilePicker(opts);
-                const writable = await handle.createWritable();
-                await writable.write(blob);
-                await writable.close();
-                return;
-            } catch (e) {
-                if (e && e.name === "AbortError") return; // user closed the picker - no download
-                // any other error (e.g. NotAllowedError after a fetch consumed the
-                // click's transient activation) falls through to the plain download
-            }
-        }
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = name;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 4000);
-    }
-    // #7233: session-scoped exports are named by title (what users search by) +
-    // an id prefix, not the bare UUID. The full id is dropped because the title
-    // + 8-hex prefix is what a human greps for; the picker treats it as a
-    // suggestion and the browser de-duplicates collisions on the fallback path.
-    // The slug is sanitized char-by-char (backslash-free) so it survives the
-    // WEB_CLIENT template-literal escaping: filesystem-unsafe and control chars
-    // become spaces, everything else (incl. non-ASCII titles) is kept.
-    function exportName(prefix, d) {
-        const id8 = String(d.id).slice(0, 8);
-        let slug = "";
-        if (d.title) {
-            for (const ch of String(d.title)) {
-                const code = ch.codePointAt(0);
-                const unsafe = (code === 92 || code === 47 || code === 58 || code === 42
-                    || code === 63 || code === 34 || code === 60 || code === 62 || code === 124
-                    || code < 32 || code === 127);
-                slug += unsafe ? " " : ch;
-            }
-            slug = slug.replace(/ +/g, " ").trim();
-            if (slug.length > 40) slug = slug.slice(0, 39).trimEnd() + "…";
-        }
-        return "billion-context-" + prefix + (slug ? "-" + slug : "") + "-" + id8 + ".md";
+    // #3057 report export: MD/SVG render server-side (/__bili/session-report); the browser downloads MD and rasterizes the closed-vector SVG to PNG.
+    function downloadUrl(url, name) {
+        var a = document.createElement("a");
+        a.href = url; a.download = name;
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
     }
     function svgToPngBlob(svgStr, w, h) {
         return new Promise(function (resolve, reject) {
@@ -4126,7 +4012,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             try {
                 var r = await json(API_ROOT + "/session-report?format=md&" + q);
                 if (!r || typeof r.md !== "string") throw new Error("no report");
-                await saveBlob(new Blob([r.md], { type: "text/markdown;charset=utf-8" }), base + ".md");
+                downloadUrl(URL.createObjectURL(new Blob([r.md], { type: "text/markdown;charset=utf-8" })), base + ".md");
             } catch (e) { toast(t("toast.failed", { msg: e.message }), "err"); } finally { busy(mdBtn, false); }
         });
         if (pngBtn) pngBtn.addEventListener("click", async function () {
@@ -4135,7 +4021,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
                 var r = await json(API_ROOT + "/session-report?format=svg&" + q);
                 if (!r || !r.svg) throw new Error("no report");
                 var blob = await svgToPngBlob(r.svg, r.w || 920, r.h || 800);
-                await saveBlob(blob, base + ".png");
+                downloadUrl(URL.createObjectURL(blob), base + ".png");
             } catch (e) { toast(t("toast.failed", { msg: e.message }), "err"); } finally { busy(pngBtn, false); }
         });
     }
@@ -4145,7 +4031,14 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         if (cp) cp.addEventListener("click", () => copyText(buildBlocksMd(d), cp));
         const dl = $("blocks-dl");
         if (dl) dl.addEventListener("click", () => {
-            saveBlob(new Blob([buildBlocksMd(d)], { type: "text/markdown;charset=utf-8" }), exportName("blocks", d));
+            const url = URL.createObjectURL(new Blob([buildBlocksMd(d)], { type: "text/markdown;charset=utf-8" }));
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = "billion-context-blocks-" + String(d.id).replace(/[^A-Za-z0-9._-]/g, "_") + ".md";
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 4000);
         });
         // Per-block copy buttons live inside <summary>, so stop propagation/toggle.
         document.querySelectorAll(".blk-copy").forEach((btn) => {
@@ -4496,7 +4389,12 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             busy(dlB, true);
             try {
                 const md = await grab();
-                await saveBlob(new Blob([md], { type: "text/markdown;charset=utf-8" }), exportName("cacherpt", d));
+                const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
+                const a = document.createElement("a");
+                a.href = URL.createObjectURL(blob);
+                a.download = "billion-context-cacherpt-" + String(d.id).replace(/[^A-Za-z0-9._-]/g, "_") + ".md";
+                document.body.appendChild(a); a.click(); a.remove();
+                setTimeout(() => URL.revokeObjectURL(a.href), 4000);
             } catch (e) { toast(t("toast.failed", { msg: e.message }), "err"); } finally { busy(dlB, false); }
         });
     }
@@ -4574,18 +4472,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         });
         document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") hideQTip(); });
         window.addEventListener("hashchange", hideQTip);
-        if (dlBtn) dlBtn.addEventListener("click", async () => {
-            // #7233: let the server write to Downloads and reveal the file. Fall
-            // back to the original blob download if the route is unavailable
-            // (older server, or a write/reveal failure).
-            try {
-                const r = await json(API_ROOT + "/sessions/" + encodeURIComponent(String(d.id)) + "/handoff/export", { method: "POST" });
-                const savedPath = r && typeof r.path === "string" ? r.path : "";
-                toast(r && r.revealed === false
-                    ? t("det.handoff_exported_no_reveal", { path: savedPath })
-                    : t("det.handoff_exported", { path: savedPath }), "ok");
-                return;
-            } catch { }
+        if (dlBtn) dlBtn.addEventListener("click", () => {
             const url = URL.createObjectURL(new Blob([md], { type: "text/markdown;charset=utf-8" }));
             const a = document.createElement("a");
             a.href = url;
@@ -4709,9 +4596,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
     // signature scheme with its effective policy, remembered refusals, and —
     // for the BUILT-IN scheme only — a copy-ready passthrough snippet (other
     // schemes show an awaiting-re-signer hint: no config can pass them
-    // through, #2090 owner ruling). #4632: schemes whose registry entry
-    // carries a status note (deliberately blocked channels) render it under
-    // their row, localized by the panel locale.
+    // through, #2090 owner ruling).
     async function loadResign() {
         const box = $("resign-body");
         if (!box) return;
@@ -4761,7 +4646,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
                         sp.textContent = t("common.copy");
                         btn.appendChild(sp);
                         row.appendChild(btn);
-                    } else if (!(s.known && s.known.note)) {
+                    } else {
                         const hint = document.createElement("span");
                         hint.className = "dim small";
                         hint.textContent = t("cfg.resign_awaiting");
@@ -4770,15 +4655,6 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
                 }
             }
             box.appendChild(row);
-            // #4632: registry status note (deliberately blocked channel) under
-            // its row; zh panel gets noteZh when present.
-            const knownNote = s.known && typeof s.known === "object" ? (locale === "zh-CN" ? (s.known.noteZh || s.known.note) : s.known.note) : undefined;
-            if (knownNote) {
-                const noteEl = document.createElement("div");
-                noteEl.className = "dim small";
-                noteEl.textContent = knownNote;
-                box.appendChild(noteEl);
-            }
         }
         if (!anyPending && Object.keys(pending).length === 0) {
             const el = document.createElement("div");
@@ -4890,9 +4766,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             mitmInp.value = (m && Array.isArray(m.domains)) ? m.domains.filter((x) => typeof x === "string").join(", ") : "";
             const ds = (draft.dsh && typeof draft.dsh === "object" && !Array.isArray(draft.dsh)) ? draft.dsh : null;
             dshCtxRow.inp.checked = ds ? ds.contextTab !== false : true;
-            dshSetRow.inp.checked = ds ? ds.settingsTab !== false : true;
             dshLblInp.value = (ds && typeof ds.contextTabLabel === "string") ? ds.contextTabLabel : "";
-            dshKccRow.inp.checked = ds ? ds.keepCommandCompact === true : false;
         }
         function commit(mutate) {
             const fresh = freshDraft();
@@ -4965,17 +4839,6 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         dshCtxHint.className = "dim small";
         dshCtxHint.textContent = t("cfg.q_dsh_ctxtab_hint");
         dshCtxRow.ctl.appendChild(dshCtxHint);
-        const dshSetRow = row("quick-dsh-settingstab", t("cfg.q_dsh_settingstab"));
-        qCtrls.push(dshSetRow.inp);
-        dshSetRow.inp.addEventListener("change", () => commit((d) => {
-            const ds = (d.dsh && typeof d.dsh === "object" && !Array.isArray(d.dsh)) ? d.dsh : {};
-            if (dshSetRow.inp.checked) delete ds.settingsTab; else ds.settingsTab = false;
-            if (Object.keys(ds).length === 0) delete d.dsh; else d.dsh = ds;
-        }));
-        const dshSetHint = document.createElement("span");
-        dshSetHint.className = "dim small";
-        dshSetHint.textContent = t("cfg.q_dsh_settingstab_hint");
-        dshSetRow.ctl.appendChild(dshSetHint);
         const dshLblInp = textRow("quick-dsh-ctxtab-label", t("cfg.q_dsh_ctxtab_label"));
         qCtrls.push(dshLblInp);
         dshLblInp.addEventListener("change", () => commit((d) => {
@@ -4984,17 +4847,6 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             if (v.length > 0) ds.contextTabLabel = v; else delete ds.contextTabLabel;
             if (Object.keys(ds).length === 0) delete d.dsh; else d.dsh = ds;
         }));
-        const dshKccRow = row("quick-dsh-keepcompact", t("cfg.q_dsh_keepcompact"));
-        qCtrls.push(dshKccRow.inp);
-        dshKccRow.inp.addEventListener("change", () => commit((d) => {
-            const ds = (d.dsh && typeof d.dsh === "object" && !Array.isArray(d.dsh)) ? d.dsh : {};
-            if (dshKccRow.inp.checked) ds.keepCommandCompact = true; else delete ds.keepCommandCompact;
-            if (Object.keys(ds).length === 0) delete d.dsh; else d.dsh = ds;
-        }));
-        const dshKccHint = document.createElement("span");
-        dshKccHint.className = "dim small";
-        dshKccHint.textContent = t("cfg.q_dsh_keepcompact_hint");
-        dshKccRow.ctl.appendChild(dshKccHint);
         const abRow = row("quick-absorb", t("cfg.q_absorb"));
         qCtrls.push(abRow.inp);
         abRow.inp.addEventListener("change", () => commit((d) => {
@@ -5748,7 +5600,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             if (!isNaN(v) && v >= 0 && v !== SUMFLOOR_DEFAULT) d.compress.minSummaryLength = v;
             else { delete d.compress.minSummaryLength; sumfloor.value = String(SUMFLOOR_DEFAULT); }
         }));
-        const NEVER_DEFAULT = ["decompress", "search_context", "read", "read_file", "bash"];
+        const NEVER_DEFAULT = ["decompress", "search_context", "read", "bash"];
         const neInp = textRow("quick-never", t("cfg.q_never"), t("cfg.q_never_ph"));
         qCtrls.push(neInp);
         const neNote = document.createElement("div");
@@ -6060,8 +5912,6 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             const el = $(id);
             if (el) el.addEventListener("change", () => refreshSessions(false, 1));
         });
-        const sesChildren = $("ses-children");
-        if (sesChildren) sesChildren.addEventListener("change", () => refreshSessions(false, 1));
         const reset = $("ses-reset-filters");
         if (reset) reset.addEventListener("click", resetSessionFilters);
         const prev = $("ses-prev");
@@ -6108,7 +5958,13 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
                     const unreadable = response.headers.get("x-bili-log-incomplete");
                     if (unreadable) toast(t("logs.incomplete", { n: unreadable }), "err");
                     const blob = await response.blob();
-                    await saveBlob(blob, all ? "billion-context-full-log.txt" : "billion-context-log.txt");
+                    const a = document.createElement("a");
+                    a.href = URL.createObjectURL(blob);
+                    a.download = all ? "billion-context-full-log.txt" : "billion-context-log.txt";
+                    document.body.appendChild(a);
+                    a.click();
+                    a.remove();
+                    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
                 } catch (e) {
                     toast(t("toast.failed", { msg: e.message }), "err");
                 } finally {

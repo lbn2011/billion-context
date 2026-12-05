@@ -76,7 +76,7 @@ import {
     type EgressUsageRow,
 } from "./egress-usage.js";
 import { recordIntegrityOutcome, recordSecondProcessOwner, recordBackupOutcome } from "./runtime-status.js";
-import { integrityModeFor, writeIntegrityCache, scheduleBackgroundIntegrityCheck, backgroundIntegrityInflightForTests, noteIntegrityCheckRun } from "./integrity-check.js";
+import { integrityModeFor, writeIntegrityCache, scheduleBackgroundIntegrityCheck, backgroundIntegrityInflightForTests, noteIntegrityCheckRun, startPeriodicIntegrityRecheck } from "./integrity-check.js";
 import { sqliteCorruptionDetail } from "./sqlite-errors.js";
 import { discoverLiveInstances, getOwnInstanceId, listInstances, type ProxyInstanceFile, type RegistryEntry } from "../instance.js";
 import type { RefHistoryCollision } from "../session.js";
@@ -760,6 +760,14 @@ export class UnifiedStore {
      * verdict may be cached: the file moved outside this process's verified
      * writes, so every cache write site defers to the next boot's fresh scan. */
     private sawForeignWriter = false;
+    /** #8168: the stop handle for the periodic runtime recheck timer started
+     * in open(). Corruption that lands AFTER a healthy boot (a second writer,
+     * a single-write bug, a bit flip) is invisible to the boot-time scan; this
+     * timer re-runs the background quick_check every ~15 min for the store's
+     * lifetime so the owning process finds it within N minutes instead of at
+     * the next boot. close() stops it. Null only after close (or under
+     * BILI_STORAGE_QUICK_CHECK=0, where it is a no-op handle). */
+    private integrityRecheckStop: (() => void) | null = null;
     /** #5539 secondary finding: releaseContent runs once per released hash
      * (~3K/turn on busy sessions); per-call prepare() measured ~7x slower than
      * reuse in the field report (0.063 vs 0.009 ms/call). The db handle is
@@ -1116,6 +1124,23 @@ export class UnifiedStore {
             () => store.activeForeignWriter(),
             (pid) => store.noteForeignWriterSeen(pid),
         );
+        // #8168: the boot-time scan (sync or background) covers only the file
+        // state AT open. Corruption that lands later — the #8168 incident's
+        // second writer, a future single-write bug, a hardware bit flip — is
+        // invisible to it and, with no runtime recheck, stays undetected until
+        // the next boot (unbounded delay; the incident ran 9 h before a THIRD
+        // process's boot scan found it). Re-schedule the SAME background check
+        // periodically for the store's lifetime: the owning process now finds
+        // runtime corruption within ~15 min and alarms it (ALARM-only, no
+        // boot-block, no file moves — the 2026-10-30 policy is unchanged).
+        // close() stops the timer. Runs for sync-mode stores too — a small
+        // store that booted healthy is exactly the #8168 shape.
+        store.integrityRecheckStop = startPeriodicIntegrityRecheck(
+            path,
+            (ok) => { if (ok) store.noteIntegrityOk(); },
+            () => store.activeForeignWriter(),
+            (pid) => store.noteForeignWriterSeen(pid),
+        );
         return store;
     }
 
@@ -1167,6 +1192,14 @@ export class UnifiedStore {
     }
 
     close(): void {
+        // #8168: stop the periodic runtime recheck FIRST — no new background
+        // check may be scheduled once the store is closing. A check already in
+        // flight is left to finish (the close-time cache refresh below already
+        // defers to it via backgroundIntegrityInflightForTests).
+        if (this.integrityRecheckStop !== null) {
+            this.integrityRecheckStop();
+            this.integrityRecheckStop = null;
+        }
         // #3250: converge the WAL before releasing the handle so a clean exit
         // leaves nothing for the next boot's recovery to replay. Same isolation
         // as open(): a checkpoint hiccup logs and never throws — callers treat
@@ -1900,12 +1933,28 @@ export class UnifiedStore {
                 const existingIdentity = this.db.prepare(
                     "SELECT 1 FROM messages WHERE session_id = ? AND msg_id = ? AND identity = ?",
                 );
+                // A plan can carry the same identity twice: the client
+                // re-sent two byte-identical messages in one save, or a
+                // re-derived tail repeats inside itself. The second row
+                // would be dropped by UNIQUE(session_id, msg_id,
+                // content_hash) while its tailSeqs slot stayed behind,
+                // pointing at nothing — the read view loses an entry and the
+                // sampled digest reports drift. The planner cannot see this
+                // (it works on the wire, not on rows), so the guard is here:
+                // any duplicate inside the plan falls back to the full path,
+                // whose `intern` maps both slots onto one row and keeps both
+                // pointers.
+                const seenIdentity = new Set<string>();
                 for (const m of input.messages) {
                     if (!m.contentHash) return false;
+                    const identity = m.identity ?? identityOfStoredContent(m.content);
+                    const planKey = `${m.msgId}\u0000${identity}`;
+                    if (seenIdentity.has(planKey)) return false;
+                    seenIdentity.add(planKey);
                     // #4390: join on identity (position-independent). Retired
                     // rows count as existing — a rewind-redo falls back to the
                     // full path, which reactivates the tombstone in place.
-                    if (existingIdentity.get(s.sessionId, m.msgId, m.identity ?? identityOfStoredContent(m.content))) return false;
+                    if (existingIdentity.get(s.sessionId, m.msgId, identity)) return false;
                 }
                 // Placeholder→absolute renumber: the plan emitted
                 // watermark+1.. under the aligned assumption; anchoring at
@@ -3816,8 +3865,10 @@ export class UnifiedStore {
 
     /** #3248 lane-ownership probe for the message sweep (#3285): every ext
      *  key the incremental lane persists is "inc:"-prefixed, so any such key
-     *  marks a session whose messages table the lane consumes positionally. */
-    private hasLaneExt(sessionId: string): boolean {
+     *  marks a session whose messages table the lane consumes positionally.
+     *  Also used by the legacy-fork-adopt gate (#8212) to refuse adoption
+     *  onto a lane-owned raw key. */
+    hasLaneExt(sessionId: string): boolean {
         return this.db.prepare("SELECT 1 FROM session_ext WHERE session_id = ? AND key LIKE 'inc:%' LIMIT 1").get(sessionId) !== undefined;
     }
 
@@ -5557,6 +5608,50 @@ export class UnifiedStore {
         return (this.db.prepare("SELECT session_id FROM sessions ORDER BY session_id").all() as { session_id: string }[]).map(
             (r) => r.session_id,
         );
+    }
+
+    /** #8206: indexed prefix scan for `|sub:` sibling rows updated strictly
+     *  after `afterUpdatedAt`. Uses PRIMARY KEY range bounds (`:` → `;`) so
+     *  sessions with no siblings touch one leaf page. */
+    listSubLanesAfter(rawId: string, afterUpdatedAt: number): { sessionId: string; updatedAt: number; blocks: number }[] {
+        const prefix = `${rawId}|sub:`;
+        const upper = `${rawId}|sub;`;
+        if (!this.legacyTablesPresent) {
+            const rows = this.db
+                .prepare(
+                    `SELECT session_id AS sessionId, updated_at AS updatedAt
+                       FROM sessions
+                      WHERE session_id >= ? AND session_id < ? AND updated_at > ?
+                      ORDER BY updated_at DESC`,
+                )
+                .all(prefix, upper, afterUpdatedAt) as { sessionId: string; updatedAt: number }[];
+            return rows.map((r) => ({ sessionId: r.sessionId, updatedAt: r.updatedAt, blocks: 0 }));
+        }
+        return this.db
+            .prepare(
+                `SELECT s.session_id AS sessionId, s.updated_at AS updatedAt,
+                        (SELECT COUNT(*) FROM blocks b WHERE b.session_id = s.session_id) AS blocks
+                   FROM sessions s
+                  WHERE s.session_id >= ? AND s.session_id < ? AND s.updated_at > ?
+                  ORDER BY s.updated_at DESC`,
+            )
+            .all(prefix, upper, afterUpdatedAt) as { sessionId: string; updatedAt: number; blocks: number }[];
+    }
+
+    /** #8206: last `limit` live non-summary ingested message identities for a
+     *  session, oldest-to-newest. Reads only `messages` (no CAS hydration). */
+    tailMessageIdentities(sessionId: string, limit: number): { msgId: string; identity: string }[] {
+        if (!this.legacyTablesPresent || limit <= 0) return [];
+        const rows = this.db
+            .prepare(
+                `SELECT msg_id, identity
+                   FROM messages
+                  WHERE session_id = ? AND retired_at IS NULL AND msg_id NOT LIKE 'acp_summary_%'
+                  ORDER BY seq DESC
+                  LIMIT ?`,
+            )
+            .all(sessionId, limit) as { msg_id: string; identity: string }[];
+        return rows.reverse().map((r) => ({ msgId: r.msg_id, identity: r.identity }));
     }
 
     /** Identity lookup (#2960 R2.1): resolve the durable (namespace,

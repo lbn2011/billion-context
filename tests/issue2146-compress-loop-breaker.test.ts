@@ -20,7 +20,7 @@ function makeSession(): Session {
     return {
         id: `issue2146-${randomUUID()}`,
         meta: {},
-        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 15000, compressCreditTokens: 0, contextTokens: 0, rangeRestores: 0 },
+        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 15000, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
         metadata: {},
         state: createInitialState(),
         createdAt: Date.now(),
@@ -72,36 +72,41 @@ test("#2146: distinct-spec failure streak arms the circuit breaker at 3", () => 
     assert.match(f3, /COMPRESS CIRCUIT BREAKER: 3 consecutive/, "third consecutive failure on a THIRD distinct spec arms the breaker");
     assert.match(f3, /STOP calling compress/, "breaker demands a full stop");
 
+    // #7418 Option A: once armed, the 4th call is BLOCKED before execution —
+    // the armed refusal replaces the "4 consecutive" failure receipt. The
+    // blocked call does not call noteCompressLoopFailure, so the streak stays
+    // at 3 (it does not keep climbing on blocked calls).
     const f4 = applyRanges(parseCompressInput(compressArgs("m00001", "m00002")), ctx).text;
-    // #7821: armed refusals no longer increment the streak (they would re-arm
-    // the decay timer and hide the cause). The count stays at the threshold
-    // while armed, so the decay can actually elapse.
-    assert.match(f4, /COMPRESS CIRCUIT BREAKER: 3 consecutive/, "count stays at threshold while armed (#7821)");
+    assert.match(f4, /the compress circuit breaker is armed \(3 consecutive failures/, "4th call is blocked while armed (#7418)");
+    assert.match(f4, /NOT because of your range selection/, "refusal states the reason is the streak, not range choice");
+    assert.equal((ctx.session.metadata["compressFailStreak"] as { n: number }).n, 3, "blocked call does not increment the streak");
 
     assert.ok(logs.some((l) => l.includes("[warn: compress-loop] circuit breaker armed after 3 consecutive")), "arm event logged for operator diagnosis");
+    assert.ok(logs.some((l) => l.includes("[acp-proxy: compress REFUSED — circuit breaker armed")), "blocked call logged for operator diagnosis");
 });
 
-test("#2146: success clears the streak; later failures start fresh", () => {
-    // #7333: 10000-char messages so the m00003–m00008 fold reclaims ≥ 4096 tok
-    // (the min-benefit floor); the small m00001/m00002 ranges stay sub-gate.
-    const msgs: CoreMessage[] = [
-        textMsg("raw_1", "assistant", "a".repeat(800)),
-        textMsg("raw_2", "assistant", "b".repeat(800)),
-    ];
-    for (let i = 3; i <= 8; i++) msgs.push(textMsg(`raw_${i}`, "assistant", "x".repeat(10000)));
-    const ctx = makeCtx(msgs);
+test("#2146: armed breaker blocks the would-be-successful call; streak holds until decay (#7418)", () => {
+    const ctx = makeCtx(fixtureMessages());
     applyRanges(parseCompressInput(compressArgs("m00001", "m00001")), ctx);
     applyRanges(parseCompressInput(compressArgs("m00002", "m00002")), ctx);
     const armed = applyRanges(parseCompressInput(compressArgs("m00001", "m00002")), ctx).text;
     assert.match(armed, /CIRCUIT BREAKER/, "precondition: streak armed");
 
+    // #7418 Option A: once armed, EVERY model-initiated compress call is
+    // refused before execution — even a large range that would be a substantial
+    // success. The "success disarms while armed" recovery path is removed:
+    // under the #7418 trigger conditions no successful spec exists, so probing
+    // just extends the loop. The breaker disarms on 10 min without a failing
+    // call (a blocked model makes no new failing call, so the quiet window runs
+    // from the last failure — bounded cycle, no deadlock).
     const ok = applyRanges(parseCompressInput(compressArgs("m00003", "m00008")), ctx).text;
-    assert.ok(ok.startsWith("[Compressed "), `large range compresses (got: ${ok.slice(0, 120)})`);
-    assert.equal(ctx.session.metadata["compressFailStreak"], undefined, "loop streak cleared on success");
+    assert.match(ok, /the compress circuit breaker is armed/, "large range is blocked while the breaker is armed (#7418)");
+    assert.match(ok, /NOT because of your range selection/, "refusal states the reason is the streak, not range choice");
+    assert.equal((ctx.session.metadata["compressFailStreak"] as { n: number }).n, 3, "blocked call does not clear the streak");
 
     const after = applyRanges(parseCompressInput(compressArgs("m00001", "m00002")), ctx).text;
-    assert.ok(after.startsWith("[Compression FAILED:"), "small range still fails after the successful compress");
-    assert.ok(!after.includes("CIRCUIT BREAKER"), "post-success failure restarts the streak at 1");
+    assert.match(after, /the compress circuit breaker is armed/, "subsequent call still blocked while armed");
+    assert.equal((ctx.session.metadata["compressFailStreak"] as { n: number }).n, 3, "streak unchanged across blocked calls");
 });
 
 test("#2146: streak decays after 10 min quiet but continues within the window", () => {
@@ -192,14 +197,7 @@ test("#2146: loopTracking:false (preflight lane) never touches the model-facing 
 });
 
 test("#2146: stale-generation receipts scrub the phantom refs; in-frontier failures keep them verbatim", () => {
-    // #7333: 10000-char messages so the clamped m00001–m00008 fold reclaims
-    // ≥ 4096 tok (the min-benefit floor).
-    const msgs: CoreMessage[] = [
-        textMsg("raw_1", "assistant", "a".repeat(800)),
-        textMsg("raw_2", "assistant", "b".repeat(800)),
-    ];
-    for (let i = 3; i <= 8; i++) msgs.push(textMsg(`raw_${i}`, "assistant", "x".repeat(10000)));
-    const ctx = makeCtx(msgs);
+    const ctx = makeCtx(fixtureMessages());
     const stale = applyRanges(parseCompressInput(compressArgs("m00010", "m00014")), ctx).text;
     assert.ok(stale.startsWith("[Compression FAILED:"), `unknown refs fail (got: ${stale.slice(0, 120)})`);
     assert.match(stale, /above this session's highest ref \(m00008\)/, "frontier diagnosis present");
@@ -212,4 +210,28 @@ test("#2146: stale-generation receipts scrub the phantom refs; in-frontier failu
     assert.match(mixed, /endId="m00009" is above this session's highest allocated ref \(m00008\)/, "the receipt names the clamp");
     assert.match(mixed, /clamped to it/, "the model is told what happened to its endpoint");
     assert.match(mixed, /m00009/, "the above-frontier endpoint stays verbatim (typo-correctable)");
+});
+
+test("#6855: clamped success headline echoes the effective end, not the requested one", () => {
+    const ctx = makeCtx(fixtureMessages());
+    // endId m00009 is above the highest allocated ref (m00008) — the kernel
+    // clamps it to m00008 and the fold succeeds.
+    const out = applyRanges(parseCompressInput(compressArgs("m00001", "m00009")), ctx).text;
+    assert.ok(out.startsWith("[Compressed "), `clamped endId still folds (got: ${out.slice(0, 120)})`);
+    // The headline must echo the EFFECTIVE (clamped) end m00008, not the
+    // requested m00009 — otherwise the model's next call starts at m00009+1,
+    // above the highest ref, which START anchors refuse (#4521).
+    assert.match(out, /^\[Compressed m00001–m00008 →/, "headline shows the clamped end, not the requested one");
+    assert.doesNotMatch(out, /^\[Compressed m00001–m00009/, "headline does NOT echo the requested (above-frontier) end");
+    // The kernel's snapped warning keeps the requested number for correlation.
+    assert.match(out, /endId="m00009" is above this session's highest allocated ref \(m00008\)/, "the warning still names the requested end");
+});
+
+test("#6855: unclamped success headline is byte-identical to the requested range", () => {
+    const ctx = makeCtx(fixtureMessages());
+    // endId m00008 is exactly the highest allocated ref — no clamp, the
+    // headline must show the requested range verbatim (no behavior drift).
+    const out = applyRanges(parseCompressInput(compressArgs("m00003", "m00008")), ctx).text;
+    assert.ok(out.startsWith("[Compressed "), `in-frontier range folds (got: ${out.slice(0, 120)})`);
+    assert.match(out, /^\[Compressed m00003–m00008 →/, "headline echoes the requested range verbatim when no clamp");
 });

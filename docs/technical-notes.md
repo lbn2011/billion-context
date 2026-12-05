@@ -338,6 +338,53 @@ bili's compression/prefix-cache accounting cannot see it. The real fix
 (materialize lineage before compression) is tracked as feature #1973. Official
 migration guide: https://developers.openai.com/api/docs/guides/migrate-to-responses
 
+## GPT-6.2 drops reasoning after prefix edits — bili folds live with it (#7144)
+
+Starting with GPT-6.2, OpenAI's Responses API **voids (deletes) reasoning items**
+after any edit to the conversation's earlier turns — the model re-derives its
+thinking from whatever visible text remains. Only OpenAI's own server-side
+compaction (`/responses/compact`, `context_management`) preserves reasoning,
+because it runs where the reasoning lives. bili's fold is exactly the kind of
+client-side prefix edit this mechanism targets: folded turns are replaced by
+the in-place block summary at the fold anchor (kernel `acp_summary`; see
+tests/responses-fold-cache-seam.test.ts, #1548), and newly forged summaries
+ride in the developer message (`devParts = [...systemParts, ...forgedSummaries, prompt]`
+in src/server/prepare-responses.ts) — a prefix rewrite in OpenAI's own
+documentation's terms. #651's reasoning drop (src/reasoning-drop.ts, default
+on, threshold 2048 chars) is the same kind of edit: the first closed-turn
+drop on a GPT-6.2 session voids the live reasoning after it, even if no fold
+ever happens.
+
+Consequence, precisely scoped: on responses-wire sessions with GPT-6.2 or
+later, every bili fold (and every #651 drop) invalidates the *live* reasoning
+items after the edit point; the model continues from summaries + visible tail
+messages and may re-derive earlier thinking (OpenAI's documented failure
+mode: answer quality can decline and the model burns tokens repeating earlier
+work). Closed/older turns were already subject to the same loss for **every**
+model under bili's design — this is not a new damage axis. The retention tail
+is a dial, not a contract: `compress.preserveRecentMessages: 0` (the initial
+version's posture) folds the whole history and runs the model on summaries
+alone, so GPT-6.2's worst case sits inside a configuration the tool already
+legitimately supports. It only moves the dial down, server-side, for the
+reasoning portion.
+
+**Decision (owner, 2026-11-19, #7144): accept the status quo — document,
+do not gate.** Impact is bounded, and for strong models losing a segment of
+thinking is cheap: the next tool result re-anchors the derivation. If a
+measurable symptom appears (long chained-reasoning tasks re-deriving deep
+thinking between folds, visible token blowup), the cheap levers exist in order:
+(1) a quiet-moment fold gate — defer folds while the tail is a consecutive
+pure-thinking run, emergency fallback unchanged; (2) `compress.reasoning.drop:
+false` for gpt-6.2+ sessions to stop the #651 edits; (3) delegating
+compaction to the official `/responses/compact` — the only lossless path, but
+it requires server-held state (`previous_response_id`), which contradicts the
+stateless replay design above (#1954) and is a separate, larger feature.
+(Note: bili's existing `/responses/compact` handling in src/codex-compact.ts
+*fakes* the compact response for codex; it never calls OpenAI's endpoint.)
+
+Official docs: https://developers.openai.com/api/docs/guides/keep-prefix-unchanged.md
+and https://developers.openai.com/api/docs/guides/latest-model#gpt-6.2-astra-whats-new
+
 ## Single-writer: who owns which copy (#991)
 
 Every bili presence on a machine has exactly **one writer** — the thing
@@ -630,9 +677,9 @@ Design (`src/uncovered.ts`, host-side only, no kernel change):
 - `uncoveredHistoryRuns()`: walk the message array for entries outside every active block's coverage (the `collectVisible` predicate), group contiguous runs, then classify each run: skip if any current offer covers part of it (the model can act on it now); otherwise diff TWO `core.processTurn` passes over a `structuredClone(state)` — normal config vs relaxed `{preserveRecentMessages: 0, preserveRecentTokens: 0}` — and treat refs offered only in the relaxed pass as zone-hidden (inside the protected recent window). The empirical zone diff deliberately re-uses the kernel's own protected-zone rules instead of copying them, so it self-maintains as those rules evolve (over-approximation errs toward under-reporting). Runs below `VIABLE_RANGE_MIN_TOKENS` (200) stay silent. A caller that already ran the normal offer pass may pass it via `normalRanges` (array = trust-and-reuse, even empty; undefined = no caller data, audit runs its own pass) so acp_status pays ONE extra `processTurn`, not two. Whole function is advisory: any throw degrades to "no runs found" and never breaks receipts or status.
 - **acp_status** gains an additive `UNCOVERED HISTORY` section (top-5 runs by tokens, rest counted) listing mass that sits outside every active block AND is absent from the live Compressible-ranges list above — including isolated sub-gate runs between covered blocks that no merge will ever fold (the permanent-hole class of #4331 / #847). Named for visibility, explicitly not as fold suggestions; rows drill down via `scope:"uncompressed"` unchanged.
 - **Tier-2 coverage invariant (reviewed, pinned by P4)**: the audit's covered-set is `coveredMessageIds` = the union of ACTIVE blocks' `effectiveMessageIds` with NO child recursion (kernel/src/state.ts:57-64). That is safe because every block-creation path unions consumed children's `effectiveMessageIds` into the new parent (kernel/src/unit-projection.ts:178-183) and deactivates the children (kernel/src/compress.ts:1578-1581) — a T2/T3 parent therefore carries its full distilled span in the state model, and hydration preserves it (whole state JSON). DB-side walks of `blocks.payload_json` do NOT have that property and need `directBlockIds` recursion (the reason an earlier independent attempt carried one); the state model does not.
-- **postCompressTail**: on clean whole-offer exhaustion with no tier distillation, the audit runs before the verdict. Runs found AND totalling ≥ `UNCOVERED_RECEIPT_FLOOR_TOKENS` (10K, receipt-only) → honest text naming them ("not at its minimum", pointer to acp_status). Below the floor — or with no runs — the verbatim #1387 contract string fires byte-stable, exactly as on master: small declined leftovers must not re-nag on every fold (pi #521 rule), while material leaks override it. The floor is deliberately NOT applied to the acp_status section: an explicit inspection surface is not a nag surface, and option 1 of #4331 specified no size gate there. The 10K total is a product value pending owner ack (matches the reviewer's independent pick).
+- **postCompressTail**: on clean whole-offer exhaustion with no tier distillation, the audit runs before the verdict. Runs found AND totalling ≥ `UNCOVERED_RECEIPT_FLOOR_TOKENS` (10K, receipt-only) → honest text naming them ("not at its minimum", pointer to acp_status) — UNLESS every reported run sits below `compress.minCompressRange` in chars (each run's `chars` mirrors the kernel gate sum exactly, Σ `msg.text.length`; a solo submission of any such run fails the gate by construction — only a multi-range batch summing across runs could clear it, which the receipt does not offer handles for): then no single run can be folded right now, so the receipt keeps the honest mass report but drops the refs, the minimum claim, and the inspection pointer, ending on the contract stop phrase (#5872: the work-order wording with copyable handles was what drove 187 single-message compress retries after a successful fold). With ANY foldable run present the legacy wording stays byte-stable (#4331 pin). Below the floor — or with no runs — the verbatim #1387 contract string fires byte-stable, exactly as on master: small declined leftovers must not re-nag on every fold (pi #521 rule), while material leaks override it. The floor is deliberately NOT applied to the acp_status section: an explicit inspection surface is not a nag surface, and option 1 of #4331 specified no size gate there. The 10K total is a product value pending owner ack (matches the reviewer's independent pick).
 
-Behavior change (disclosed): old = unconditional "already at its minimum" on offer exhaustion; new = that claim only when the global audit verifies it AND the uncovered mass clears the 10K receipt floor — below the floor the receipt is byte-identical to master (so `tests/compress-success-tail.test.ts` stays at master bytes, zero diff), and its #2404/#1387 sub-floor residue fixtures now double as the floor's pins. Sub-gate residue became visible in acp_status (previously invisible on every surface). No config/env surface added; nudge prompt text untouched (kernel-owned). Known limitation left as a separate observation: the receipt's remaining-calc removes a WHOLE offered batch when any submitted span overlaps it, so a partially-folded merged batch can under-report rather than over-report.
+Behavior change (disclosed): old = unconditional "already at its minimum" on offer exhaustion; new = that claim only when the global audit verifies it AND the uncovered mass clears the 10K receipt floor — below the floor the receipt is byte-identical to master (so `tests/compress-success-tail.test.ts` stays at master bytes, zero diff), and its #2404/#1387 sub-floor residue fixtures now double as the floor's pins. Sub-gate residue became visible in acp_status (previously invisible on every surface). #5872 adds a second behavior change to this same surface: when EVERY reported run is below the fold-size gate, the success-tail receipt no longer claims "not at its minimum", names refs, or points at acp_status — it reports the mass, states the gate, and ends with "Continue the task without compressing"; receipts where any run is foldable are byte-identical to pre-#5872. No config/env surface added; nudge prompt text untouched (kernel-owned). Known limitation left as a separate observation: the receipt's remaining-calc removes a WHOLE offered batch when any submitted span overlaps it, so a partially-folded merged batch can under-report rather than over-report.
 
 Tests: `tests/issue4331-uncovered-history.test.ts` (hole session → honest verdict + named span; drained session → verbatim contract string; sub-floor silence; tier precedence; **tier-2 distillation coverage pin** — three T1s distilled into one T2 parent via the real host path must not leak child spans into the audit; both acp_status directions; formatter caps) + `tests/compress-success-tail.test.ts` UNCHANGED from master (its < 10K-residue fixtures pin the floor), `tests/issue2029-status-baseline-provenance.test.ts` (every status-reader kernel call feeds the provenance baseline), `tests/issue847-compress-failure-guards.test.ts` (sub-gate residue visible in the diagnostic, still never offered).
 

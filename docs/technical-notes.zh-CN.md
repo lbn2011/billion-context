@@ -18,26 +18,24 @@ fork 继承依据子会话重放内容判断保留的压缩块，不直接沿用
 
 ## 代理复用与附着门禁(#1225、#1335、#1232、#1660)
 
-原生 hook 可以附着到已在运行的代理而不自己拉起 —— 仅当通过下面的生命周期门禁。复用基于身份(#1225):只有当既有代理运行的是**同一份代码**(入口脚本 sha256,记录在实例文件里)、**lane 兼容**(每个启动器声明其客户端 lane,两个*不同声明的* lane 永不共享;未声明 lane 的实例是手工拉起的用户主权区守护进程,在该轴上通配)、**且通过生命周期门禁**(见下:armed 父进程 pid 看门狗 `watchdog.armed == true`,即由带父 pid 的启动器拉起、随最后一个附着会话消亡;**或**属用户主权区实例(无 launch token —— 手工 `bili start`,无论是否声明 lane)按定义豁免,#1660/#4368)时才附着。#1225 之前写入的实例没有代码指纹,因此永不附着:重建或更新后的安装下次启动总会拉起新代理,修复立即生效而不是静默服务旧代码。
+原生 hook 可以附着到已在运行的代理而不自己拉起 —— 仅当通过下面的生命周期门禁。复用基于身份(#1225):只有当既有代理运行的是**同一份代码**(入口脚本 sha256,记录在实例文件里)、**lane 兼容**(每个启动器声明其客户端 lane,两个*不同声明的* lane 永不共享;未声明 lane 的实例是手工拉起的用户主权区守护进程,在该轴上通配)、**且通过生命周期门禁**(见下:armed 父进程 pid 看门狗 `watchdog.armed == true`,即由带父 pid 的启动器拉起、随最后一个附着会话消亡;**或**属用户主权区实例 —— 无 lane、无 launch token —— 按定义豁免,#1660)时才附着。#1225 之前写入的实例没有代码指纹,因此永不附着:重建或更新后的安装下次启动总会拉起新代理,修复立即生效而不是静默服务旧代码。
 
 | 监听者 | 附着? | 原因 |
 |---|---|---|
 | 本会话拉起的代理 | ✅ | 出生即 armed |
 | 其他会话的 armed 共享代理(watcher 集,#1186) | ✅ | 共享本就是设计 |
-| 手工 `bili start` 常驻守护进程(用户主权区,#1660) | 🔶 视情况 | **用户主权区**实例(无 launch token——无论是否声明车道,#4368):一台**已武装**的(受管共享代理,#1225)会被任何兼容 client lane 搭车;一台**未武装**但声明了**自己车道**的,会被该车道的 hook 附着(它是该车道指定目标,#4368);一台**未武装**且车道不匹配的手动守护在默认(`attachPolicy: own-lane`,#2877)下**不会**被 lane 型 hook 搭车 —— 它自行派生。仅在 `attachPolicy: global-fallback`(pre-#2877)或 `attachExternal=1` 下被搭。无论哪种,寿命与版本由你自己负责 |
+| 手工 `bili start` 常驻守护进程(用户主权区,#1660) | 🔶 视情况 | **用户主权区**实例(无 lane、无 launch token):一台**已武装**的(受管共享代理,#1225)会被任何兼容 client lane 搭车;一台**未武装**的手动守护在默认(`attachPolicy: own-lane`,#2877)下**不会**被 lane 型 hook 搭车 —— 它自行派生。仅在 `attachPolicy: global-fallback`(pre-#2877)或 `attachExternal=1` 下被搭。无论哪种,寿命与版本由你自己负责 |
 | 未武装的 **lane 型**代理(崩溃会话孤儿;pre-#1330 不可验证) | ❌ 大声拒绝 | 生命周期漂移症状(#1335):搭乘等于静默复用无人管理的代理 |
 
-hook 附着前先探测候选者的 `/__bili/health`:armed → 附着并注册 watcher(现状不变);一台**已武装的用户主权区**候选无论 lane 亲和策略都附着(受管共享代理,#1225);一台**未武装的用户主权区**(手动)候选若声明了 hook 自己的车道则直接附着(指定目标,#4368;watcher 注册被拒、宿主按 #1322 告警),车道不匹配的则仅在 `attachPolicy: global-fallback`(pre-#2877)或 `attachExternal=1` 下附着 —— 默认(`own-lane`)lane 型 hook 自行派生(#2877);未武装的 **lane 型**候选(崩溃会话孤儿,或 pre-#1330 构建根本不报 `watchdog` 字段 —— 不可验证,按 unarmed 处理)被**大声拒绝**,本会话在自管端口区自拉起代理(基准口 `18787` 或该 lane 粘性漂移记录;出生即 armed、随最后一个会话消亡,#1186 watcher 语义)。版本偏斜仍被修住:代码指纹检查先行,重建/更新后的安装即使经用户主权区豁免也永不搭乘陈旧守护进程。代价:无可附着实例时每会话多一个短命代理进程(会话状态在磁盘上共享,压缩连续性不受影响);多实例告警(#394)相应变多。**逃生舱:** 配置文件 `"native": { "attachExternal": true }` 或 `BILI_NATIVE_ATTACH_EXTERNAL=1` 把附着扩展到 *lane 型*监听者(无论看门狗状态,含 pre-#1330 构建)—— 那些守护进程的寿命与版本由你自己负责;**仅附着(#8002):** 完全找不到可附着实例时,车道降级为直连(不压缩)并持续重试附着 —— 绝不自行派生会话代理(在没有真实子进程的宿主上,例如 iOS dsh 运行时,shim 的模拟 stdin 写入会在其自身流内部异步抛出异常并杀死宿主引擎);默认(未设置)行为不变;`attachExternal` 只管辖 **lane 型**守护的*生命周期门禁*(它并不开/关对 user-zone 的附着 —— 那个轴是 `attachPolicy`);`attachUrl`(env `BILI_MCP_PROXY` / `--origin`)钉住显式目标 origin。kimi/dsh 的显式用户指定附着(`BILLION_CONTEXT_ATTACH` / 预置 `BILLION_CONTEXT_PROXY`)完全不经过发现路径,构造上豁免。
+hook 附着前先探测候选者的 `/__bili/health`:armed → 附着并注册 watcher(现状不变);一台**已武装的用户主权区**候选无论 lane 亲和策略都附着(受管共享代理,#1225);一台**未武装的用户主权区**(手动)候选仅在 `attachPolicy: global-fallback`(pre-#2877)或 `attachExternal=1` 下附着 —— 默认(`own-lane`)lane 型 hook 自行派生(#2877);未武装的 **lane 型**候选(崩溃会话孤儿,或 pre-#1330 构建根本不报 `watchdog` 字段 —— 不可验证,按 unarmed 处理)被**大声拒绝**,本会话在自管端口区自拉起代理(基准口 `18787` 或该 lane 粘性漂移记录;出生即 armed、随最后一个会话消亡,#1186 watcher 语义)。版本偏斜仍被修住:代码指纹检查先行,重建/更新后的安装即使经用户主权区豁免也永不搭乘陈旧守护进程。代价:无可附着实例时每会话多一个短命代理进程(会话状态在磁盘上共享,压缩连续性不受影响);多实例告警(#394)相应变多。**逃生舱:** 配置文件 `"native": { "attachExternal": true }` 或 `BILI_NATIVE_ATTACH_EXTERNAL=1` 把附着扩展到 *lane 型*监听者(无论看门狗状态,含 pre-#1330 构建)—— 那些守护进程的寿命与版本由你自己负责;**仅附着(#8002):** 完全找不到可附着实例时,车道降级为直连(不压缩)并持续重试附着 —— 绝不自行派生会话代理(在没有真实子进程的宿主上,例如 iOS dsh 运行时,shim 的模拟 stdin 写入会在其自身流内部异步抛出异常并杀死宿主引擎);默认(未设置)行为不变;`attachExternal` 只管辖 **lane 型**守护的*生命周期门禁*(它并不开/关对 user-zone 的附着 —— 那个轴是 `attachPolicy`);`attachUrl`(env `BILI_MCP_PROXY` / `--origin`)钉住显式目标 origin。kimi/dsh 的显式用户指定附着(`BILLION_CONTEXT_ATTACH` / 预置 `BILLION_CONTEXT_PROXY`)完全不经过发现路径,构造上豁免。
 
-附着发现在**所有**存活实例间是 lane 感知的(#1232):启动器探测实例注册表里的每一条存活记录,而不只是单个实例文件(last-writer-wins —— 并发多客户端下它可能指向别的客户端的代理),并对每个候选应用上面的门禁。兼容候选中,lane 与启动器自身声明一致的最新实例胜出;未声明 lane 的实例(用户主权区守护进程)在 lane 轴上通配,且门禁默认豁免(#1660);声明了车道的手工守护(`bili start --lane`,#4368)同样门禁豁免(无 launch token),但受车道限制——只有其自己的车道(或显式目标/列出的外来车道)可附着。`another bili instance is running` 告警(#394)也是 lane 感知的:同 lane 或无 lane 共存时触发,两个*不同声明* lane 之间保持沉默(它们的会话文件互不相交)。
-
-**复用的代理保留自己的进程内 resolver 状态(#5222)。** 附着/复用把会话交给一个*长命*进程;OS 级网络变化(WSL/VPN 切换、MagicDNS 接管)之后,该进程的 libuv 线程池 —— `dns.lookup` 与 undici 默认连接器在出站连接上共用的那个 —— 可能卡死(wedge),导致池内每次 lookup 都超时,而同机其他进程解析正常。重启*宿主*(如 DSH web)并不会刷新它:实例注册表会静默地重新收养同一个 pid。补救:重启 PROXY 进程(kill `~/.local/state/billion-context/instances/` 里记录的 pid),或让出站走上游代理(`-F` / `BILI_UPSTREAM_PROXY`,它完全跳过本地 DNS 准入)。自 #5222 起隧道准入也自我防御:当主池 lookup 耗尽重试时,在 `unresolvable` 判决前,会在一个全新的 worker 线程池上跑**一次**探测,于是卡死的代理不再误拒健康目的地(经 worker 结果放行,并打一条响亮的 warn 日志提示操作员重启代理以完全恢复 —— 在此之前出站连接仍共享卡死的池)。Phase 2(owner 决定 2026-10-31:只检测+表面化,绝不自我重启)增加一个由准入 MAIN 池结果喂给的持续卡死检测器(worker 探测缓解准入但不修复池):只有 THROW 的 lookup 才算失败(权威的空应答证明 resolver 可达),门禁 —— 至少两个不同 host 现在每次 lookup 都持续失败 ≥5 分钟(`src/resolver-wedge.ts` 的 `WEDGE_MIN_HOSTS` / `WEDGE_SUSTAIN_MS`;tracker 按 FIFO 上限 256 个用户给定 host)—— 无论本进程是否曾解析过它们:一个**天生卡死**的进程(首次启动前就被 DNS 接管,或直连出站在结构上不可能的主机)从不记录绿色,所以旧「必须先解析成功过」的门禁恰恰在它存在的场景里让告警保持沉默(#7747);从未解析过的 host 在 wire 上 + 告警/横幅/逐请求消息里被标记为 `coldStartHosts`,这样建议让出站走代理,而不是承诺一次无济于事的重启 —— 驱动 web 面板横幅、`/__bili/status` + `/__bili/overview` 上的附加 `resolverWedge` 字段(健康时为 null)、一条 `acp_status` 告警行,以及事件持续期间每 10 分钟重记一条 warn 日志;进程行为不变。
+附着发现在**所有**存活实例间是 lane 感知的(#1232):启动器探测实例注册表里的每一条存活记录,而不只是单个实例文件(last-writer-wins —— 并发多客户端下它可能指向别的客户端的代理),并对每个候选应用上面的门禁。兼容候选中,lane 与启动器自身声明一致的最新实例胜出;未声明 lane 的实例(用户主权区守护进程)在 lane 轴上通配,且门禁默认豁免(#1660)。`another bili instance is running` 告警(#394)也是 lane 感知的:同 lane 或无 lane 共存时触发,两个*不同声明* lane 之间保持沉默(它们的会话文件互不相交)。
 
 ## 共享 state 目录与多实例安全边界(#394、#1724)
 
-同一台 host 上的每个 bili 实例读写的是**同一组** per-host 存储:XDG data 目录(`~/.local/share/billion-context/` —— 会话记录、prefix-affinity)加 state 目录(`~/.local/state/billion-context/` —— 日志、实例注册表)。控制面是 lane 感知的(#1232:附着发现与 #394 共存告警都尊重已声明 lane),但**数据面没有分区** —— 既无按会话的属主,也无按 lane 的磁盘隔离。由此带来两个后果:
+同一台 host 上的每个 bili 实例读写的是**同一组** per-host 存储:XDG data 目录(`~/.local/share/billion-context/` —— 会话记录、CCR content-store、prefix-affinity)加 state 目录(`~/.local/state/billion-context/` —— 日志、实例注册表)。控制面是 lane 感知的(#1232:附着发现与 #394 共存告警都尊重已声明 lane),但**数据面没有分区** —— 既无按会话的属主,也无按 lane 的磁盘隔离。由此带来两个后果:
 
-- **跨实例会话可见。** 每个实例的 Web UI(`__bili/sessions` list / detail / logs)都会重新扫描整个共享存储,因此任何经回环可达的实例都能枚举并读取*任意*会话 —— 原始报文、压缩块 —— 无论它由该 host 上哪个其他实例/lane 创建。
+- **跨实例会话可见。** 每个实例的 Web UI(`__bili/sessions` list / detail / logs)都会重新扫描整个共享存储,因此任何经回环可达的实例都能枚举并读取*任意*会话 —— 原始报文、content-store 载荷、压缩块 —— 无论它由该 host 上哪个其他实例/lane 创建。
 - **重启 drain 竞态。** 重启时新进程在旧进程完成 flush 之前就 hydrate 了存储,last-writer-wins 可能丢掉旧进程的最终写入:tail 更新丢失,以及 provider 前缀缓存击穿(出站 body 与 provider 已缓存的前缀分叉)。#1724 的缓解措施:#405 快照计数器守卫(拒绝陈旧会话写入)、prefix-affinity union-on-write 守卫(#1737:一个实例的 flush 永不覆盖兄弟 chain)、自重启顺序修复(#1742:durable state 在替换进程 spawn 之前落盘)。host 驱动的重启(dsh 等,#991)仍依赖这些数据层守卫,因为其 kill/spawn 顺序不受 bili 控制。
 
 **安全边界:** 共享 state 面目前**仅**由管理端点的回环门禁(非回环源地址被拒绝)+ 用户 home 树下这些目录的文件系统权限保护(两个目录都在 $HOME 下)—— 没有按会话的鉴权。对**单用户 host** 这已足够。对**多用户 host** 则不够:任何能触达代理回环端口的本地账户都能读取所有用户的所有会话。这类 host 必须给这组 per-host 存储分区(按用户/按 lane 子目录)—— 即 #1724 指出的根因修复(direction #1),目前仍作为架构决策开放;Web UI scoping(#1724 direction #4)能减少跨实例浏览,但不改变这一边界。
@@ -63,8 +61,6 @@ launcher 环境变量这档覆盖纯代理客户端(无进程内插件):`bili <c
 
 Claude Code 没有进程内扩展点,所以 `bili plugin install claude` 往 `~/.claude/settings.json` 写一个受管块(env `ANTHROPIC_BASE_URL=http://127.0.0.1:<port>/bili/<upstream>`、`DISABLE_AUTO_COMPACT=1`、`SessionStart` hook),外加同样的用户级 MCP shell。hook 在首个模型请求前触发,端口解析与所有 lane 一致(#1660):显式钉死(`BILI_CLAUDE_NATIVE_PORT` > config `claude.nativePort`)→ 该确切端口**严格端口**启动(占用者被大声拒绝,#964 保留);否则骑自管区 —— 该 lane 粘性记录优先,否则基准口 `18787` —— 非严格,子进程 EADDRINUSE +1 阶梯解决碰撞,落定端口粘性记录。阶梯有一个例外(#1723):lane 端口的持有者是**不同构建**的同 lane 实例(升级重启重叠——旧版本还在排水)时,子进程等它释放(最多 5 秒)后复用*同一*端口,而不是漂移;持有者永不退出则等待预算耗尽,照旧走 +1 阶梯。代理就绪后 hook 每会话把受管 `ANTHROPIC_BASE_URL` 重钉到存活 origin(`repinClaudeManagedBaseUrl`),跳口后下次启动自愈,烘进 URL 永不与运行中代理失步。上游覆盖:`BILI_CLAUDE_UPSTREAM`(或既有 `claude.anthropicBaseUrl`)。install 不再持久化 `claude.nativePort`。`BILI_NATIVE_CLAUDE=0` 退出 —— hook 改为在同一解析端口上拉起 **passthrough** 代理(原样转发、关闭压缩)。块是纯 JSON merge/strip:外部键从不触碰,`bili plugin remove claude` 精确还原。装有原生块的机器上 `bili claude` 仍可用 —— 它用自身代理覆盖静态 URL,hook 保持休眠。
 
-**无人值守 / 会休眠的设备**(手机、NAS、深度睡眠的笔记本):lane 的 event-loop watchdog 现在通过观察**自身 tick 间隔**来检测 OS 级冻结(整个进程被挂起——主线程和 worker 全冻),此时重置基线而非自退(#7482)。因此设备休眠时存活的 lane,唤醒后依然存活——下次会话直接 attach,而不是与冷启动竞速。但 lane 的自愈仍依赖**有会话在场**来触发重生:一次*真* wedge(真死锁,不是冻结)之后,无人值守设备上没有会话,lane 的端口就会空置到下次会话启动。在这类设备上追求最大稳健性,**daemon 姿势**(`bili start --port N` + 外部监督者做健康检查与重启)仍是更安全的选择——它不依赖任何会话在场。
-
 ## 注入优先级 —— 能不写文件就不写(#535)
 
 bili 永不拥有用户数据:每个被启动的客户端都跑在**真实 home** 上,运行期写入落在用户预期的位置。把客户端指向代理时,启动器按优先级选择——**优先 env 变量**(hermes/dsh/codex 的代理/CA env;pi/omp 的 `BILI_PROVIDER_REWRITES` URL 清单,由扩展加载时经 `registerProvider` 消费),其次 **CLI 参数或扩展 API**(codex `-c key=value`、opencode 插件),最后才是**生成文件**——目前仅剩 opencode 的临时 `opencode.json`(退出即删)和 dsh 的回环例外:dsh 的 fetch 栈对回环目标无条件绕过代理 env,所以本地上游保留持久 `~/.dsh-bili` overlay 改写,直到 dsh 提供 settings-path env 或上游支持回环 opt-out。旧版本创建的 overlay 目录原地保留,绝不合并回真实 home。
@@ -85,7 +81,7 @@ bili 永不拥有用户数据:每个被启动的客户端都跑在**真实 home*
 | 代理注入的 `compress` 工具 | 无 —— agent 原生注册 4 个 ACP 工具 | 4 个上下文工具(启用时) |
 | 代理注入的 nudge | **有** —— agent 自己没有 nudge 通道,代理侧 nudge 就是主动压缩触发器(仅预检只在硬上限才触发;#451) | 有(启用时) |
 
-**为什么载体不同。** 插件模式下 agent 拥有压缩权:`compress` 调用 + 结果都在 agent 自己的历史里、每轮重发,所以摘要搭在工具调用上,agent 视图从不渲染内核的 `acp_summary` 兜底(移入本仓库的 `src/agent/pi-inprocess/messages.ts`,原 `billion-context-pi`,跳过 `acp_summary_*`)。代理模式下客户端不是 ACP 原生的,由代理在服务端执行 `compress`;工具调用从不进入客户端历史,预检块则根本没有工具调用 —— 于是内核的 `acp_summary` 消息成为唯一载体。内核把它渲染为 role `system`,但严格的 OpenAI 兼容后端(SGLang)要求 index 0 处恰好一条 system 消息,所以 `systemToUser`(`src/util.ts`)把它改声为 `user` 消息,留在原锚点位置。这使头部 system 消息(前缀缓存锚点)在压缩轮之间保持字节稳定,新块不会使整段对话前缀失效。
+**为什么载体不同。** 插件模式下 agent 拥有压缩权:`compress` 调用 + 结果都在 agent 自己的历史里、每轮重发,所以摘要搭在工具调用上,agent 视图从不渲染内核的 `acp_summary` 兜底(`billion-context-pi` 的 `src/messages.ts` 跳过 `acp_summary_*`)。代理模式下客户端不是 ACP 原生的,由代理在服务端执行 `compress`;工具调用从不进入客户端历史,预检块则根本没有工具调用 —— 于是内核的 `acp_summary` 消息成为唯一载体。内核把它渲染为 role `system`,但严格的 OpenAI 兼容后端(SGLang)要求 index 0 处恰好一条 system 消息,所以 `systemToUser`(`src/util.ts`)把它改声为 `user` 消息,留在原锚点位置。这使头部 system 消息(前缀缓存锚点)在压缩轮之间保持字节稳定,新块不会使整段对话前缀失效。
 
 **为什么是 `user`,而不是 `system` 或伪造的工具调用。** 流中间的 `system` 消息正是 SGLang 拒绝的东西(#377)。伪造一个 `compress` 工具调用是「更纯粹」的载体,但在代理模式下需要按 id 捏造 assistant `tool_calls` + user `tool_result` 对、在请求里声明该工具、还要处理没有真实调用的预检块 —— 远比改声一条独立笔记侵入得多。`user` 消息允许出现在对话任何位置,是同时满足 SGLang 单 system 规则与前缀缓存稳定的最小改动。接受的取舍:摘要是被折叠历史的替身,把它改声成 user 回合是一种模型能容忍的语义错位(它被明确标记为 `[Compressed conversation section]`)。
 
@@ -103,17 +99,15 @@ bili 永不拥有用户数据:每个被启动的客户端都跑在**真实 home*
 
 由于 `/bili/{绝对上游URL}` 只是一个 URL 前缀,任何你能控制 baseURL 的客户端都可以直连使用,不依赖钩子。把 provider 的 `baseURL` 指向 `http://<代理主机>:<端口>/bili/<上游基址>` 是远程 agent 的受支持形态(configuration.md 的 `host` 节),也是某条车道的钩子确实漏轮时的推荐兜底:压缩、计费、门禁拒绝与日志全部照常生效,因为它就是钩子改写到的同一条通道。注意:直连客户端不带插件归因头,其会话落入匿名(`pfa-*`)链,按窗口解析阶梯定窗 —— 与其它无归因流量一致(#5907)。
 
-## Responses 原生链式不支持 —— 历史必须重放(#1954)
+## GPT-6.2 前缀编辑后丢推理 —— bili 折叠接受该代价(#7144)
 
-Responses-wire 适配器(`src/server.ts` 的 `prepareResponses`、`src/loop/adapter-responses.ts` 的 `buildRequest`)是一个**无状态重放压缩器**:它把 `parsed.input` 当作*完整*对话,压缩它,然后在 `ACP_KEEP_RESPONSE_ID=1` 之外丢弃 `previous_response_id`。它不保存任何 response 谱系存储,因此**无法物化原生链式续传所引用的历史**。
+从 GPT-6.2 起,OpenAI 的 Responses API 在**对话前部轮次被修改后会作废(删除)推理项**——模型从剩余可见文本重新推导思考。只有 OpenAI 官方服务端压缩(`/responses/compact`、`context_management`)能保住推理,因为它在推理所在地运行。bili 的折叠正是这种客户端前缀编辑:被折轮次由折叠锚点处的原位块摘要(kernel `acp_summary`,见 tests/responses-fold-cache-seam.test.ts、#1548)替换,新锻造的摘要又注入 developer 消息(src/server/prepare-responses.ts 的 `devParts = [...systemParts, ...forgedSummaries, prompt]`)——按 OpenAI 自己的文档措辞就是前缀改写。#651 的推理裁剪(src/reasoning-drop.ts,默认开,阈值 2048 字符)是同类编辑:gpt-6.2 会话上第一次关闭轮裁剪就会作废其后的活推理,即使一次折叠都没发生。
 
-OpenAI 的原生链式(`store:true` + `previous_response_id`,服务端持有历史)与 bili 的客户端重放模型是互斥的范式。一个仅增量的续传(只有新轮次 + `previous_response_id`,无完整重放)因此到达上游时**既没有引用也没有被引用的轮次** —— 之前的上下文在上游被静默丢失,而请求仍返回 200。这就是 #1954 背后的机制。
+后果的精确范围:responses 线路 + GPT-6.2 及以上,每次 bili 折叠(和每次 #651 裁剪)会使编辑点之后的*活*推理项失效;模型从摘要 + 尾部可见消息继续,可能重推早先思考(OpenAI 文档载明的失效形态:回答质量可能下降,且模型花重复劳动的 token)。已关闭/较早轮次的推理在 bili 现有设计下对**所有**模型本来就有同样损失——这不是新的伤害维度。尾部保护是**可调权衡**而非契约:`compress.preserveRecentMessages: 0`(初始版本姿态)会把全部历史折掉、让模型只靠摘要干活,所以 GPT-6.2 的最坏情况落在工具本来就合法支持的配置之内,只是服务端替你把“推理部分”的保护调小了。
 
-**本 PR 交付什么(方案 A —— 仅可见性)。** 当一个非空 `previous_response_id` 被剥离时,两条路径现在都会发一条 `warn`,点名该 id 并说明后果。触发条件只看 id **本身**,不看显式 `store:true`,因为 Responses 默认存储 response —— 省略 `store` 仍让被引用的 response 在上游可解析,所以按 `store` 判断会漏掉常见情形。方案 A 不改任何转发字节、也不关闭任何东西:增量请求仍丢失历史、仍返回 200。它只是让这种丢失不再静默。
+**裁定(owner, 2026-11-19, #7144):维持现状 —— 只文档化,不加 gate。** 影响有界,对强模型丢一段思考代价低:下一个工具结果就会重新锚定推导。若出现可测症状(长链推理任务在两次折叠之间重推深度思考、token 明显翻倍),按序有现成轻杆:(1) 安静时刻折叠 gate —— 尾部为连续纯思考段时延后折叠,emergency 兑底不动;(2) gpt-6.2+ 会话设 `compress.reasoning.drop: false`,停掉 #651 这类编辑;(3) 委托官方 `/responses/compact` —— 唯一无损路径,但依赖服务端持有状态(`previous_response_id`),与无状态重放设计(#1954)矛盾,属另立的更大特性。(注意:src/codex-compact.ts 现有的 `/responses/compact` 处理是给 codex *伪造*压缩响应,从不调 OpenAI 端点。)
 
-**是观察,不是证明。** 当前构建/测试显示 codex 发 `store:false` 且从不设置 `previous_response_id`,所以这对 codex *今天*是 no-op。这是来自既有 E2E + 流量的观察,不是「没有任何客户端会链式」的证明 —— E2E 不覆盖增量链式形态。codex 是 OpenAI 自家 CLI,对着一个原生支持链式的 Responses API,所以未来版本为省 token 切换到原生续传是合理演化;在那之前这仍是一个潜在高严重度缺口。
-
-**链式客户端今天的安全选项:** 重发完整输入/输出历史(bili 照常压缩/转发),或设 `ACP_KEEP_RESPONSE_ID=1` 保留该 id —— 但在 KEEP 下被引用的历史住在服务端,bili 的压缩/前缀缓存核算看不到它。真正的修复(压缩前物化谱系)作为 feature #1973 跟踪。官方迁移指南:https://developers.openai.com/api/docs/guides/migrate-to-responses
+官方文档:https://developers.openai.com/api/docs/guides/keep-prefix-unchanged.md 与 https://developers.openai.com/api/docs/guides/latest-model#gpt-6.2-astra-whats-new
 
 ## 单写者:哪份拷贝归谁管(#991)
 
@@ -134,21 +128,11 @@ OpenAI 的原生链式(`store:true` + `previous_response_id`,服务端持有历�
 
 三种故障形态共享 `src/session-self-heal.ts` 里的同一族检测器,每请求评估一次(prepare 之后,仅有 nudge 的主车道;旁路/侧请求车道不积累信用):
 
-- **D2 僵尸插件车道** —— 插件已卸载(或 MCP 子进程已死)但已开着的客户端窗口仍带着插件绑定(粘滞 `metadata.pluginAgent`)。信号:连续 5 轮(`SELF_HEAL_WINDOW`)被 nudge、**无** `x-bili-plugin` 头、线上**无** bili 工具声明、**零**压缩缩减。补救:**降级为代理模式** —— 单点 `pluginMode` 翻转(`pluginAgent !== undefined && !pluginLaneDegraded(session)`)线上回注 ACP 工具、重新接管压缩 rewriter/absorb,并**保留 nudge**(工具回来了)。线上注入不可用时(`compress.injectTool=false` → `degradeAvailable=false`)退为**静默 nudge**。恢复:**活的**插件头(`pluginLaneRestore`,在 `pluginMode` 翻转**之前**调用,首个带头请求即恢复 plugin 模式 —— 恢复信号绝不能用粘滞 `pluginAgent`,否则降级一轮后即被自己清掉)。绑定保留、永不抹除。
+- **D2 僵尸插件车道** —— 插件已卸载(或 MCP 子进程已死)但已开着的客户端窗口仍带着插件绑定(粘滞 `metadata.pluginAgent`)。信号:连续 5 轮(`SELF_HEAL_WINDOW`)被 nudge、**无** `x-bili-plugin` 头、线上**无** bili 工具声明、**零**压缩缩减。补救:**降级为代理模式** —— 单点 `pluginMode` 翻转(`pluginAgent !== undefined && !pluginLaneDegraded(session)`)线上回注 ACP 工具、重新接管压缩 rewriter/CCR 盖章/absorb,并**保留 nudge**(工具回来了)。线上注入不可用时(`compress.injectTool=false` → `degradeAvailable=false`)退为**静默 nudge**。恢复:**活的**插件头(`pluginLaneRestore`,在 `pluginMode` 翻转**之前**调用,首个带头请求即恢复 plugin 模式 —— 恢复信号绝不能用粘滞 `pluginAgent`,否则降级一轮后即被自己清掉)。绑定保留、永不抹除。
 - **D1 nudge 空转**(非插件泛化)—— 连续 5 轮被 nudge 却零缩减、零 bili 工具调用。补救:在全部四处 `willInjectNudge` 门加 `&& !nudgeSuppressed(session)`(覆盖 emergency 路径)。恢复:任一次压缩缩减或 bili 工具调用即解除——或者在 `SELF_HEAL_SUPPRESS_CAP_MS`(10 分钟)内两者皆无时,抑制到时自解并重新武装(#3004/#3008:上下文单调增长时永远产生不了恢复证据,纯证据式解除曾把建议通道锁死一个多小时而用量停在 ~75%)。重新武装是有界的:再空转完整一个 `SELF_HEAL_WINDOW`(5 轮)才会再次抑制;决策梯的 fallback 逃逸在抑制期间仍可打出一次性 legacy 建议(`consumeFallback` 重置计数)。
 - **D3 网关杀摘要** —— **非流式** preflight 摘要以 HTTP 524/504(Cloudflare 类)死亡时不再原地重试(旧的 transient 重试对着死网关每次烧 ~100 秒);会话在**首次**命中即学习 `metadata.preflightStreamSummary = true` 并改用 SSE 重取摘要 —— 与手动 `compress.streamSummary` 旋钮(#2133)同一学习存储,自动武装。级联双向被尊重:任一级显式 `streamSummary: false`(global → provider → model)即操作员 opt-out —— 两条学习路径都不武装、已学习的旧标志被忽略(`PreflightDeps.streamSummaryOff`)。
 
 可观测:`session.metadata.selfHeal = { detected, action, since }` 进 `/__bili/sessions`、web UI 挂"自愈"徽标、每次转换一行 `[self-heal]` 日志(检测+恢复)。`bili plugin remove <client>` 尽力查询活代理(instance 文件 → `GET /__bili/sessions`,2.5 秒超时,失败静默),该客户端近 **10 分钟**内有活跃会话时打印提示。
-
-## 降级直发兜底 —— 拒绝、自愈、通告(#4516、#3304、#2924、#4079)
-
-当某条原生车道的代理不可用时,模型流量回退到直发(`directSendOrRefuse`,`src/agent/native-intercept.ts`)。那条路径是一种降级模式,带三份契约,所有车道共享(#4516 之前无门禁车道 pi/omp/opencode-V1 一份都没有 —— 一份 106 万 token 的原始历史直接骑到了 provider 身上):
-
-- **尺寸臂** —— 任何降级发送之前,body 用与 dsh 门禁相同的 doom 数学计价(`bodyProvablyOverWindow`):stage 1 是原始字节下限对窗口,stage 2 剥掉结构性媒体字节(#4111 方向:核心 TEXT 放得下的媒体重 body **不**拒)。门槛从不假设窗口低于 `MIN_ASSUMED_WINDOW_TOKENS`(1M,#4079 —— 声明的窗口可能偏小错);那个区间的 body 交给 preflight。缺数据(无 `x-bili-plugin-context-window` 头、body 不可读)对直发 fail OPEN —— 本地守卫绝不能因自己的无知而误拦。判决:422 `x-bili-gate: oversize-refusal-fallback`,可重试,按上游方言 wire 成形,消息点名 floor/core/window 与不可用原因(`bootstrap-failed` vs `dead` —— 后者仅当车道曾持有 origin 又失去它)。
-- **自愈** —— bootstrap 失败不再意味着直发终身。每个发现无活 origin 的请求在 15 秒冷却下触发 owner 的 `respawn`(singleFlight —— 并发请求共享**一次**尝试),然后在 `state.spawnWaitMs ?? readyTimeoutMs ?? 15_000` 下等那个在途尝试:pi spawn 车道设 `SPAWN_BUDGET_MS + 10 s`,让慢冷启动(#4515)被等出来而不是在通用上限处被拒。恢复无需宿主重启。
-- **通告** —— 每次进出降级状态的 TRANSITION 向 bili.log 记一行(代理恢复 / 转直发 / 拒绝),不是每请求一行;`state.lastUnavailableReason` 把 WHY 带进拒绝措辞,让用户能分清「还在启动」和「死了」。
-
-opencode V2 resolver 车道(`createLiveOriginResolver`)保留自己的探测驱动重试;本契约覆盖它们不覆盖的纯拦截路径。面板归因上报仍是 dsh 专属(见 #4516)。
 
 ## ACP 标签回声统一整治 —— 四条不变量(#2023/#2066/#2190/#2248)
 
@@ -160,22 +144,6 @@ opencode V2 resolver 车道(`createLiveOriginResolver`)保留自己的探测驱�
 4. **用户发送的消息永不被改写。** 用户自己片段的逐字回声在武装清洗下也保留(#463 豁免,按请求文本匹配,不按形状)。
 
 出口审计网(#2248)保持仅记日志:裸出口(未识别帧、解析失败)原样转发并打 `[tag-echo] raw exit` 日志,新泄漏形状可见而不改线上行为。由 `tests/unified-acp-invariants.test.ts` 钉住(8 个测试,两条 lane)。
-
-## 缓存台账累积以覆盖率为条件(#2202)
-
-台账对每个已发生的 fold 逐请求记账(每样本 `requestsAfter += 1`),面板把那个计数器变成 `netSaved = Σ (S − σ) × requestsAfter`。记账是一个*「本请求受益于该 fold」的主张* —— 只有当 fold 覆盖的字节真的搭在重发 wire 上时才成立。当宿主在 bili 不知情下移除它们(dsh 原生 compaction,#2193)时,旧计数器在一个被摧毁的基底上继续爬升:#2193 事件显示 netSaved 达 355M,而 1510 个被覆盖 id 已永久消失。
-
-修复在写侧、在主张点:`reconcileFoldCoverage` 本就在每个入站 pass 上检查这一证据,所以现在还按块把存在性记入 `session.metadata["foldCoverageByBlock"]` —— 每 blockId `{p, r, t, e}`(verbatim 在场 / 经 re-anchor 回收 / 覆盖总量 / 曾在场 latch)。台账用稀疏 `LedgerFold.bid` 把每个 fold 链到它的块(在 `recordCacheFoldsFromBlocks` 设置一次,那是 eager 代理路径与 lazy 插件模式路径的唯一咽喉点),并按实测比例 `(p + r) / t` 缩放增量:
-
-- **1** —— 全覆盖,或无可用记录 → 与 pre-#2202 计数器逐字节一致(健康会话与所有 legacy 条目);
-- **f** —— 部分覆盖 → 按比例累积;
-- **0** —— 证实覆盖丢失 → 累积冻结直到覆盖恢复。
-
-`e` latch 自校准两类:一个被覆盖 id *曾被*看见在场的 fold 可验证,所以全缺席即丢失;一个 id 创建后*从未*出现过的 fold 结构上不可验证(发折叠视图而非原始原文的 view-folding 宿主),保持现状记账而非被静默归零。覆盖丢失是活算的(`e === 1 && p + r === 0`),所以恢复时无粘滞状态即恢复累积;每次翻转发一条 warn/info 日志(`foldCoverageLostLogged` 去重键)。
-
-证据卫生镜像 #1195 守卫:侧请求形 pass(< 10 条入站消息 —— title-gen、WebSearch 细化)完全不取证据(无记录、无 backbone roll、无 drift-streak 移动、无重置),因为一个短 pass 会歪曲下一个 pass 的对齐并制造幻影全损。
-
-面板呈现把丢失的 fold 排除在头条数字之外:web 会话视图把它们显示为独立带标签的分段(行 tooltip、overview 副行、detail 统计)—— 丢失前冻结的节省仍可见,丢失后的增长停止。
 
 ## OpenAI 聊天线路的 `prompt_cache_key`:默认处处打戳,严格上游用受控 A/B 保护(#2218/#2645/#3556)
 
@@ -203,45 +171,6 @@ chat wire 上 bili 自己 vs 客户端自带:插件车道上,请求体里等于�
 
 测试:`tests/issue5079-pck-default-off.test.ts`(解析兜底、双 wire 矩阵含 bili 回显行、提示模块、默认关/auto 成对的活代理出口断言)+ `tests/issue2218-relay-affinity-signal.test.ts` 的更新矩阵。
 
-## 未覆盖历史审计 —— 诚实的最小判决(#4331)
-
-「无可压缩区间 —— 上下文已在最小」这个停止信号在结构上不可验证:它在 PRE-FOLD OFFER 耗尽时触发(`postCompressTail`,#2404 钉住),但从未有任何东西把活动块区间的并集与会话的 ref 集对比。一个活的 ZCode 会话展示了规模化失败 —— 138 个历史中部 ref(约 65K tok,约 16% 上下文)不在任何活动块里,最大连续段 `m00312`–`m00411`(100 条),而回执连声明三次全局最小。内核**确实**能在这些 span 被 offer 时找到它们(master 上已复现验证);缺的是一个全局覆盖审计,加上一个只在「最小」成立时才声称它的判决。
-
-设计(`src/uncovered.ts`,仅宿主侧,无 kernel 变更):
-
-- `uncoveredHistoryRuns()`:遍历消息数组找所有活动块覆盖之外的条目(`collectVisible` 谓词),分组连续段,然后逐段分类:若任一当前 offer 覆盖其一部分则跳过(模型现在就能对它行动);否则对 `structuredClone(state)` 跑**两遍** `core.processTurn` 求差 —— 正常配置 vs 放宽的 `{preserveRecentMessages: 0, preserveRecentTokens: 0}` —— 把只在放宽 pass 被 offer 的 ref 当作 zone-hidden(在受保护最近窗内)。经验 zone 差刻意复用内核自己的受保护 zone 规则而非复制它们,所以随那些规则演化自维护(过近似偏向少报)。低于 `VIABLE_RANGE_MIN_TOKENS`(200)的段保持沉默。已跑过正常 offer pass 的调用方可经 `normalRanges` 传入(数组 = 信任复用,即使为空;undefined = 无调用方数据,审计自跑一遍),于是 acp_status 只付**一次**额外 `processTurn` 而非两次。整个函数是建议性的:任何 throw 退化为「未找到段」,绝不破坏回执或 status。
-- **acp_status** 增加一个附加 `UNCOVERED HISTORY` 段(按 token 取 top-5 段,其余计数),列出既在所有活动块之外、又不在上方 live Compressible-ranges 列表里的质量 —— 包括被覆盖块之间、任何 merge 都永不折叠的孤立 sub-gate 段(#4331 / #847 的永久洞类)。命名只为可见性,明确不是折叠建议;行经 `scope:"uncompressed"` 下钻不变。
-- **Tier-2 覆盖不变量(已评审,P4 钉住)**:审计的覆盖集是 `coveredMessageIds` = 活动块 `effectiveMessageIds` 的并集,**无**子块递归(kernel/src/state.ts:57-64)。这是安全的,因为每条块创建路径都把被消费子块的 `effectiveMessageIds` 并入新父块(kernel/src/unit-projection.ts:178-183)并停用子块(kernel/src/compress.ts:1578-1581)—— T2/T3 父块因此在状态模型里携带其完整蒸馏 span,hydration 也保留它(整份状态 JSON)。DB 侧遍历 `blocks.payload_json` **不**有该性质,需要 `directBlockIds` 递归(早期一个独立尝试带它的原因);状态模型不需要。
-- **postCompressTail**:在干净的整 offer 耗尽且无 tier 蒸馏时,审计在判决前跑。找到段且总量 ≥ `UNCOVERED_RECEIPT_FLOOR_TOKENS`(10K,仅回执)→ 诚实文本点名它们(「未在最小」,指向 acp_status)。低于下限 —— 或无段 —— 逐字 #1387 契约串以字节稳定触发,与 master 完全一致:小的被拒残留不得每次折叠都重新唠叨(pi #521 规则),而实质性泄漏则覆盖它。下限刻意**不**应用于 acp_status 段:显式的检查面不是唠叨面,且 #4331 方案 1 在那里指定无尺寸门。10K 总量是待 owner 确认的产品值(与评审者独立选择一致)。
-
-行为变更(已披露):旧 = offer 耗尽时无条件「已在最小」;新 = 只有当全局审计验证它**且**未覆盖质量越过 10K 回执下限时才声称 —— 低于下限时回执与 master 逐字节一致(所以 `tests/compress-success-tail.test.ts` 保持 master 字节,零 diff),其 #2404/#1387 低于下限的残留 fixture 现在兼作下限的钉。Sub-gate 残留在 acp_status 可见(之前在所有面不可见)。未新增配置/env 面;nudge 提示文本不动(kernel 拥有)。已知限制另作观察:回执的剩余量计算在任一已提交 span 与之重叠时移除**整个** offer 批,所以部分折叠的合并批可能少报而非多报。
-
-测试:`tests/issue4331-uncovered-history.test.ts`(洞会话 → 诚实判决 + 点名 span;排空会话 → 逐字契约串;低于下限沉默;tier 优先级;**tier-2 蒸馏覆盖钉** —— 经真实宿主路径蒸馏进一个 T2 父块的三个 T1 不得把子 span 泄漏进审计;acp_status 双向;formatter 上限)+ `tests/compress-success-tail.test.ts` 与 master 不变(其 < 10K 残留 fixture 钉住下限)、`tests/issue2029-status-baseline-provenance.test.ts`(每个 status-reader kernel 调用喂给 provenance 基线)、`tests/issue847-compress-failure-guards.test.ts`(sub-gate 残留在诊断里可见,仍从不被 offer)。
-
-## 事件循环卡死自退与 EADDRINUSE 持有者诊断(#4762)
-
-一个长命的独立代理(v0.1.208 现场报告:dsh-harness 车道,最后一条日志是一份 48 MiB 会话的 fold-reconcile re-anchor)主事件循环阻塞了 15 分钟以上,同时**仍持有**监听 socket —— HTTP 死了,socket 还开着。外部 harness 子进程(无 `BILI_LAUNCH_TOKEN`)按设计对 EADDRINUSE fail fast(`src/listen-policy.ts`),所以每 ~70 秒的重生都死在 `listen failed: EADDRINUSE … exiting before persist`,直到有人手动杀掉僵尸。两个缺口:没有任何东西能让一个卡死的代理让出端口,而且死亡消息把锅甩给「另一个进程」却从不检查那个监听者是否真的在服务 —— 更糟的是,一个间歇性排空 accept 队列的卡死僵尸能过启动期的 twin 健康探测,于是子进程在「服务中的实例继续服务」的提示下退出,而那个实例什么都没服务。
-
-设计:
-
-- **看门狗**(`src/event-loop-watchdog.ts`):一个独立的 worker 线程**拥有**时钟 —— worker 自己的事件循环在主线程被永久阻塞时仍会走针,这正是重点所在。主线程每 `WATCHDOG_HEARTBEAT_MS`(5 s)发一次心跳;worker 每 5 s 检查一次:gap ≥ `WATCHDOG_SOFT_WARN_MS`(30 s)→ **一条**取证 warn 行(uptime/RSS);gap ≥ `WATCHDOG_HARD_TIMEOUT_MS`(300 s)→ 向 bili.log + stderr 记 FATAL 行,然后整进程 kill —— 由 worker 发出 `process.kill(process.pid, "SIGKILL")`(exit 模式)。不是 `process.exit()`:在 worker 线程里它只结束 worker,而这恰恰是卡死代理过去能活过自己的看门狗、继续无看门狗运行的方式(#6157);SIGKILL 不需要被阻塞主线程的任何东西(JS SIGTERM 监听器永远不会跑),在 Windows 上 `process.kill` 映射到 TerminateProcess。阈值按设计硬编码(配置面是 owner 门禁的):合法的大压缩在数秒到数分钟内完成且会在块间让出循环,所以**连续**五分钟沉默只可能是死锁。在 `startServer` 的**入口**武装(在 twin 探测之前,引擎/存储初始化与 hydrate 全在它之下跑 —— 卡死可能在启动期到来,而 #4762 自己的复现类就是同步 I/O 热点)—— 仅独立进程;插件注入模式永不武装(那会杀掉宿主进程)。取证行只要配置了文件腿就路由到 bili.log;worker 的 STDERR 腿仅在 stderr 是 TTY 或根本没有文件腿时才发 —— 向一个满的、未排空的管道做阻塞写永远不会触发 error 事件(#5012 类),所以 worker 把自己的 FATAL 行写进恰好那条死管道会卡死**它自己**而不是触发退出;这道门是结构性的,不是防御性的。worker 被 unref 掉,所以安全网永远不会把干净的自然进程退出扣为人质。worker 以 inline `eval` 代码运行,因为 `dist/index.js` 是单 bundle 没有可引用的兄弟文件;它唯一的 import 是带守卫的 `require("worker_threads")` —— `parentPort` 全局在 eval worker 里**不**存在(ReferenceError,Node 22 上已验证)。Worker 生成失败退化为无看门狗并打一条 warn,绝不破坏启动(可用性大于护栏)。
-- **持有者诊断**(`src/port-owner.ts` + `src/server.ts` 里两条 EADDRINUSE 死亡路径):在死亡时刻,对既有监听者的 `/__bili/health` **重新**探测一次(2 s 预算;通配符绑定经回环 origin 探测 —— `holderProbeOrigin`)。有应答 → 提示说明对端**在**服务,spawner 应附着到它;无应答 → 提示说明持有者看起来卡死或已死,并点名具体释放方式:pid 已知时(应答者 pid 优先于陈旧注册表条目;回退到同 lane 注册表 pid)用 `taskkill /PID N`(Windows)/ `kill N`(POSIX),否则 `netstat/lsof`。记为 `[eaddrinuse-diag]`,设了 `BILI_LAUNCH_TOKEN` 时写进 spawn 端口日志(本子进程的 stderr 被静音进 bili.log,#2864)。覆盖**两条**路径:引擎前的早期 twin 碰撞退出,与 post-bind `server.on("error")` 终态分支。
-- **为何重新探测而非信任启动期判决:** 早期 twin 检查(`findVerifiedSameLaneTwin`)在 bind 前数秒跑,而晚期路径的 `classifySameLanePeer` 仅查注册表(pid 活着,**无**健康检查)。中间发展出的卡死 —— 正是 #4762 的形态 —— 会翻转两者的真相。而且一次浅探测无法区分慢活与卡死但排空(僵尸应答了部分探测),所以措辞说「看起来卡死」,把 kill 决定留给操作员/spawner 而非自行执行。
-- **范围外(已记录):** 反复 EADDRINUSE 后的父侧强杀属于 SPAWNER(DeepSeek Harness),不属于本仓 —— 诊断行现在告诉它该做什么。
-
-行为变更(已披露):旧 = 卡死的独立代理永生持有其端口,每次重生都死在不透明的 EADDRINUSE;新 = 主循环连续沉默 ≥ 5 min ⇒ 30 s 一条 warn,一条 FATAL 日志行,然后由看门狗 worker 整进程 SIGKILL(#6157:worker 里 `process.exit(1)` 只结束 worker),于是 spawner 的正常重生成能夺回端口 —— POSIX 子进程以信号结束(`code: null`),Windows 经 TerminateProcess —— 外加每条终态 EADDRINUSE 消息都追加一段服务/卡死裁决 + kill 指引。无新配置/env/CLI 面 —— 阈值是模块常量。插件模式行为不变(那里看门狗不武装)。
-
-测试:`tests/event-loop-watchdog.test.ts`(判决边界表含 warn-once 语义;默认钉;真实 worker 卡死集成 —— 同步自旋把主循环阻塞过硬阈值,触发开火,两条取证行落在带 `[v=…]` 标签的日志文件里;健康流永不触发;生成失败缝干净退化;子进程里真实「exit」模式 —— 卡死的主线程随整进程死亡且 FATAL 行先落地,#6157)+ `tests/port-owner.test.ts` 增补(通配符 origin 重写;服务/卡死/匿名提示措辞;活应答者 pid 优先于陈旧注册表 pid;死持有者读作未服务;注册前「启动中」读作未服务)。
-
-## 依赖审计 —— zod advisory GHSA-mrhx-c7xc-m3w5 与 jimp 嵌套 zod 误报(#4820)
-
-全新安装的 `npm audit` 报出一条高危 advisory,GHSA-mrhx-c7xc-m3w5(CVE-2023-54404,CVSS 7.5 High,**仅可用性/DoS** —— 无保密性或完整性影响),针对两条必须区别处理的链:
-
-- **直接 `zod`**(`package.json` `dependencies.zod`,按 KDD #1 精确钉死)。确实受影响:漏洞代码是 `v4/core/schemas.js` 的 `$ZodArray.handleArrayResult`,当把超大数组对无约束的数组 schema 校验时,它累积每个元素的校验 issue,无上限也无提前终止。已 `4.1.8 → 4.6.7` 升级(修复行从 4.6.6 起,它加了 `abortEarly` 门控的提前 break 加一个 4.1.8 没有的 `capSize` 注册)。钉死保持**精确**(不是范围),让 npm 能与 opencode 宿主去重到一个共享实例 —— KDD #1 的互操作保证 —— 并由 `tests/opencode-native-v1.test.ts` 覆盖。在我们的树里这份拷贝只被 `src/agent/opencode-native.ts` 消费(OpenCode V1 插件工具,惰性不透明 import);Pi/proxy 车道不加载它。
-- **Jimp 的嵌套 `zod@3.x`**(`optionalDependencies.jimp`;每个 `@jimp/*` 声明 `zod ^3.23.8`,所以 npm 在每个 `node_modules/@jimp/*/node_modules/zod` 下嵌套一份 3.x 拷贝)。这是**对我们使用 jimp 方式的误报**,在源码层确立而非从 semver 范围假设:漏洞函数只存在于 zod 的 v4 实现(`v4/core/schemas.js`),v3 里从没有;3.25.x 安装里 `import "zod"` 解析到 v3 core;且 `@jimp/*` import 的是普通 `"zod"`(从不 `zod/v4`)。所以这个 bug 经 jimp 不可达。因此我们**不**强制覆盖 jimp 的 zod 3→4(一个没有可收敛的已修复 3.x 的跨主版本覆盖,冒着破坏 jimp 自己的校验语义的风险);我们改为跟踪上游。可达性限制保持显式:jimp 是可选且惰性加载的(`src/image-rescale.ts`),缺席时退化为直通,仅在图像处理期间可达。边界:3.25.x tarball **内部**捆绑的 v4 预览本身是修复前的 —— 若未来某个 `@jimp` import 了 `zod/v4`,重估此结论。
-
-硬 CI/运行时审计门刻意延后:除非加例外,否则它会因 jimp 链保持红,而任何例外都必须窄范围、有解释、可复查 —— 绝不是一刀切的抑制。待直接 zod 升级落地且上游 jimp 被跟踪后再重审。
-
 ## 全量重发水位快路径(#5403 / #5418)
 
 插件车道宿主(dsh threads 模型等——每轮把完整历史加新尾巴整体重发的客户端)过去每轮要付三笔钱:整包 body 的 `JSON.parse`、全量 `openaiToCore` 转换、以及把结果 AST 钉进 `session.lastMessages` 跨轮驻留(`snapshotMessages`)。#5403 的规模(2 万消息、每轮约 81 MiB 入站)下,这一对就是两小时内六次撞爆 JS 堆上限的生产者。
@@ -258,42 +187,9 @@ chat wire 上 bili 自己 vs 客户端自带:插件车道上,请求体里等于�
 
 声明的信任边界(§7.4——必须人工评审,禁止自动合并):**保元素数不变的前缀字节改写不可检测**——锚点除外:v2 在锚点比对 carried prevId 与存锚,id 重铸 = 一次 UNcredited miss + 下一轮自愈。这就是跳过逐条字节复核的全部代价;该代价已过 §7.4 人工评审,故以**实验性灰度**出厂——默认仅约 5% 的安装开启(owner 裁定 2026-11-02:先小流量,web 面板对全部安装显示一次性公告直到关闭、快速配置提供三态开关),A/B 黄金测试钉死出站字节逐字一致,并提供 per-install 开/关(`rollout.features.pluginFullResendWatermark: true|false` / `BILI_ROLLOUT_PLUGIN_FULL_RESEND_WATERMARK=1|0`)。破坏性改写(通告 compaction、截断、重排)都会改变 count,在任何陈旧 core 喂给内核之前就被判掉——在 v4 下这道拦截从客户端回显移到宽度算式本身:前缀收缩要求一个非正宽度,任何 id 列表都不可能满足,credited `ahead` / `seed-stale` 判决与 pre-v4 完全一致地触发。
 
-**v6 标准账本统一(owner 裁定 2026-11-03,契约 R1–R8):** 命中判决现在派生自标准(transcript)对齐而非快路径自己的并行字节门。机制上,对齐的 id 快速路径恰好就是 shim tail-ids 所编码的东西——宿主 msgid 永世唯一,所以「对会话累计宿主 id 账本(`pf:state.lg`,FIFO 上限 2048 真实 id;`?` 槽永不记录)纯追加的列表」等价于「锚在 transcript 上的向后 id 链成功」。若命中路径直接消费 snapshot-render 的完整走查,就会付上本快路径专为避免的 O(N) 解析(指导项 2),因此集合差作为同一语义契约的首要廉价门前置,而 snapshot-render 担任免费时的确认层:水位 MISS 回合全量解析本已付出,此时一个只读身份行的轻量探针(`probeTranscriptAlignment`,仅身份行、无内容字节)将账本视图与 unified transcript 交叉核对并每会话记一条日志(除非 `snapshotRender` rollout 同时开启,否则休眠)。旧栈保留的部分及理由:宽度算术保留为 SHIM 协议形状有效性(服务端定位窗口起点 K);起点钉(`tail-ids-prev`)保留,因为容隙对齐会骑在客户端已不再声明的重铸起点槽上;头部 SYSTEM 文本门两种模式下都保留生效(prompt 没有 msgid——flagged 偏差:宁可省一次解析也不能服务陈旧 prompt);模型切换保留物理投影分区(R6:每 (model × wire format) 一份派生投影、共享一份逻辑账本——某新模型的首个请求付一次全量 legacy pass 建立该投影,后续回合纯增量追加;`m` 字段从世界分区降格为投影缓存键)。v6 新增:(a) 已验证范围内出现中历史未知真实 id——形状存活于宽度+起点门之后的结构性改写(客户端压缩/插入)——付一次保守的计名 legacy pass,下一轮起按新消息透出(`watermarkCompactionPassthrough` 旋钮,默认开;关 = 这些回合恢复 pre-v6 骑存+诊断):摘要块带新 id,集合差自然追加,无抑制逻辑(R4/O3);(b) 不可辨识增量(正文变大但增量完全不带宿主 id)正常命中但记结构化诊断、不向账本追加——永不做猜测式重建(R5);(c) 客户端会话头摘要切换(cs 门,R7)现在同时扣住本切换轮的账本增长——该轮走 legacy 重播种,身份跟随流量(同一轮 cs 收敛到换入会话),次轮起换入会话的 id 照常进入账本(宿主 msgid 唯一性下混合账本只是受 FIFO 上限约束的惰性膨胀)。纯计数回合在所有分支上与 pre-v6 逐字节相同。
-
 诚实边界:(1) 一旦多模态尾部(含 `image_url` 的 content array)进入缓存,该段历史此后整段降级回 legacy 全量轮——kernel 按位置区分 user 图片消息在尾部与在历史中部的渲染,冻结缓存无法做到位置无关地复现 legacy 字节;纯文本工作负载(#5403 报告者的形态)不受影响。(2) 每次命中会现解析头部 8 个元素,只为做 system-run 校验。(3) 两个 `x-bili-pf-*` 头都在转发上游前剥掉(`UPSTREAM_HOP_HEADERS`)——协议头绝不漏进模型流量。
 
 实测(出处:`tests/issue5403-watermark-fastpath.test.ts`,同语料 hermetic 双代理 A/B):命中轮完全跳过全量解析/转换/钉存;含一个 multipart 图片落位回合的 8 回合语料上,常驻 `lastMessages` 8684 B → 1210 B(7.2×);全程出站字节与 legacy 逐字一致(仅 kernel `time="…"` 属性归一);两个阶段捕获到的上游请求里均无 `x-bili-pf-*`。单元覆盖:`tests/fastpath.test.ts`(verdict 阶梯全表,含熔断 TTL 解除后重播种)、`tests/fastpath-scanner.test.ts`(对抗 JSON 表、深度上限、surrogate 对、5 万元素规模)、`tests/lane-decisions-matrix.test.ts`(门矩阵,双向)。
-
-## 全量重发水位快路径 v6——复合身份 + 渲染快照平面(#5643 / #5664)
-
-v6 是对上文 v5 水位线的一次**彻底重构**(owner 裁定 2026-11-04;PR #5576 谱系作废),拆成共享同一道硬门入口的两个平面:身份车道(`src/server/fastpath-v6.ts`)与渲染快照平面(`src/server/fastpath-v6-render.ts`,嵌套在身份人群内)。
-
-**为何要有 v6。** 纯计数只能按位置钉边界——客户端改写元素而保持数量不变时完全不可见。v6 把 (client sessionid, msgid) 复合对本身作为身份标记(P1,契约锁定):命中轮只转换**新增**元素 span(集合差集,body 任意位置),冻结前缀从已存 cores 物化——原始请求字节在回合末离开内存(P2)。一切客户端结构性变更(compaction、同族模型切换、重排、就地改写、重新编号)一律忽略;视图只向前生长,没有任何单个客户端事件触发全局 rebase(P3——客户端 compaction「B 版」,owner 裁定 2026-11-04:双通道对上账时 compaction 被整体忽略,以普通元素形态到达的压缩摘要零特殊待遇入册;明确接受的代价:token 账单不跟随客户端的 `/compact` 回落)。前导 system 段每轮都从本轮自己的字节现解(`FRONT_REREAD_ELEMENTS` 头碎片——front 段任何内容都不冻结,P4);除冷启动 arm 轮与新铸 `pf_sid`(两者重合)之外不存在任何全量解析(P5 硬红线)。数据平面是元数据派生的:当前状态 = fold(ckpt, log-after-ckpt);内存 mirror 只是缓存,丢了只多一次 DB 重读(P7);宿主 id 原样上行原样入库,摘要只允许出现在 warn 级诊断里(P9)。
-
-**wire 形。** 每个 v6 命中响应带 `x-bili-pf-session` = 服务端铸造的 `pf_<hex12>` sid——O(1) 回显通道,加速匹配(规则①跳过歧义),但其声明仍会被平面抽查复核。请求带 `x-bili-pf-tail-ids` = **固定尾窗**:仅最后 `PF_TAIL_WINDOW` 个元素 id(body 序、逐段百分号编码),绝不上行完整历史——header 字节按构造有界(#5652 review 的 F1 裁定,2026-11-04),Node 出厂 maxHeaderSize 无需调参,旧的「列表随历史膨胀」431 类不存在。`x-bili-pf-count` 在本车道退役(v6 从不读它);v5 车道的计数逻辑原封不动——两个世界,互不污染。诚实覆盖边界(契约 §3):判定恰好覆盖尾窗身份 + 账本链;比窗口更老、被客户端改写/压缩掉的前缀内容不承诺可检测——与「总量稳定的历史中部变更」同一边界层级;它走 forward-append 视图,而不是假装看得见。
-
-**身份硬门。** 车道入口要求两通道齐备且合格——请求级 carrier id + 恰好 min(PF_TAIL_WINDOW, T) 个成员且全部为真实唯一 id 的尾窗列表。四类故障(通道缺失 / 宽度不符 / 成员畸形 / 一致性断裂)拒绝请求(HTTP 400 结构化 body),数据平面零副作用。三条禁令:不静默回退 legacy、不做计数归因、不做内容签名猜测。唯一允许的泄压阀:连续五次故障把 v6 停放 60 分钟——停放期间流量走基线 v5/legacy 车道承接(是**服务**,不是拒绝),使稳定的客户端无法修复故障不至于变成 400 循环;停放与恢复均响亮记日志。配置级人群排除(非 shim 载体、平面不可用节点、停放中的会话)不算故障:静默走基线车道。
-
-**数据平面生命周期。** 身份三表 `pf_rows` / `pf_log` / `pf_ckpt`(加渲染系 `pf_render` / `pf_render_log` / `pf_render_ckpt`,schema v13)住在统一存储 sidecar,随会话级联删除:`deleteSession` 的事务内清扫一直覆盖它们;`archiveSession` 的清扫自 #5652 review BUG-2 修复(commit 4aa85c8a)起同样覆盖;`pfDeleteForSession` 是独立的 MAINTENANCE-ONLY 门面(今日无生产调用点)。两条 review 修出的不变式叠在该生命周期之上:(a) 日志续写编号必须同时清掉存活的 `pf_log` 尾部**和** checkpoint 水位(#5652 review BUG-1 修复,commit 6f3baa64):一次 fold(`pfCompact`)在同一事务里吸收自己的日志行,因此任何 compaction 之后 `MAX(pf_log.ls_seq)` 都落在 `ckpt_ls_seq` **之后**——`pfCommitTurn` 必须从 `MAX(MAX(log), ckpt_ls_seq)` 起编(store.ts `pfCommitTurn`),条目绝不允许复用 ≤ 水位的序号,否则对 `pfMeta` 永久不可见;重启后该失步会把世界回水到旧的折叠 maxPos,令之后每个进展轮撞 (sid,pos) 主键、陷入提交死循环;(b) MySQL/网络后端软降级——平面不可用 ⇒ 基线车道,绝不拒绝。
-
-**渲染快照平面(#5664)。** 三站模型(owner 裁定 2026-11-04):第 1 站 入站/身份 finalize(即上面的身份车道);第 2 站 快照——稳态命中轮每个新元素 APPEND 一行捕获;全量路径轮(arm / 计划审计 / fallback)对照已存行做 DIFF,增长时补尾;第 3 站 出站 emit——前缀行从磁盘逐字直通,只有有界窗口尾部每请求跑一遍内核 pass。治理保证:**G0** 字节等价是被**验证**的而非假设的——每个快速轮都在 scratch 状态克隆下重跑一遍有界内核 pass(最近 W 个冻结核 + 本回合新增核;W = `BILI_PF_RENDER_WINDOW`,默认 8、上限 64),把其映射出的前 F 个元素与最后 F 行已存行逐字节比对;任何不一致只当轮回退全量 legacy 路径(磁盘才是真值源)。**G1** 保守合取门——任一红色条件当轮回退未动过的全量 legacy pass 并重新捕获:红色时与「该特性不存在」结构上逐字节一致。红色原因词表(`renderPlaneGate`:not-engaged / arm-turn / title-gen / plane-unavailable / 压力 ≥ 模型上限 90% / snapshot-lane / fold-pending / absorb-active / ccr-on / markers / lane-dead / hydrate-failed / caps-mismatch / structural-pending / blocks-changed / audit-due:每 N 轮计划审计 / no-rows / no-plane-geometry / rows-misaligned —— 与代码一一对应、无遗漏)在 `tests/issue5664-render-snapshot.test.ts` 中逐条钉死。**G2** 捕获点 = 基线实际发出的那个数组(`rebuiltMessages`,system/ephemeral 注入之前);稳态捕获存原始字符串 + 解析缓存,前缀永不重解析或重字符串化。**G3** 死亡判决——校验和损坏的 checkpoint、结构发散的捕获、或任何无法核实的既有快照,永久杀死该 sid 的平面(持久化为 `kind='dead'` 日志行,跨重启存活)。**任何场景下禁止 recast**(owner 裁定 2026-11-05):任何需要重写/删除已存行的分歧——或死亡后的重建——都判死而非修复;字节安全来自停手,而不是猜坏字节。计划审计:每 `PF_RENDER_AUDIT_EVERY`(默认 8)个命中轮强制一次全量 legacy pass,其捕获 diff 端到端复验已存行;紧急压力(tokenCount ≥ 模型上限 90%)同样强制 legacy,因为接近天花板时 fold/expand 机制必须看到整个视图。Mirror LRU 预算:256 MiB 按字节计重,最旧世界先逐出(P7)。
-
-**放量与现状。** `rollout.features.watermarkV6MsgId`(env `BILI_ROLLOUT_WATERMARK_V6_MSG_ID`)按百分比放量时嵌套于 `pluginFullResendWatermark`(人群 ⊆ v5 灰度人群)且要求统一存储 sidecar;强制档(env 覆盖 / 显式 `enabled`)按钉死设计绕过嵌套检查(src/rollout.ts 头部注释,#5652 review F10 待 owner 裁定);`rollout.features.watermarkV6Render`(`BILI_ROLLOUT_WATERMARK_V6_RENDER`)同样嵌套于 `watermarkV6MsgId`。两者均为实验性、**默认关**——只能由显式放量开启。测试清单:`tests/fastpath-v6-msgid.test.ts`(hermetic 双代理 A/B:BUG-1/BUG-2 回归、四类故障、multi-world)、`tests/fastpath-v6-tail-window.test.ts`(窗口算术)、`tests/issue5664-render-snapshot.test.ts`(渲染红色原因钉 + 水合/死亡路径)、`tests/pf-channel.test.ts`(客户端 learn/echo/stale-retention)、`tests/lane-decisions-matrix.test.ts`(门矩阵,双向)。
-
-## 原生身份观测层(#5571 M1)
-
-每条经过 bili 的模型 API 请求都自带其客户端的**原生身份面**——session id、逐条消息宿主 id、压缩标记——以普通头/正文字段形式,在 relay 任何改写之前就可读。观测层把这份静态取证(issue #5571 采集表)变成按会话的实测数据,让 M2 绑定表与 M3 re-baseline 建立在测量事实而非二进制字符串之上。
-
-**单采集点,单张模式表。** `observeNativeIdentity()` 每请求恰好调用一次,位于 `src/server/handle.ts` 会话 id 绑定(`enterSessionContext`)之后。客户端家族钉在 `src/server/native-identity-profiles.ts`(WorkBuddy / codex / Claude Code / opencode / Gemini 五行:session/msg/request 头、双通道 body 路径、压缩前缀、形状断言)。压缩文案是客户端版本面——上游漂移时改这张表+测试,禁止在别处硬编码字面量。
-
-**不变量(红线):**
-- 零转发字节改动——本模块只读;M2/M3 决定之前,下游任何逻辑不得基于这些数据做 gate。
-- 隐私:session ext 键 `nidv:obs` 只存 id 值的 sha1-8 **摘要**;原始值只在请求内存里活几微秒;日志打摘要/截断。
-- unknown 客户端**不写任何东西**(隐私红线:不把陌生流量的指纹存进存储)。
-- 默认关:`rollout.features.nativeIdentityObservation`,percent 0(env `BILI_ROLLOUT_NATIVE_IDENTITY_OBSERVATION=1|0`;配置 `true/false`)。关 = 零 ext 写入、管线字节一致——由既有 golden 套件的无感中性(对现有队列特性缺席)加 `tests/issue5571-native-identity-obs.test.ts` 显式 off 用例共同钉住。
-- 结构性 fail-open:全部采集在函数内一个 try/catch 里;任何坏行降级为「无观测」,绝不会失败或拖慢请求(常数成本查找 + 有界正文扫描——`USER_TEXT_SCAN_CAP=3`、`TOOL_ANCHOR_CAP=4096`)。
-
-**状态形状**(`nidv:obs`,JSON ≤4KB 硬上限,事件 FIFO 裁剪):`{v:1, client, firstSeen, lastSeen, reqs, sessH?, sessStable, msgN?, msgLastH?, events:[{t,k,e≤64}]}`。事件类型:`compaction`(三级信号——显式头 > 专用 `/responses/compact` 端点 > 摘要轮前缀[锚定在文本开头,中段嵌入不得命中])、`id_change`、`profile_flip`、`dual_mismatch`(cc 头 vs metadata 通道不一致)、`shape_assert_fail`(opencode wire 形状漂移)。连续相同事件去重,最多保 32 条。
 
 ## Delta 重发 —— 水位快路径的尾切片形态
 
@@ -310,22 +206,3 @@ v6 是对上文 v5 水位线的一次**彻底重构**(owner 裁定 2026-11-04;PR
 灰度:`rollout.features.pluginDeltaResend`(默认 0 —— **关**)。delta body 对未上车的服务端不可处理,故保持 0 直到客户端发送端就位;env 覆盖 `BILI_ROLLOUT_PLUGIN_DELTA_RESEND`。带 `x-bili-pf-delta` 的请求打到灰度关的服务端得到同样的 400 重锚(rollout-off 门)——绝不静默错解。所有 pf-* 头保持上游 hop(转发模型前剥掉)。
 
 实测(10w 条原始会话,loopback):全量重发 15.9s/轮 → 12.7s/轮(入站 155MB → KB 量级;残余成本是整份渲染视图的出站重建——真实压缩场景见下)。压缩稳态(上下文 ≈ 10w token ≈ 400KB body):36ms/轮 全量 → 21ms/轮 delta;≈ 30w token ≈ 1.2MB body:128ms → 53ms。1w 条原始会话:880ms → 550ms。
-
-## 内存与渲染栈 —— 三层三机制(#4788 有界化 · #3756 快照渲染 · #5418 水位快路径)
-
-长会话 OOM 类缺陷(#3050/#4788/#4967/#5403)有**三个互相独立的成本来源,分处三层**,下面三个机制各打一层。混淆它们会反复带偏 triage(#5403 讨论区即例子),故在此合记一处。三层共用的持久化底座是统一存储(`storage.unified`,v0.1.203 起默认 `full`——#3818 翻转,经 #3819 合入):原始字节在 sqlite CAS + 行指针里,重载走窗口读——它决定数据**住在哪**,不决定哪层省成本。
-
-|  | 内存有界化 #4788 | 快照渲染 #3756 | 水位快路径 #5418 |
-|---|---|---|---|
-| 层 | 进程驻留内存("呼吸") | 出站组装(发给模型什么字节) | 入站处理(每轮 CPU + 每轮分配) |
-| 动作时机 | 请求间隙、保存被证明落盘后 | 每轮构建出站前缀时 | 每轮收到重发 body 后、解析前 |
-| 省什么 | 稳态 RSS:原始尾巴/块原文/metadata 账本/content store 卸回磁盘(窄盘读可重建) | 前缀字节的磁盘加载 + 身份再推导(被覆盖行只贡献摘要行) | O(全量字节)的 `JSON.parse` 峰值 + 当轮全量 AST 钉存 |
-| 车道 | 全会话、全车道 | 非插件车道且统一存储可读(**插件车道设计性绕过**,`src/server/snapshot-render.ts` `buildAnchoredView`,#3812 client-authoritative 决定) | 插件车道 chat-completions 全量重发(今天 dsh;其他车道抄 ~30 行回显即可) |
-| 失败形态 | 门没开 → 什么都不卸,上限告警却照打(静默缺陷,#5474 跟踪) | 任一步失步 → 整轮回退 legacy,降级不猜 | 未署名 miss = 零成本 legacy;署名不符 ×5 → 熔断 1h,期间逐轮重教真值 |
-| 信任模型变化 | 无 | 服务端渲染覆盖客户端字节(#3812 刻意不开插件车道的原因) | "元素数守恒的前缀字节改写"不可检测(须 §7.4 人工评审) |
-
-- **#4788 内存有界化**(v0.1.210 发布):D1-A 单会话硬上限 `sessions.hardMaxBytes`;D2 轮间卸载(`src/persist.ts` `runIdleSpill`);phase 2 卸载 content store(逃生门 `sessions.contentStorePin`)。**已知缺陷**:D2 四个可丢弃字段共享同一全局门 `durableRevision === revisionEpoch`——保存持续落后/失败(慢盘、EPERM 类、逐出→冷读高频抖动)时全等永不成立 → 零卸载,而上限告警仍宣称 "discharging…"。独立跟踪:#5474;候选方向是按字段持久化证明替代全局全等。
-- **#3756 快照渲染**(v0.1.210,rollout `snapshotRender` 默认 0%):出站前缀直接由服务端统一转录组装。完整教义与诚实边界见 message-identity.md「Snapshot Render Engine」节。
-- **#5418 水位快路径**(v0.1.212 发布,PR #5469):计数水位验证命中时服务端只解码新增尾窗;前缀 cores 复用代理上轮自己接受的产物;`lastMessages` 只钉尾。信任边界与多模态尾部降级边界(#5468)见 AGENTS.md KDD #15 与 PR #5469 描述。
-
-关系:三者**叠加而非替代**——快路径消灭**生产**(每轮解析峰值 + 新增驻留),#4788 负责**呼吸**(稳态卸载,门控修复待 #5474),快照渲染管**组装**(非插件车道)。彻底关闭 #5403 需要快路径合并放量**加上** #5474 修复两条腿。

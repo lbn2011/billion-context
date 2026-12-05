@@ -1,35 +1,33 @@
+import type { VisibilityMode } from "../compress-settings.js";
 import http from "node:http";
 import type { CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts } from "acp-kernel";
-import { viableRanges } from "acp-kernel";
+import { renderNudgeText, viableRanges } from "acp-kernel";
 import { recordNudgeInject } from "../cache-ledger.js";
 import { anthropicToCore, buildSystem, coreToAnthropic, extractSystem, healAnthropicSystemPositions, insertBeforeTrailingSystemRun, type AnthropicRequestBody, type AnthropicWireMessage, type BiliMessage } from "acp-kernel/wire";
 import { rewriteInboundThreadContinue } from "./thread-tracking.js";
 import { captureThreadsTurn, estimateThreadsTokens, isThreadsBody, threadsReforgeEnabled } from "./threads-lane.js";
 import type { CompressReasoningConfig } from "../reasoning-drop.js";
 import type { ProxyOptions } from "../config.js";
-import { resolveStrictReasoningEcho } from "../config.js";
-import { applyDshEventTimes, pluginAgentHeader, reconcilePluginFoldCallIds } from "../plugin.js";
-import { applyReasoningDrop, dedupeAdjacentOutputConfig, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, kernelTokenCountSource, planReasoningDrop, reapOrphansLogged, runNudgeDecision, stripKernelSummaries, warnAnthropicThinkingPairs, type Prepared } from "../server.js";
+import { pluginAgentHeader, reconcilePluginFoldCallIds } from "../plugin.js";
+import { applyReasoningDrop, dedupeAdjacentOutputConfig, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, outboundImageReserve, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, isTagShapedText, planReasoningDrop, reapOrphansLogged, runNudgeDecision, stripKernelSummaries, warnAnthropicThinkingPairs, type Prepared } from "../server.js";
 import { isSubagentPrompt } from "../session-title.js";
 import { recordNudgeObservation } from "../context-analysis.js";
-import { applyDecisionReasoningPolicy, buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange, type DecideConfig } from "../nudge-decide.js";
+import { buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange, stripDecisionReasoningFields, type DecideConfig } from "../nudge-decide.js";
 import { emitNudgeInjected, nudgeDebugMeta } from "../nudge-debug.js";
 import { excludeDeadRefRanges } from "../acp-status.js";
-import { applyFoldTaintToTurn } from "../fold-taint.js";
-import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
+import { outboundBiliSurface, reconcileFoldCoverage, noteBiliToolSurface, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
 import { maybeSnapshotView } from "./snapshot-render.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
-import { nudgeInjectionBlocked } from "../net-progress-guard.js";
+import { nudgeSuppressed } from "../session-self-heal.js";
 import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../stream.js";
 import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, coveredRealHistoryIds, detectUnannouncedHistoryRewrite, foldCoverage, markCompactionBoundary, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type PendingRetrieval, type Session } from "../session.js";
 import { getStore } from "../persist.js";
-import { carriesClaudeNativeCompactionSummary } from "./claude-compaction-guard.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
 import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
-import { ABSORB_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL, RULE_TOOL, absorbToolsFor, blockOpsTools, renderHostNudgeText, withNudgeNotes, withFirstSightDrain, withMarkerIntegrityNote, withSummaryBudgetNote } from "../compress-tool.js";
+import { ABSORB_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL, RULE_TOOL, absorbToolsFor, blockOpsTools, retrieveToolsFor, withFirstSightDrain, withMarkerIntegrityNote, withSummaryBudgetNote } from "../compress-tool.js";
 import { applyAbsorbView, storeEffectiveAbsorb } from "../absorb.js";
 import { storeEffectiveBlockOps } from "../acp-block-ops.js";
-import { imageRescaleToolArmed } from "../store.js";
+import { adoptContentStore, ccrEnabled, ccrLoopConfig, contentStoreOf, dropRetrievals, imageRescaleToolArmed, pruneExpiredRetrievals, reconcileReloadedRetrievals, renderRetrievalNotes, retrieveToolName, snapshotPendingRetrievals, snapshotRetrievalNotes } from "../store.js";
 import { rulesEnabled, storeEffectiveRules } from "../rules-feature.js";
 import { autoFoldEngaged, autoFoldFloor, externalSummaryEnabled, growthFoldingArmed } from "../external-summary-surface.js";
 import { filterDeadRanges } from "../dead-ranges.js";
@@ -37,7 +35,7 @@ import { detectGenerationBoundary } from "../generation-boundary.js";
 import { attachSubagentSessions } from "../subagent-sessions.js";
 import { estimateCoreMessages, estimateCoreMessagesUpper, extractBillingAttributionBlock } from "../preflight.js";
 import { dshNativeCompactionWitness, recordConflict } from "../conflict-watch.js";
-import { anthropicToolsCarryCacheControl, computeAnthropicMessageMarks, countAnthropicSystemCacheControls, countAnthropicToolsCacheControls, countAnthropicUnharvestedMessageCacheControls, pinClientMessageMarks, stampAnthropicSystemCacheControl } from "../loop/cache-control.js";
+import { anthropicToolsCarryCacheControl, computeAnthropicMessageMarks, countAnthropicSystemCacheControls, countAnthropicToolsCacheControls, pinClientMessageMarks, stampAnthropicSystemCacheControl } from "../loop/cache-control.js";
 import { reconcileSystemAnchor } from "../system-anchor.js";
 import { isStrictReasoningEcho, modelIdOf } from "../strict-echo.js";
 import { logRawStripCounts, markerArtifactCount, stripRawStage } from "../marker/engine.js";
@@ -45,15 +43,16 @@ import { egressPlaneGateOn, imageRescaleMaxDim, renderNone as knobRenderNone } f
 import { SessionStore } from "../persist.js";
 import { applyImageRescalePass } from "../image-rescale.js";
 import { isAutoModeClassifier } from "../auto-mode-forge.js";
-import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig, projectThinkingMass } from "./budget.js";
+import { countSystemAndToolsTokens, emergencyNudgeArmed, emergencyNudgeForConfig, projectThinkingMass } from "./budget.js";
 import { effectiveAbsorbBlock } from "./prepare-responses.js";
 import { effectiveBlockOpsEnabled } from "./prepare-responses.js";
-import { injectSystem, injectTool, renderSessionMemoryToc } from "./inject.js";
+import { injectSystem, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
 import { featureEnabled } from "../rollout.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER, applyMsgIdPin, applyMsgSeqStamps, applyWireMsgIdPin, validateMsgIds, validateMsgSeqs, validateWireMsgIds, wirePinGroups } from "../msgid-pin.js";
 import { tryIncrementalPin } from "../snapshot/stage0.js";
 import { collectRequestIds, probeRequestMembership } from "../request-membership.js";
+import { noteLocalTextEstimate } from "../cache-ledger.js";
 import { alignIdSet, looksLikeSummaryCarrier } from "../msgid-algebra.js";
 import { currentCalibrationFactor } from "../util.js";
 import { yieldToEventLoop } from "../yield-loop.js";
@@ -73,9 +72,8 @@ export async function prepareAnthropic(
     session: Session,
     pluginMode: boolean,
     upstreamOrigin: string,
-    nativeWindow: number,
     reasoning: CompressReasoningConfig | undefined,
-    visibilityMarkers: boolean,
+    visibilityMode: VisibilityMode,
     /** The route's resolved model, when the caller already has one. On the
      *  Anthropic-on-Vertex wire the body carries `anthropic_version` and no
      *  `model`, so the diag line below would otherwise print `undefined`. */
@@ -191,13 +189,15 @@ export async function prepareAnthropic(
     rewriteInboundThreadContinue(parsed as unknown as { thread?: unknown }, session, log, sessionId);
 
     let processedMessages: CoreMessage[] = [];
+    let attachedRetrievals: PendingRetrieval[] = [];
+    let attachedRetrievalNoteIds: string[] = [];
     let originalMessages: CoreMessage[] = [];
     let judgeBaseline: readonly CoreMessage[] | undefined;
     let nudge: NudgeDecision | undefined;
     let nudgeOutcome: Prepared["nudgeOutcome"];
     let nudgeStampsBefore: Prepared["nudgeStampsBefore"];
     let rebuiltMessages = parsed.messages;
-    let anthropicCacheMarks: Map<string, unknown> | undefined;
+    let anthropicCacheMarks: Map<string, { type: "ephemeral" }> | undefined;
     let clientCacheControls: Map<string, unknown> | undefined;
     let systemOut = parsed.system;
     let toolsOut = parsed.tools;
@@ -226,11 +226,6 @@ export async function prepareAnthropic(
     // it honored on every lane. Extraction stays here (anthropic is the only
     // wire whose system is a block array); the decision is lane-decisions'.
     const anthropicBillingBlock = laneDecisions.billingBlockWanted ? extractBillingAttributionBlock(clientSystem) : undefined;
-    // #4974: title-gen-shaped request (tiny output budget). Hoisted from the
-    // try block below so the meter writes at the tail can skip it — its
-    // ~10KB payload would clobber the conversation's measurement (the openai
-    // and responses lanes already gate their writes on the same shape).
-    const anthropicTitleGen = typeof parsed.max_tokens === "number" && parsed.max_tokens <= 200;
     // Plugin-mode agents own their context management and may already apply
     // their own cache-friendly head handling (#1085 scope: plain-proxy mode
     // only) — anchoring them would double-process.
@@ -299,10 +294,6 @@ export async function prepareAnthropic(
         const converted = anthropicToCore(parsed);
         let msgs = envRecordMsgs !== undefined ? envRecordMsgs : converted.msgs;
         const cacheControls = converted.cacheControls;
-        const combinedClientControls = new Map<string, unknown>(cacheControls);
-        for (const [id, ctrl] of converted.clientMessageControls) {
-            if (!combinedClientControls.has(id)) combinedClientControls.set(id, ctrl);
-        }
         originalMessages = msgs;
         // Envelope checks + pin handoff (same contract as the openai lane):
         // create → full list (the pin block's dual-mode full form); append
@@ -355,7 +346,6 @@ export async function prepareAnthropic(
                         msgidPinMode = "full";
                     }
                 }
-                if (msgidPinMode === "incremental") applyDshEventTimes(msgs, session, req.headers);
                 // #4316 PR2/3: re-attach the ledger seq stamps the lane sent —
                 // the same parallel-array lifecycle as the ids (strip →
                 // validate → apply), so fold coverage can key on seq
@@ -395,13 +385,16 @@ export async function prepareAnthropic(
         // #1320: signature-only thinking blocks bill restored thinking tokens upstream
         // but project as empty text locally — attribute the provider-vs-local residual
         // to them so every meter sees the billed context (metering-only, wire untouched).
-        const inboundImageTokens = imageReserveFor(session, "anthropic", parsed, opts, upstreamOrigin);
+        // #3952: the image mass subtracted from that residual is the OUTBOUND one —
+        // the residual is provider-minus-local for the payload actually sent, so
+        // charging images the prune already dropped would swallow the whole gap.
+        const outboundImageTokens = outboundImageReserve(session, renderMsgs, opts, upstreamOrigin);
         projectThinkingMass(msgs, {
             providerInputTokens: session.stats.lastInputTokens,
             measured: session.stats.lastInputTokensSource === "usage",
             systemText: extractSystem(parsed.system),
             tools: parsed.tools,
-            imageTokens: inboundImageTokens,
+            imageTokens: outboundImageTokens,
             storedOverhead: typeof session.metadata.systemPromptTokens === "number" ? session.metadata.systemPromptTokens : undefined,
             calibrationFactor: currentCalibrationFactor(session.stats, session.metadata?.lastModel),
             calibrationOrigin: session.stats.calibratedEstimateOrigin,
@@ -423,7 +416,7 @@ export async function prepareAnthropic(
         // zero-baseline forks replay their FULL raw history with no measurement,
         // so feeding 0 blinds the nudge (usage 0%, growth ref 0) and no
         // compression trigger fires until overflow. See effectiveTokenCount.
-        let { tokens: tokenCount, source: tokenCountSource } = effectiveTokenCount(session, renderMsgs, inboundImageTokens);
+        const { tokens: tokenCount, source: tokenCountSource } = effectiveTokenCount(session, renderMsgs, outboundImageTokens);
         const activeBefore = new Set(session.state.blocks.filter((b) => b.active).map((b) => b.blockId));
         // Absorb markers are injected by the kernel's processTurn from
         // config.absorb. With no channel to call the tool (injection off),
@@ -440,7 +433,11 @@ export async function prepareAnthropic(
         // ever injected into messages), so unlike absorb it needs no loop-
         // config stripping — only tool availability matters.
         const rulesActive = rulesEnabled(config) && modelSurfaceOn;
-        const loopConfig = { ...config, absorb: absorbActive ? absorbBlock : undefined };
+        // [#1097] the kernel ccr-store node ID-references oversized tool results
+        // BEFORE absorb (ID-reference wins over distill); armed policy is
+        // stamped per-request — strip `ccr` from the loop config when disarmed
+        // (plugin mode / no tool channel) so placeholders never hit the wire.
+        const loopConfig = ccrLoopConfig(session, { ...config, absorb: absorbActive ? absorbBlock : undefined });
         // #2432/#2658: dsh desktop's native compaction can LAND without ever
         // transiting bili — its summarizer calls ctx.llm.stream() directly and
         // manual /compact / idle-session paths have no ALS attribution, so the
@@ -459,15 +456,15 @@ export async function prepareAnthropic(
         // skipped like on the openai lane (same tiny-budget heuristic).
         // #6061: honour a boundary armed on an earlier request. The detector in
         // generation-boundary.ts arms it when stale above-frontier citations prove
-        // the persisted ledger is from a previous generation; the dsh/claude branch
-        // below only fires on a client-side compaction signature, which a plain
+        // the persisted ledger is from a previous generation; the dsh branch below
+        // only fires on a client-side compaction signature, which a plain
         // model/upstream switch does not produce — that left the two surfaces (nudge
         // vs compress) permanently disagreeing about "highest allocated ref".
-        const earlyRebased = reconcileNativeCompactionBoundary(session);
-        if (earlyRebased) {
+        if (reconcileNativeCompactionBoundary(session)) {
             log("info", `[${sessionId}] [acp-gen-boundary] ref ledger belongs to a previous generation — ACP compression state rebased onto the current one`);
         }
         let dshRebased = false;
+        const anthropicTitleGen = typeof parsed.max_tokens === "number" && parsed.max_tokens <= 200;
         if (!anthropicTitleGen && laneDecisions.profile.compactsClientSide && session.state.blocks.some((b) => b.active)) {
             const coveredBeforeDshCompact = coveredRealHistoryIds(session.state.blocks); // #2627: same real-history caliber
             const dshGap = foldCoverage(coveredBeforeDshCompact, msgs.map((m) => m.id));
@@ -475,30 +472,14 @@ export async function prepareAnthropic(
                 const missing = dshGap.expected - dshGap.matched;
                 if (missing >= DSH_LOCAL_COMPACTION_MIN_MISSING && missing * 2 >= dshGap.expected) {
                     // #3733: our own <bili-snapshot v1 …/> tag = authored checkpoint.
-                    const authored = dshFramed && carriesBiliSnapshotCheckpoint(msgs);
+                    const authored = carriesBiliSnapshotCheckpoint(msgs);
                     if (authored) session.metadata.dshAuthoredCheckpointLanded = true;
-                    if (claudeFramed) {
-                        recordConflict(session, "native-compaction", `claude native compaction: ${missing}/${nativeGap.expected} covered id(s) replaced by the compacted history; ACP state rebased (#5767)`);
-                        log("warn", `[${sessionId}] claude native compaction detected (${nativeGap.matched}/${nativeGap.expected} covered id(s) retained, continuation framing in resent history) — rebasing ACP state onto the compacted history (#5767)`);
-                    } else {
-                        recordConflict(session, "native-compaction", authored
-                            ? `bili authored checkpoint (intercepted, answered locally): ${missing}/${nativeGap.expected} covered id(s) replaced by the bili snapshot; ACP state rebased (#3733)`
-                            : `dsh native compaction: ${missing}/${nativeGap.expected} covered id(s) replaced by the compacted history; ACP state rebased (#2432)`);
-                        log(authored ? "info" : "warn", `[${sessionId}] dsh ${authored ? "AUTHORED checkpoint landed" : "native compaction detected"} (${nativeGap.matched}/${nativeGap.expected} covered id(s) retained, checkpoint framing in resent history) — ${authored ? "rebasing ACP state onto the authored bili-snapshot checkpoint (#3733)" : "rebasing ACP state onto the compacted history (#2432)"}`);
-                    }
+                    recordConflict(session, "native-compaction", `dsh native compaction: ${missing}/${dshGap.expected} covered id(s) replaced by the compacted history; ACP state rebased (#2432)`);
+                    log(authored ? "info" : "warn", `[${sessionId}] dsh ${authored ? "AUTHORED checkpoint landed" : "native compaction detected"} (${dshGap.matched}/${dshGap.expected} covered id(s) retained, checkpoint framing in resent history) — ${authored ? "rebasing ACP state onto the authored bili-snapshot checkpoint (#3733)" : "rebasing ACP state onto the compacted history (#2432)"}`);
                     markNativeCompactionBoundary(session);
-                    nativeRebased = reconcileNativeCompactionBoundary(session);
+                    dshRebased = reconcileNativeCompactionBoundary(session);
                 }
             }
-        }
-        if (earlyRebased || nativeRebased) {
-            // #3712: the rebase just wiped the sizing anchors tokenCount was derived
-            // from (and tokenCount itself described the pre-compaction payload).
-            // Re-measure the current compacted view so this turn's nudge decision
-            // prices reality instead of a stale-low value that strands firstSightMassReady.
-            ({ tokens: tokenCount, source: tokenCountSource } = postRebaseTokenCount(parsed, inboundImageTokens));
-            noteRebasePricing(session, { tokens: tokenCount, source: tokenCountSource });
-            log("info", `[${sessionId}] post-rebase pricing: ${tokenCount} tok (${tokenCountSource}) — nudge meter re-based off the current compacted view (#3712)`);
         }
         // [#1921] re-anchor fold coverage onto churned-but-same messages
         // before the #1195 snapshot, so covered ids surviving a client
@@ -508,10 +489,7 @@ export async function prepareAnthropic(
         if (pluginMode && !anthropicTitleGen) reconcilePluginFoldCallIds(session, msgs);
         const foldMode = resolveFoldReconcileMode(process.env, opts.compress.reconcile);
         const reconcileOutcome = reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount, storedMessages: foldMode === "off" ? undefined : storedMessagesFor(session, sessionId, msgs), storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId) });
-        // #7726: fingerprint the client system MINUS the rotating billing block
-        // (#2189) — cch / cc_prev_msg flip every turn and would otherwise flip
-        // systemFp and mis-attribute genuine TTL drops to prompt switches.
-        noteSystemPromptFingerprint(session, systemExcludingBilling(clientSystem), { sessionId, log });
+        noteSystemPromptFingerprint(session, clientSystem, { sessionId, log });
         // #1195: pre-turn snapshot of the fold's covered ids — syncBlocks inside
         // processTurn may deactivate fully-drifted blocks, erasing them.
         const foldCoveredBefore = session.stats.pendingFoldUsage === true
@@ -520,11 +498,7 @@ export async function prepareAnthropic(
         // #3222: BEFORE processTurn — its hide-compress-calls node removes
         // inactive call+result pairs inside, which would strip the anchors
         // this pass needs (the leak applies to the bare name too).
-        // #5257: operator verdict (model > provider > static detection) — see
-        // resolveStrictReasoningEcho; the Anthropic lane has no separate
-        // billing upstream, so the target origin is the route identity.
-        const strictEchoConfigured = resolveStrictReasoningEcho(opts.routes, upstreamOrigin, resolvedModel ?? modelIdOf(parsed));
-        reasoningPlan = planReasoningDrop(renderMsgs, reasoning, isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed), strictEchoConfigured));
+        reasoningPlan = planReasoningDrop(renderMsgs, reasoning, isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed)));
         // #4528: processTurn is the largest single synchronous pass over the
         // resent history; yield before it so UI/API requests that queued during
         // this turn are served, not frozen behind the whole turn.
@@ -532,15 +506,11 @@ export async function prepareAnthropic(
         // #5293: re-anchor the nudge growth reference after a user-aborted turn (no-op otherwise).
         absorbAbortedTurnGrowth(session, tokenCount);
         nudgeStampsBefore = nudgeStampsOf(session);
-        // #8136: kernel sees the overflow arm as usage-grade (estimate-hold
-        // would delay the rescue action); the display stamp below keeps the
-        // arm's own provenance.
-        const turn = core.processTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, tokenCountSource: kernelTokenCountSource(tokenCountSource), renderTags: renderStrategy, contentStore: contentStoreOf(session) });
+        const turn = core.processTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, tokenCountSource, renderTags: renderStrategy, contentStore: contentStoreOf(session) });
         session.state = turn.state;
-        // #7049: drop taint-covered ranges from the menu BEFORE any gate/render reads it.
-        applyFoldTaintToTurn(turn, session, log, sessionId);
         const nudgeHeldAfterReject = session.transient?.nudgeHeldAfterReject === true;
         if (nudgeHeldAfterReject) restoreNudgeStamps(session, nudgeStampsBefore);
+        adoptContentStore(session, turn.contentStore);
         // In-request ledger flush: the transcript up to THIS user message is
         // durable before the model call (#3397 durability-before-render) and
         // the stage-0 envelope / M2 evidence read a current ledger.
@@ -578,7 +548,7 @@ export async function prepareAnthropic(
         nudge = turn.nudge;
         session.stats.contextTokens = tokenCount;
         session.stats.contextTokensSource = tokenCountSource;
-        if (!session.meta.title || isAutoInjectedNotification(session.meta.title) || isSubagentPrompt(session.meta.title)) {
+        if (!session.meta.title || isAutoInjectedNotification(session.meta.title) || isTagShapedText(session.meta.title) || isSubagentPrompt(session.meta.title)) {
             const t = deriveTitle(msgs);
             if (t) session.meta.title = t;
         }
@@ -594,7 +564,7 @@ export async function prepareAnthropic(
         // consecutive decision failures.
         const decideTier1Arm = decide !== undefined && !!turn.nudge && turn.nudge.tier === 1 && turn.nudge.breakdown.emergencyOverride !== 1;
         const decideFallbackOverride = decideTier1Arm && ladderMode(session.metadata) === "fallback";
-        const nudgeEligible = opts.compress.injectNudge && !!turn.nudge && laneDecisions.compressSurfaceOn && (!nudgeInjectionBlocked(session) || decideFallbackOverride) && !compressBreakerArmed(session) && !(autoFoldEngaged(loopConfig, session) && growthFoldingArmed(loopConfig, undefined, autoFoldFloor(session)));
+        const nudgeEligible = opts.compress.injectNudge && !!turn.nudge && laneDecisions.compressSurfaceOn && (!nudgeSuppressed(session) || decideFallbackOverride) && !compressBreakerArmed(session) && !(autoFoldEngaged(loopConfig, session) && growthFoldingArmed(loopConfig, undefined, autoFoldFloor(session)));
         // #3461: pressure admitted by every standing gate but held by the backoff
         // is still an active nudge round — self-heal credit (#2155/#3004) must
         // not starve because we chose not to re-inject this round.
@@ -610,18 +580,18 @@ export async function prepareAnthropic(
         // same first-seen arm).
         const nudgeEmergency = turn.nudge === undefined || turn.nudge.shouldInject
             ? false
-            : emergencyNudgeArmed(session, turn.nudge, loopConfig.compress.minCompressRange, tokenCount, loopConfig.nudge.growthFloor, loopConfig);
+            : emergencyNudgeArmed(session, turn.nudge, loopConfig.compress.minCompressRange, tokenCount, loopConfig.nudge.growthFloor, loopConfig.nudge.maxContextLimitPct);
         // #8205: hoist so the rescue grant and the modelWantsIt conjunct share
         // the SAME value — the grant must cover kernel-driven decisions
         // (shouldInject), not only the host emergency arm (see
         // breakerRescueGrant).
         const modelWantsIt = turn.nudge !== undefined && (turn.nudge.shouldInject || nudgeEmergency);
-        const willInjectNudge = !nudgeHeldAfterReject && !gateRefusalDamperArmed(session) && nudgeOn({
+        const willInjectNudge = !nudgeHeldAfterReject && nudgeOn({
             injectNudge: opts.compress.injectNudge,
             hasNudgePlan: !!turn.nudge,
             compressSurfaceOn: laneDecisions.compressSurfaceOn,
             compactionTrigger: false,
-            suppressionBypassed: !nudgeInjectionBlocked(session) || decideFallbackOverride,
+            suppressionBypassed: !nudgeSuppressed(session) || decideFallbackOverride,
             breakerArmed: compressBreakerArmed(session),
             breakerRescue: breakerRescueGrant(session, modelWantsIt),
             autoFoldEngaged: autoFoldEngaged(loopConfig, session),
@@ -630,17 +600,16 @@ export async function prepareAnthropic(
         });
         const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
         if (caLine) log("info", caLine);
-        log(nudgeDiagLogLevel(tokenCount, turn.nudge), diagNudge(turn, sessionId, tokenCount, config.modelContextLimit, resolvedModel ?? parsed.model, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool)));
+        log("info", diagNudge(turn, sessionId, tokenCount, config.modelContextLimit, resolvedModel ?? parsed.model, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool)));
         processedMessages = applyReasoningDrop(stripKernelSummaries(turn.messages, turn.state), reasoningPlan, log, sessionId);
         // #1001: a silent client history rewrite takes the same archive+prune path
         // as an announced /compact boundary — syncBlocks above has already
         // deactivated the blocks whose sources left the context. Skipped when
-        // the rewrite was just classified as a marker-detected native
-        // compaction above (#2432/#2658 dsh, #5767 claude): it is already
-        // recorded as "native-compaction" and rebased — a second
-        // "unannounced-rewrite" entry beside it would present the substrate
-        // destruction as "another compressor fighting you".
-        if (!nativeRebased) {
+        // the rewrite was just classified as dsh native compaction above
+        // (#2432/#2658): it is already recorded as "native-compaction" and
+        // rebased — a second "unannounced-rewrite" entry beside it would present
+        // the substrate destruction as "another compressor fighting you".
+        if (!dshRebased) {
             const rewrite = detectUnannouncedHistoryRewrite(session, knownRefsBefore, msgs.map((m) => m.id), reconcileOutcome);
             if (rewrite.churnExplained) {
                 // #4131: cross-build id re-mint (#3642) — fold-reconcile found every
@@ -650,15 +619,9 @@ export async function prepareAnthropic(
             } else if (rewrite.detected) {
                 // #2709: attribute a framing-absent rewrite to client-native compaction when bili witnessed the client's own compaction being refused — stops the phantom-second-compressor errand.
                 const dshWitness = dshNativeCompactionWitness(session, { incomingTotal: rewrite.incomingTotal, knownBefore: rewrite.knownBefore });
-                // #6653: a rewrite with no active fold blocks to lose is a clean rebase — the
-                // client's own native compaction, not a second compressor. Classify as
-                // native-compaction (handled tier, quiet) instead of unannounced-rewrite (alarm).
-                const cleanRebase = activeBefore.size === 0;
-                log("warn", `[${sessionId}] ${dshWitness !== undefined ? "client-native compaction landing (framing absent; attributed from refusal ledger)" : cleanRebase ? "client-native compaction landing (clean rebase; no active fold blocks to lose)" : "unannounced client history rewrite"} detected (${rewrite.knownIncoming}/${rewrite.incomingTotal} incoming message(s) carry pre-turn refs of ${rewrite.knownBefore} known) — marking compaction boundary (#1001${dshWitness !== undefined ? "/#2709" : cleanRebase ? "/#6653" : ""})`);
+                log("warn", `[${sessionId}] ${dshWitness !== undefined ? "client-native compaction landing (framing absent; attributed from refusal ledger)" : "unannounced client history rewrite"} detected (${rewrite.knownIncoming}/${rewrite.incomingTotal} incoming message(s) carry pre-turn refs of ${rewrite.knownBefore} known) — marking compaction boundary (#1001${dshWitness !== undefined ? "/#2709" : ""})`);
                 if (dshWitness !== undefined) {
                     recordConflict(session, "native-compaction-inferred", `framing absent on replay; bili refused ${dshWitness} client-native compaction call(s) this session (#1729/#2028) — attributed to client-native compaction [inferred] (${rewrite.knownIncoming}/${rewrite.incomingTotal} incoming carry pre-turn refs of ${rewrite.knownBefore} known, #2709)`);
-                } else if (cleanRebase) {
-                    recordConflict(session, "native-compaction", `clean rebase: no active fold blocks before processTurn; ${rewrite.knownIncoming}/${rewrite.incomingTotal} incoming carry pre-turn refs of ${rewrite.knownBefore} known — client-native compaction, no fold base lost (#6653)`);
                 } else {
                     recordConflict(session, "unannounced-rewrite", `${rewrite.knownIncoming}/${rewrite.incomingTotal} incoming message(s) carry pre-turn refs of ${rewrite.knownBefore} known`);
                 }
@@ -667,50 +630,39 @@ export async function prepareAnthropic(
         }
         applyCompactionArchive(session, activeBefore, new Set(msgs.map((m) => m.id)), log);
         reapOrphansLogged(session, msgs, log, sessionId);
+        // [#1271/#1343] plugin mode: acp_retrieve already acked via the tool API; snapshot
+        // the queued full text onto THIS forward (stays in the queue until commit/drop, so an
+        // upstream failure drops-and-logs it instead of vanishing it).
+        if (pluginMode && ccrEnabled(session)) {
+            reconcileReloadedRetrievals(session);
+            pruneExpiredRetrievals(session);
+            attachedRetrievals = snapshotPendingRetrievals(session);
+            if (attachedRetrievals.length > 0) processedMessages = [...processedMessages, ...attachedRetrievals.map((i) => i.injection)];
+        }
         // #1637: cumulative cache_control marks applied through the kernel's own
         // applier (same machine the round-2 adapter uses); marks ride the last
         // STABLE message — ephemeral tails (retrievals/sysNotes/nudge/id note)
         // never carry a breakpoint. Client-managed controls (message blocks,
         // tools entries — WC-010's combined budget) pass through untouched.
-        // #7988: client marks on unharvested-but-verbatim-re-emitted block
-        // types (image / redacted_thinking / unknown) are invisible to the
-        // harvested map yet ride the outbound bytes — they suppress our
-        // stamps too, or a proxy 5m mark can precede a client 1h mark in
-        // tools→system→messages order and 400 the session (sticky).
-        const unharvestedMarks = countAnthropicUnharvestedMessageCacheControls(parsed.messages);
-        anthropicCacheMarks = cacheControls.size > 0 || unharvestedMarks > 0 || anthropicToolsCarryCacheControl(parsed.tools)
+        anthropicCacheMarks = cacheControls.size > 0 || anthropicToolsCarryCacheControl(parsed.tools)
             ? undefined
-            : computeAnthropicMessageMarks(
-                processedMessages as { id?: string; contentType?: string }[],
-                0,
-                session,
-                combinedClientControls,
-                reservedNonMsgMarks,
-                globalScopePresent,
-                hasActiveFold,
-            );
-        // #6861: pin client-managed rolling breakpoints cumulatively within the
-        // remaining 4-breakpoint budget in proxy mode so mid-history stays stable.
+            : computeAnthropicMessageMarks(processedMessages as { id?: string }[], attachedRetrievals.length, session);
+        // #6861: a client-managed session's moving breakpoints are pinned
+        // cumulatively (same discipline as our own marks) so the outbound
+        // history stays append-stable: without pinning, the client's last-
+        // message breakpoint moves every turn and the old message's bytes
+        // rewrite mid-history on every request. The pinned map is what the
+        // round-2 adapter rebuilds from too (#2499). Proxy mode ONLY: in
+        // plugin mode the host owns the rolling marks (opencode retouch
+        // channel, "no accumulation" contract) — pinning there breaks the
+        // host's latest-only discipline (opencode-rolling-cache-marks).
         const clientManaged = anthropicCacheMarks === undefined && !pluginMode;
         if (clientManaged) {
-            // #7988: the unharvested marks are re-emitted verbatim (absent
-            // from the merged map) but still spend WC-010's 4-breakpoint
-            // budget — count them here.
-            const messageCap = Math.max(0, 4 - countAnthropicSystemCacheControls(parsed.system) - countAnthropicToolsCacheControls(parsed.tools) - unharvestedMarks);
-            const liveOrder = processedMessages.map((m) => m.id).filter((id): id is string => typeof id === "string" && id.length > 0);
-            // #7992: the verbatim marks' wire positions — a rawAnthropicBlock
-            // core re-emits its own block (mark included) and its map entry,
-            // if any, never rides the wire; the ttl-ordering repair must see
-            // these to find the last 1h. Set for EVERY raw-block id (value
-            // possibly undefined) so an unmarked raw block also shadows a
-            // pinned map entry that would otherwise read as a phantom 1h.
-            const verbatimMarks = new Map<string, unknown>();
-            for (const m of processedMessages as BiliMessage[]) {
-                if (m.rawAnthropicBlock) verbatimMarks.set(m.id, (m.rawAnthropicBlock as { cache_control?: unknown }).cache_control);
-            }
-            clientCacheControls = pinClientMessageMarks(cacheControls, new Set(liveOrder), session, messageCap, liveOrder, verbatimMarks);
+            const messageCap = Math.max(0, 4 - countAnthropicSystemCacheControls(parsed.system) - countAnthropicToolsCacheControls(parsed.tools));
+            const liveIds = new Set(processedMessages.map((m) => m.id).filter((id): id is string => typeof id === "string" && id.length > 0));
+            clientCacheControls = pinClientMessageMarks(cacheControls, liveIds, session, messageCap);
         } else {
-            clientCacheControls = combinedClientControls;
+            clientCacheControls = cacheControls;
         }
         // #3400: egress image rescale — outbound copies only; the originals
         // stay in session state/persistence untouched.
@@ -727,9 +679,7 @@ export async function prepareAnthropic(
             rebuiltMessages = insertBeforeTrailingSystemRun(rebuiltMessages, sysNotes.map((text) => ({ role: "user" as const, content: text })));
         }
 
-        const clientSystemLength = extractSystem(parsed.system).length;
-        systemOut = injectSystem(parsed, opts, prompts, loopConfig, surface, visibilityMarkers, laneDecisions.compressSurfaceOff, laneDecisions.mcpDialect, detectGenerationBoundary(session, processedMessages, log), renderSessionMemoryToc(session, loopConfig, log));
-        const acpStandingText = extractSystem(systemOut).slice(clientSystemLength);
+        systemOut = injectSystem(parsed, opts, prompts, loopConfig, surface, visibilityMode !== "off", laneDecisions.compressSurfaceOff, laneDecisions.mcpDialect, detectGenerationBoundary(session, processedMessages, log));
         // #7398 all-lanes (ruling 7439-4/5): the single shared authority
         // seam (egress-lane-io). This lane sits POST-kernel: the swapped
         // core becomes the outbound rebuild and the recorded bytes. Turn 1
@@ -767,16 +717,12 @@ export async function prepareAnthropic(
         // adapter consumes that frozen head and stamps its own rebuild, so NO
         // write-back here (writing the full systemOut back would double-append
         // the compress prompt on round-2, the exact F2 seam the matrix pins).
-        systemOut = stampSystemWithinAnthropicBudget(
-            systemOut,
-            parsed.tools,
-            parsed.system,
-            anthropicCacheMarks ?? clientCacheControls,
-            anthropicCacheMarks !== undefined,
-        );
+        systemOut = stampAnthropicSystemCacheControl(systemOut, anthropicCacheMarks !== undefined);
         if (injectTools) {
-            toolsOut = injectTool(parsed.tools, [...(absorbActive ? [absorbTools.anthropic] : []), ...(rulesActive ? [RULE_TOOL] : []), ...(imageRescaleToolArmed(session) ? [READ_ORIGINAL_IMAGE_TOOL] : []), ...(blockOpsActive ? blockOps.anthropic : [])], surface?.toolPrompts, externalSummaryEnabled(config));
+            toolsOut = injectTool(parsed.tools, [...(absorbActive ? [absorbTools.anthropic] : []), ...(rulesActive ? [RULE_TOOL] : []), ...(ccrEnabled(session) ? [retrieveToolsFor(retrieveToolName(session)).anthropic] : []), ...(imageRescaleToolArmed(session) ? [READ_ORIGINAL_IMAGE_TOOL] : []), ...(blockOpsActive ? blockOps.anthropic : [])], surface?.toolPrompts, ccrEnabled(session), externalSummaryEnabled(config));
         }
+        // #4789: observe the FINAL outbound array — in plugin lanes the proxy injects nothing, so host-declared presence must be read off the artifact itself.
+        noteBiliToolSurface(session, outboundBiliSurface(toolsOut, retrieveToolName(session)), { sessionId, log });
         // Nudge as a separate trailing user message (cache-friendly): the
         // system block stays byte-stable so the prefix cache survives.
         // Injected in BOTH modes (#451): in plugin mode the agent supplies the
@@ -799,10 +745,10 @@ export async function prepareAnthropic(
             if (useDecide && ladderMode(session.metadata) === "fallback") {
                 consumeFallback(session.metadata);
                 try {
-                    const rendered = renderHostNudgeText(turn.nudge, acpStandingText, prompts, surface?.nudgeSections, "anthropic");
+                    const rendered = renderNudgeText(turn.nudge, prompts, surface?.nudgeSections, "anthropic");
                     const renderedWithPayload = rendered.text;
                     if (rendered.text) {
-                        const wireText = withBreakerRescueSuffix(session, withNudgeNotes(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), acpStandingText, externalSummaryEnabled(config), visibilityMarkers));
+                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMode !== "off"));
                         rebuiltMessages = insertBeforeTrailingSystemRun(rebuiltMessages, [{ role: "user", content: wireText }]);
                         nudgeOutcome = "injected";
                         emitNudgeInjected({ sessionId, protocol: "anthropic", kind: "fallback", text: wireText, ts: Date.now(), ...nudgeMeta });
@@ -822,12 +768,12 @@ export async function prepareAnthropic(
                 // backstop below stays a no-op for legal shapes.
                 const sideBody: Record<string, unknown> = { ...parsed, messages: healAnthropicSystemPositions(insertBeforeTrailingSystemRun(dedupeAdjacentOutputConfig(rebuiltMessages), [{ role: "user", content: buildDecisionPrompt(ranges) }])), system: systemOut, tools: toolsOut, stream: false, max_tokens: decide.maxTokens };
                 delete sideBody.prompt_cache_key;
-                applyDecisionReasoningPolicy("anthropic", sideBody, decide.reasoning ?? "strip");
-                const outcome = await runNudgeDecision({ req, opts, protocol: "anthropic", sideBody, session, log, timeoutMs: decide.timeoutMs });
+                stripDecisionReasoningFields("anthropic", sideBody);
+                const outcome = await runNudgeDecision({ req, opts, protocol: "anthropic", sideBody, session, log });
                 if (outcome.kind === "yes") {
                     const span = resolveDecisionRange(outcome, ranges);
                     if (span) {
-                        const wireText = withBreakerRescueSuffix(session, withNudgeNotes(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, externalSummaryEnabled(config)), acpStandingText, externalSummaryEnabled(config), visibilityMarkers));
+                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMode !== "off"));
                         rebuiltMessages = insertBeforeTrailingSystemRun(rebuiltMessages, [{ role: "user", content: wireText }]);
                         nudgeOutcome = "injected";
                         emitNudgeInjected({ sessionId, protocol: "anthropic", kind: "directive", text: wireText, ts: Date.now(), ...nudgeMeta });
@@ -842,10 +788,10 @@ export async function prepareAnthropic(
                 }
             } else {
                 try {
-                    const rendered = renderHostNudgeText(turn.nudge, acpStandingText, prompts, surface?.nudgeSections, "anthropic");
+                    const rendered = renderNudgeText(turn.nudge, prompts, surface?.nudgeSections, "anthropic");
                     const renderedWithPayload = rendered.text;
                     if (rendered.text) {
-                        const wireText = withBreakerRescueSuffix(session, withNudgeNotes(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), acpStandingText, externalSummaryEnabled(config), visibilityMarkers));
+                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMode !== "off"));
                         rebuiltMessages = insertBeforeTrailingSystemRun(rebuiltMessages, [{ role: "user", content: wireText }]);
                         nudgeOutcome = "injected";
                         emitNudgeInjected({ sessionId, protocol: "anthropic", kind: "advisory", text: wireText, ts: Date.now(), ...nudgeMeta });
@@ -859,6 +805,17 @@ export async function prepareAnthropic(
         } else if (emergencyPressureHeld) {
             nudgeOutcome = "gated";
         }
+        // [#1343/#1457] surface any earlier undelivered retrieve as an ephemeral
+        // trailing user note (after every stable message; only a client trailing
+        // system run may follow it — #5432).
+        // Snapshot WITHOUT consuming: forward() commits the ids only once
+        // upstream accepts this request; on failure they ride the next one.
+        const retrNotes = snapshotRetrievalNotes(session);
+        const retrNote = renderRetrievalNotes(retrNotes);
+        if (retrNote) {
+            rebuiltMessages = insertBeforeTrailingSystemRun(rebuiltMessages, [{ role: "user", content: retrNote }]);
+            attachedRetrievalNoteIds = retrNotes.map((n) => n.id);
+        }
     } catch (err) {
         // Envelope fault (malformed / re-anchor): hard 400 with the
         // x-bili-env-fault marker — the client re-sends `create`. Never
@@ -871,6 +828,7 @@ export async function prepareAnthropic(
         // forbids (the openai lane already rethrows this exact error).
         if (err instanceof EgressAuthorityRejectError) throw err;
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
+        if (attachedRetrievals.length > 0) dropRetrievals(session, attachedRetrievals.map((i) => i.ref), "prepare failed; forwarded unprocessed");
         processedMessages = [];
     }
     // #532: measure the outbound system+tools overhead for the status panel's
@@ -931,30 +889,25 @@ export async function prepareAnthropic(
     // above failed, processedMessages is empty and the forwarded body is the
     // UNPROCESSED projection — measure that instead so the fallback isn't
     // blinded to a system+tools-only floor.
-    // #4974: title-gen side requests are skipped like the openai lane's
-    // isTitleGen gate and the responses lane's isCompactionTrigger gate —
-    // their tiny payload would clobber the conversation's measurement.
-    if (!anthropicTitleGen) {
-        // Unprocessed projection — measure that instead so the fallback isn't
-        // blinded to a system+tools-only floor. The image reserve is shared by
-        // both calibers below (one tree walk instead of two).
-        const imageReserve = imageReserveFor(session, "anthropic", rebuilt, opts, upstreamOrigin);
-        session.stats.localInputEstimate = estimateCoreMessagesUpper(processedMessages.length > 0 ? processedMessages : originalMessages)
-            + countSystemAndToolsTokens(extractSystem(systemOut), toolsOut)
-            + imageReserve;
-        // #1933 F1: billed-caliber twin of the row above (chars/4 instead of
-        // char-count upper bound) — settleUsageReport pairs it with this turn's
-        // usage report to learn the per-route estimate-calibration factor k̂.
-        session.stats.lastLocalTextEstimate = estimateCoreMessages(processedMessages.length > 0 ? processedMessages : originalMessages)
-            + countSystemAndToolsTokens(extractSystem(systemOut), toolsOut)
-            + imageReserve;
-        // #4805: id-membership evidence for the settle gate — the envelope ids
-        // when the lane sends them (any rollout state), else the tool-call ids
-        // resent in the history. Placed after the payload row above so the
-        // main-scale tiebreak sees this request's own upper bound.
-        probeRequestMembership(session, collectRequestIds(incomingMsgIds, originalMessages), session.stats.localInputEstimate ?? 0);
-        if (upstreamOrigin) session.stats.lastLocalTextEstimateOrigin = upstreamOrigin;
-    }
+    // Unprocessed projection — measure that instead so the fallback isn't
+    // blinded to a system+tools-only floor. The image reserve is shared by
+    // both calibers below (one tree walk instead of two).
+    const imageReserve = imageReserveFor(session, "anthropic", rebuilt, opts, upstreamOrigin);
+    session.stats.localInputEstimate = estimateCoreMessagesUpper(processedMessages.length > 0 ? processedMessages : originalMessages)
+        + countSystemAndToolsTokens(extractSystem(systemOut), toolsOut)
+        + imageReserve;
+    // #1933 F1: billed-caliber twin of the row above (chars/4 instead of
+    // char-count upper bound) — settleUsageReport pairs it with this turn's
+    // usage report to learn the per-route estimate-calibration factor k̂.
+    // #4425: an aux-sized body must not clobber the outstanding main-turn pair.
+    noteLocalTextEstimate(session, estimateCoreMessages(processedMessages.length > 0 ? processedMessages : originalMessages)
+        + countSystemAndToolsTokens(extractSystem(systemOut), toolsOut)
+        + imageReserve, upstreamOrigin);
+    // #4805: id-membership evidence for the settle gate — the envelope ids
+    // when the lane sends them (any rollout state), else the tool-call ids
+    // resent in the history. Placed after the payload row above so the
+    // main-scale tiebreak sees this request's own upper bound.
+    probeRequestMembership(session, collectRequestIds(incomingMsgIds, originalMessages), session.stats.localInputEstimate ?? 0);
     if (nudgeOutcome === "injected") recordNudgeInject(session, nudge);
     // Plugin envelope ack (4-lane): the client anchors its NEXT turn on this
     // ack (op_seq + element count) — unparseable/absent → it re-creates.
@@ -963,7 +916,7 @@ export async function prepareAnthropic(
         const ack = buildAck(sessionId);
         if (ack !== undefined) ackHeaders = { ...(ackHeaders ?? {}), [ENV_ACK_HEADER]: ack };
     }
-    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, processedMessages, originalMessages, judgeBaseline, anthropicSystem: parsed.system, anthropicBillingBlock, anthropicCacheMarks, anthropicClientCacheControls: clientCacheControls, systemNotes: sysNotes, protocol: "anthropic", responseExtraHeaders: ackHeaders, envDebug, stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, renderTags: renderStrategy, dropReasoning: (msgs: BiliMessage[]) => applyReasoningDrop(msgs, reasoningPlan, log, sessionId) } as Prepared;
+    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, attachedRetrievals, attachedRetrievalNoteIds, processedMessages, originalMessages, judgeBaseline, anthropicSystem: parsed.system, anthropicBillingBlock, anthropicCacheMarks, anthropicClientCacheControls: clientCacheControls, systemNotes: sysNotes, protocol: "anthropic", responseExtraHeaders: ackHeaders, envDebug, stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, renderTags: renderStrategy, dropReasoning: (msgs: BiliMessage[]) => applyReasoningDrop(msgs, reasoningPlan, log, sessionId) } as Prepared;
 }
 
 export const TRAILING_ASSISTANT_NUDGE = "[bili] Earlier context was compressed above. Continue the task.";

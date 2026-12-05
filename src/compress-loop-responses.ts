@@ -9,19 +9,16 @@ import { log as loggerLog } from "./logger.js";
 import { drainPendingRetrievals, imageRescaleToolArmed } from "./store.js";
 import { imageRescaleMaxDim } from "./knobs.js";
 import { applyImageRescaleItems } from "./image-rescale.js";
-import { executeProxyToolAsync, buildVisibilityMarker, outcomeToFailedFlag } from "./loop/core.js";
+import { executeProxyToolAsync, buildVisibilityMarker } from "./loop/core.js";
 import { hoistTrappedToolItems } from "./tool-pair-order.js";
 import { mergeAdjacentConfigurationUpdates } from "./responses-tool-output.js";
-import type { ResponseFunctionCall, ResponseInputItem } from "acp-kernel/wire";
+import { type ResponseInputItem } from "acp-kernel/wire";
 import { MAX_LOOP_ROUNDS } from "./loop/index.js";
 import { stripResponsesText } from "./loop/tag-echo-filter.js";
 import { fetchWithRetry, UpstreamHttpError } from "./fetch-util.js";
-import { noteUpstreamThrottle429, noteUpstreamThrottleResolved } from "./upstream-throttle.js";
 import { proxyDispatcher } from "./upstream-proxy.js";
 import { safePrefix, safeSuffix } from "./text-safe.js";
-import { isProxyToolFor } from "./absorb.js";
-import { toolFail, type ProxyToolResult } from "./proxy-tool-result.js";
-import { stripResponsesJsonEcho } from "./stream-responses.js";
+import { resolveVisibilityMode, type VisibilityMode } from "./compress-settings.js";
 
 interface CompressLoopResponsesCtx {
     signal?: AbortSignal;
@@ -33,9 +30,9 @@ interface CompressLoopResponsesCtx {
     /** Resolved upstream proxy URL (http://host:port) or undefined for direct. */
     proxyUrl?: string;
     textProtocol?: boolean;
-    /** #862: when `false`, suppress 📦/❌ visibility markers (same contract as
-     *  LoopCtx.visibilityMarkers). Default (undefined) keeps markers on. */
-    visibilityMarkers?: boolean;
+    /** #862/#1701: visibility-marker delivery mode — same tri-state contract as
+     *  LoopCtx.visibilityMode (`stream` | `model-only` | `off`). */
+    visibilityMode?: VisibilityMode;
 }
 
 interface RequestOptions {
@@ -111,6 +108,7 @@ async function surfaceProxyJson(
     proxyCalls: FunctionCallAccumulator[],
     ctx: CompressLoopResponsesCtx,
 ): Promise<Record<string, unknown>> {
+    const clientMarkers = resolveVisibilityMode(ctx.visibilityMode) === "stream";
     const markers: string[] = [];
     for (const call of proxyCalls) {
         const mutating = MUTATING_PROXY_TOOLS.has(call.name);
@@ -124,151 +122,31 @@ async function surfaceProxyJson(
             loggerLog("warn", `[acp-compress-args] ${call.name} JSON.parse failed (len=${call.arguments.length}, head=${safePrefix(call.arguments, 200)}, tail=${safeSuffix(call.arguments, 200)})`);
         }
         let result: string;
-        let failed: boolean | undefined;
         try {
             const toolResult = mutating
                 ? await withSessionLock(ctx.session, () => executeProxyToolAsync(call.name, args, ctx, call.callId, rawArgs, ctx.signal))
                 : await executeProxyToolAsync(call.name, args, ctx, call.callId, rawArgs, ctx.signal);
             result = toolResult.text;
-            failed = outcomeToFailedFlag(toolResult.outcome);
             ctx.log(`[acp-proxy: responses JSON ${call.name}${mutating ? "" : " (read-only)"} → ${result.slice(0, 120).replace(/\n/g, " ")}]`);
         } catch (e) {
-            // #5389: an executor exception is a failure by definition — stamp the
-            // structured outcome so the marker icon never depends on scanning
-            // this synthesized text.
             result = `\u274c [ACP] ${call.name} FAILED: ${String(e)}`;
-            failed = true;
             ctx.log(`[acp-proxy: responses JSON ${call.name}${mutating ? "" : " (read-only)"} FAILED: ${String(e)}]`);
         }
-        if (ctx.visibilityMarkers !== false) markers.push(buildVisibilityMarker(call.name, result, failed));
+        if (clientMarkers) markers.push(buildVisibilityMarker(call.name, result));
     }
-    return withVisibilityMarkers(current, markers);
-}
-
-async function executeResponsesJsonCall(
-    call: Pick<FunctionCallAccumulator, "name" | "arguments" | "callId">, ctx: CompressLoopResponsesCtx, lock: boolean,
-): Promise<ProxyToolResult> {
-    let args: Record<string, unknown> = {};
-    let rawArgs: string | undefined;
-    try {
-        args = JSON.parse(call.arguments) as Record<string, unknown>;
-    } catch {
-        // #1502: let the kernel's lenient compress parser see the original bytes.
-        rawArgs = call.arguments;
-        loggerLog("warn", `[acp-compress-args] ${call.name} JSON.parse failed (len=${call.arguments.length}, head=${safePrefix(call.arguments, 200)}, tail=${safeSuffix(call.arguments, 200)})`);
-    }
-    const execute = () => {
-        ctx.signal?.throwIfAborted();
-        return executeProxyToolAsync(call.name, args, ctx, call.callId, rawArgs, ctx.signal);
-    };
-    try {
-        const result = await (lock ? withSessionLock(ctx.session, execute) : execute());
-        ctx.log(`[acp-proxy: responses JSON ${call.name} → ${result.text.slice(0, 120).replace(/\n/g, " ")}]`);
-        return result;
-    } catch (err) {
-        ctx.signal?.throwIfAborted();
-        ctx.log(`[acp-proxy: responses JSON ${call.name} FAILED: ${String(err)}]`);
-        return toolFail(`❌ [ACP] ${call.name} FAILED: ${String(err)}`);
-    }
-}
-
-function awaitsClientOutput(item: ResponseInputItem): boolean {
-    return item?.type === "function_call" || item?.type === "custom_tool_call" || item?.type === "mcp_approval_request"
-        || (typeof item?.call_id === "string" && typeof item.type === "string" && item.type.endsWith("_call"));
-}
-
-function hasAssistantAnswer(item: ResponseInputItem): boolean {
-    return item?.type === "message" && item.role === "assistant" && (!item.status || item.status === "completed")
-        && item.phase !== "commentary" && Array.isArray(item.content) && item.content.some((part) =>
-            (part?.type === "output_text" && typeof part.text === "string" && part.text.trim() !== "")
-            || (part?.type === "refusal" && typeof part.refusal === "string" && part.refusal.trim() !== ""));
-}
-
-function withVisibilityMarkers(current: Record<string, unknown>, markers: string[]): Record<string, unknown> {
     if (markers.length === 0) return current;
-    const out: ResponseInputItem[] = Array.isArray(current.output) ? [...current.output] : [];
+    const out = Array.isArray(current.output) ? [...(current.output as unknown[])] : [];
     const markerItem = { type: "message", id: `msg_acp_proxy_${Date.now()}_${markers.length}`, role: "assistant", content: [{ type: "output_text", text: markers.join("\n") }] };
     // #766: append AFTER a function_call wedges the marker between the call and
     // its output once the client records it → strict backends reject ("No tool
     // output found"). Insert before the first tool call so pairs stay adjacent.
-    const firstCall = out.findIndex(awaitsClientOutput);
-    out.splice(firstCall === -1 ? out.length : firstCall, 0, markerItem);
-    return { ...current, output: out };
-}
-
-// #4019: function mode continues with protocol-native call/output pairs. The
-// marker protocol below has its own read-only receipt and text-trigger contract.
-export async function compressLoopResponsesFunctionsJson(
-    current: Record<string, unknown>, ctx: CompressLoopResponsesCtx,
-    requestBody: Record<string, unknown>, requestOptions: RequestOptions,
-): Promise<Record<string, unknown>> {
-    try {
-        for (let round = 1; ; round++) {
-            ctx.signal?.throwIfAborted();
-            stripResponsesJsonEcho(current, ctx);
-            if (!Array.isArray(current.output)) return current;
-            const output = current.output as ResponseInputItem[];
-            const calls: ResponseFunctionCall[] = [];
-            const clientOutput: ResponseInputItem[] = [];
-            for (const item of output) {
-                if (item?.type === "function_call" && typeof item.name === "string" && isProxyToolFor(item.name, ctx.session, ctx.config)) {
-                    calls.push(item as ResponseFunctionCall);
-                } else {
-                    clientOutput.push(item);
-                }
-            }
-            if (calls.length === 0) return current;
-            if (current.error || (current.status && current.status !== "completed")) return { ...current, output: clientOutput };
-
-            // Correlate only fresh, complete calls. Re-executing a call_id
-            // already answered in the input could apply a mutation twice.
-            const input: ResponseInputItem[] = Array.isArray(requestBody.input) ? requestBody.input
-                : typeof requestBody.input === "string" ? [{ type: "message", role: "user", content: requestBody.input }] : [];
-            const answered = new Set(input.filter((item) => item?.type === "function_call_output").map((item) => item.call_id));
-            for (const call of calls) {
-                if (typeof call.call_id !== "string" || !call.call_id || answered.has(call.call_id) || (call.status && call.status !== "completed")) {
-                    throw new Error("Upstream function call has a missing/repeated call_id or is incomplete.");
-                }
-                answered.add(call.call_id);
-            }
-            const clientMustAct = clientOutput.some(awaitsClientOutput);
-            const terminal = round === MAX_LOOP_ROUNDS || clientMustAct;
-            const receipts: ResponseInputItem[] = [];
-            const markers: string[] = [];
-            for (const call of calls) {
-                const result = await executeResponsesJsonCall({ name: call.name, arguments: call.arguments, callId: call.call_id }, ctx, true);
-                ctx.signal?.throwIfAborted();
-                if (terminal) {
-                    if (ctx.visibilityMarkers !== false) markers.push(buildVisibilityMarker(call.name, result.text));
-                } else {
-                    const value = result.image ? [
-                        { type: "input_text", text: result.text },
-                        { type: "input_image", image_url: `data:${result.image.mediaType};base64,${result.image.base64}` },
-                    ] : result.text;
-                    receipts.push({ type: "function_call_output", call_id: call.call_id, output: value });
-                }
-            }
-            if (terminal) {
-                if (!clientMustAct && !clientOutput.some(hasAssistantAnswer)) {
-                    throw new Error(`Proxy tool round limit (${MAX_LOOP_ROUNDS}) reached without an assistant answer.`);
-                }
-                return withVisibilityMarkers({ ...current, output: clientOutput }, markers);
-            }
-            const continuation = [...input, ...output, ...receipts];
-            for (const injection of drainPendingRetrievals(ctx.session)) {
-                continuation.push({ type: "message", role: "user", content: [{ type: "input_text", text: injection.text }] });
-            }
-            // Keep the prepared prefix, signed reasoning and original call bytes.
-            requestBody.input = hoistTrappedToolItems(continuation);
-            current = await replayResponsesJson(requestBody, requestOptions, ctx);
-        }
-    } catch (err) {
-        // Round one's HTTP status is already committed. Never fall back to
-        // returning an already consumed call, or capture it as the final reply.
-        if (ctx.signal?.aborted) return { ...current, status: "cancelled", output: [], error: null };
-        const message = err instanceof Error ? err.message : String(err);
-        return { ...current, status: "failed", output: [], error: { code: "server_error", message } };
+    let insertAt = out.length;
+    for (let i = 0; i < out.length; i++) {
+        const t = (out[i] as { type?: string })?.type;
+        if (t === "function_call" || t === "custom_tool_call") { insertAt = i; break; }
     }
+    out.splice(insertAt, 0, markerItem);
+    return { ...current, output: out };
 }
 
 export async function compressLoopResponsesJson(
@@ -278,14 +156,10 @@ export async function compressLoopResponsesJson(
     requestOptions: RequestOptions,
 ): Promise<Record<string, unknown>> {
     let current = initialResponse;
-    // #6465: whether ANY round of this turn produced assistant text. At the
-    // loop cap an internal-only turn (no assistant final message) must surface
-    // a failed response, not a 200 that reads as a clean completed turn.
-    let sawAssistantTextThisTurn = false;
+    let terminalFailed: { name: string; result: string } | undefined;
     for (let loopCount = 1; loopCount <= MAX_LOOP_ROUNDS; loopCount++) {
         current = stripResponsesText(current);
         const output = responsesJsonOutput(current);
-        if (output.text.length > 0) sawAssistantTextThisTurn = true;
         const extracted = extractResponsesTextTriggers(output.text);
         const allCalls = [...output.calls, ...extracted.calls.map((c): FunctionCallAccumulator => ({ itemId: `fc_${c.callId}`, callId: c.callId, name: c.name, arguments: c.arguments }))].filter((call) => call.name.length > 0);
         const proxyCalls = allCalls.filter((call) => PROXY_TOOL_NAMES.has(call.name));
@@ -328,9 +202,10 @@ export async function compressLoopResponsesJson(
                 loggerLog("warn", `[acp-compress-args] ${call.name} JSON.parse failed: ${String(error)} (len=${call.arguments.length}, head=${safePrefix(call.arguments, 200)}, tail=${safeSuffix(call.arguments, 200)})`);
                 rawArgs = call.arguments;
             }
-                const toolResult = await withSessionLock(ctx.session, () => executeProxyToolAsync(call.name, args, ctx, call.callId, rawArgs, ctx.signal));
+            const toolResult = await withSessionLock(ctx.session, () => executeProxyToolAsync(call.name, args, ctx, call.callId, rawArgs, ctx.signal));
             ctx.log(`[acp-proxy: responses JSON ${call.name} → ${toolResult.text.slice(0, 120).replace(/\n/g, " ")}]`);
-            if (ctx.visibilityMarkers !== false) inputItems.push({ type: "message", role: "user", content: buildVisibilityMarker(call.name, toolResult.text, outcomeToFailedFlag(toolResult.outcome)) });
+            if ((call.name === "compress" || call.name === "decompress") && toolResult.text.includes("FAILED")) terminalFailed = { name: call.name, result: toolResult.text };
+            if (resolveVisibilityMode(ctx.visibilityMode) !== "off") inputItems.push({ type: "message", role: "user", content: buildVisibilityMarker(call.name, toolResult.text) });
         }
         // #1097: retrieval injections ride the re-request after their ack —
         // as user items (bili's own artifacts take the #377-sanctioned user
@@ -346,57 +221,41 @@ export async function compressLoopResponsesJson(
         // #1999 carrier concern does not apply here: this re-request is built
         // from the RAW client input, which never contains kernel carriers.
         requestBody.input = mergeAdjacentConfigurationUpdates(hoistTrappedToolItems(inputItems));
-        current = await replayResponsesJson(requestBody, requestOptions, ctx);
+        let roundBody: string | Buffer = JSON.stringify(requestOptions.wireTransform ? requestOptions.wireTransform(requestBody) : requestBody);
+        // #6003 phase 2: user egress-transform pipeline before the re-sign so the
+        // signature covers the shipped bytes.
+        if (requestOptions.egress) roundBody = await requestOptions.egress(roundBody);
+        requestOptions.resign?.(requestOptions.headers, roundBody);
+        const result = await fetchWithRetry(requestOptions.url, {
+            method: "POST",
+            headers: requestOptions.headers,
+            body: roundBody,
+            ...(ctx.proxyUrl ? { dispatcher: proxyDispatcher(ctx.proxyUrl) } : {}),
+        }, undefined, undefined, (info) => {
+            // #189: correlate the rejection with the rewrite that preceded it.
+            const lc = lastCompressSuffix(ctx.session.lastCompress);
+            ctx.log(`[acp-proxy: responses upstream rejected replay (HTTP ${info.status}: ${info.detail.slice(0, 120)}); likely provider risk-control — retrying in ${info.delayMs}ms (attempt ${info.attempt}/${info.maxAttempts})${lc}]`);
+            loggerLog("warn", `[acp-compress-responses] upstream rejected replay (HTTP ${info.status}); retrying in ${info.delayMs}ms (attempt ${info.attempt}/${info.maxAttempts})${lc}`);
+        }).catch((e) => {
+            if (e instanceof UpstreamHttpError) {
+                const suffix = e.attempts > 1 ? ` after ${e.attempts} attempt(s)` : "";
+                ctx.log(`[acp-proxy: responses compress loop upstream error ${e.status}${suffix}: ${e.body.slice(0, 200)}]`);
+                loggerLog("error", `[acp-compress-responses] upstream error ${e.status}${suffix}: ${e.body.slice(0, 200)}`);
+            }
+            throw e;
+        });
+        try {
+            current = await result.response.json() as Record<string, unknown>;
+        } finally {
+            result.clearTimer();
+        }
     }
     ctx.log(`[acp-proxy: responses JSON compress loop limit (${MAX_LOOP_ROUNDS}) reached]`);
-    // #6465: an internal-only turn (no assistant text in any round) must not be
-    // relayed as a 200 with a bare function_call tail — that reads as a clean
-    // completed turn to the client. Surface a failed response instead.
-    if (!sawAssistantTextThisTurn) {
-        const id = typeof current.id === "string" ? current.id : `resp-error-${Date.now()}`;
-        loggerLog("warn", `[acp-proxy: responses JSON loop limit (${MAX_LOOP_ROUNDS}) reached with no assistant final; surfacing a failed response (#6465)]`);
-        return {
-            id,
-            status: "failed",
-            error: {
-                code: "server_error",
-                message: `internal operation loop hit the safety limit (${MAX_LOOP_ROUNDS} rounds) without an assistant final message — the turn was interrupted; resend your last message to continue`,
-            },
-            output: [],
-        };
+    // #1701: mirrors the streaming loop's MAX_LOOP_ROUNDS break — a terminal compression failure left zero client-visible trace in model-only mode, so surface exactly one marker line.
+    if ((ctx.visibilityMode ?? "stream") === "model-only" && terminalFailed) {
+        const output = Array.isArray(current.output) ? [...(current.output as unknown[])] : [];
+        output.push({ type: "message", id: `msg_acp_terminal_${Date.now()}`, role: "assistant", content: [{ type: "output_text", text: buildVisibilityMarker(terminalFailed.name, terminalFailed.result) }] });
+        return { ...current, output };
     }
     return current;
-}
-
-async function replayResponsesJson(
-    requestBody: Record<string, unknown>, requestOptions: RequestOptions, ctx: CompressLoopResponsesCtx,
-): Promise<Record<string, unknown>> {
-    let roundBody: string | Buffer = JSON.stringify(requestOptions.wireTransform ? requestOptions.wireTransform(requestBody) : requestBody);
-    // #6003 phase 2: user egress-transform pipeline before the re-sign so the
-    // signature covers the shipped bytes.
-    if (requestOptions.egress) roundBody = await requestOptions.egress(roundBody);
-    requestOptions.resign?.(requestOptions.headers, roundBody);
-    const result = await fetchWithRetry(requestOptions.url, {
-        method: "POST",
-        headers: requestOptions.headers,
-        body: roundBody,
-        ...(ctx.proxyUrl ? { dispatcher: proxyDispatcher(ctx.proxyUrl) } : {}),
-    }, undefined, ctx.signal, (info) => {
-        // #189: correlate the rejection with the rewrite that preceded it.
-        const lc = lastCompressSuffix(ctx.session.lastCompress);
-        ctx.log(`[acp-proxy: responses upstream rejected replay (HTTP ${info.status}: ${info.detail.slice(0, 120)}); likely provider risk-control — retrying in ${info.delayMs}ms (attempt ${info.attempt}/${info.maxAttempts})${lc}]`);
-        loggerLog("warn", `[acp-compress-responses] upstream rejected replay (HTTP ${info.status}); retrying in ${info.delayMs}ms (attempt ${info.attempt}/${info.maxAttempts})${lc}`);
-    }).catch((e) => {
-        if (e instanceof UpstreamHttpError) {
-            const suffix = e.attempts > 1 ? ` after ${e.attempts} attempt(s)` : "";
-            ctx.log(`[acp-proxy: responses compress loop upstream error ${e.status}${suffix}: ${e.body.slice(0, 200)}]`);
-            loggerLog("error", `[acp-compress-responses] upstream error ${e.status}${suffix}: ${e.body.slice(0, 200)}`);
-        }
-        throw e;
-    });
-    try {
-        return await result.response.json() as Record<string, unknown>;
-    } finally {
-        result.clearTimer();
-    }
 }

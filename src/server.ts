@@ -5,20 +5,19 @@ import net from "node:net";
 import tls from "node:tls";
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
-import { createCore, type CompressionCore, type CompressionState, type Config, type CoreMessage, type NudgeDecision, type Prompts, type PackSurface, type RenderStrategy, defaultPrompts, deactivateBlock } from "acp-kernel";
+import { createCore, prune, type CompressionCore, type CompressionState, type Config, type CoreMessage, type NudgeDecision, type Prompts, type PackSurface, type RenderStrategy, defaultPrompts, deactivateBlock } from "acp-kernel";
 import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig, type ResolvedKernelConfig } from "./compress-settings.js";
 import { dropCompressReasoningIds, type CompressReasoningConfig } from "./reasoning-drop.js";
 import type { ProxyOptions, ResignSettings } from "./config.js";
 export type { ProxyOptions } from "./config.js";
-import { configFileEpoch, isMcpBiliCompress, loadNamedProviders, loadOptions, loadRoutes } from "./config.js";
+import { loadNamedProviders, loadOptions, loadRoutes } from "./config.js";
 import { resetProxyCache } from "./upstream-proxy.js";
 import { withExitDeadline } from "./exit-deadline.js";
-import { effectivePromptCacheRouting, findRoute, findRouteKey, lookupContextLimit, pendingCompressValidationError, resolveConfiguredContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveMessageTimestamps, resolveResignSettings } from "./config.js";
+import { effectivePromptCacheRouting, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveMessageTimestamps, resolveResignSettings } from "./config.js";
 import { contextFromRegistry, loadRegistry, peekRegistryContext, peekRegistryOutputLimit, peekRegistryPriceProfile } from "./registry.js";
-import { fetchWithTimeout, readReplayErrorBody, upstreamTimeoutMs } from "./fetch-util.js";
-import { egressSummary, getUpstreamConnectionStatus, resolveProxy, resolveProxyDecision, proxyDispatcher, type UpstreamProxyDecision } from "./upstream-proxy.js";
+import { fetchWithTimeout, upstreamTimeoutMs } from "./fetch-util.js";
+import { getUpstreamConnectionStatus, resolveProxy, resolveProxyDecision, proxyDispatcher, type UpstreamProxyDecision } from "./upstream-proxy.js";
 import { buildProxyFailureResponse, isExpectedFailFast, type SkippedProxyInfo } from "./upstream-fail.js";
-import { noteUpstreamThrottle429 } from "./upstream-throttle.js";
 import { hostIdForLog, maskHostPortForLog, setMaskHostsEnabled, maskUrlForDiagnostics, maskUrlForLog, maskUrlsInText } from "./log-mask.js";
 import { subagentPromptTask } from "./session-title.js";
 // Protocol codecs + the historical-image strip primitive live in the kernel now
@@ -55,10 +54,9 @@ import { prepareGoogle, prepareGoogleCountTokens } from "./server/prepare-google
 import { prepareResponses, prepareResponsesCompact } from "./server/prepare-responses.js";
 import { FORCE_TEXT_PROTOCOL } from "./server/inject.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER } from "./msgid-pin.js";
-import { HOSTID_BODY_FIELD } from "./hostid-channel.js";
 export { isChatGptCodexUpstream, isCodexResponsesLite, resolvePromptCacheKey, shouldInjectPromptCacheKey } from "./server/prepare-responses.js";
 import { biliToolsDeclaredOnWire, countBiliToolUses, evaluateSelfHealRound, nudgeSuppressed, pluginLaneDegraded, pluginLaneRestore } from "./session-self-heal.js";
-import { getSession, hasProcessedState, listSessions, peekSession, type PendingRetrieval, type Session, type NudgeStamps, initSessions, markDirty, flushAllSessions, acquireInFlight, releaseInFlight, totalInFlight, snapshotMessages, ensureCanonicalId, storeEffectiveConfig, foldCoverage, postRebuildAnchorTokens, setPostRebuildAnchor, tickPostRebuildAnchor, splitSessionWarnings, usageAnchorCycleStale, calibratedLocalInputEstimate, staleSmallAnchorFallback, applyProbeBaselineAnchor } from "./session.js";
+import { getSession, hasProcessedState, listSessions, peekSession, type PendingRetrieval, type Session, type NudgeStamps, initSessions, markDirty, flushAllSessions, acquireInFlight, releaseInFlight, totalInFlight, snapshotMessages, ensureCanonicalId, storeEffectiveConfig, foldCoverage, postRebuildAnchorTokens, setPostRebuildAnchor, tickPostRebuildAnchor, splitSessionWarnings, usageAnchorCycleStale, staleSmallAnchorFallback } from "./session.js";
 import type { SeparatorManifest } from "./server/responses-ordering.js";
 import { detectStaleInstall, isVersionNewer } from "./update.js";
 import { decideEaddrinuse, eaddrinuseExitCode, isPortBusyError, postBindCanLadder, UPGRADE_REPLACEMENT_ENV, type FailFastReason } from "./listen-policy.js";
@@ -78,9 +76,10 @@ import {
     type GoogleSystemInstruction,
     type GoogleTool,
 } from "acp-kernel/wire";
-import { ABSORB_TOOL_NAME, COMPRESS_TOOL, BILI_ACP_TOOLS_ANTHROPIC, BILI_ACP_TOOLS_ANTHROPIC_NO_RANGE, BILI_ACP_TOOLS_GOOGLE, BILI_ACP_TOOLS_GOOGLE_NO_RANGE, BILI_ACP_TOOLS_OPENAI, BILI_ACP_TOOLS_OPENAI_NO_RANGE, BILI_ACP_TOOLS_RESPONSES, BILI_ACP_TOOLS_RESPONSES_NO_RANGE, BILI_ACP_READONLY_TOOLS_RESPONSES, BILI_ACP_READONLY_TOOLS_RESPONSES_NO_RANGE, COMPRESS_TOOL_NAME, RULE_TOOL, RULE_TOOL_GOOGLE, RULE_TOOL_OPENAI, RULE_TOOL_RESPONSES, absorbToolsFor, buildAcpTagsOnlyPrompt } from "./compress-tool.js";
+import { ABSORB_TOOL_NAME, COMPRESS_TOOL, BILI_ACP_TOOLS_ANTHROPIC, BILI_ACP_TOOLS_ANTHROPIC_NO_RANGE, BILI_ACP_TOOLS_GOOGLE, BILI_ACP_TOOLS_GOOGLE_NO_RANGE, BILI_ACP_TOOLS_OPENAI, BILI_ACP_TOOLS_OPENAI_NO_RANGE, BILI_ACP_TOOLS_RESPONSES, BILI_ACP_TOOLS_RESPONSES_NO_RANGE, BILI_ACP_READONLY_TOOLS_RESPONSES, BILI_ACP_READONLY_TOOLS_RESPONSES_NO_RANGE, COMPRESS_TOOL_NAME, RULE_TOOL, RULE_TOOL_GOOGLE, RULE_TOOL_OPENAI, RULE_TOOL_RESPONSES, absorbToolsFor, retrieveToolsFor, buildAcpTagsOnlyPrompt } from "./compress-tool.js";
 import { absorbEnabled, storeEffectiveAbsorb } from "./absorb.js";
-import { buildIncomingImageIndex, pruneRetrieveImgExports } from "./image-restore.js";
+import { ccrEnabled, ccrLoopConfig, ccrPluginWireOk, contentStoreOf, executeRetrieve, pruneExpiredRetrievals, reconcileReloadedRetrievals, renderRetrievalNotes, retrieveToolName, snapshotPendingRetrievals, snapshotRetrievalNotes, storeEffectiveCcr, type CcrSettings } from "./store.js";
+import { buildIncomingImageIndex, messageImageBytes, pruneRetrieveImgExports } from "./image-restore.js";
 import { rulesEnabled, storeEffectiveRules } from "./rules-feature.js";
 import { storeEffectiveSearchPlanAware } from "./decompress-shared.js";
 import { armAutoFoldBackoff, autoFoldEngaged, autoFoldFloor, AUTO_FOLD_BACKOFF_MS, externalQueueDroppedAll, withExternalSummaryTools } from "./external-summary-surface.js";
@@ -89,44 +88,37 @@ import { auditStartupSummaryCredentials } from "./external-summary-credentials.j
 import { applyRanges } from "./stream.js";
 import { attachSubagentSessions } from "./subagent-sessions.js";
 import { buildSessionCacheReport, handleAcpCache, learnedImageReserve, noteClientAbort, readKeySwitchStats, readModelSwitchStats, setEgressUsageSink, setEgressUsageStatsSink, settleUsageReport } from "./cache-ledger.js";
-import { extractBillingAttributionBlock, extractSummaryFromSse, preflightCompress, estimateCoreMessages, estimateCoreMessagesUpper, estimateCoreMessagesUpperBytes, describeCoreTextDuplication, estimateRawBodyTokens, promptMassForProtocol, estimateRawBodyBreakdown, type PreflightDeps, type PreflightResult, type RawBodyBreakdown, type RawBodyTopKey } from "./preflight.js";
+import { extractBillingAttributionBlock, extractSummaryFromSse, preflightCompress, estimateCoreMessages, estimateCoreMessagesUpper, estimateCoreMessagesUpperBytes, describeCoreTextDuplication, estimateRawBodyTokens, estimateRawBodyBreakdown, type PreflightDeps, type PreflightResult, type RawBodyBreakdown } from "./preflight.js";
 import { epochConfirmPending } from "./fold-reconcile.js";
-import { buildDecisionPrompt, buildDirectiveText, consumeFallback, DEFAULT_DECIDE_MAX_TOKENS, DEFAULT_DECIDE_TIMEOUT_MS, extractDecisionText, ladderMode, parseDecision, recordDecision, resolveDecisionRange, type DecideConfig, type DecisionOutcome } from "./nudge-decide.js";
+import { buildDecisionPrompt, buildDirectiveText, consumeFallback, DEFAULT_DECIDE_MAX_TOKENS, DECIDE_TIMEOUT_MS, extractDecisionText, ladderMode, parseDecision, recordDecision, resolveDecisionRange, type DecideConfig, type DecisionOutcome } from "./nudge-decide.js";
 import { gcConfigFromEnv, gcSessionFiles } from "./session-gc.js";
-import { activeDumpDirs, dumpRetentionState, formatUnboundedDumpWarning, measureDumpDir, type DumpDirStat } from "./state-gc.js";
-import { runAuditOfflineScan } from "./audit-offline.js";
-import { countImagesInParsedBody, countImagesInRawBody, imageTokensInRawBody, imageTokensInParsedBody, resolveImageBilling, upstreamHost, type ResolvedImageBilling } from "./image-tokens.js";
+import { base64ImageCost, countImagesInParsedBody, countImagesInRawBody, imageTokensInRawBody, imageTokensInParsedBody, resolveImageBilling, upstreamHost, type ResolvedImageBilling } from "./image-tokens.js";
 import { APIG_RESIGN_HEADER, APIG_RESIGN_CREDENTIAL_HEADER, APIG_RESIGN_SCHEME, KNOWN_SIGNATURE_SCHEMES, clearSignedRefusal, decodeApigCredential, flushResignPending, inboundSignedScheme, readPendingRefusals, recordSignedRefusal, resignApig, signedRefusal, unresolvedRefusals, type ApigCredential } from "./apig-resign.js";
 import { renderUI, handleConfigGet, handleConfigPut, handleSummaryCredentialPut, buildOverview, buildSessionList, buildSessionPage, buildSessionDetail, hiddenEmptyCount } from "./web/index.js";
-import { configureChangelogProxy } from "./web/changelog.js";
-import { configureBlogRefreshProxy } from "./web/blog-refresh.js";
 import { reapOrphanBlocks } from "./orphan-gc.js";
 import { conflictScanEnabled, isDesignBenign, scanClientPlugins, sniffScanClient } from "./thirdparty-scan.js";
 import { clearConflictEvents, recordConflict, summarizeConflicts } from "./conflict-watch.js";
 import { getStore, setGlobalSessionCommitListener } from "./persist.js";
-import { sqliteOpenFailureHint } from "./storage/shadow.js";
 import { log as loggerLog, configureLogger, getLogPath, closeLogger, isStreamWriteError, isBenignSocketRaceError, enterSessionContext, muteStderrLeg, onFileLegLive, shouldMuteStderrLegAfterFileLive, logTimestamp } from "./logger.js";
 import { kernelWarnSink } from "./kernel-warn-channel.js";
 import { configureLogRetention } from "./log-retention.js";
 import { configFile, defaultLogFile, sessionsDir, stateDir } from "./paths.js";
 import { atomicWriteInstanceFile, clearProxyInstanceFile, classifySameLanePeer, entryShape, findPresentUnverifiedSameLaneTwin, findSameLanePredecessor, findVerifiedSameLaneTwin, isPidAlive, listInstances, markPortReleased, probePid, readProxyInstanceFile, registerInstanceAndWarn, resolveOwnFingerprint, sameInstanceShape, SPAWN_FINGERPRINT_ENV, unregisterInstance, warnOnNewPeers, writeSpawnPortLog, type InstanceShape, type PidProbe, type ProxyInstanceFile, type RegistryEntry, type SameLanePeer } from "./instance.js";
 import { createServedMarkerWriter, peerStillContests, processStartMs, reapStaleWriterMarkers, writerMarkerDir, type ServedMarkerWriter } from "./served-markers.js";
-import { hotAdoptionProbe, setHotAdoptionProbe } from "./adoption-guard.js";
 import { recordSplitBrainContest, registerSplitBrainEvidenceCheck } from "./storage/runtime-status.js";
-import { unrefIntegrityWorkers } from "./storage/integrity-check.js";
 import { holderProbeOrigin, mayClobberPointer, probeHolderForHint, probeOwnerInfo, resolvePortClaim, verifyEntryOwnsPort } from "./port-owner.js";
-import { armEventLoopWatchdog, otherOwnerCount } from "./event-loop-watchdog.js";
+import { armEventLoopWatchdog } from "./event-loop-watchdog.js";
 import { tcpConnectable } from "./liveness.js";
+import { hoistTrappedToolItems } from "./tool-pair-order.js";
 import { computeAnthropicMessageMarks, stampAnthropicSystemCacheControl, anthropicToolsCarryCacheControl } from "./loop/cache-control.js";
 import { reconcileSystemAnchor } from "./system-anchor.js";
 import { isStrictReasoningEcho, modelIdOf, normalizeStrictEchoReasoning, normalizeStrictEchoResponsesInput } from "./strict-echo.js";
 export { isStrictReasoningEcho, normalizeStrictEchoReasoning, normalizeStrictEchoResponsesInput };
 import { sanitizeResponsesInputIds, dropWhitespaceResponsesMessages, normalizeResponsesMessageItems } from "./loop/adapter-responses.js";
 import type { CommandcodeEnvelopeMeta } from "./commandcode-wire.js";
-import type { TraeEnvelopeMeta } from "./trae-wire.js";
 import type { ZedEnvelopeMeta } from "./zed-wire.js";
 import { CODEX_COMPACT_HEALTH_RATIO, codexCompactMode, codexHealthBarApplies, hasCompactionTrigger, stripBiliCompactionItems, replaceBiliCompactionItems, codexCompactGate, codexCompactGatePre, buildTriggerForgeBody, mergeForgedSummaries } from "./codex-compact.js";
-import { emitPreflightError, preflightFailFastBody } from "./stream-error.js";
+import { emitPreflightError } from "./stream-error.js";
 import { agentProviderRecipes } from "./agent-providers.js";
 import { affinityToken, claudeSubagentAgentId, claudeSubagentSplit, clientConversationHeader, codexTurnIdentity, conversationHeaderSource, dshPersonaFingerprintApplies, openaiSystemTextForPersona, preferPromptCacheKeyIdentity, type ConversationIdentity } from "./session-id.js";
 import { prefixAffinity, type AnonymousAffinity } from "./prefix-affinity.js";
@@ -137,19 +129,17 @@ import { consumePluginRegisterFor, flushConversations, handlePluginCompact, hand
 import { setupMitm, readMitmUpstream, getBlindTunnelStats, liveBlindTunnels, MITM_RAW_SOCKET_KEY } from "./mitm.js";
 import { evaluateChain, extractChainCarriers, stripEmbeddedChainCarriers } from "./chain-checkpoint.js";
 import type { BiliMessage } from "acp-kernel/wire";
-import { appendSystemText, applyEstimateCalibration, effectiveCalibration, BILI_PASSTHROUGH_HEADER, BILI_PLUGIN_BYPASS_HEADER, hardenOpenaiAssistantContent, isLoopbackAddress, MIN_ASSUMED_WINDOW_TOKENS, normalizeUpstreamOrigin, reserveOutputHeadroom, resolveOutputHeadroomCap, shouldReserveOutputHeadroom, systemToUser, strippedResponseIdWarning, type WireProtocol } from "./util.js";
+import { appendSystemText, applyEstimateCalibration, currentCalibrationFactor, BILI_PASSTHROUGH_HEADER, BILI_PLUGIN_BYPASS_HEADER, hardenOpenaiAssistantContent, isLoopbackAddress, MIN_ASSUMED_WINDOW_TOKENS, normalizeUpstreamOrigin, reserveOutputHeadroom, resolveOutputHeadroomCap, shouldReserveOutputHeadroom, systemToUser, strippedResponseIdWarning, type WireProtocol } from "./util.js";
 
-import { BILI_TUNNEL_HEADER, checkTunnelDestination, classifyIp, isLoopbackHostHeader, localMachineIps, normalizeIpLiteral, parseIpLiteral, tunnelAllowlistFromEnv } from "./tunnel-guard.js";
+import { BILI_TUNNEL_HEADER, checkTunnelDestination, classifyIp, localMachineIps, normalizeIpLiteral, parseIpLiteral, tunnelAllowlistFromEnv } from "./tunnel-guard.js";
 
 import { decodeRequestBody, DecompressedTooLargeError } from "./content-encoding.js";
-import { applyCompatRoles, detectRoleRejection, detectSystemPlacementError, hasOffHeadSystem, resolveCompatRoles, type CompatRoles } from "./compat-roles.js";
-import { builtinCompatRoles } from "./kiro.js";
 import { dropCompatFieldsJson } from "./compat-drop.js";
 import { handleAdminRoute } from "./server/admin.js";
 import { handle } from "./server/handle.js";
 import { bodyDumpEnabled, getUnrecognizedPathStats, isModelDiscoveryPath, logDumpFailure, logUnrecognizedPath } from "./server/observability.js";
+import { isQuietPollPath } from "./quiet-traffic.js";
 import {
-    auditOfflineEnabled,
     clientErrorBackstopMs as knobClientErrorBackstopMs,
     countTokensPassthrough as knobCountTokensPassthrough,
     exposureLogIntervalMs as knobExposureLogIntervalMs,
@@ -174,7 +164,7 @@ import { installWebSocketBridge } from "./ws-bridge.js";
 import { codexResponsesCodec, responsesCodec } from "./responses-ws.js";
 import { demoteGate, hasLeakedBiliToolsOnly, isSideRequest, outputBudgetField, resolveSideLane, restoreOutputBudget, SIDE_REQUEST_MAX_TOKENS, sideRequestGuard, stripLeakedBiliTools } from "./server/side-request.js";
 import { DSH_COMPACTION_SHAPE_MSGS, dshCompactionRefusal, isDshCompactionCall } from "./server/dsh-compaction-guard.js";
-import { clampOutgoingOutput, countSystemAndToolsTokens, emergencyNudge, estimateInputTokens, estimateWireOverhead, estimateWireOverheadBytes, projectThinkingMass, readOutputBudget } from "./server/budget.js";
+import { clampOutgoingOutput, countSystemAndToolsTokens, emergencyNudge, estimateInputTokens, estimateWireOverhead, projectThinkingMass, readOutputBudget } from "./server/budget.js";
 import { pipeThrough } from "./server/stream-io.js";
 import { artifactSeedHit, detectAcpArtifacts } from "./server/chain-artifacts.js";
 import { droppedOpenaiParts } from "./wire-drop-warn.js";
@@ -192,12 +182,6 @@ export { forward } from "./server/relay.js";
 // semantics preserved: recordChainVerdict returns true on the first verdict
 // for a session. Re-exported under the old names for tests.
 export { WARNED_CHAIN_SESSION_CAP, _resetChainVerdictsForTest as _resetChainWarningsForTest, _chainVerdictMapForTest as _chainWarnSetForTest } from "./plugin.js";
-
-// #5716 test seam: harnesses that model restart handover without sending
-//  SIGTERM dispose the most recent in-process writer so its marker records
-//  a graceful stop — the handover evidence the hot-adoption guard consumes.
-let latestServedWriter: ServedMarkerWriter | undefined;
-export function _disposeServedWriterForTest(): void { latestServedWriter?.dispose(); }
 
 // #1205: sessions already warned about codec-dropped content parts (e.g.
 // DeepSeek Files API file refs) — one warn per session per distinct type-set;
@@ -217,7 +201,7 @@ export function warnDroppedOpenaiParts(parsed: unknown, sessionId: string, log: 
     if (warnedWireDropKeys.size > WARNED_WIREDROP_KEY_CAP) {
         warnedWireDropKeys.delete(warnedWireDropKeys.values().next().value as string);
     }
-    log("warn", `[${sessionId}] wire codec will drop ${report.count} non-user content part(s) with unrecognized type(s) [${report.types.join(", ")}] (first at message #${report.firstIndex}) — kernel 0.0.85+ preserves all user-message parts (DeepSeek Files API refs included, #1205/#1188) and mid-conversation system/developer messages ride verbatim (#4166); image_url parts riding assistant/tool messages are now archived under their message ref — decompress({ imageRef }) recovers the pixels (#5489) — while every other dropped part type still reduces to text-only`);
+    log("warn", `[${sessionId}] wire codec will drop ${report.count} non-user content part(s) with unrecognized type(s) [${report.types.join(", ")}] (first at message #${report.firstIndex}) — kernel 0.0.85+ preserves all user-message parts (DeepSeek Files API refs included, #1205/#1188) and mid-conversation system/developer messages ride verbatim (#4166), but parts riding assistant/tool messages and the leading system/developer run still reduce to text-only`);
 }
 
 // #1284: upstream targets already warned about a "not a model conversation →
@@ -298,16 +282,23 @@ export function resolveUpstream(_opts: ProxyOptions, reqUrl: string, req?: http.
     // can detect it in their own baseUrl and self-disable, avoiding double
     // compression.
     const KNOWN_PROTOCOLS = ["responses", "anthropic", "openai", "google"] as const;
+    // Some clients collapse the double slash of an embedded base URL before
+    // sending (Antigravity CLI: GOOGLE_GEMINI_BASE_URL `…/bili/http://host`
+    // arrives as `/bili/http:/host`), which used to fall through to an opaque
+    // 403 "Request not allowed". Restore the scheme's slashes; well-formed
+    // `http://` / `https://` values are returned unchanged.
+    const restoreSchemeSlashes = (s: string) => s.replace(/^(https?):\/*/, "$1://");
     if (reqUrl.startsWith("/bili/")) {
-        let rest = reqUrl.slice(6);
+        let rest = restoreSchemeSlashes(reqUrl.slice(6));
         let explicitProtocol: WireProtocol | undefined;
         for (const p of KNOWN_PROTOCOLS) {
             const prefix = `${p}/`;
-            if (rest.startsWith(prefix + "http://") || rest.startsWith(prefix + "https://")) {
-                explicitProtocol = p;
-                rest = rest.slice(prefix.length);
-                break;
-            }
+            if (!rest.startsWith(prefix)) continue;
+            const after = restoreSchemeSlashes(rest.slice(prefix.length));
+            if (!after.startsWith("http://") && !after.startsWith("https://")) continue;
+            explicitProtocol = p;
+            rest = after;
+            break;
         }
         if (rest.startsWith("http://") || rest.startsWith("https://")) {
             try {
@@ -348,34 +339,6 @@ export function resolveUpstream(_opts: ProxyOptions, reqUrl: string, req?: http.
         }
     }
     return undefined;
-}
-
-// #5211: origin-form request shape gate. When resolveUpstream returns undefined
-// (bare path — no /bili/ tunnel, no absolute form, no MITM socket), the client
-// pointed its base URL at the proxy port itself, and forwardUpstreamUrl splices
-// the path onto opts.upstream. Splicing an UNRELATED local API path (a host's
-// private endpoint mistargeted at the proxy port, e.g. dsh-im's
-// /api/dsh-im/delivery/messages) would ship that caller's private payload to a
-// third-party upstream it never chose — a privacy leak (#5211). Only paths that
-// ARE model traffic may ride the splice: the protocol table's shapes anchored
-// at the root of the base URL (a provider API mounted on the proxy origin is
-// root-relative by construction), the Google/Vertex model-in-path shapes, and
-// the model-discovery endpoints. Anything else is refused locally with a 404.
-// Deliberately stricter than the client-side isModelApiUrl (which matches any
-// trailing /messages segment): this predicate guards what LEAVES the machine.
-// Prefixed bases (/x/v1/messages) and exotic endpoints keep working through
-// the existing escape hatches unchanged: /bili/<full-url>, providers.*
-// declarations for the destination, or passthrough marks.
-const ORIGIN_FORM_MODEL_PATH = /^\/(?:v\d+\/)?(?:messages|chat\/completions|llm_raw_chat|responses)(?:\/compact)?\/?$/;
-export function isModelTrafficOriginFormPath(path: string): boolean {
-    const p = path.split("?", 2)[0];
-    if (ORIGIN_FORM_MODEL_PATH.test(p)) return true;
-    // Anthropic /v1/messages/count_tokens: first-class model traffic per
-    // isCountTokensRequest; NOT covered by ORIGIN_FORM_MODEL_PATH above.
-    if (/^\/(?:v\d+\/)?messages\/count_tokens\/?$/.test(p)) return true;
-    if (/^\/(?:v\d+\/)?models\/?$/.test(p)) return true;
-    if (googlePathKind(p) !== null) return true;
-    return vertexAnthropicModelFromPath(p) !== undefined;
 }
 
 // #806: request-scoped IDLE watchdog. A wedged request (accepted, logged
@@ -431,17 +394,12 @@ function armRequestWatchdog(req: http.IncomingMessage, res: http.ServerResponse,
     const budgetMs = requestWatchdogBudgetMs();
     if (!Number.isFinite(budgetMs) || budgetMs <= 0) return; // operator opted out
     const startedAt = Date.now();
-    let lastWriteAt = startedAt;
     let timer: NodeJS.Timeout | undefined;
     const fire = (): void => {
         timer = undefined;
         if (res.writableEnded || res.destroyed || !res.socket || res.socket.destroyed) return;
         const secs = Math.round((Date.now() - startedAt) / 1000);
         log("error", `[watchdog] ${req.method ?? "?"} ${maskUrlForLog(req.url ?? "")} produced no output for ${secs}s (idle budget ${Math.round(budgetMs / 1000)}s) — closing the request so the client can fail fast instead of hanging forever`);
-        // #7661: this aborts the CLIENT's controller (requestAborts), so the
-        // dispatch catch mislabels it "client aborted mid-stream" without the tag.
-        // Bili-initiated (idle watchdog), not a client hangup.
-        setAbortOrigin(res, "bili-internal");
         requestAborts.get(res)?.abort();
         try {
             if (!res.headersSent) {
@@ -461,15 +419,8 @@ function armRequestWatchdog(req: http.IncomingMessage, res: http.ServerResponse,
     // patch is transparent to backpressure (returns the same boolean) and works
     // with any write signature (string/Buffer/Uint8Array, encoding, callback).
     const origWrite = res.write.bind(res);
-    // #6534: expose the pre-watchdog write so the stream keepalive (#1647) can
-    // emit its SSE comment pings WITHOUT re-arming this idle timer. A keepalive
-    // ping is not upstream progress — re-arming on it would let a truly stalled
-    // stream hold the client forever (the keepalive's ~10s cadence always beats
-    // the idle budget, so fire() never runs).
-    (res as unknown as { __biliOriginalWrite?: typeof origWrite }).__biliOriginalWrite = origWrite;
     res.write = ((...args: Parameters<typeof origWrite>) => {
         arm();
-        lastWriteAt = Date.now();
         requestWatchdogRearmCount += 1;
         return origWrite(...args);
     }) as typeof res.write;
@@ -561,11 +512,6 @@ export interface EngineContext {
     log: (level: string, msg: string) => void;
     instanceId: string;
     instanceStartedAt: number;
-    /** #4705: config-file content epoch captured ONCE AT BOOT (never re-read — a
-     *  live read would always match the current file and make drift undetectable).
-     *  Served on /__bili/health; the launcher diffs it against its own epoch at
-     *  attach to surface stale-config instead of serving it silently. */
-    startupConfigEpoch: string;
     proxyWatchers: Set<number>;
     /** #3544: heartbeat opt-in liveness proof per watched pid (see watcherIsDead). */
     watcherLastSeen: Map<number, number>;
@@ -578,14 +524,6 @@ export interface EngineContext {
     adminCtx: Parameters<typeof handleAdminRoute>[2];
 }
 
-// #7: BILI_PARENT_PID is seeded per-process by the spawning hook. Resolve it
-// once so both creation sites (the engine context and the early watchdog
-// arming below it) agree on what "the spawning owner" means for this process.
-function resolveSpawnOwnerPid(): number | null {
-    const p = Number.parseInt(process.env.BILI_PARENT_PID ?? "", 10);
-    return Number.isInteger(p) && p > 0 && p !== process.pid ? p : null;
-}
-
 export async function createEngineContext(opts: ProxyOptions): Promise<EngineContext> {
     // Resolve the private-log retention policy BEFORE the logger opens a file:
     // this is the acyclic startup boundary (config.ts + knobs.ts import logger.ts,
@@ -594,12 +532,6 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
     // Configure the tee logger (file + stderr) BEFORE any logging so the very
     // first line (persist status) lands in the file too.
     const filePath = configureLogger(opts.logFile ?? defaultLogFile());
-    // #7100: the compress-config rejection was recorded in loadOptions (before
-    // configureLogger, so its own warn never reached the file) — log it now
-    // that the logger is live so a dropped compress block is observable in
-    // bili.log; the API surfaces carry the reason on demand.
-    const compressError = pendingCompressValidationError();
-    if (compressError) loggerLog("warn", compressError);
     // #2864: launcher-spawned children have stderr redirected to
     // %TEMP%/bili-proxy-<port>.log (raw append fd, no rotation) — with the
     // file leg live that pipe is a pure unbounded duplicate of bili.log
@@ -638,8 +570,6 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
     // (the chain check only compares against the other running instance).
     const instanceId = randomUUID();
     const instanceStartedAt = Date.now();
-    // #4705: boot-time config epoch — see EngineContext.startupConfigEpoch for why it must be captured here, not per call.
-    const startupConfigEpoch = configFileEpoch();
     // #2941: the bind happens BEFORE announceListening writes this instance's
     // identity files (pointer + registry entry), and the health route is
     // stateless — so between bind and registration a probe sees "healthy" for
@@ -654,7 +584,8 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
     // the first spawner does. Per-server like instanceId above; armed here
     // (before listen) so a racing first registration can never observe an
     // unarmed watchdog.
-    const initialWatcherPid = resolveSpawnOwnerPid();
+    const parentWatchPid = Number.parseInt(process.env.BILI_PARENT_PID ?? "", 10);
+    const initialWatcherPid = Number.isInteger(parentWatchPid) && parentWatchPid > 0 && parentWatchPid !== process.pid ? parentWatchPid : null;
     const proxyWatchers = new Set<number>();
     if (initialWatcherPid !== null) proxyWatchers.add(initialWatcherPid);
     // #3544: last-heartbeat timestamps for watchers that opted in (hb:true on
@@ -678,10 +609,7 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
     try {
         await getStore().ready();
     } catch (e) {
-        const msg = String(e);
-        // same one-line actionable hint as the shadow.ts refusal above — owner
-        // 2026-10-31: on a no-engine failure this line must say "Node.js 22+"
-        log("error", `[storage] refusing to start: ${msg}${sqliteOpenFailureHint(msg)}`);
+        log("error", `[storage] refusing to start: ${String(e)}`);
         process.exit(1);
     }
     loadConversations();
@@ -690,7 +618,7 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
     void hydratePluginConversationsUnified();
     log("info", `[persist] ${getStore().enabled ? "enabled" : "disabled"}`);
     // Egress usage plane (8th egress table): the cache ledger is in-memory;
-    // these sinks append its event stream to eg_usage (null store =
+    // these sinks append its event stream to egress_usage (null store =
     // legacy backend → the ledger simply never survives a restart, same as
     // before this plane existed). Sink failures are swallowed inside the
     // emitter (warn-once) — the stream degrades, the request never does.
@@ -730,11 +658,6 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
         }, gcCfg.intervalMs);
         gcTimer.unref?.();
     }
-    // #2504 switch A: metrics-only audit scan over persisted session files —
-    // fire-and-forget (never delays boot), counts-only log line, default OFF.
-    if (auditOfflineEnabled()) {
-        runAuditOfflineScan();
-    }
     // #405 (silent env knobs): the tunnel allowlist is security-relevant —
     // surface it at startup so a remote-client deployment shows WHY private
     // destinations pass or fail.
@@ -754,7 +677,6 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
         log,
         instanceId,
         instanceStartedAt,
-        startupConfigEpoch,
         proxyWatchers,
         initialWatcherPid,
         watcherLastSeen,
@@ -770,7 +692,6 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
         log,
         instanceId,
         instanceStartedAt,
-        startupConfigEpoch,
         proxyWatchers,
         watcherLastSeen,
         initialWatcherPid,
@@ -819,32 +740,9 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
     // plugin-injection mode never calls startServer, so the host process can
     // still never trip the self-exit.
     const watchLogFile = configureLogger(opts.logFile ?? defaultLogFile());
-    // #5449: arming precedes engine-context creation (#4762 early-arm window),
-    // where proxyWatchers does not exist yet — resolve the owner pid locally
-    // and hand the worker a ref populated as soon as the context lands.
-    // Pre-listen attaches are impossible (no socket yet), so reading 0 during
-    // that window is sound: a dead spawner mid-startup IS an orphan.
-    const offloopOwnerPid = resolveSpawnOwnerPid();
-    let liveWatchers: Set<number> | undefined;
     armEventLoopWatchdog({
         logFile: watchLogFile,
         version: VERSION,
-        // #5449 off-loop owner-reap axis: the worker probes this pid from its own
-        // event loop, so an orphaned proxy whose loop no longer yields regularly
-        // is reaped ~15-45s after the owner dies instead of holding port + DB
-        // write lock for minutes. Manual `bili start` (no BILI_PARENT_PID) gets
-        // parentPid 0 — axis disabled, zero behavior change.
-        parentPid: offloopOwnerPid,
-        // #7 shared-proxy semantics ride on every beat: the worker only reaps
-        // when NO OTHER owner is attached, so a multi-host proxy dies when the
-        // LAST host exits. The probed spawner itself is excluded from the count:
-        // its death is exactly what the probe measures, and removing it from the
-        // set needs the in-loop reaper — starved by the very wedge this axis
-        // exists for (#5449). Without the exclusion the guard freezes at ≥1 and
-        // the off-loop reap degenerates back into the in-loop path. A wedged
-        // loop freezes the last known value — sound, because attaching during a
-        // wedge needs an HTTP answer.
-        getWatcherCount: () => otherOwnerCount(liveWatchers, offloopOwnerPid),
         onSpawnFailure: (err) => logMsg(opts, "warn", `[event-loop-watchdog] could not arm (${String(err)}) — continuing unwatched (#4762)`),
     });
 
@@ -911,13 +809,14 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
 
     const engine = await createEngineContext(opts);
     const { core, config, log, instanceId, instanceStartedAt, proxyWatchers, watcherLastSeen, initialWatcherPid, adminCtx } = engine;
-    liveWatchers = proxyWatchers;
 
-    const dispatchRequest = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
+    const dispatch = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
         armRequestWatchdog(req, res, log);
         const connRec = connRecords.get(req.socket);
         if (connRec) {
             connRec.requests++;
+            const quiet = isQuietPollPath(req.url ?? "");
+            connRec.quiet = connRec.requests === 1 ? quiet : connRec.quiet && quiet;
             res.on("finish", () => { connRec.lastResponseEndAt = Date.now(); });
         }
         try {
@@ -1004,7 +903,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             // With the client already gone it is logged as info instead of
             // feeding the context-free [error] AbortError storm.
             const clientAbort = (e?.name === "AbortError" || /abort/i.test(String(e?.message ?? ""))) && (res.destroyed || res.writableEnded);
-            if (clientAbort) log("info", abortMidStreamLine(msg, getAbortOrigin(res)));
+            if (clientAbort) log("info", `client aborted mid-stream: ${msg}`);
             // #2465/#5663: classified transport deaths are already fully described on
             // one line (kind/code/errno/syscall/address/hint) — stack frames were pure
             // noise in field EHOSTUNREACH storms (305 failures × 7).
@@ -1012,7 +911,6 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             // #4254: a deliberate circuit-breaker fail-fast logs nothing here — the
             // throttled [warn] at the throw site is the canonical record, so one dead
             // upstream stops re-emitting a per-request [error]+stack on every round.
-            else if (isUpstreamTerminated(err)) log("error", `${msg} — ${describeUpstreamTerminated(err)}`);
             else if (!isExpectedFailFast(err)) {
                 // #806: cap-include the stack on hard failures — the bare message
                 // gave no clue where the handler died (wedged-request forensics).
@@ -1031,30 +929,11 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             }
         }
     };
-    let liveRequests = 0;
-    const dispatch = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
-        liveRequests++;
-        let released = false;
-        const release = (): void => {
-            if (released) return;
-            released = true;
-            liveRequests--;
-        };
-        try {
-            await dispatchRequest(req, res);
-        } finally {
-            if (res.writableEnded || res.destroyed) release();
-            else {
-                res.once("finish", release);
-                res.once("close", release);
-            }
-        }
-    };
     const server = http.createServer(dispatch);
     // Generic WebSocket bridge: protocol codecs claim upgrades here (#1467
     // phase-2 shell); the Responses codec is the first (and currently only)
     // entry. Unclaimed upgrades still fall through to the 426 contract below.
-    const wsUpgrade = installWebSocketBridge(server, dispatch, log, [responsesCodec, codexResponsesCodec], (url) => resolveProxyDecision(opts.routes, opts.proxy, url, opts.proxyFallback).proxy, instanceId);
+    const wsUpgrade = installWebSocketBridge(server, dispatch, log, [responsesCodec, codexResponsesCodec], (url) => resolveProxyDecision(opts.routes, opts.proxy, url, opts.proxyFallback).proxy !== undefined, instanceId);
     // Unclaimed upgrades retain the immediate HTTP fallback contract.
     // An explicit 'upgrade' listener is
     // required: without one Node's behavior is version-dependent (some
@@ -1126,8 +1005,11 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         lingerBackstopAt: number | null;
         /** #2895: the self-restart force-close owns this socket — classify as intentional (never ABORTIVE) and bypass the post-response linger arm. */
         restartForced: boolean;
+        /** Every request on this connection was a Remote Control work poll: its info/debug lifecycle lines are skipped (warnings still log). */
+        quiet: boolean;
     }
     const connRecords = new Map<net.Socket, ConnRecord>();
+    const isQuietConn = (rec: ConnRecord): boolean => rec.quiet || rec.paired?.quiet === true;
     let connSeq = 0;
     // #1982: turn the proxy-initiated post-response close from abortive into
     // graceful. Node's destroySoon() — the Connection: close disposition in
@@ -1173,7 +1055,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             if (why === "backstop") {
                 rec.lingerBackstopAt = performance.now();
                 log("warn", `[conn#${rec.id}] ${rec.kind} linger backstop: no peer close signal ${knobPostResponseLingerMs()}ms after post-response close — destroying (peer may see RST/ECONNRESET)`);
-            } else if (why === "peer-fin") {
+            } else if (why === "peer-fin" && !isQuietConn(rec)) {
                 log("debug", `[conn#${rec.id}] ${rec.kind} linger complete: peer close signal received — closing cleanly`);
             }
             origDestroy();
@@ -1202,7 +1084,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                 return origDestroy();
             }
             armed = true;
-            log("info", `[conn#${rec.id}] ${rec.kind} post-response close: lingering for peer close signal (budget ${knobPostResponseLingerMs()}ms)`);
+            if (!isQuietConn(rec)) log("info", `[conn#${rec.id}] ${rec.kind} post-response close: lingering for peer close signal (budget ${knobPostResponseLingerMs()}ms)`);
             // http leaves the socket paused between requests; without resume()
             // the peer's EOF would never reach us and every linger would run
             // out on the backstop. Draining also removes unread recv residual
@@ -1233,6 +1115,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             paired: null,
             lingerBackstopAt: null,
             restartForced: false,
+            quiet: false,
         };
         connRecords.set(socket, rec);
         if (socket instanceof tls.TLSSocket) {
@@ -1304,7 +1187,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             // intentional path carries its own dedicated marker above.
             if (reason === "destroyed") {
                 log("warn", `[conn#${rec.id}] ${rec.kind} closed reason=destroyed age=${now - rec.openedAt}ms reqs=${rec.requests} [ABORTIVE — peer may see RST/ECONNRESET]`);
-            } else {
+            } else if (!isQuietConn(rec) || rec.errored) {
                 log("debug", `[conn#${rec.id}] ${rec.kind} closed reason=${reason} age=${now - rec.openedAt}ms reqs=${rec.requests}`);
             }
         });
@@ -1413,15 +1296,17 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         const exposureStartedAt = Date.now();
         const exposureTimer = setInterval(() => {
             const handles = process.getActiveResourcesInfo();
-            const tcpHandles = handles.reduce((n, h) => n + (h === "TCPWrap" || h === "TLSSocket" ? 1 : 0), 0);
+            // getActiveResourcesInfo() reports the handle type, which is
+            // "TCPSocketWrap" for BOTH plain-TCP and TLS sockets (the JS
+            // TLSSocket wraps a TCPSocketWrap handle) — not "TCPWrap"/"TLSSocket"
+            // (those names are never emitted, so the old match was always 0 and
+            // the #7597 blind-tunnel socket leak was invisible here).
+            const tcpHandles = handles.reduce((n, h) => n + (h === "TCPSocketWrap" ? 1 : 0), 0);
             log("info", `[exposure] uptime=${Math.round(((Date.now() - exposureStartedAt) / 3_600_000) * 10) / 10}h liveConns=${connRecords.size} tcpHandles=${tcpHandles} handles=${handles.length} sessions=${listSessions().length} blindTunnels=${liveBlindTunnels()} inFlight=${totalInFlight()}`);
         }, exposureIntervalMs);
         exposureTimer.unref?.();
     }
     setMaskHostsEnabled(opts.maskHosts ?? true);
-    const webGithubProxyResolver = (url: string) => resolveProxy(opts.routes, opts.proxy, url, opts.auxProxyFallback ?? opts.proxyFallback);
-    configureChangelogProxy(webGithubProxyResolver);
-    configureBlogRefreshProxy(webGithubProxyResolver);
     if (opts.mitm.enabled) {
         // Non-loopback bind (--host 0.0.0.0 / LAN IP) opts into serving
         // remote clients: CONNECT is then allowed for non-loopback clients
@@ -1446,13 +1331,6 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
     // (hopping strands it serving no client while the old instance keeps the
     // real port: the orphan leak #3044 reports).
     const upgradeReplacement = process.env[UPGRADE_REPLACEMENT_ENV] === "1";
-    if (launcherLane !== undefined && launchToken === undefined) {
-        // #4368: user-declared lane on a manual daemon (bili start --lane or
-        // BILI_LAUNCHER_LANE) — announce it so an operator debugging why no
-        // client attaches can see the declared identity in the boot log.
-        log("info", `[start] declaring client lane "${launcherLane}" — same-lane hooks attach to this manual daemon instead of spawning their own (#4368)`);
-    }
-
     const MAX_LISTEN_ATTEMPTS = 17;
     let listenAttempts = 0;
     let lastTriedPort = opts.port;
@@ -1557,6 +1435,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             //  — on by default; affinitySimhash: false / BILI_AFFINITY_SIMHASH=0
             //  restores the pre-#2265 exact-hash-only resolution (hot kill-switch).
             setSimhashAdoptionEnabled(opts.affinitySimhash ?? true);
+            hydratePrefixAffinity();
             // #2941: never clobber a live pointer on this port — a foreign
             // instance health-verified as serving here keeps it; our registry
             // entry below still records us for lane-aware discovery.
@@ -1633,7 +1512,6 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                     onContest: recordSplitBrainContest,
                 },
             );
-            latestServedWriter = servedWriter;
             reapStaleWriterMarkers(markerDir, Date.now());
             // #4626: a surfaced verdict re-evaluates against CURRENT marker
             // evidence at every status read — the accused peer's own marker,
@@ -1643,40 +1521,21 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             registerSplitBrainEvidenceCheck((contest) =>
                 peerStillContests(markerDir, instanceId, contest.peer.instanceId, contest.sessionId, Date.now()));
             setGlobalSessionCommitListener((id) => servedWriter?.noteServed(id));
-            // #394/#5624: turn the same writer markers into hot-adoption
-            //  refusals — a session this instance never owned but a live peer
-            //  committed within the contest window must not be adopted or
-            //  written here (split-brain double-write). See src/adoption-guard.ts.
-            setHotAdoptionProbe(hotAdoptionProbe(markerDir, instanceId));
         }
         const nOverrides = Object.keys(opts.routes).length;
         // #2864: stamp pid + instance id into the banner — 24 identical
         // indistinguishable banners in 13s (short-lived instances rebinding
         // the same port) were impossible to attribute without them. The id
         // prefix matches the registry entry's full instanceId for grep.
-        // #7556: stamp the process type too — a launcher-spawned lane (BILI_LAUNCHER_LANE
-        // set) is session-tied and dies with its host, while a bare `bili start` is a
-        // long-lived daemon; on a shared bili.log the two were indistinguishable and a
-        // lane boot read as an unexplained daemon generation change.
-        const processType = launcherLane ? `lane:${launcherLane}` : "daemon";
         log(
             "info",
-            `acp-proxy v${VERSION} (pid ${process.pid}, id ${instanceId.slice(0, 8)}, ${processType}) listening on http://${displayHost}:${actualPort}` +
+            `acp-proxy v${VERSION} (pid ${process.pid}, id ${instanceId.slice(0, 8)}) listening on http://${displayHost}:${actualPort}` +
                 ` — web UI: http://${displayHost}:${actualPort}/__bili/` +
                 ` — zero-config: prefix any baseURL with http://${displayHost}:${actualPort}/bili/` +
                 (nOverrides ? ` — context overrides for ${nOverrides} upstream URL(s)` : "")
                 + (opts.mitm.enabled ? ` — MITM proxy on (whitelist)${opts.mitm.domains.length ? ` +${opts.mitm.domains.join(",")}` : ""}` : "")
                 + (opts.passthrough ? " — PASSTHROUGH (compression OFF)" : ""),
         );
-        // #7750: make the effective egress path (direct vs upstream proxy)
-        // answerable at a glance — the SAME decision the request path makes.
-        {
-            const egress = egressSummary(opts.routes, opts.proxy, opts.upstream, opts.proxyFallback);
-            log(
-                "info",
-                `[egress] model upstream ${egress.upstream} → ${egress.mode === "proxied" ? `proxied via ${egress.proxy} (source: ${egress.source})` : `direct (source: ${egress.source})`}`,
-            );
-        }
         // #4994 rung 2: the spawner's timeout adoption parses THIS child's
         // pid-tagged listen line out of the per-port log when it laddered off
         // the preferred port — but post-#2864 the muted stderr leg means the
@@ -1686,7 +1545,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         if (launchToken !== undefined) {
             writeSpawnPortLog(
                 opts.port,
-                `${logTimestamp()} [info] acp-proxy v${VERSION} (pid ${process.pid}, id ${instanceId.slice(0, 8)}, ${processType}) listening on http://${displayHost}:${actualPort}`,
+                `${logTimestamp()} [info] acp-proxy v${VERSION} (pid ${process.pid}, id ${instanceId.slice(0, 8)}) listening on http://${displayHost}:${actualPort}`,
             );
         }
         if (opts.passthrough) {
@@ -1716,20 +1575,11 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             const entries = Object.entries(unresolved);
             if (entries.length > 0) {
                 const list = entries.map(([scheme, e]) => `${scheme} (${e.origin}${e.count > 1 ? `, ${e.count}× since ${e.firstSeen.slice(0, 10)}` : ""})`).join("; ");
-                // #4632: schemes whose registry entry carries a note (deliberately
-                // blocked channels) get that note instead of the "wait for a
-                // re-signer" promise — for those, shipping one would be a
-                // deliberate circumvention, which we do not do.
-                const notes = entries.map(([scheme]) => KNOWN_SIGNATURE_SCHEMES[scheme]?.note).filter((n): n is string => n !== undefined);
-                const contractText = notes.length > 0
-                    ? `Per the compress-or-refuse contract they stay refused — no configuration can pass a signed body through unsigned.${notes.length < entries.length ? " Schemes without a note below wait for a re-signer from bili." : ""}`
-                    : "Per the compress-or-refuse contract they stay refused until bili ships a re-signer for each of them — no configuration can pass a signed body through unsigned.";
                 log(
                     "warn",
                     `[resign] ${entries.length} signed request scheme(s) were refused earlier and remain UNRESOLVED: ${list}. ` +
-                        `${contractText} Also listed in the web UI: http://${displayHost}:${actualPort}/__bili/ (Configuration → Signed upstreams). ` +
-                        "Set resign[\"<scheme>\"].enabled=false / BILI_RESIGN=0 only if you accept the upstream rejecting rewritten bodies." +
-                        (notes.length > 0 ? ` Scheme notes: ${[...new Set(notes)].join(" ")}` : ""),
+                        `Per the compress-or-refuse contract they stay refused until bili ships a re-signer for each of them — no configuration can pass a signed body through unsigned. Also listed in the web UI: http://${displayHost}:${actualPort}/__bili/ (Configuration → Signed upstreams). ` +
+                        "Set resign[\"<scheme>\"].enabled=false / BILI_RESIGN=0 only if you accept the upstream rejecting rewritten bodies.",
                 );
             }
         }
@@ -1778,21 +1628,6 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                 "warn",
                 `[security] bound to ${opts.host} — proxy endpoints (/bili/, CONNECT for whitelisted model hosts) are reachable from the network with NO authentication; /__bili/ management endpoints stay loopback-only. Restrict access with a firewall on untrusted networks. Remote agents: point baseURL at http://<this-host>:${actualPort}/bili/`,
             );
-        }
-        // #3851: capture without retention bounds grows silently until the disk
-        // fills — say so once per boot. Async: measuring a large dir must not
-        // delay ready, and the warn still fires when the scan itself fails.
-        const dumpRet = dumpRetentionState();
-        if (dumpRet.unbounded) {
-            void (async (): Promise<void> => {
-                let stats: DumpDirStat[] = [];
-                try {
-                    stats = await Promise.all(activeDumpDirs().map(measureDumpDir));
-                } catch {
-                    // measurement failed — warn anyway, sizes omitted
-                }
-                log("warn", formatUnboundedDumpWarning(dumpRet, stats));
-            })();
         }
         if (opts.debug) {
             log("info", `[debug] build features: raw-HTTP-capture(${bodyDumpEnabled() ? "on" : "off"}) | remote_compaction_v2-strip(on) | cert-MITM-launcher(on) | strip-acp-summary(on) — seeing this line confirms the launcher build (not registry 0.1.34)`);
@@ -1857,7 +1692,6 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         server.on("listening", installProcessHandlers);
         server.listen(port, opts.host, claimOrAnnounce);
     };
-    hydratePrefixAffinity();
     attemptListen(opts.port);
     // Listen errors (EADDRINUSE port taken, EACCES privileged port, EAFNOSUPPORT
     // bad host) surface as an 'error' event on the server. Without a listener
@@ -2066,12 +1900,6 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
     const shutdown = (sig: string) => {
         if (shuttingDown) return;
         shuttingDown = true;
-        // #6987: unref in-flight background quick_check workers NOW so the
-        // drain/exit path is not held hostage by a worker stuck in a long
-        // synchronous PRAGMA quick_check (10 GB store ≈ 45 min scan; the main
-        // thread futex-waits on it and the process never exits until SIGKILL).
-        // The next boot re-scans anyway (no PASS is cached while in flight).
-        unrefIntegrityWorkers();
         log("info", `${sig} received — flushing sessions…`);
         // Stop accepting new requests BEFORE flushing, otherwise a late request
         // could mutate state after its snapshot is taken and be lost.
@@ -2086,21 +1914,6 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         // the release by minutes (keep-alive pins), and a stale claim let a
         // same-lane newcomer misclassify us as its twin and die (#4982).
         markPortReleased(instanceId);
-        let idleSince: number | null = null;
-        const idleCut = setInterval(() => {
-            if (liveRequests > 0 || totalInFlight() > 0) {
-                idleSince = null;
-                return;
-            }
-            idleSince ??= Date.now();
-            if (Date.now() - idleSince < SHUTDOWN_FLUSH_GRACE_MS) {
-                for (const socket of connRecords.keys()) if (socket.writableLength > 0) return;
-            }
-            clearInterval(idleCut);
-            const closed = forceCloseLingeringSockets();
-            if (closed > 0) log("info", `shutdown: no request in flight — closed ${closed} idle connection(s) (tunnels, keep-alives) instead of waiting out the drain`);
-        }, SHUTDOWN_IDLE_POLL_MS);
-        idleCut.unref?.();
         // Hard fallback: if connections hang (client never closes), don't
         // block shutdown forever — force-exit after a grace window. #3890:
         // while connections are still ALIVE the window re-arms (bounded by
@@ -2194,28 +2007,10 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
     // (observed live: spawner died 1s into the second session). A single-
     // owner proxy still reports the historical `parent-gone (pid N)` reason;
     // multi-owner deaths log `watchers-gone`.
-    // #7482: a lane proxy started without a parent pid (the /proc walk missed
-    // the claude host and the direct parent is a long-lived session-holder
-    // ancestor) still needs the watcher armed — it relies on the MCP child
-    // (registered via POST /__bili/watcher) to detect session end. Daemons
-    // (no BILI_LAUNCHER_LANE) keep the historical unarmed behavior.
-    const laneWatcherArmed = initialWatcherPid !== null || process.env.BILI_LAUNCHER_LANE !== undefined;
-    if (laneWatcherArmed) {
+    if (initialWatcherPid !== null) {
         let idleSince: number | null = null;
-        // #7482: when the watcher is armed without a parent pid, the set is
-        // empty until the first MCP child registers. Do not start the idle
-        // grace period until at least one watcher has been registered —
-        // otherwise the lane shuts down ~5s after spawn, before the MCP
-        // server starts.
-        let everHadWatcher = initialWatcherPid !== null;
         let lastDead: number[] = [];
         let lastStaleHb: number[] = [];
-        // #6257: adoption-after-parent-death tracking for the one-time
-        // detached-proxy warning (the declared spawner is gone but this proxy
-        // keeps serving for a NEW owner that registered during/after the idle
-        // grace).
-        let parentGone = false;
-        let parentGoneAnnounced = false;
         // #3890: consecutive failed kill-0 probes per pid (see WATCHER_DEAD_CONFIRM_TICKS).
         const deadStreak = new Map<number, number>();
         // #5152: the stale-heartbeat reading is taken on THIS event loop, so it
@@ -2260,7 +2055,6 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                     deadStreak.delete(pid);
                     hbStreaks.delete(pid);
                     dead.push(pid);
-                    if (pid === initialWatcherPid) parentGone = true;
                     if (decision.staleHeartbeat) {
                         staleByHeartbeat.push(pid);
                         // #4994: attribute the killing branch here — the [stale-heartbeat]
@@ -2286,15 +2080,6 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                         hbStreaks.delete(pid);
                         log("info", `[watchdog] pid ${pid} heartbeating again — clearing stale-heartbeat streak (#4994)`);
                     }
-                } else if (decision.heartbeatVeto) {
-                    // #4125: fresh beat vs failed existence probe — announce the
-                    // disagreement once per episode so the field can attribute
-                    // what the probe actually failed with (same errno clue as
-                    // the #3890 line below).
-                    if ((deadStreak.get(pid) ?? 0) === 0) {
-                        log("info", `[watchdog] kill-0 probe failed for pid ${pid} (code=${probe.errCode ?? "?"}) but its heartbeat beat recently — trusting the identity-anchored heartbeat, failure not counted (#4125/#3890)`);
-                    }
-                    deadStreak.delete(pid);
                 } else {
                     if (decision.streak === 1) {
                         // Field instrumentation (#3890): Windows collapses every
@@ -2317,27 +2102,10 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             }
             if (dead.length > 0) lastDead = dead;
             if (staleByHeartbeat.length > 0) lastStaleHb = staleByHeartbeat; else lastStaleHb = [];
-            // #6257: the declared parent is dead but this proxy is still
-            // serving for a NEW owner (registered during the idle grace or
-            // after) — it will outlive its spawner. On macOS a detached proxy
-            // has lost Local Network authorization (every LAN upstream
-            // EHOSTUNREACH, cloud fine) and nothing restores the grant short
-            // of a proxy restart; the log line is the self-heal hint the
-            // attaching host's user can act on. One line per parent-death
-            // episode.
-            if (parentGone && !parentGoneAnnounced && proxyWatchers.size > 0) {
-                parentGoneAnnounced = true;
-                log("warn", `[watchdog] declared parent (pid ${initialWatcherPid}) is gone but this proxy is still serving for ${proxyWatchers.size} adopted watcher(s) — it will outlive its spawner; on macOS a detached proxy has lost Local Network authorization (LAN upstreams EHOSTUNREACH, #6257) — restart the proxy to restore LAN egress`);
-            }
             if (proxyWatchers.size > 0) {
                 idleSince = null;
-                everHadWatcher = true;
                 return;
             }
-            // #7482: no watcher has ever registered — the MCP child hasn't
-            // started yet. Don't start the idle grace period; the lane is
-            // still waiting for its first owner.
-            if (!everHadWatcher) return;
             if (idleSince === null) {
                 idleSince = tickNow;
                 return;
@@ -2403,7 +2171,7 @@ export type Prepared = {
      *  merges them onto the upstream response headers. */
     responseExtraHeaders?: Record<string, string>;
     /** Envelope (discussions/7978): the request's x_bili_env identity for the
-     *  eg_debug ids plane. The field is stripped from the outbound body during
+     *  egress_debug ids plane. The field is stripped from the outbound body during
      *  prepare (never forwarded upstream), so the relay cannot regex it out of
      *  the wire — the lane hands it over here. Identity only (cmd + anchorId +
      *  entry count), no message payloads. */
@@ -2418,26 +2186,15 @@ export type Prepared = {
       *  Count only, no message payloads. */
      inboundBodyMsgIdsCount?: number;
      responsesTextProtocol?: boolean;
-     /** OMP supplied the provider cache key independently of its ledger owner. */
-     preserveProviderCacheKey?: boolean;
     resetAfterSuccess?: boolean;
-    /** Codex cloud compaction: this request opted into server-side compaction,
-     *  plus the pre-compaction view the generation must archive. The relay
-     *  closes the boundary at response time when the stream carries the
-     *  compaction item, instead of waiting for the next request to announce
-     *  it. */
-    codexBoundary?: { requested: boolean; messages: CoreMessage[] };
     responsesProjection?: ResponsesProjection;
-    /** Keep Codex HTTP and WS initial and internal-loop replays in the same
-     * conservative egress representation. */
-    codexResponsesReplay?: boolean;
     anthropicSystem?: AnthropicRequestBody["system"];
     /** #2189: the client's billing-attribution block captured from the INBOUND
      *  anthropic system (pre-anchor). Preflight summary calls must carry it —
      *  subscription-OAuth upstreams answer calls lacking it with 429
      *  rate_limit_error "Error" (#2189). See extractBillingAttributionBlock. */
     anthropicBillingBlock?: { type: "text"; text: string };
-    anthropicCacheMarks?: Map<string, unknown>;
+    anthropicCacheMarks?: Map<string, { type: "ephemeral" }>;
     /** #2499: the client's own harvested message-level cache_control breakpoints
      *  (keyed by content-hash id), returned verbatim by the steady path. The
      *  round-2 rebuild applies `anthropicCacheMarks ?? anthropicClientCacheControls`
@@ -2466,9 +2223,14 @@ export type Prepared = {
     systemNotes?: string[];
     /** [#1343] Plugin-lane retrievals snapshotted onto THIS request's body.
      *  Carried so forward() commits them on upstream success or drops them
-     *  (logged) on failure — the ack is already out, so the full text must
-     *  never vanish silently. */
+     *  (logged + corrective note) on failure — the ack is already out, so the
+     *  full text must never vanish silently. */
     attachedRetrievals?: PendingRetrieval[];
+    /** [#1457] ids of the corrective notes snapshotted onto THIS request's body.
+     *  Committed ONLY when upstream accepts (2xx); on any failure they stay
+     *  pending for the next request — a note must never be consumed before the
+     *  correction actually reaches the model. */
+    attachedRetrievalNoteIds?: string[];
     nudge?: NudgeDecision;
     /** #3004: post-gate delivery fact for this round's armed nudge — what
      * ACTUALLY reached the payload, not the pre-gate intent. The model-decided
@@ -2525,12 +2287,6 @@ export type Prepared = {
      *  via wireTransform) using this meta. Presence also gates the JSONL
      *  response codecs and disables #371 fake-completion retry. */
     commandcode?: { meta: CommandcodeEnvelopeMeta };
-    /** #1295: the request came from a declared `trae` endpoint — an
-     *  openai-completions conversation behind Trae's envelope and message
-     *  shapes (trae-wire.ts). forward() rewraps it at the final boundary and on
-     *  every compress-loop re-send via wireTransform; presence also disables the
-     *  #371 fake-completion retry (the SSE dialect has no [DONE] sentinel). */
-    traeWire?: { meta: TraeEnvelopeMeta };
     /** zed cloud wire: the request came as a cloud.zed.dev /completions
      *  envelope — the pipeline ran on the UNWRAPPED provider wire body;
      *  forward() rewraps it into the envelope at the final boundary (and every
@@ -2538,18 +2294,6 @@ export type Prepared = {
      *  forces the NDJSON response to raw byte-passthrough and disables #371
      *  fake-completion retry (no in-stream loop on this lane). */
     zed?: { meta: ZedEnvelopeMeta };
-    /** #2411 Class A: set by prepareOpenai when the request IS a host-native
-     *  compaction act (summarization template as last user message — see
-     *  src/server/native-compact-shape.ts). The compression surface was stood
-     *  down for this turn; preflight must skip it too — folding the same
-     *  history the host is asking to summarize would put two compressors on
-     *  one turn (#2432/#2373 pathology). */
-    nativeCompact?: boolean;
-    /** #2411 Stage B: set with nativeCompact when bili's own fold summaries are
-     *  served AS the completion for the host-native compaction request — same
-     *  zero-egress contract as codexForge; forward() serves `body` without
-     *  contacting upstream. */
-    nativeCompactForge?: { body: string; contentType: string };
     /** #2740: set when a Claude Code auto-mode classifier one-shot was answered
      *  locally (BILI_AUTO_MODE_FORGE, default on). forward() serves `body`
      *  without contacting upstream — zero egress, zero billing for the lane. */
@@ -2567,6 +2311,11 @@ export type Prepared = {
      *  for a fresh create) before the forward. Fail-open: an unsuccessful
      *  execution leaves `body` (the original continue) untouched. */
     threadsReforge?: import("./server/threads-lane.js").ThreadsReforgePlan;
+    /** [#3744] set when handle.ts swapped a continue for a reforged create.
+     *  If THAT create is rejected upstream, forward() rolls the mirror back
+     *  to `prevMeta` (the server-side thread never changed) and arms the
+     *  lane's retry cooldown instead of looping summarize→rebuild→400. */
+    threadsReforgeSwapped?: { prevMeta: import("./server/threads-lane.js").ThreadsMirrorMeta };
 };
 
 
@@ -2618,6 +2367,42 @@ export function inboundResignCredential(
     if (!resignSettingsFor(opts, upstreamUrl).enabled || marker !== APIG_RESIGN_SCHEME) return undefined;
     const encoded = Array.isArray(reqHeaders[APIG_RESIGN_CREDENTIAL_HEADER]) ? reqHeaders[APIG_RESIGN_CREDENTIAL_HEADER][0] : reqHeaders[APIG_RESIGN_CREDENTIAL_HEADER];
     return decodeApigCredential(encoded);
+}
+
+// #4060: the OUTBOUND image reserve — the same image mass imageReserveFor
+// charges, but measured on the messages that will actually ride the wire
+// instead of on the inbound request body. The client resends its whole history
+// every turn, folded images included, so an inbound-body reserve keeps charging
+// for pixels the egress prune already dropped: a long screenshot session
+// reserves hundreds of images that never leave the proxy, the window meter reads
+// several hundred percent, and the nudge emergency-suppresses the very folds
+// that would shrink the payload. Learning already measures the OUTBOUND body
+// (noteForwardedImageFacts on wireBody), so consuming the inbound one was an
+// asymmetry, not a design. Returns 0 when no image survives the prune — the
+// honest reserve for a text-only wire. Carrier-shape lockstep: messageImageBytes
+// (this reader) and the image-tokens.ts raw-body walkers (learning-side count +
+// inbound cost) are separate walkers — a NEW carrier shape must be added to both
+// or the reserve silently undercharges it (#3398 discipline).
+export function outboundImageReserve(
+    session: Session,
+    msgs: CoreMessage[],
+    opts: ProxyOptions,
+    upstreamUrl: string | undefined,
+): number {
+    const billing = imageBillingFor(opts, upstreamUrl);
+    const cap = imageTokenCapFor(opts, upstreamUrl);
+    let prior = 0;
+    let nImages = 0;
+    for (const m of prune(msgs, session.state)) {
+        for (const img of messageImageBytes(m)) {
+            if (img.b64.length === 0) continue;
+            prior += base64ImageCost(img.b64, billing, cap);
+            nImages += 1;
+        }
+    }
+    if (nImages === 0) return 0;
+    const learned = learnedImageReserve(session, upstreamHost(upstreamUrl), nImages, `${billing}:${cap}`, cap);
+    return learned === undefined ? prior : Math.min(learned, prior);
 }
 
 // #1843 L1: the IMAGE-channel reserve for a payload — the prior-based estimate
@@ -2702,41 +2487,6 @@ export function resolveKnownOutputCeiling(
     return peekRegistryOutputLimit(model, host);
 }
 
-// #2478 round 2: user-configured ABSOLUTE $/Mtok unit prices → kernel price
-// profile. When any *PerMtok field is valid (>0) absolute mode wins over the
-// w/r/q ratios; missing parts get the SAME fill-ins as models.dev rows
-// (w = cacheWrite ?? input, r = cacheRead ?? 0.1·w, q = output ?? 4·w), so a
-// config row and a registry row for identical prices produce identical stamps.
-// Absolute fields without a positive inputPerMtok cannot anchor the profile —
-// they fall back to ratio mode with a once-per-process warning instead of
-// silently dropping the user's numbers.
-type PriceProfileLike = { w?: number; r?: number; q?: number; inputPerMtok?: number; outputPerMtok?: number; cacheReadPerMtok?: number; cacheWritePerMtok?: number };
-const warnedAbsoluteProfileNoInput = { hit: false };
-export function absoluteProfileFromConfig(pp: PriceProfileLike | undefined): { profile: { w: number; r: number; q: number }; input: number; output?: number; cacheRead?: number; cacheWrite?: number } | undefined {
-    if (pp === undefined) return undefined;
-    const pos = (v: unknown): number | undefined => typeof v === "number" && Number.isFinite(v) && v > 0 ? v : undefined;
-    const input = pos(pp.inputPerMtok);
-    const output = pos(pp.outputPerMtok);
-    const cacheRead = pos(pp.cacheReadPerMtok);
-    const cacheWrite = pos(pp.cacheWritePerMtok);
-    if (input === undefined && (output !== undefined || cacheRead !== undefined || cacheWrite !== undefined)) {
-        if (!warnedAbsoluteProfileNoInput.hit) {
-            warnedAbsoluteProfileNoInput.hit = true;
-            loggerLog("warn", "[acp-price] compress.priceProfile sets absolute $/Mtok fields but no positive inputPerMtok — falling back to ratio mode (w/r/q); add inputPerMtok to price folds in real money");
-        }
-        return undefined;
-    }
-    if (input === undefined) return undefined;
-    const w = cacheWrite ?? input;
-    return {
-        profile: { w, r: cacheRead ?? 0.1 * w, q: output ?? 4 * w },
-        input,
-        ...(output !== undefined ? { output } : {}),
-        ...(cacheRead !== undefined ? { cacheRead } : {}),
-        ...(cacheWrite !== undefined ? { cacheWrite } : {}),
-    };
-}
-
 // #7: how long the shared-proxy watchdog stays up after its LAST watcher
 // died. Long enough for a second session's registration to land when the
 // spawner exits immediately after it starts; short enough that an abandoned
@@ -2795,8 +2545,6 @@ export function effectiveHeartbeatGrace(heartbeatGraceMs: number, loopLagMs: num
 // drain ≈ (1 + SHUTDOWN_DRAIN_MAX_PASSES) windows.
 const SHUTDOWN_DRAIN_GRACE_MS = 10_000;
 const SHUTDOWN_DRAIN_MAX_PASSES = 10;
-const SHUTDOWN_IDLE_POLL_MS = 200;
-const SHUTDOWN_FLUSH_GRACE_MS = 1_000;
 
 // #3890: how many CONSECUTIVE failed kill-0 probes must agree before the
 // watchdog believes a watched pid has died. Pre-fix, ONE failed probe removed
@@ -2832,26 +2580,16 @@ interface WatcherTickDecision {
     streak: number;
     /** Stale-while-alive streak after this tick (0 when the beat is fresh or removed). #4994. */
     hbStreak: number;
-    /** #4125: the probe failed but a FRESH heartbeat vouched for the pid — the failure was neither counted nor removing. */
-    heartbeatVeto?: boolean;
 }
 
-/** #3890/#4994/#4125: pure per-pid death-streak step. Two axes confirm
- *  independently over CONSECUTIVE agreeing ticks (#4994): a failed kill-0 probe
+/** #3890/#4994: pure per-pid death-streak step. Each axis confirms
+ *  independently over CONSECUTIVE agreeing ticks: a failed kill-0 probe
  *  increments its streak and only removes at confirmTicks; a stale-while-alive
  *  reading increments the heartbeat streak and only removes at
  *  heartbeatConfirmTicks. A live probe resets the kill-0 axis, a fresh beat
  *  resets the heartbeat axis, and a tick that disagrees with an axis breaks
  *  THAT axis's run (episodes never accumulate across interruptions). Legacy
- *  pids (no heartbeat record) keep kill-0-only semantics (#3544). On top of
- *  that, #4125: a FAILED probe on a pid whose last beat is still FRESH is
- *  vetoed entirely — not counted, not removed — because the beat is
- *  identity-anchored (only the true owner posts its own pid over loopback)
- *  while kill-0 is an identity-blind existence check; disagreement resolves in
- *  favor of the stronger proof. Field case: three consecutive transient
- *  OpenProcess failures against a LIVE host burned the whole confirm window
- *  and force-exited a healthy proxy mid-session; the same host pid then
- *  re-armed fine on the replacement proxy, proving it never died. */
+ *  pids (no heartbeat record) keep kill-0-only semantics (#3544). */
 export function tickWatchedPid(probe: PidProbe, lastSeen: number | undefined, nowMs: number, prevStreak: number | undefined, prevHbStreak: number | undefined, opts: { heartbeatGraceMs: number; confirmTicks: number; heartbeatConfirmTicks: number }): WatcherTickDecision {
     if (probe.alive) {
         const staleHeartbeat = watcherIsDead(true, lastSeen, nowMs, opts.heartbeatGraceMs);
@@ -2860,9 +2598,6 @@ export function tickWatchedPid(probe: PidProbe, lastSeen: number | undefined, no
         return hbStreak >= opts.heartbeatConfirmTicks
             ? { removed: true, staleHeartbeat: true, streak: 0, hbStreak: 0 }
             : { removed: false, staleHeartbeat: true, streak: 0, hbStreak };
-    }
-    if (lastSeen !== undefined && nowMs - lastSeen <= opts.heartbeatGraceMs) {
-        return { removed: false, staleHeartbeat: false, streak: 0, hbStreak: 0, heartbeatVeto: true };
     }
     const streak = (prevStreak ?? 0) + 1;
     return streak >= opts.confirmTicks
@@ -3240,69 +2975,42 @@ export function warnResponsesReasoningPairs(
  *  block with recorded refs needs exact matching) and each call's args are
  *  parsed at most ONCE, whereas the old per-block scan reparsed them for
  *  every block. */
-function buildCarrierIndex(messages: BiliMessage[]): { callIds: Set<string>; compressCalls: BiliMessage[]; ensureRangePairs: () => Map<string, Set<string>>; ensureRangeSummaries: () => Map<string, Map<string, Set<string>>> } {
+function buildCarrierIndex(messages: BiliMessage[]): { callIds: Set<string>; compressCalls: BiliMessage[]; ensureRangePairs: () => Map<string, Set<string>> } {
     const callIds = new Set<string>();
     const compressCalls: BiliMessage[] = [];
     for (const m of messages) {
         if (m.contentType !== "tool-call") continue;
         if (m.toolCallId) callIds.add(m.toolCallId);
-        if (typeof m.toolName === "string" && isMcpBiliCompress(m.toolName)) compressCalls.push(m);
+        if (m.toolName === COMPRESS_TOOL_NAME) compressCalls.push(m);
     }
     let rangePairs: Map<string, Set<string>> | null = null;
-    let rangeSummaries: Map<string, Map<string, Set<string>>> | null = null;
-    const ensureRangeData = (): void => {
-        if (rangePairs && rangeSummaries) return;
-        rangePairs = new Map<string, Set<string>>();
-        rangeSummaries = new Map<string, Map<string, Set<string>>>();
-        for (const c of compressCalls) {
-            let parsed: unknown;
-            try {
-                parsed = JSON.parse(c.text ?? "");
-            } catch {
-                continue;
-            }
-            const obj = parsed as { startId?: string; endId?: string; summary?: unknown; content?: unknown };
-            const ranges: Array<{ startId?: string; endId?: string; summary?: unknown }> = Array.isArray(obj?.content) ? (obj.content as Array<{ startId?: string; endId?: string; summary?: unknown }>) : [obj];
-            for (const r of ranges) {
-                if (typeof r?.startId !== "string" || !r.startId || typeof r?.endId !== "string" || !r.endId) continue;
-                let ends = rangePairs.get(r.startId);
-                if (!ends) { ends = new Set<string>(); rangePairs.set(r.startId, ends); }
-                ends.add(r.endId);
-                const summary = typeof r.summary === "string" ? r.summary : "";
-                let sumEnds = rangeSummaries.get(r.startId);
-                if (!sumEnds) { sumEnds = new Map<string, Set<string>>(); rangeSummaries.set(r.startId, sumEnds); }
-                let summaries = sumEnds.get(r.endId);
-                if (!summaries) { summaries = new Set<string>(); sumEnds.set(r.endId, summaries); }
-                summaries.add(summary);
-            }
-            uniqueRangeKeys = new Set<string>();
-            for (const [key, count] of counts) {
-                if (count === 1) uniqueRangeKeys.add(key);
+    const ensureRangePairs = (): Map<string, Set<string>> => {
+        if (!rangePairs) {
+            rangePairs = new Map<string, Set<string>>();
+            for (const c of compressCalls) {
+                let parsed: unknown;
+                try {
+                    parsed = JSON.parse(c.text ?? "");
+                } catch {
+                    continue;
+                }
+                const obj = parsed as { startId?: string; endId?: string; content?: unknown };
+                const ranges: Array<{ startId?: string; endId?: string }> = Array.isArray(obj?.content) ? (obj.content as Array<{ startId?: string; endId?: string }>) : [obj];
+                for (const r of ranges) {
+                    if (typeof r?.startId !== "string" || !r.startId || typeof r?.endId !== "string" || !r.endId) continue;
+                    let ends = rangePairs.get(r.startId);
+                    if (!ends) { ends = new Set<string>(); rangePairs.set(r.startId, ends); }
+                    ends.add(r.endId);
+                }
             }
         }
+        return rangePairs;
     };
-    const ensureRangePairs = (): Map<string, Set<string>> => {
-        ensureRangeData();
-        return rangePairs!;
-    };
-    const ensureRangeSummaries = (): Map<string, Map<string, Set<string>>> => {
-        ensureRangeData();
-        return rangeSummaries!;
-    };
-    return { callIds, compressCalls, ensureRangePairs, ensureRangeSummaries };
-}
-
-// #5866: extract the body (everything after the first topic line) of a kernel
-// summary anchor. The kernel renders anchors as `<topic-line>\n<body>` (or just
-// the topic line when the body is empty); a simplified anchor with no newline
-// yields its whole text as the body.
-function extractAnchorBody(text: string): string {
-    const idx = text.indexOf("\n");
-    return idx === -1 ? text : text.slice(idx + 1);
+    return { callIds, compressCalls, ensureRangePairs };
 }
 
 export function stripKernelSummaries(messages: BiliMessage[], state: CompressionState): BiliMessage[] {
-    const { callIds, compressCalls, ensureRangePairs, ensureRangeSummaries } = buildCarrierIndex(messages);
+    const { callIds, compressCalls, ensureRangePairs } = buildCarrierIndex(messages);
     const carried = new Set<string>();
     for (const b of state.blocks) {
         if (!b.active || !b.compressCallId) continue;
@@ -3318,26 +3026,9 @@ export function stripKernelSummaries(messages: BiliMessage[], state: Compression
         const present = isPluginFoldCallId(b.compressCallId)
             ? (!b.startRef || !b.endRef ? compressCalls.length > 0 : ensureRangePairs().get(b.startRef)?.has(b.endRef) ?? false)
             : callIds.has(b.compressCallId);
-        if (!present) continue;
-        // #5866 option A: integrity-aware anchor stripping for plugin folds.
-        // The re-sent compress call is only a full carrier while it still
-        // carries the FULL summary verbatim. After the first post-fold turn,
-        // hideConsumedCompressCalls stubs the call's summary to a 200-char
-        // prefix, so the call no longer carries the full text — the in-place
-        // anchor must then be the sole full carrier and MUST be kept. Strip
-        // only when some matching call's summary is verbatim-equal to the
-        // anchor's body; otherwise keep the anchor.
-        if (isPluginFoldCallId(b.compressCallId) && b.startRef && b.endRef) {
-            const anchorId = `acp_summary_${b.blockId}`;
-            const anchor = messages.find((m) => m.id === anchorId);
-            if (anchor) {
-                const anchorBody = extractAnchorBody(anchor.text ?? "");
-                const callSummaries = ensureRangeSummaries().get(b.startRef)?.get(b.endRef);
-                const fullCarrier = callSummaries ? Array.from(callSummaries).some((s) => s.trim() === anchorBody) : false;
-                if (!fullCarrier) continue;
-            }
+        if (present) {
+            carried.add(`acp_summary_${b.blockId}`);
         }
-        carried.add(`acp_summary_${b.blockId}`);
     }
     return messages.filter((m) => !(m.id ?? "").startsWith("acp_summary_") || !carried.has(m.id));
 }
@@ -3359,7 +3050,7 @@ export function diagTagSummary(messages: CoreMessage[], sessionId: string, strat
     return `[${sessionId}] processTurn: ${messages.length} msgs, renderTags=${strategy}, ${textTagged} text tagged, ${toolTagged} tool tagged${expectNote ? ` (${expectNote})` : ""}`;
 }
 
-export function diagNudge(turn: { nudge?: { shouldInject: boolean; reason: string; contextUsage: number; tier: number | null; breakdown?: Record<string, number>; compressibleRanges?: { startRef: string; endRef: string; tokens: number }[] } | null }, sessionId: string, tokenCount: number, limit: number, model: string | undefined, willInject: boolean, decidePending = false, surfaceOff?: string): string {
+export function diagNudge(turn: { nudge?: { shouldInject: boolean; reason: string; contextUsage: number; tier: number | null; breakdown?: Record<string, number> } | null }, sessionId: string, tokenCount: number, limit: number, model: string | undefined, willInject: boolean, decidePending = false, surfaceOff?: string): string {
     const n = turn.nudge;
     if (!n) return `[${sessionId}] nudge: unavailable`;
     const b = n.breakdown ?? {};
@@ -3369,14 +3060,6 @@ export function diagNudge(turn: { nudge?: { shouldInject: boolean; reason: strin
     const interval = b["nudgeGrowthTokens"] ?? 0;
     const pendingT1 = b["pendingT1"] ?? 0;
     const ref = b["growthReference"] ?? 0;
-    // #6720: the offered range list itself — "the model saw this list and didn't
-    // fold it all" was previously unverifiable (only pendingT1 was logged). Cap
-    // at 4 ranges so a long list doesn't bloat the line; the full list is in the
-    // nudge text the model receives.
-    const ranges = n.compressibleRanges ?? [];
-    const rangesTag = ranges.length > 0
-        ? `, ranges=[${ranges.slice(0, 4).map((r) => `${r.startRef}–${r.endRef}(${r.tokens})`).join(", ")}${ranges.length > 4 ? `, +${ranges.length - 4} more` : ""}]`
-        : "";
     // "INJECT" only when the nudge actually reaches the upstream payload. When
     // armed but suppressed by config/mode, say so explicitly so the log never
     // lies about delivery (#451, same class as #413). #3004: when the
@@ -3391,7 +3074,7 @@ export function diagNudge(turn: { nudge?: { shouldInject: boolean; reason: strin
     // the observed top-level tools so the next omnibus rename is greppable here
     // (`surface=off(top-level=[...])`) instead of arriving as a user incident.
     const offTag = surfaceOff ? `, ${surfaceOff}` : "";
-    return `[${sessionId}] nudge ${inject}: usage=${pct} (${tokenCount}/${limit}), growth=${growth}/${floor} (ref=${ref}, interval=${interval}), pendingT1=${pendingT1}/${interval}${rangesTag}${modelTag}${offTag}, reason="${n.reason.slice(0, 120)}"`;
+    return `[${sessionId}] nudge ${inject}: usage=${pct} (${tokenCount}/${limit}), growth=${growth}/${floor} (ref=${ref}, interval=${interval}), pendingT1=${pendingT1}/${interval}${modelTag}${offTag}, reason="${n.reason.slice(0, 120)}"`;
 }
 
 // Zero-baseline sessions are judged conservatively ONLY when they arrived
@@ -3437,15 +3120,6 @@ const CLIPPED_REPORT_MIN_OUTBOUND = 500_000;
 // agy-cli clip's ~40x gap, so it separates the two without a per-host knob.
 const CLIPPED_REPORT_MIN_RATIO = 16;
 
-/** #8136: kernel-boundary mapping — the kernel's pressure gate must see the
- *  overflow arm as usage-grade (an "estimate" source would trip the
- *  estimate-hold deferral, kernel/src/compress.ts, and delay the very
- *  emergency action the arm exists to trigger); display stamps keep the
- *  arm's own provenance. */
-export function kernelTokenCountSource(source: "usage" | "estimate" | "overflow-arm"): "usage" | "estimate" {
-    return source === "overflow-arm" ? "usage" : source;
-}
-
 // estimator only errs EARLY (char-count upper bound → compress earlier, never
 // later), is active only while lastInputTokens == 0 (a real usage report takes
 // precedence immediately — same invariant as #604's armFailureShrink
@@ -3453,7 +3127,7 @@ export function kernelTokenCountSource(source: "usage" | "estimate" | "overflow-
 // shrinks → the next estimate drops). Turn 1 of a fresh explicit session
 // still feeds 0 (nothing measured yet; nothing pending either), so
 // first-turn behavior is byte-identical to pre-#728.
-export function effectiveTokenCount(session: Session, msgs: CoreMessage[], inboundImageTokens = 0): { tokens: number; source: "usage" | "estimate" | "overflow-arm" } {
+export function effectiveTokenCount(session: Session, msgs: CoreMessage[], inboundImageTokens = 0): { tokens: number; source: "usage" | "estimate" } {
     // #4383: branch 1's usage grade describes the cycle that PRODUCED it — it
     // says nothing about whether reports are still arriving. When the anchor
     // is cycle-stale (the last send's relay estimate outranks the last settle
@@ -3473,12 +3147,6 @@ export function effectiveTokenCount(session: Session, msgs: CoreMessage[], inbou
     // #1839: an overflow arm rides in here too — it is evidence, not billing,
     // but it is bounded by the declared/stated window so it cannot produce
     // the >100% ghost class, and the next real usage report overwrites it.
-    // #8136: the arm keeps its own provenance in the return value — display
-    // stamps must not present the judging limit (the #3738 clamp) as a
-    // measured input; kernel call sites map it back to "usage" via
-    // kernelTokenCountSource (an "estimate" source would trip the kernel's
-    // estimate-hold deferral and delay the very rescue action the arm
-    // exists to trigger).
     // #4383 (both guards): stale-small — a sidecar/side-request sample under
     // the same session id, superseded by later main sends — must not freeze the
     // meter either; fall through to the fresher measurement.
@@ -3536,7 +3204,7 @@ export function effectiveTokenCount(session: Session, msgs: CoreMessage[], inbou
     // it (loop/core.ts), so this cannot freeze the meter; zero is a valid
     // drained reading (kernel treats 0 as unknown).
     if (session.stats.lastInputTokensSource === "usage" && (session.stats.compressCreditTokens ?? 0) > 0 && session.stats.lastInputTokens >= 0) return { tokens: session.stats.lastInputTokens, source: "usage" };
-    if (!anchorStale && !anchorImpossible && !reportClipped && session.stats.lastInputTokens > 0 && (session.stats.lastInputTokensSource === "usage" || session.stats.lastInputTokensSource === "overflow-arm") && staleSmallAnchorFallback(session.stats, session.stats.lastInputTokens) === null) return { tokens: session.stats.lastInputTokens, source: session.stats.lastInputTokensSource === "overflow-arm" ? "overflow-arm" : "usage" };
+    if (!anchorStale && !anchorImpossible && !reportClipped && session.stats.lastInputTokens > 0 && (session.stats.lastInputTokensSource === "usage" || session.stats.lastInputTokensSource === "overflow-arm") && staleSmallAnchorFallback(session.stats, session.stats.lastInputTokens) === null) return { tokens: session.stats.lastInputTokens, source: "usage" };
     // #1820: right after a preflight rebuild the usage-grade baseline above is
     // momentarily absent (the rebuild request's own report hasn't landed yet,
     // or the upstream never reports), and every branch below sizes on the
@@ -3577,29 +3245,11 @@ export function effectiveTokenCount(session: Session, msgs: CoreMessage[], inbou
         if (fallback !== null) return { tokens: fallback, source: "estimate" };
         return { tokens: grade, source: "usage" };
     }
-    // #5500 (round 3): a CYCLE-STALE demotion means a usage-grade anchor exists
-    // but the last send's report hasn't settled yet — one lost/absent report
-    // (stream abort, client cancel, flaky upstream) must not hand the meter
-    // the char-count bound: inflating the decision value ~2–4× crosses the
-    // kernel's DESTRUCTIVE emergency-truncate band (0.95×window) on sessions
-    // whose MEASURED size sits safely under it, and the clips LATCH until the
-    // next successful fold (#3939 ③), destroying delivered tool output. Ride
-    // the billing-caliber estimate of that send instead (contextEstimateTokens,
-    // k̂-scaled where provenance matches) — the same replacement reading
-    // staleSmallAnchorFallback returns for its own demotion class (#1595).
-    // Capped by the current payload's own upper bound so a mis-calibrated k̂
-    // can never exceed today's fail-closed worst case. Anchor-less sessions
-    // (no usage-grade source at all) skip this branch and keep #728's
-    // fail-closed bound below: there is nothing fresher to prefer.
-    if (anchorStale) {
-        const scaled = session.stats.contextEstimateTokens ?? 0;
-        if (scaled > 0) return { tokens: Math.min(scaled, raw), source: "estimate" };
-    }
     // #553: zero-baseline ANCHOR-LESS anonymous sessions (prefix-affinity
     // mints/forks/reloads) fall back to the raw-history upper bound — see the
     // function header for why feeding 0 blinds them.
     if (session.metadata.anonymousPrefixAffinity) return { tokens: raw, source: "estimate" };
-    const est = calibratedLocalInputEstimate(session.stats);
+    const est = session.stats.localInputEstimate ?? 0;
     if (est <= 0) return { tokens: 0, source: "estimate" };
     return { tokens: Math.min(est, raw), source: "estimate" };
 }
@@ -3610,44 +3260,6 @@ export function effectiveTokenCount(session: Session, msgs: CoreMessage[], inbou
  *  describes real billing. 0 reads as "unknown" to the kernel. */
 export function usageGradeInputBaseline(session: Session): number {
     return session.stats.lastInputTokensSource === "usage" ? session.stats.lastInputTokens : 0;
-}
-
-// #3712: a native-compaction rebase (#2432/#2373) calls resetSessionCompression,
-// which wipes every sizing anchor effectiveTokenCount reads (lastInputTokens → 0,
-// lastUsageGradeTokens deleted, localInputEstimate cleared) — and the value
-// computed BEFORE the rebase describes the PRE-compaction payload. Feeding either
-// into the immediate decideNudge strands the meter: a stale-low usage gates off
-// firstSightMassReady (usage >= minContextLimitPct) while the real ready mass sits
-// undrained until unrelated growth crosses the band (the #3712 permanent-degradation
-// deadlock, blocked: T1 (cadence) forever); a naive post-rebase read is just 0.
-// Re-measure the CURRENT compacted view with the tokenizer-consistent fit-gate
-// estimator preflight uses (defaultCountTokens, same basis as the kernel's own
-// count) — truthful, so a genuinely over-window payload still hits its band while
-// code/JSON payloads do NOT fire a phantom EMERGENCY the way the char-count upper
-// bound would (#1839 ghost class).
-// The measure is taken over the RAW outbound body, not just the message array:
-// the usage-grade baseline this replaces (upstream prompt_tokens) prices the FULL
-// request — tool schemas and system frame included. A messages-only count drops
-// exactly that delta (measured on the #3712 incident payload: 97 tool schemas ≈
-// 23.6K tok + largest system frame ≈ 8.9K tok), re-introducing an underprice that
-// can sit a near-gate payload below minContextLimitPct. estimateRawBodyTokens walks
-// every string leaf of the parsed body through defaultCountTokens (binary image
-// fields excluded — inboundImageTokens charges those separately); its residual
-// overcount is structural strings only (ids/roles), a conservative bias of ~1%.
-export function postRebaseTokenCount(parsed: unknown, inboundImageTokens = 0): { tokens: number; source: "estimate" } {
-    return { tokens: estimateRawBodyTokens(parsed) + inboundImageTokens, source: "estimate" };
-}
-
-// #3712: stamp how the rebased turn priced its context onto the native-compaction
-// boundary itself. stats.contextTokens is refreshed by the turn's usage report into
-// the freshest upstream figure, so this event-scoped record is the only place that
-// keeps the compaction landing's OWN pricing visible afterwards (panel/status) — the
-// stale pre-compaction sample that stranded the meter is exactly what must NOT be the
-// surviving number.
-export function noteRebasePricing(session: Session, priced: { tokens: number; source: "usage" | "estimate" }): void {
-    const boundary = session.metadata.nativeCompactionBoundary;
-    if (!boundary || typeof boundary !== "object") return;
-    (boundary as Record<string, unknown>).priced = priced;
 }
 
 // #1403: top-level prompt_cache_key is NOT part of the Anthropic Messages API.
@@ -3698,20 +3310,10 @@ export function scrubMsgIdFields(bodyBuffer: Buffer, log: (level: string, msg: s
     const p = parsed as Record<string, unknown>;
     const hasIds = Object.prototype.hasOwnProperty.call(p, MSG_IDS_BODY_FIELD);
     const hasSeqs = Object.prototype.hasOwnProperty.call(p, MSG_SEQS_BODY_FIELD);
-    const hostBodies: Record<string, unknown>[] = [p];
-    for (const key of ["request", "provider_request", "params"]) {
-        const inner = p[key];
-        if (inner !== null && typeof inner === "object" && !Array.isArray(inner)) hostBodies.push(inner as Record<string, unknown>);
-    }
-    const hasHostIds = hostBodies.some(body => Object.prototype.hasOwnProperty.call(body, HOSTID_BODY_FIELD));
-    if (!hasIds && !hasSeqs && !hasHostIds && !("biliOmpSessionId" in p) && !("biliOmpSyntheticPck" in p)) return bodyBuffer;
-    if (p.biliOmpSyntheticPck === true && p.prompt_cache_key === p.biliOmpSessionId) delete p.prompt_cache_key;
-    delete p.biliOmpSessionId;
-    delete p.biliOmpSyntheticPck;
-    if (hasHostIds) for (const body of hostBodies) delete body[HOSTID_BODY_FIELD];
+    if (!hasIds && !hasSeqs) return bodyBuffer;
     if (hasIds) delete p[MSG_IDS_BODY_FIELD];
     if (hasSeqs) delete p[MSG_SEQS_BODY_FIELD];
-    log("debug", "stripped biliMsgIds/biliLedgerSeqs/host tool-unit ids from verbatim forward (#6539/#2938)");
+    log("debug", "stripped biliMsgIds/biliLedgerSeqs from verbatim forward (#6539)");
     return Buffer.from(JSON.stringify(p), "utf8");
 }
 
@@ -3757,7 +3359,7 @@ export function prepareCountTokens(
     try {
         const { msgs, cacheControls } = anthropicToCore(parsed);
         // Read-only preview: same policy as the google twin above.
-        const turn = core.processTurn({ messages: msgs, state: session.state, config, tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-only" });
+        const turn = core.processTurn({ messages: msgs, state: session.state, config: ccrLoopConfig(session, config), tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-only", contentStore: contentStoreOf(session) });
         const stripped = stripKernelSummaries(turn.messages as BiliMessage[], turn.state);
         const rebuiltMessages = coreToAnthropic(stripped, cacheControls);
         log("info", `[${sessionId}] count_tokens pruned: ${msgs.length} → ${stripped.length} msgs`);
@@ -3765,7 +3367,6 @@ export function prepareCountTokens(
         delete (rebuilt as Record<string, unknown>).prompt_cache_key;
         delete (rebuilt as Record<string, unknown>)[MSG_IDS_BODY_FIELD]; // #6539: egress hygiene
         delete (rebuilt as Record<string, unknown>)[MSG_SEQS_BODY_FIELD];
-        delete (rebuilt as Record<string, unknown>)[HOSTID_BODY_FIELD];
         return {
             body: JSON.stringify(rebuilt),
             session,
@@ -3781,7 +3382,6 @@ export function prepareCountTokens(
         delete (fallback as Record<string, unknown>).prompt_cache_key;
         delete (fallback as Record<string, unknown>)[MSG_IDS_BODY_FIELD]; // #6539: egress hygiene
         delete (fallback as Record<string, unknown>)[MSG_SEQS_BODY_FIELD];
-        delete (fallback as Record<string, unknown>)[HOSTID_BODY_FIELD];
         return {
             body: JSON.stringify(fallback),
             session,
@@ -3802,13 +3402,6 @@ type ForwardTarget = {
      *  while default-direct mode ran this request directly. Rendered into
      *  failure surfaces (log/502/alert/loop re-request), never used for egress. */
     skippedProxy?: SkippedProxyInfo;
-    /** #8230: diagnostic-only — the config tier that won the proxy decision
-     *  (provider/global/env-var/windows-system/direct). Rendered into failure
-     *  surfaces (log/502/alert), never used for egress. */
-    proxySource?: string;
-    /** #8230: diagnostic-only — the provider route key when proxySource is
-     *  "provider"/"provider-direct" — the exact config entry that picked the proxy. */
-    proxyRouteKey?: string;
 };
 
 // Log each unique (host, proxy, source) upstream-proxy decision once so the
@@ -3883,13 +3476,6 @@ export function buildForwardTarget(
     // it 403s legitimate inter-instance probes (health checks between sibling
     // instances). Remote peers and non-literal hostnames keep the marker
     // unconditionally (NAT-hairpin / DNS-rebinding protection intact).
-    // #6334: the exemption additionally requires the INBOUND Host to be
-    // loopback-form. A DNS-rebinding browser (evil.com → 127.0.0.1) presents a
-    // non-loopback Host while its socket still arrives from loopback, so the
-    // socket-only check let the rebinding request slip through the exemption
-    // and reach a sibling's /__bili/ plane with the marker stripped — bypassing
-    // the target's Host-based anti-rebinding gate (isTrustedAdminOrigin).
-    // Legitimate inter-instance probes use loopback names, so they keep it.
     if (route?.tunnel) {
         let destLoopback = false;
         let destAdminPath = false;
@@ -3902,7 +3488,7 @@ export function buildForwardTarget(
         } catch {
             // unparseable upstream URL — stamp defensively
         }
-        if (!(isLoopbackAddress(req.socket.remoteAddress) && destLoopback && destAdminPath && isLoopbackHostHeader(req.headers.host))) headers[BILI_TUNNEL_HEADER] = "1";
+        if (!(isLoopbackAddress(req.socket.remoteAddress) && destLoopback && destAdminPath)) headers[BILI_TUNNEL_HEADER] = "1";
     }
     headers["host"] = new URL(upstreamUrl).host;
     // #3073: shared with the WS lane's final egress so probe and turn carry
@@ -3922,18 +3508,7 @@ export function buildForwardTarget(
     }
     const decision = resolveProxyDecision(opts.routes, opts.proxy, route?.rewrittenUrl ?? upstreamUrl, opts.proxyFallback);
     logUpstreamProxyDecision(opts, upstreamUrl, decision);
-    return { upstreamUrl, headers, proxyUrl: decision.proxy, skippedProxy: decision.skippedProxy, proxySource: decision.source, proxyRouteKey: decision.routeKey };
-}
-
-/** #5030: pull choices[0].finish_reason out of an OpenAI-wire completion for
- *  diagnostics (used to distinguish budget-exhaustion empties from real
- *  empty contents). Returns "" for other protocols / absent field. */
-function openaiFinishReason(json: Record<string, unknown> | null): string {
-    if (!json) return "";
-    const choices = json.choices;
-    const c0 = Array.isArray(choices) ? (choices[0] as Record<string, unknown> | undefined) : undefined;
-    const fr = c0 ? c0.finish_reason : undefined;
-    return typeof fr === "string" ? fr : "";
+    return { upstreamUrl, headers, proxyUrl: decision.proxy, skippedProxy: decision.skippedProxy };
 }
 
 // #2228: model-decided nudge timing — the side-channel decision call. It
@@ -3952,13 +3527,8 @@ export async function runNudgeDecision(args: {
     sideBody: Record<string, unknown>;
     session: Session;
     log: (level: string, msg: string) => void;
-    /** #5030: per-deployment timeout via DecideConfig (three-level cascade,
-     *  default DEFAULT_DECIDE_TIMEOUT_MS = 15 s). Full-context side calls on
-     *  some providers prefill 25–60 s even on a 99.99 % cache hit; a 15 s
-     *  hard wall turns every arm into a timeout ladder climb. */
-    timeoutMs?: number;
 }): Promise<DecisionOutcome> {
-    const { req, opts, protocol, sideBody, session, log, timeoutMs } = args;
+    const { req, opts, protocol, sideBody, session, log } = args;
     let outcome: DecisionOutcome;
     try {
         const route = resolveUpstream(opts, req.url ?? "", req);
@@ -3967,54 +3537,18 @@ export async function runNudgeDecision(args: {
         if (protocol === "google" && url.includes(":streamGenerateContent")) {
             url = url.replace(":streamGenerateContent", ":generateContent");
         }
-        const openaiWire = protocol === "openai" || protocol === "responses" ? protocol : undefined;
-        const sourceBody = JSON.stringify(sideBody);
-        // The side call bypasses the main relay. Use its route/session maps, and
-        // always rewrite the source bytes so a retry preserves genuine system items.
-        const roles: CompatRoles = openaiWire ? {
-            ...builtinCompatRoles(req.headers, target.upstreamUrl),
-            ...resolveCompatRoles(opts.routes, target.upstreamUrl, opts.compat?.roles),
-            ...(session.metadata.learnedCompatRoles as CompatRoles | undefined),
-        } : {};
-        let wireBody = openaiWire ? applyCompatRoles(sourceBody, openaiWire, roles).body : sourceBody;
+        const bodyStr = JSON.stringify(sideBody);
+        const headers: Record<string, string> = { "content-type": "application/json", ...target.headers };
         const resignCtx = inboundResignCredential(req.headers, opts, target.upstreamUrl);
-        const deadline = openaiWire ? AbortSignal.timeout(DECIDE_TIMEOUT_MS) : undefined;
-        const send = (body: string) => {
-            const headers = { "content-type": "application/json", ...target.headers };
-            if (resignCtx !== undefined) {
-                try {
-                    resignApig(headers, resignCtx, "POST", target.upstreamUrl, body, findRoute(opts.routes, target.upstreamUrl));
-                } catch (err) {
-                    log("warn", `[acp-decide] session=${session.id} re-sign failed; sending the previous signature: ${String(err)}`);
-                }
+        if (resignCtx !== undefined) {
+            try {
+                resignApig(headers, resignCtx, "POST", target.upstreamUrl, bodyStr, findRoute(opts.routes, target.upstreamUrl));
+            } catch (err) {
+                log("warn", `[acp-decide] session=${session.id} re-sign failed; sending the previous signature: ${String(err)}`);
             }
-            return fetchWithTimeout(url, { method: "POST", headers, body, dispatcher: proxyDispatcher(target.proxyUrl) }, DECIDE_TIMEOUT_MS, deadline);
-        };
-        let attempt = await send(wireBody);
+        }
+        const { response, clearTimer } = await fetchWithTimeout(url, { method: "POST", headers, body: bodyStr, dispatcher: proxyDispatcher(target.proxyUrl) }, DECIDE_TIMEOUT_MS);
         try {
-            // #552/#583: at most developer → system → user. The last hop is
-            // only for a gateway that explicitly rejects an off-head system.
-            while (openaiWire && (attempt.response.status === 400 || attempt.response.status === 422)) {
-                const status = attempt.response.status;
-                const error = await readReplayErrorBody(attempt.response);
-                const role = roles.developer ?? "developer";
-                if (role === "developer" && detectRoleRejection(status, error)?.role === "developer") {
-                    roles.developer = "system";
-                } else if (role === "system" && detectSystemPlacementError(status, error) && hasOffHeadSystem(wireBody, openaiWire)) {
-                    roles.developer = "user";
-                } else {
-                    break;
-                }
-                const nextBody = applyCompatRoles(sourceBody, openaiWire, roles).body;
-                if (nextBody === wireBody || deadline?.aborted) break;
-                attempt.clearTimer();
-                wireBody = nextBody;
-                attempt = await send(wireBody);
-                if (attempt.response.ok) {
-                    session.metadata.learnedCompatRoles = { ...(session.metadata.learnedCompatRoles as CompatRoles | undefined), developer: roles.developer };
-                }
-            }
-            const { response } = attempt;
             if (!response.ok) {
                 outcome = { kind: "failed", detail: `HTTP ${response.status}` };
             } else {
@@ -4025,24 +3559,10 @@ export async function runNudgeDecision(args: {
                 } catch {
                     json = null;
                 }
-                const answer = json !== null ? extractDecisionText(protocol, json) : extractSummaryFromSse(protocol, text);
-                // #5030: an empty answer with finish_reason "length" means the
-                // output budget was consumed before any visible text existed
-                // (typically hidden reasoning on hybrid-thinking models) — a
-                // budget problem, not a provider glitch. Surface it in the
-                // failure detail so operators can tell the two apart in logs.
-                if (!answer) {
-                    const finish = openaiFinishReason(json);
-                    outcome = parseDecision("");
-                    if (outcome.kind === "failed" && finish) {
-                        outcome = { kind: "failed", detail: `empty response (finish_reason "${finish}" — output budget exhausted before any visible text; raise nudgeDecisionMaxTokens or set nudgeDecisionReasoning "off")` };
-                    }
-                } else {
-                    outcome = parseDecision(answer);
-                }
+                outcome = parseDecision(json !== null ? extractDecisionText(protocol, json) : extractSummaryFromSse(protocol, text));
             }
         } finally {
-            attempt.clearTimer();
+            clearTimer();
         }
     } catch (e) {
         outcome = { kind: "failed", detail: String(e) };
@@ -4092,11 +3612,10 @@ const PREFLIGHT_KEEPALIVE_MS = 15_000;
 // core text against two bars — window×7.5 (densest live-route billing observed,
 // ~6.8 B/token, #2122) AND an absolute 2MB floor. Module-scoped so both the
 // estimate-only probe (#2313) and the fresh-session forward-once (#3146) share
-// the exact same doom math. #7537 dropped the relay egress fuse's measured-body
-// + byte-floor 413 (only its count gate remains), so these are no longer
-// exported — the relay no longer imports them.
-const DOOMED_PROBE_BYTES_PER_TOKEN = 7.5;
-const DOOMED_PROBE_ABSOLUTE_BYTES = 2_000_000;
+// the exact same doom math. Exported for the relay egress fuse (#4079) — the
+// same "no tokenizer at the densest observed density can fit this" bars.
+export const DOOMED_PROBE_BYTES_PER_TOKEN = 7.5;
+export const DOOMED_PROBE_ABSOLUTE_BYTES = 2_000_000;
 
 function preflightHoldGraceMs(): number {
     return knobPreflightHoldGraceMs();
@@ -4189,10 +3708,22 @@ function localRefusalCovers(metadata: Record<string, unknown>, origin: string | 
  *  compression. Returns a stop() ending the keep-alive, or undefined when
  *  nothing could be committed (headers already sent / socket gone — the
  *  existing res "close" abort then handles cancellation). */
+/** #8286: the SSE frame the #568 / #1647 holds write. An SSE comment is the
+ *  spec-level no-op every other wire accepts, but the Google wire has no
+ *  comment concept: Antigravity CLI's Gemini parser fails the turn on one
+ *  ("invalid stream chunk: : bili-keepalive"), and Google's own SDK pings are
+ *  empty payloads, not comments. An empty Gemini chunk is inert for a native
+ *  parser and still resets the client's inactivity timer, so the holds keep
+ *  working there instead of being dropped (silence past the client's body
+ *  timeout is exactly what they exist to prevent). */
+function keepaliveFrame(protocol: WireProtocol, name: string): string {
+    return protocol === "google" ? "data: {}\n\n" : `: bili-${name}\n\n`;
+}
+
 function beginPreflightHold(res: http.ServerResponse, prepared: Prepared, log: (level: string, msg: string) => void): (() => void) | undefined {
     if (res.headersSent || res.destroyed || res.writableEnded) return undefined;
     const sid = prepared.session.id;
-    const keepAlive = prepared.stream ? ": bili-preflight\n\n" : " ";
+    const keepAlive = prepared.stream ? keepaliveFrame(prepared.protocol, "preflight") : " ";
     try {
         if (prepared.stream) {
             res.writeHead(200, {
@@ -4221,37 +3752,6 @@ function beginPreflightHold(res: http.ServerResponse, prepared: Prepared, log: (
     return () => clearInterval(iv);
 }
 
-/** #3978: terminate a committed preflight response when bili decides not to
- *  forward. Once #568 has committed early headers, the client holds a 200 and
- *  an open stream; a later no-forward decision cannot writeHead another status.
- *  Two exits never terminated at all: the abort branch (respond:false
- *  short-circuits the consumer, which then writes nothing) and the overflow-
- *  refold re-run (respondFailFast=false suppresses it), after which forward()'
- *  upstream-400 relay hit ERR_HTTP_HEADERS_SENT on the committed socket. The
- *  other three exits ARE already terminated by the consumer's in-band branch —
- *  terminating here instead just moves that one step earlier so every exit has
- *  ONE termination point. The frames stay the established in-band contract
- *  (#568/#1455 protocol-native shapes, so client SDKs parse them natively):
- *  emitPreflightError for SSE, preflightFailFastBody appended after the
- *  whitespace padding for non-streaming (still one valid JSON document). No-op
- *  unless headers are actually committed and the socket still lives, so
- *  uncommitted exits keep their normal status-code response path; after a
- *  successful frame the existing respond:!writableEnded self-corrects to false. */
-function commitPreflightTerminalFrame(res: http.ServerResponse, prepared: Prepared, message: string, retryable: boolean, log: (level: string, msg: string) => void): boolean {
-    if (!res.headersSent || res.destroyed || res.writableEnded) return false;
-    try {
-        if (prepared.stream) {
-            emitPreflightError(res, prepared.protocol, { message, retryable }, (m) => log("warn", m));
-        } else {
-            res.write(preflightFailFastBody(message, retryable));
-            res.end();
-        }
-        return true;
-    } catch {
-        return false;
-    }
-}
-
 // #1647: sibling of the #568 hold, covering the STREAMING phase. After the 2xx
 // commit, bili keeps consuming upstream bytes that never reach the client — the
 // rewriter/strip pipes swallow SSE comment pings (`: ping`, which llama.cpp &
@@ -4271,7 +3771,7 @@ function streamKeepaliveMs(): number {
     return knobStreamKeepAliveMs();
 }
 
-export function beginStreamKeepalive(res: http.ServerResponse, sid: string, log: (level: string, msg: string) => void): void {
+export function beginStreamKeepalive(res: http.ServerResponse, sid: string, log: (level: string, msg: string) => void, protocol: WireProtocol = "anthropic"): void {
     const idleMs = streamKeepaliveMs();
     if (idleMs <= 0 || res.destroyed || res.writableEnded) return;
     const sock = res.socket;
@@ -4334,21 +3834,7 @@ export function beginStreamKeepalive(res: http.ServerResponse, sid: string, log:
             // skips — effective cadence ≈ 2×interval. Harmless vs the 300s
             // budget; noted here so the 2× isn't mistaken for a bug.)
             if (anyRes.__biliKeepaliveBoundary === false) return;
-            // #6534: emit the ping through the PRE-watchdog write so it does not
-            // re-arm the idle request watchdog. A keepalive ping is not upstream
-            // progress; routing it through res.write (which the watchdog patched
-            // to re-arm on every write) let a truly stalled stream hold the
-            // client forever — the ~10s ping cadence always beat the idle
-            // budget, so fire() never ran. Fall back to res.write when the
-            // watchdog never armed (it stores the original only when active).
-            // The comment is a complete line, so the boundary flips to true.
-            const anyRes2 = res as unknown as { __biliOriginalWrite?: typeof res.write };
-            if (anyRes2.__biliOriginalWrite) {
-                anyRes.__biliKeepaliveBoundary = true;
-                anyRes2.__biliOriginalWrite(": bili-keepalive\n\n");
-            } else {
-                res.write(": bili-keepalive\n\n");
-            }
+            res.write(keepaliveFrame(protocol, "keepalive"));
             if (!warned) {
                 warned = true;
                 log("info", `[${sid}] stream silent ${idleMs}ms — holding client with SSE keep-alive comments past its undici body timeout (#1647)`);
@@ -4371,7 +3857,7 @@ export function outboundPayloadBreakdown(
     opts: ProxyOptions,
     route: ReturnType<typeof resolveUpstream>,
     reqUrl: string,
-): { textEstimate: number; overheadEstimate: number; imageTokens: number; payloadEstimate: number; armEstimate: number; armCalibrated: boolean } {
+): { textEstimate: number; overheadEstimate: number; imageTokens: number; payloadEstimate: number; armEstimate: number } {
     const billingUpstream = route?.rewrittenUrl ?? (/^https?:\/\//i.test(reqUrl) ? reqUrl : opts.upstream);
     // Image token estimate caliber: the token estimate must judge what the wire
     // will actually carry. The projection re-parses, so hand it a STRING view
@@ -4384,25 +3870,17 @@ export function outboundPayloadBreakdown(
     const msgs = prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages;
     const textEstimate = estimateCoreMessages(msgs);
     const overheadEstimate = estimateWireOverhead(prepared.protocol, (prepared.parsedBody as Record<string, unknown> | undefined) ?? prepared.body);
-    // #2683 (supersedes the #1498-F1 bound floor): the arm adopts a
-    // BILLING-CALIBER READING of this send — the same k̂-scaled outbound
-    // formula the preflight trigger uses (#1933 F1 / #2117 B) plus the image
-    // reserve — NOT the char-count upper bound. The bound was floored in
-    // because the kernel's tool-result truncation loop once consumed the arm
-    // as its remaining-depth input (#604 rescue); since the #1492/#1839 reader
-    // quarantine NO processTurn feed passes an estimate-grade arm into any
-    // band (preflight runs noEmergencyTruncate), so the bound's only live
-    // effect was phantom mass: a 1.7–4× over-reading persisted as the session
-    // baseline, inflating preflight budgets, output headroom and displays
-    // until the next usage report landed. A reading may miss LOW (chars/4
-    // undercounts dense JSON/code, #553) — acceptable because estimate-grade
-    // values are quarantined from every decision floor, and k̂ closes most of
-    // the gap where route+model provenance matches.
-    const kFactor = currentCalibrationFactor(prepared.session.stats, prepared.session.metadata?.lastModel);
-    const armRaw = textEstimate + overheadEstimate;
-    const armText = applyEstimateCalibration(armRaw, kFactor, prepared.session.stats.calibratedEstimateOrigin, normalizeUpstreamOrigin(billingUpstream));
-    const armEstimate = Math.round(armText + imageTokens);
-    return { textEstimate, overheadEstimate, imageTokens, payloadEstimate: textEstimate + overheadEstimate + imageTokens, armEstimate, armCalibrated: armText !== armRaw };
+    // #1498-F1: the arm value is not only a preflight floor — the kernel's
+    // tool-result truncation loop consumes it as its remaining-depth input, so
+    // an optimistic text estimate (chars/4 undercounts dense JSON/code by up to
+    // ~4x, #553) stops the loop one candidate early and re-breaks the #604
+    // relay rescue. The arming quantity is therefore floored by the text char
+    // bound, which never undershoots and deliberately does NOT count image
+    // base64 — image-heavy payloads keep the billing-accurate payloadEstimate
+    // (#1493) while text-dominated near-window payloads arm deep enough for the
+    // truncation loop to clear hidden upstream tolerances (#604).
+    const armEstimate = Math.max(textEstimate, estimateCoreMessagesUpper(msgs)) + overheadEstimate + imageTokens;
+    return { textEstimate, overheadEstimate, imageTokens, payloadEstimate: textEstimate + overheadEstimate + imageTokens, armEstimate };
 }
 
 /** #2078: `parsed` carries the caller's pre-parsed send body so forward() does
@@ -4488,43 +3966,6 @@ export function _resetRouteMissWarnedForTest(): void {
     routeMissWarned.clear();
 }
 
-interface NearMissRouteKey {
-    key: string;
-    diff: string;
-}
-
-/** #6811: config keys that share the origin's host but differ in port and/or
- *  scheme — the near-miss shapes (port drift, http vs https) that the generic
- *  "known providers keys" listing leaves to guesswork. The host is compared
- *  case-insensitively; the differing dimensions are named (scheme verbatim,
- *  port by kind) so the operator can fix the drift without reverse-engineering
- *  the masked fingerprints. */
-function nearMissRouteKeys(origin: string, knownKeys: string[]): NearMissRouteKey[] {
-    let o: URL;
-    try {
-        o = new URL(origin);
-    } catch {
-        return [];
-    }
-    const oHost = o.hostname.toLowerCase();
-    if (!oHost) return [];
-    const out: NearMissRouteKey[] = [];
-    for (const k of knownKeys) {
-        let u: URL;
-        try {
-            u = new URL(k);
-        } catch {
-            continue;
-        }
-        if (u.hostname.toLowerCase() !== oHost) continue;
-        const diffs: string[] = [];
-        if (u.protocol !== o.protocol) diffs.push(`scheme (${o.protocol.replace(/:$/, "")} vs ${u.protocol.replace(/:$/, "")})`);
-        if (u.port !== o.port) diffs.push("port");
-        if (diffs.length > 0) out.push({ key: k, diff: diffs.join(" and ") });
-    }
-    return out;
-}
-
 /** #2317: warn at most once per (upstream-origin, model). Origin (scheme+host+port)
  *  keys the dedupe so two relays on one host with different ports each warn — a
  *  hostname-only key would collide across them. */
@@ -4544,7 +3985,6 @@ export function warnRouteMissIfNew(
     // under the WRONG SCHEME for the same host (https:// where the lane
     // looks up mitm://). Name it instead of leaving "add a matching key"
     // to guesswork.
-    let namedSameHostKey = false;
     if (origin.startsWith("mitm://")) {
         const host = origin.slice("mitm://".length);
         const siblings: string[] = [];
@@ -4564,21 +4004,6 @@ export function warnRouteMissIfNew(
             // the scheme, which is the whole point of the hint.
             const twin = `mitm://${hostIdForLog(`https://${host}`)}`;
             msg += ` Scheme mismatch: your settings sit under ${siblings.map((s) => hostIdForLog(s)).join(", ")} but MITM-lane lookups use "${twin}" — add that key (the https:// entries keep serving /bili/-embedded requests).`;
-            namedSameHostKey = true;
-        }
-    }
-    // #6811: generalize the near-miss hint beyond the #3632 MITM-scheme case.
-    // A same-host key that differs only in port and/or scheme (port drift,
-    // http vs https) is the other #1 silent-miss shape — the generic "known
-    // providers keys" listing leaves it to guesswork. Name the near-miss key
-    // and WHAT differs so the operator can fix the drift. Skipped when the
-    // #3632 hint already named the same-host key (avoids a duplicate line).
-    if (!namedSameHostKey) {
-        const nearMiss = nearMissRouteKeys(origin, knownKeys);
-        if (nearMiss.length > 0) {
-            const named = nearMiss.map((n) => `${hostIdForLog(n.key)} (differs in ${n.diff})`).join(", ");
-            const verb = nearMiss.length === 1 ? "is" : "are";
-            msg += ` Near-miss: ${named} ${verb} on the same host but did not match ${hostIdForLog(origin)} — per-provider settings (incl. passthrough) did not apply to this request. Route matching is exact (the key or key+"/"); port and scheme must match verbatim.`;
         }
     }
     log("warn", msg);
@@ -4636,31 +4061,6 @@ export function buildWindowShrinkNote(args: {
     return head + `it was aligned down to codex's own window perception; set compress.modelContextLimit explicitly if your upstream serves the larger window.`;
 }
 
-/** #3663: label the wall the preflight fail-fast headline cites. When bili's own
- *  output-headroom reservation (handle.ts rewrites modelContextLimit in place and
- *  records NO shrink reason) is what sits between the cited wall and the model's
- *  native window, name it as the effective INPUT budget and point at the setting
- *  that controls it — calling that budget "the model window" made readers chase
- *  model metadata instead of compress.outputHeadroomMaxPct / max_tokens. Every
- *  other shape keeps today's wording byte-identical: operator/codex shrink reasons
- *  carry their own notes (#736), and a wall strictly below config.modelContextLimit
- *  means the stated-wall overflow arm (#3450) bound, not headroom. */
-export function buildEffectiveWallClause(args: {
-    limit: number;
-    configuredLimit: number;
-    nativeWindow?: number;
-    shrinkReason: "operator" | "codex" | undefined;
-}): string {
-    const { limit, configuredLimit, nativeWindow, shrinkReason } = args;
-    const headroomShrunk = shrinkReason === undefined
-        && nativeWindow !== undefined
-        && limit === configuredLimit
-        && configuredLimit < nativeWindow;
-    return headroomShrunk
-        ? `the effective input budget ${limit} (model window ${nativeWindow}, ${nativeWindow - configuredLimit} tokens reserved for model output via compress.outputHeadroomMaxPct)`
-        : `the model window ${limit}`;
-}
-
 // #5000/#4543: the core-text byte floor (estimateCoreMessagesUpperBytes) prices
 // only m.text — tools[], tool_calls[].function.arguments, the system prompt and
 // the JSON envelope are invisible to it, so a body can ride multi-MB over the
@@ -4674,31 +4074,20 @@ export function buildEffectiveWallClause(args: {
 // tokens are charged separately by the caller (they sit in binary-carrying
 // keys the walk excludes by design). Unparseable bodies return undefined —
 // callers keep the byte-floor fallback for them.
-// #7013: the meter prices only the wire-format's PROMPT mass (PROMPT_BODY_KEYS)
-// — what the upstream tokenizer counts against the model window. Non-prompt
-// fields (telemetry uploads like DSH's dsh_session_log, config scalars) ride the
-// wire but consume no window; pricing them made a ~100K-token prompt with an
-// 8 MiB upload field 413. The full-body `total` is still reported in the
-// breakdown for the 413 message, so the operator sees where the mass is.
 interface MeasuredOutbound {
-    /** #7013: the wire-format's prompt mass (PROMPT_BODY_KEYS) — the value the
-     *  window-fit gates compare against the model window. */
     tokens: number;
     breakdown: RawBodyBreakdown;
-    /** The parsed body the breakdown was computed on — lets a caller derive
-     *  the per-top-level-key view (#7273) without re-parsing. */
-    parsed: unknown;
 }
 
 // #5000 item 3: dimension clause for the measured-doom messages — which part
 // of the body carries the mass, so "trim the oversized content" tells the
 // operator WHERE (a 55.2 MiB #5000 body with 1.44 MiB of messages[] means the
 // mass is tools[], not a giant paste).
-function measuredBreakdownClause(b: RawBodyBreakdown): string {
+export function measuredBreakdownClause(b: RawBodyBreakdown): string {
     return `messages ~${b.messages.toLocaleString("en-US")} · tools[] ~${b.tools.toLocaleString("en-US")} · system ~${b.system.toLocaleString("en-US")} · other ~${b.other.toLocaleString("en-US")}`;
 }
 
-function measuredOutbound(prepared: { body: string | Buffer; parsedBody?: unknown }): MeasuredOutbound | undefined {
+export function measuredOutbound(prepared: { body: string | Buffer; parsedBody?: unknown }): MeasuredOutbound | undefined {
     let parsed: unknown = prepared.parsedBody;
     if (parsed === undefined) {
         const raw = typeof prepared.body === "string" ? prepared.body : prepared.body.toString("utf8");
@@ -4708,8 +4097,8 @@ function measuredOutbound(prepared: { body: string | Buffer; parsedBody?: unknow
             return undefined;
         }
     }
-    const { tokens, breakdown } = promptMassForProtocol(parsed, prepared.protocol);
-    return { tokens, breakdown, parsed };
+    const breakdown = estimateRawBodyBreakdown(parsed);
+    return { tokens: breakdown.total, breakdown };
 }
 
 function responsesPreflightMeter(prepared: Prepared, limit: number) {
@@ -4732,7 +4121,7 @@ function responsesPreflightMeter(prepared: Prepared, limit: number) {
 
 export async function preflightCompressIfNeeded(
     prepared: Prepared,
-    runPrepare: (recoverOverflow: boolean) => Promise<Prepared>,
+    runPrepare: () => Promise<Prepared>,
     req: http.IncomingMessage,
     inboundBody: Buffer,
     res: http.ServerResponse,
@@ -4743,11 +4132,6 @@ export async function preflightCompressIfNeeded(
     model: string | undefined,
     resolvedNativeWindow: number | undefined,
     windowShrinkReason: "operator" | "codex" | undefined,
-    // #5937: the operator's explicit compress.modelContextLimit for this request
-    // (post-self-heal, pre output-headroom), or undefined when no explicit
-    // setting exists. Metering bars judge it in preference to the raw native
-    // window; proven upstream evidence still clamps lower via `limit` (#5191).
-    operatorWindow: number | undefined,
     route: ReturnType<typeof resolveUpstream>,
     affinity: string | undefined,
     anonymous: boolean,
@@ -4825,7 +4209,6 @@ export async function preflightCompressIfNeeded(
     // floor under the documented minimum. Clamping to the minimum disarms
     // auto-fold on sub-8K windows outright (target >= overflow ⇒ growthArmed
     // false), which matches the documented feature scope.
-    const configuredAutoFoldTarget = (config as ResolvedKernelConfig).externalSummary?.autoFoldTargetTokens;
     // [#3444] A configured target below what this session can physically reach
     // (system prompt + tool schemas + live tail) is UNREACHABLE: every fold
     // lands above it and the trigger re-fires on every request (fold storm).
@@ -4837,19 +4220,10 @@ export async function preflightCompressIfNeeded(
     // releases via growthFoldingArmed's measuredFloor arg).
     const measuredFloor = autoFoldOn ? autoFoldFloor(session) : undefined;
     const autoFoldTarget = autoFoldOn
-        ? Math.min(Math.max(Math.max(AUTO_FOLD_TARGET_MIN, Math.min(configuredAutoFoldTarget ?? (overflowTarget > 0 ? Math.round(overflowTarget / 2) : 0), overflowTarget)), measuredFloor ?? 0), overflowTarget)
+        ? Math.min(Math.max(Math.max(AUTO_FOLD_TARGET_MIN, Math.min((config as ResolvedKernelConfig).externalSummary?.autoFoldTargetTokens ?? (overflowTarget > 0 ? Math.round(overflowTarget / 2) : 0), overflowTarget)), measuredFloor ?? 0), overflowTarget)
         : undefined;
     const growthArmed = autoFoldOn && autoFoldTarget !== undefined && autoFoldTarget > 0 && autoFoldTarget < overflowTarget; // narrowing form of growthFoldingArmed(config, overflowTarget, measuredFloor) — keep in sync (PR #2581 review)
     const compressionTarget = growthArmed ? autoFoldTarget : overflowTarget;
-    // #4543: an explicit autoFoldTargetTokens ≥ this route's overflow target clamps
-    // to it and leaves growth folding SILENTLY inert (noteAutoFoldIgnored only
-    // covers the disabled-chain no-op). Warn once per session per distinct route
-    // bar — logging only, no behavior change.
-    if (autoFoldOn && typeof configuredAutoFoldTarget === "number" && overflowTarget > 0 && configuredAutoFoldTarget >= overflowTarget
-        && session.metadata.autoFoldInertBarWarned !== overflowTarget) {
-        session.metadata.autoFoldInertBarWarned = overflowTarget;
-        log("warn", `[external-summary] auto-fold INERT on this route: autoFoldTargetTokens=${configuredAutoFoldTarget} is at or above this route's overflow target ${overflowTarget}; growth folding arms only while the target is below the overflow bar, so no pre-forward growth fold will run here — folding happens only at overflow. Set autoFoldTargetTokens below ${overflowTarget} (or use a wider-window route) to arm it (#4543).`);
-    }
     // A fresh session (id rotated, e.g. after a model switch) has
     // lastInputTokens = 0 while still carrying a full raw history; size the
     // trigger on the real post-fold payload too. outboundPayloadBreakdown is the
@@ -4901,6 +4275,22 @@ export async function preflightCompressIfNeeded(
         log("info", `[${session.id}] preflight usage-baseline ~${baselineFloor} tok was measured on ${maskUrlForLog(baselineOrigin)}, request now routes to ${maskUrlForLog(currentOrigin)} — demoting to untrusted, judging by this payload's own estimate (#1933)`);
         baselineFloor = 0;
     }
+    // #6430: the baseline's MODEL provenance — a usage-grade baseline measured
+    // under a different model (same route) is not authoritative for this
+    // request's billing scale: tokenizers bill differently across models, so a
+    // cross-model baseline can sit far above (or below) the current model's true
+    // size (the incident: a 282K opus reading drove preflight on a fable payload
+    // that billed ~55K). The k̂ read gate (currentCalibrationFactor) already
+    // demotes on model mismatch; the baseline floor must match it, or a stale
+    // cross-model baseline keeps arming preflight on the same route. Mirrors the
+    // #1933 F2 origin demotion above. Absent model (legacy files / unprovenanced)
+    // keeps the legacy behavior — never invalidated by missing info.
+    const baselineModel = typeof session.stats.lastInputTokensModel === "string" && session.stats.lastInputTokensModel !== "" ? session.stats.lastInputTokensModel : undefined;
+    const currentModel = typeof session.metadata?.lastModel === "string" && session.metadata.lastModel !== "" ? session.metadata.lastModel : undefined;
+    if (baselineFloor > 0 && baselineModel !== undefined && currentModel !== undefined && baselineModel !== currentModel) {
+        log("info", `[${session.id}] preflight usage-baseline ~${baselineFloor} tok was measured under model ${baselineModel}, request now runs ${currentModel} — demoting to untrusted, judging by this payload's own estimate (#6430)`);
+        baselineFloor = 0;
+    }
     // Identity fast path (2026-11-22 opencode 413 incident): when the server
     // already knows this conversation (identified sid) AND has REAL upstream
     // reality on record for this exact origin+model — a successful usage bill
@@ -4943,16 +4333,7 @@ export async function preflightCompressIfNeeded(
     // every overflow 400 stamps overflowArmTokens (relay.ts window branch or
     // the unparseable-window fallback), which demotes the next request back
     // to the evidence-judged chain (#4185 test 4 pins this bounded form).
-    // m10 integration ruling (#5501-C2 × #7537): the identity fast path exists
-    // to convert ESTIMATE-based doom — a conversation whose local size estimate
-    // may be inflated (the #7537 incident: 948K estimated vs 229K billed). A
-    // LONE open turn carries no history to mis-estimate: the payload is the
-    // current request itself, and a provider-MEASURED baseline already over
-    // this wall proves it cannot fit. That is a real wall: the fast path must
-    // not convert it (#5500 control: "C2 did not soften real walls").
-    const loneOpenTurn = prepared.originalMessages.length <= 1;
-    const measuredRealWall = !anonymous && hasUpstreamReality && evidenceSource === "usage" && loneOpenTurn;
-    const trustedForward = !anonymous && hasUpstreamReality && evidenceOriginMatch && evidenceModelMatch && statedWall <= 0 && !measuredRealWall;
+    const trustedForward = !anonymous && hasUpstreamReality && evidenceOriginMatch && evidenceModelMatch && statedWall <= 0;
     if (hasUpstreamReality && !anonymous && !trustedForward) {
         log("info", `[${session.id}] identity fast path demoted: upstream reality ~${session.stats.lastInputTokens} tok (${evidenceSource}) exists on ${maskUrlForLog(baselineOrigin ?? "unprovenanced")} (model ${evidenceModel ?? "unknown"}) but this request routes to ${maskUrlForLog(currentOrigin ?? "unknown")} (model ${typeof model === "string" && model !== "" ? model : "unknown"})${statedWall > 0 ? " and the overflow wall is already stated" : ""} — the protection chain judges this payload`);
     }
@@ -4962,15 +4343,26 @@ export async function preflightCompressIfNeeded(
     // settleUsageReport). Unknown/mismatched origin → raw estimate, i.e. the
     // uncalibrated legacy behavior. #2117 B: the model dimension gates too — a
     // factor learned on another model acts as absent here rather than deciding
-    // with a cross-model billing scale (currentCalibrationFactor). #5370: when
-    // the ring has published nothing applicable to this route, fall back to the
-    // provisional overflow-stated bias retained at arm time — on a fresh
-    // overflow-only session ring publication can never happen while every
-    // forward keeps overflowing, so the first overflow must steer from here.
-    const calibration = effectiveCalibration(session.stats, session.metadata?.lastModel, currentOrigin);
-    const kFactor = calibration.k;
-    const kOrigin = calibration.origin;
-    const calibratedText = applyEstimateCalibration(textEstimate + overheadEstimate, kFactor, kOrigin, currentOrigin);
+    // with a cross-model billing scale (currentCalibrationFactor).
+    const kFactor = currentCalibrationFactor(session.stats, session.metadata?.lastModel);
+    const kOrigin = session.stats.calibratedEstimateOrigin;
+    // #6430: a fresh same-route+same-model usage baseline (not demoted above) is
+    // the most recent MEASURED reading of this lane's real billed size. When the
+    // current payload's RAW estimate is not bigger than that reading, the payload
+    // has not genuinely grown past the last measurement — any excess of the k̂-
+    // scaled estimate over the baseline is calibration over-correction (a stale
+    // k̂>1 inflating a payload the provider just billed below the target), not
+    // real growth. Cap the calibrated text at the measured baseline so a stale k̂
+    // cannot fire preflight below a fresh measurement: the measurement wins over
+    // the inflated estimate. Genuine growth (raw > baseline) leaves the
+    // calibrated estimate untouched, so a payload that really has crossed the
+    // target still folds; a missed fold here self-heals via the overflow arm on
+    // the next 400. The cap only applies while the baseline is trusted (same
+    // route+model); a demoted baseline floors at 0 and the estimate decides.
+    const rawTextEstimate = textEstimate + overheadEstimate;
+    const calibratedText = rawTextEstimate <= baselineFloor
+        ? Math.min(applyEstimateCalibration(rawTextEstimate, kFactor, kOrigin, currentOrigin), baselineFloor)
+        : applyEstimateCalibration(rawTextEstimate, kFactor, kOrigin, currentOrigin);
     const calibratedPayload = calibratedText + imageTokens;
     const tokenCount = unknownBaseline
         ? estimateCoreMessagesUpper(prepared.processedMessages) + overheadEstimate + imageTokens
@@ -5037,10 +4429,10 @@ export async function preflightCompressIfNeeded(
     // One-shot fold gate: proxy-driven preflight folding gets exactly ONE
     // effective attempt per session lifecycle. Once the session has been
     // compressed by bili (a committed fold) or its fold attempt was aborted
-    // by a client disconnect, the trigger forwards as-is. (Fork children of a
-    // managed session inherit the committed count — src/plugin.ts
-    // fork-session — so they are born managed and never spend their own shot;
-    // their growth is covered by #1195 + the model-side compress tool.) Why: a slow
+    // by a client disconnect, the trigger forwards as-is. (Fork children are
+    // the one exception to the committed-count leg — see the #8127 note
+    // below: the inherited count is the parent's work, not the child's, so a
+    // child born over the window must still be able to fold.) Why: a slow
     // self-summarizer + a client stream watchdog (~300s) turn repeated
     // triggers into a never-shrinking abort loop (2026-11-22 incident:
     // nine preflight runs of the same ~77K payload, each a 3.5-4 min
@@ -5059,8 +4451,19 @@ export async function preflightCompressIfNeeded(
     // attempt: its spent state is re-armed at the latch site (fold-reconcile),
     // and once the new fold commits the latch clears on the first clean pass,
     // so this gate blocks again on the fresh committed count.
+    // #8127: a fork child that starts over the window can never fold — the
+    // inherited count blocks this gate AND the #1195 in-request refold (same
+    // gate), so the only remaining remedy (EMERGENCY T1 nudge) rides the very
+    // request upstream rejects. The child applied ZERO folds itself; the
+    // inherited count is the parent's work. Fork children are therefore
+    // exempt from the compressionCommitted leg so a child born over the
+    // window can still fold; the preflightSpent (abort) leg still bounds
+    // them — a child whose fold is ABORTED is blocked on the next trigger,
+    // while after a SUCCESSFUL fold the child is NOT blocked and may fold
+    // again if it grows over the window again (correct for a growing session).
+    const isForkChild = !!session.metadata?.derivedFromSessionId;
     const epochReplaced = epochConfirmPending(session);
-    const compressionCommitted = !epochReplaced && (session.state.stats?.compressionCount ?? 0) > 0;
+    const compressionCommitted = !epochReplaced && !isForkChild && (session.state.stats?.compressionCount ?? 0) > 0;
     const preflightSpent = (session.stats.preflightRuns ?? 0) > 0;
     if (compressionCommitted || preflightSpent) {
         if (!preflightGateBlockedLogged.has(session.id)) {
@@ -5113,22 +4516,7 @@ export async function preflightCompressIfNeeded(
         upstreamEndpoint: route?.rewrittenUrl,
         knownKeys: Object.keys(opts.routes),
     });
-    // #4974: baselineFloor <= 0 has two causes — "no usage baseline at all"
-    // (handled by unknownBaseline above) and "a baseline exists but carries no
-    // current-route evidence". The second can itself be stale-small: an
-    // estimate-grade value measured on a ~10KB auxiliary call while the current
-    // payload is multi-MB. Such a baseline cannot describe THIS payload — the
-    // forward-once bet below would price the body against it and die in the
-    // doomed byte-gate with the refusal pinned (#4974's livelock), while
-    // folding would have healed the session. Same size test as effectiveTokenCount's
-    // anchorImpossible (#4805), minus the lastUsagePayloadUpper clause that
-    // only usage settles set (an estimate arm never does). Skip the probe and
-    // take the fold-first path zero-baseline sessions already use.
-    const probePayloadUpper = estimateCoreMessagesUpper(prepared.processedMessages) + overheadEstimate + imageTokens;
-    const staleSmallBaseline = session.stats.lastInputTokens > 0
-        && probePayloadUpper >= session.stats.lastInputTokens * SIDE_LANE_ANCHOR_IMPOSSIBLE_RATIO
-        && probePayloadUpper - session.stats.lastInputTokens > SIDE_LANE_ANCHOR_MIN_ABS_DELTA;
-    const probeForEvidence = !growthArmed && !unknownBaseline && !staleSmallBaseline && session.stats.lastInputTokens > 0 && baselineFloor <= 0 && prepared.processedMessages.length > 0;
+    const probeForEvidence = !growthArmed && !unknownBaseline && session.stats.lastInputTokens > 0 && baselineFloor <= 0 && prepared.processedMessages.length > 0;
     if (probeForEvidence && !wireMeter) {
         // #2490: mathematically-doomed probe guard. The forward-once below bets
         // one request on "the estimator might be wrong about size"; that bet has
@@ -5158,9 +4546,7 @@ export async function preflightCompressIfNeeded(
         // would block cannot acquire upstream evidence: use the normal fold
         // path instead, without recording a persistent route refusal.
         const coreTextBytes = estimateCoreMessagesUpperBytes(prepared.processedMessages);
-        const wireOverheadBytes = estimateWireOverheadBytes(prepared.protocol, prepared.body);
-        const doomedProbeBytes = coreTextBytes + wireOverheadBytes;
-        if (doomedProbeBytes > Math.max(DOOMED_PROBE_ABSOLUTE_BYTES, limit * DOOMED_PROBE_BYTES_PER_TOKEN)) {
+        if (coreTextBytes > Math.max(DOOMED_PROBE_ABSOLUTE_BYTES, limit * DOOMED_PROBE_BYTES_PER_TOKEN)) {
             // #7537 (owner ruling 2026-11-22): NO estimate-based refusal. The
             // doom math is a local guess multiplied by a window value that is
             // itself often wrong (fallback windows, #7205) — refusing on their
@@ -5169,7 +4555,7 @@ export async function preflightCompressIfNeeded(
             // answer with its own real numbers; bili logs the local
             // measurement as evidence next to the passthrough (see the
             // upstream size-error annotation in relay.ts, same issue).
-            log("warn", `[${session.id}] preflight size profile: billable content ~${doomedProbeBytes} bytes (${coreTextBytes}B message text + ${wireOverheadBytes}B system/tools overhead; ≥ ~${Math.ceil(doomedProbeBytes / DOOMED_PROBE_BYTES_PER_TOKEN)} tok at the densest observed density, #2122) vs window ${limit} (model=${model}${trustedForward ? `; upstream reality ~${session.stats.lastInputTokens} tok, ${evidenceSource}` : ""}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative${shrinkNote}`);
+            log("warn", `[${session.id}] preflight size profile: core text alone ~${coreTextBytes} bytes (≥ ~${Math.ceil(coreTextBytes / DOOMED_PROBE_BYTES_PER_TOKEN)} tok at the densest observed density, #2122) vs window ${limit} (model=${model}${trustedForward ? `; upstream reality ~${session.stats.lastInputTokens} tok, ${evidenceSource}` : ""}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative${shrinkNote}`);
             log("info", `[${session.id}] preflight forward core-text profile: ${describeCoreTextDuplication(prepared.processedMessages)}`);
             return prepared;
         }
@@ -5179,12 +4565,7 @@ export async function preflightCompressIfNeeded(
             ? measuredOutbound(prepared) : undefined;
         const probeBlockedByEgress = probeMeasurement !== undefined
             && probeMeasurement.tokens > Math.max(declaredWindow, MIN_ASSUMED_WINDOW_TOKENS);
-        if (multiRoundInFlight) {
-            // #4920: fall out of the probe block into the fold-first regime below —
-            // do NOT forward the raw payload (that is the bet this bar exists to
-            // prevent), and do NOT refuse (the campaign continues).
-            log("warn", `[${session.id}] preflight trigger fired on estimate only (~${Math.round(textChannel)} text + ~${imageTokens} image vs window ${limit}) and the raw payload is past the doom bar (~${coreTextBytes} B ≈ ≥~${byteFloorTokens} tok; ${describeCoreTextDuplication(prepared.processedMessages)}) — continuing the multi-round convergence walk instead of refusing: active fold state plus compressible range(s) still visible, so folding can still close the gap (#4920); the post-fold doom check guards the actual forward`);
-        } else if (localRefusalHere) {
+        if (localRefusalHere) {
             // #3846: bili already refused this scope locally — the estimate-only
             // bet is spent. Fall through to fold/fail-fast instead of re-forwarding.
             log("warn", `[${session.id}] preflight trigger fired on estimate only (~${Math.round(textChannel)} text + ~${imageTokens} image vs window ${limit}) but this origin/model was locally refused (413) at an equal or wider window — NOT re-forwarding for evidence; falling through to fold/fail-fast (#3846)`);
@@ -5260,12 +4641,9 @@ export async function preflightCompressIfNeeded(
         const imageNote = remainingImageTokens >= limit
             ? ` Images alone account for ~${remainingImageTokens} estimated tokens (≥ window ${limit}); reduce the remaining image payload or raise the window.`
             : "";
-        // #3663: label the cited wall by what actually set it (native window vs
-        // headroom-reserved effective input budget) instead of always "model window".
-        const wallClause = buildEffectiveWallClause({ limit, configuredLimit: config.modelContextLimit, nativeWindow: resolvedNativeWindow, shrinkReason: windowShrinkReason });
         const sizeClause = foldedTokens !== undefined && foldedTokens < tokenCount
-            ? `context ~${foldedTokens} tokens (down from ~${tokenCount} before preflight) exceeds ${wallClause}`
-            : `context ~${tokenCount} tokens exceeds ${wallClause}`;
+            ? `context ~${foldedTokens} tokens (down from ~${tokenCount} before preflight) exceeds the model window ${limit}`
+            : `context ~${tokenCount} tokens exceeds the model window ${limit}`;
         const rangesClause = rangesLeft !== undefined ? `, with ${rangesLeft} compressible range(s) still visible` : "";
         // #736: when the wall is bili's own shrunken window, say so — "raise the
         // model context window" otherwise sends operators to the upstream when
@@ -5302,7 +4680,6 @@ export async function preflightCompressIfNeeded(
             shrinkNote +
             ` This request's over-window payload was NOT forwarded to the upstream.`;
         log("error", `[${session.id}] preflight fail-fast ${status} (retryable=${retryable}): ${message}`);
-        commitPreflightTerminalFrame(res, prepared, message, retryable, log);
         return { failFast: true, status, message, retryable, respond: !res.writableEnded };
     };
     if ((prepared.nudge?.compressibleRanges ?? []).length === 0) {
@@ -5350,7 +4727,6 @@ export async function preflightCompressIfNeeded(
     registerRequestAbort(res, clientAbort);
     res.on("close", () => {
         if (!res.writableEnded) {
-            setAbortOrigin(res, "client-disconnect");
             clientAbort.abort();
             noteClientAbort(session);
         }
@@ -5383,7 +4759,6 @@ export async function preflightCompressIfNeeded(
         prompts: prepared.prompts ?? defaultPrompts,
         surface: prepared.surface,
         protocol: prepared.protocol,
-        renderTags: prepared.renderTags,
         billingBlock: prepared.anthropicBillingBlock,
         v1Meta,
         url: upstreamUrl,
@@ -5411,29 +4786,29 @@ export async function preflightCompressIfNeeded(
         streamSummaryOff,
     };
     let result: PreflightResult;
-    const rebuildAfterFold = async (): Promise<Prepared> => {
-        const estimateHoldStreak = session.state.nudge.estimateHoldStreak;
-        try {
-            const rebuilt = await runPrepare(!payloadFitsWindow && !imageArbitration);
-            session.stats.requests -= 1;
-            return rebuilt;
-        } finally {
-            session.state.nudge.estimateHoldStreak = estimateHoldStreak;
-        }
-    };
     // #5974: when the corrective pass below folds nothing, its probe rebuild IS the final outbound — reuse it instead of paying for another prepare over a multi-MB body.
     let pendingRebuild: Prepared | undefined;
     try {
         result = await preflightCompress(preflightDeps, prepared.originalMessages);
         // #5974 (#4543-①): view-vs-reconstruction convergence. The walk's fit exit judges on its own blind processTurn(originalMessages) view, which can undershoot the full-pipeline reconstruction — fold-reconcile id churn re-enters unfolded mass the two pipelines disagree about. When the fresh rebuild measures over the window while the view exited early-fit with foldable mass left, run ONE corrective second pass seeded with the measured divergence as its exit bar: the fit judgment is forced through the post-reconstruction single source of truth (issue expectation clause ②). Bounded: the divergence must clear max(10K tok, 2% of window), unknown-baseline sessions keep their legacy upper-bound regime (#553), and a corrective pass that folds nothing falls through unchanged to the arms below.
         if (result.compressedRanges > 0 && !unknownBaseline && result.failure === undefined && result.rangesRemaining > 0) {
-            const probe = await rebuildAfterFold();
+            const probe = await runPrepare();
+            session.stats.requests -= 1;
             pendingRebuild = probe;
             const probeMsgs = probe.processedMessages.length > 0 ? probe.processedMessages : probe.originalMessages;
             const probeTextSize = estimateCoreMessages(probeMsgs) + overheadEstimate;
-            // #6865: the probe's baseline write is guarded by applyProbeBaselineAnchor
-            // (session.ts) so it never demotes an active overflow-arm tag.
-            applyProbeBaselineAnchor(session, probeTextSize);
+            // #6865: never let the #5974 probe demote an active overflow-arm
+            // baseline — the arm is the evidence floor that keeps an armed
+            // session folding instead of trusting optimistic local estimates
+            // (same doctrine as the #5880 fix and relay.ts #2484
+            // armFailureShrink). Without this, the probe rewrites the armed
+            // tag to "estimate" before the #5880 guard reads it, re-opening
+            // the #5880 400-livelock on a different code path.
+            if (probeTextSize > session.stats.lastInputTokens
+                && session.stats.lastInputTokensSource !== "overflow-arm") {
+                session.stats.lastInputTokens = probeTextSize;
+                session.stats.lastInputTokensSource = "estimate";
+            }
             const correctiveMeter = wireMeter ? responsesPreflightMeter(probe, limit) : undefined;
             const probeCalibrated = Math.max(
                 applyEstimateCalibration(probeTextSize, kFactor, kOrigin, currentOrigin) + imageTokens,
@@ -5490,7 +4865,12 @@ export async function preflightCompressIfNeeded(
     if (result.compressedRanges > 0) {
         // #5974: the corrective probe above may already hold the final rebuild —
         // reuse it (a prepare pass over a multi-MB CJK body is not free).
-        const rebuilt = pendingRebuild ?? await rebuildAfterFold();
+        const rebuilt = pendingRebuild ?? await runPrepare();
+        if (pendingRebuild === undefined) {
+            // runPrepare re-incremented stats.requests; the rebuild is internal
+            // to this single client request.
+            session.stats.requests -= 1;
+        }
         pendingRebuild = undefined;
         outbound = rebuilt;
         // #1987: anchor the usage baseline to what ACTUALLY ships — the rebuilt
@@ -5510,7 +4890,18 @@ export async function preflightCompressIfNeeded(
         const rebuiltImageTokens = imageReserveFor(session, rebuilt.protocol, rebuilt.body, opts, upstreamUrl);
         remainingImageTokens = rebuiltImageTokens;
         reducedImageWire = result.compressedRanges > 0 && rebuiltImageTokens < imageTokens;
-        applyPostRebuildBaselineAnchor(session, rebuiltTextSize);
+        // #6865: same guard as the #5974 probe above — the post-rebuild anchor
+        // must not demote an active overflow-arm either. The probe guard alone
+        // does not hold the arm through the turn: this anchor runs in the same
+        // preflight flow, on the same local estimate, and rewrites the armed
+        // tag to "estimate" before the #5880 guard reads it (same doctrine as
+        // relay.ts #2484 armFailureShrink — an upstream-proven ceiling must
+        // never be demoted by a local payload estimate).
+        if (rebuiltTextSize > session.stats.lastInputTokens
+            && session.stats.lastInputTokensSource !== "overflow-arm") {
+            session.stats.lastInputTokens = rebuiltTextSize;
+            session.stats.lastInputTokensSource = "estimate";
+        }
         // Same calibrated caliber as the trigger above — gate, per-round exit
         // and this final fit must judge the payload on one scale (#1933 F1).
         // The baseline anchor above stays raw deliberately: it is a floor for
@@ -5524,11 +4915,7 @@ export async function preflightCompressIfNeeded(
         // quotes the same scale as this fit and the pre-fold tokenCount — quoting
         // the raw size there claimed a sub-window number exceeds the window when k̂>1.
         foldedCalibratedSize = rebuiltCalibrated;
-        // Quote savings from THIS line's own endpoints (#5370): result.savedTokens
-        // is the preflight meter (floored per round by the baseline), which can
-        // clamp to 0 while the quoted estimates still show real reduction — the
-        // incident logged "~0 tokens saved (913329 → 875788)".
-        log("info", `[${session.id}] preflight compressed ${result.compressedRanges} range(s), ~${Math.max(0, tokenCount - foldedCalibratedSize)} tokens saved (${tokenCount} → ${foldedCalibratedSize}) in ${Date.now() - started}ms`);
+        log("info", `[${session.id}] preflight compressed ${result.compressedRanges} range(s), ~${result.savedTokens} tokens saved (${tokenCount} → ${foldedCalibratedSize}) in ${Date.now() - started}ms`);
         fits = unknownBaseline ? result.fitsWindow : rebuiltCalibrated < limit;
         // #1820: anchor the meter to the rebuilt payload's measured size — the
         // rebuild request's own usage report (the only sample that can supersede
@@ -5552,9 +4939,6 @@ export async function preflightCompressIfNeeded(
         // No block landed: judge the same prepared wire with the same scoped
         // calibration used at entry, including its raw-body fallback. A fresh
         // core-only estimate can reject fitting requests or admit oversized ones.
-        // (#5223's zero-fold transform-failure case is covered here: the entry
-        // breakdown's #1498-F2 fallback measures the raw view that ships, so a
-        // doomed raw body fails this gate and falls to the fail-fast below.)
         fits = unknownBaseline ? result.fitsWindow : payloadFitsWindow;
     }
     const f = result.failure;
@@ -5571,8 +4955,7 @@ export async function preflightCompressIfNeeded(
         session.stats.preflightRuns = (session.stats.preflightRuns ?? 0) + 1;
         markDirty(session);
         const detail = f?.kind === "aborted" ? f.detail : "the client disconnected during preflight compression";
-        const frameSent = commitPreflightTerminalFrame(res, prepared, detail, false, log);
-        log("warn", `[${session.id}] preflight aborted (${detail}); not forwarding${frameSent ? "; terminal frame sent, stream ended" : res.headersSent ? "; headers committed, terminal frame not sent (socket gone)" : ""}`);
+        log("warn", `[${session.id}] preflight aborted (${detail}); not forwarding`);
         return { failFast: true, status: 0, message: detail, retryable: false, respond: false };
     }
     if (fits) {
@@ -5640,19 +5023,15 @@ export async function preflightCompressIfNeeded(
     // the #554 side-request guard's own: it walks every string field of the
     // serialized body (system + tools + arguments + messages, CJK-aware), so
     // unlike the m.text byte floor it sees the mass that actually rides the
-    // wire. #7013: it prices only the wire-format's PROMPT mass (PROMPT_BODY_KEYS
-    // for outbound.protocol) — non-prompt fields (telemetry uploads like DSH's
-    // dsh_session_log, config scalars) ride the wire but consume no window, so
-    // they must not doom a fitting prompt. Parse failure leaves both readings
-    // undefined — the byte-floor fallbacks stay binding for those bodies.
+    // wire. Parse failure leaves both readings undefined — the byte-floor
+    // fallbacks stay binding for those bodies.
     let outboundBudgetTokens: number | undefined;
     let outboundRawTokens: number | undefined;
     let outboundBreakdown: RawBodyBreakdown | undefined;
     try {
         const outBody: unknown = JSON.parse(typeof outbound.body === "string" ? outbound.body : outbound.body.toString("utf8"));
-        const pm = promptMassForProtocol(outBody, outbound.protocol);
-        outboundBreakdown = pm.breakdown;
-        outboundRawTokens = pm.tokens;
+        outboundBreakdown = estimateRawBodyBreakdown(outBody);
+        outboundRawTokens = outboundBreakdown.total;
         const outField = outputBudgetField(outBody);
         const rawBudget = outField !== null ? readOutputBudget(outBody as Record<string, unknown>, outField) : undefined;
         if (typeof rawBudget === "number" && rawBudget > 0) outboundBudgetTokens = rawBudget;
@@ -5682,10 +5061,8 @@ export async function preflightCompressIfNeeded(
         // Images are NOT part of this comparison: an image-dominated overage is
         // the #496/#1800 billing-arbitration domain (forward, let upstream bill
         // or 400 for real evidence), not a doom — #857's screenshot turn pins
-        // that. The #554 meter excludes image payloads (image_url/data/url/...)
-        // and, #7013, prices only the wire-format's prompt keys — so
-        // `outboundRawTokens` is prompt-text-only by construction (non-prompt
-        // telemetry uploads like DSH's dsh_session_log never doom here).
+        // that. The #554 meter excludes image payloads (image_url/data/url/...),
+        // so `outboundRawTokens` is text-only by construction.
         const armMeasuredBar = typeof resolvedNativeWindow === "number" && resolvedNativeWindow > 0 ? resolvedNativeWindow : limit;
         if (outboundRawTokens !== undefined && outboundRawTokens > armMeasuredBar) {
             // #7537: the measured body exceeds the local window bar — forward
@@ -5776,19 +5153,8 @@ export async function preflightCompressIfNeeded(
     const deterministicExhaustion = f?.kind === "exhausted" && f.deterministic;
     const noUpstreamEvidence = session.stats.lastInputTokens <= 0 && statedWall <= 0 && deterministicExhaustion;
     const outboundCalibrated = foldedCalibratedSize ?? calibratedPayload;
-    // #5937: the window the size-metering judgments run against. An explicit
-    // compress.modelContextLimit REPLACES the resolved native window (same
-    // substitution the judging chain above already applies via `limit`): a body
-    // over the operator's declared wall can never fit even when it fits the raw
-    // native window. Without an explicit setting this IS resolvedNativeWindow
-    // (or undefined) — behavior unchanged. Proven upstream evidence still wins:
-    // statedWall > 0 closes this arm entirely, and `limit` clamps every other
-    // judgment below (#5191).
-    const meteringWindow = typeof operatorWindow === "number" && operatorWindow > 0
-        ? operatorWindow
-        : typeof resolvedNativeWindow === "number" && resolvedNativeWindow > 0 ? resolvedNativeWindow : undefined;
-    const nativeFitAfterClamp = statedWall <= 0 && outboundBudgetTokens !== undefined && typeof meteringWindow === "number"
-        && outboundCalibrated + outboundBudgetTokens <= meteringWindow;
+    const nativeFitAfterClamp = statedWall <= 0 && outboundBudgetTokens !== undefined && typeof resolvedNativeWindow === "number" && resolvedNativeWindow > 0
+        && outboundCalibrated + outboundBudgetTokens <= resolvedNativeWindow;
     // trustedForward joins the #3146/#4185 arms: for an identified session
     // with same-origin+model upstream reality, "still over window after
     // maximum folding" forwards the outbound instead of failing fast (the
@@ -5803,10 +5169,8 @@ export async function preflightCompressIfNeeded(
         // false-refuse a natively-fitting body), the headroom limit as
         // fallback. Measured tier first, byte floor below stays as the
         // fallback for unparseable bodies.
-        // Same prompt-text-only rule as the #1839 arm above (#7013): image-
-        // dominated overage belongs to the #496/#1800 billing arbitration, and
-        // non-prompt telemetry uploads (DSH's dsh_session_log) never doom a
-        // fitting prompt, never to a local doom.
+        // Same text-only rule as the #1839 arm above: image-dominated overage
+        // belongs to the #496/#1800 billing arbitration, never to a local doom.
         const gateMeasuredBar = typeof resolvedNativeWindow === "number" && resolvedNativeWindow > 0 ? resolvedNativeWindow : limit;
         if (outboundRawTokens !== undefined && outboundRawTokens > gateMeasuredBar) {
             // #7537: measured over the local window bar after maximum folding —
@@ -5815,12 +5179,10 @@ export async function preflightCompressIfNeeded(
             log("info", `[${session.id}] preflight forward core-text profile: ${describeCoreTextDuplication(outMsgs)}`);
             return outbound;
         }
-        const doomTextBytes = estimateCoreMessagesUpperBytes(outMsgs);
-        const doomOverheadBytes = estimateWireOverheadBytes(outbound.protocol, outbound.body);
-        const doomBytes = doomTextBytes + doomOverheadBytes;
+        const doomBytes = estimateCoreMessagesUpperBytes(outMsgs);
         if (doomBytes > Math.max(DOOMED_PROBE_ABSOLUTE_BYTES, limit * DOOMED_PROBE_BYTES_PER_TOKEN)) {
             // #7537: byte-math doom after maximum folding — forward anyway.
-            log("warn", `[${session.id}] billable content is ~${doomBytes} bytes (${doomTextBytes}B message text + ${doomOverheadBytes}B system/tools overhead) even after ${result.compressedRanges} fold(s) (≥ ~${Math.ceil(doomBytes / DOOMED_PROBE_BYTES_PER_TOKEN)} tok at the densest observed density vs window ${limit}, model=${model}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative${shrinkNote}`);
+            log("warn", `[${session.id}] core text alone is ~${doomBytes} bytes even after ${result.compressedRanges} fold(s) (≥ ~${Math.ceil(doomBytes / DOOMED_PROBE_BYTES_PER_TOKEN)} tok at the densest observed density vs window ${limit}, model=${model}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative${shrinkNote}`);
             log("info", `[${session.id}] preflight forward core-text profile: ${describeCoreTextDuplication(outMsgs)}`);
             return outbound;
         }
@@ -5835,7 +5197,7 @@ export async function preflightCompressIfNeeded(
             return outbound;
         } else {
             const viaNativeFit = nativeFitAfterClamp && !noUpstreamEvidence && !unknownBaseline;
-            log("info", `[${session.id}] payload still over window ${limit} by local estimate (~${Math.round(result.payloadEstimate)} tok, ${result.compressedRanges} range(s) folded) ${viaNativeFit ? `but the outbound view (~${Math.round(outboundCalibrated)} tok) + clamped output budget ${outboundBudgetTokens ?? 0} fits the effective window ${meteringWindow}` : "with no upstream evidence"} — forwarding once for the upstream to arbitrate size before failing fast (#3146/#4185, #5937)`);
+            log("info", `[${session.id}] payload still over window ${limit} by local estimate (~${Math.round(result.payloadEstimate)} tok, ${result.compressedRanges} range(s) folded) ${viaNativeFit ? `but the outbound view (~${Math.round(outboundCalibrated)} tok) + clamped output budget ${outboundBudgetTokens ?? 0} fits the native window ${resolvedNativeWindow}` : "with no upstream evidence"} — forwarding once for the upstream to arbitrate size before failing fast (#3146/#4185)`);
             return outbound;
         }
     }
@@ -5875,8 +5237,7 @@ export async function preflightCompressIfNeeded(
     // a local refusal: the summary relay itself is down (non-deterministic
     // exhaustion → 502) or the relay hit an upstream 429 (→ 503).
     if (f?.kind === "exhausted" && f.deterministic && !payloadFitsWindow) {
-        if (statedWall > 0 || measuredRealWall) {
-            const provenWall = statedWall > 0 ? statedWall : session.stats.lastInputTokens;
+        if (statedWall > 0) {
             // Evidence-based refusal — the one local 413 that survives the
             // #7537 estimate-refusal ruling: the UPSTREAM itself proved this
             // wall (a stated overflow number, or its own 400/413 arming at
@@ -5886,11 +5247,11 @@ export async function preflightCompressIfNeeded(
             // local estimate (#3461/#496/#767/#857) — re-forwarding unchanged
             // bytes would only re-burn the wire and re-teach the same wall.
             noteLocalRefusal(session, currentOrigin, model, limit);
-            log("warn", `[${session.id}] preflight fail-fast 413 (retryable=false): deterministic size exhaustion against a PROVEN window (~${provenWall.toLocaleString("en-US")} tok ${statedWall > 0 ? "upstream-stated" : "provider-measured baseline"} evidence; local estimate ~${Math.round(result.payloadEstimate)} tok after ${result.compressedRanges} fold(s), window ${limit}) — refusing locally; estimate-based refusals are gone (#7537) but this one is upstream evidence (#3461/#496)`);
+            log("warn", `[${session.id}] preflight fail-fast 413 (retryable=false): deterministic size exhaustion against a PROVEN window (~${statedWall.toLocaleString("en-US")} tok upstream evidence; local estimate ~${Math.round(result.payloadEstimate)} tok after ${result.compressedRanges} fold(s), window ${limit}) — refusing locally; estimate-based refusals are gone (#7537) but this one is upstream evidence (#3461/#496)`);
             return failFast(413, f?.detail ?? "the payload still exceeds the window after preflight compression — the upstream has already proved this wall and nothing more can fold", false, result.compressedRanges > 0 ? foldedCalibratedSize : undefined, result.rangesRemaining);
         }
         const fwdMsgs = outbound.processedMessages.length > 0 ? outbound.processedMessages : outbound.originalMessages;
-        log("warn", `[${session.id}] fold walk exhausted deterministically (nothing more can fold and the payload is still over window ${limit} by local estimate (~${Math.round(result.payloadEstimate)} tok, ${result.compressedRanges} range(s) folded) — no proven upstream wall on record — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative${shrinkNote}${effectiveBudgetNote}`);
+        log("warn", `[${session.id}] fold walk exhausted deterministically (nothing more can fold and the payload is still over window ${limit} by local estimate (~${Math.round(result.payloadEstimate)} tok, ${result.compressedRanges} range(s) folded) — no proven upstream wall on record — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative${shrinkNote}`);
         log("info", `[${session.id}] preflight forward core-text profile: ${describeCoreTextDuplication(fwdMsgs)}`);
         return outbound;
     }
@@ -5908,18 +5269,11 @@ export async function preflightCompressIfNeeded(
     // status-based heuristic below; every other path keeps today's mapping.
     const retryable = progressContinues ? true : f?.retryable === false ? false : f?.retryable === true || (f?.kind === "upstream" && f.status !== undefined && (f.status === 429 || f.status >= 500));
     let ffDetail = f?.detail ?? "the payload still exceeds the window after preflight compression";
-    if (epochConfirmPending(session)) {
-        // #5223/#6069: name the pending drift state without claiming every fold
-        // was paused: over-window requests may still attempt compression.
-        ffDetail += " Session state: fold-drift epoch confirmation pending (#3641). The resent history has not realigned with bili's fold state; realign the conversation (or start a fresh session) to clear the pending state. Over-window fold attempts may still proceed (#6069).";
-    }
     if (progressContinues) {
         const shortfall = foldedCalibratedSize !== undefined ? Math.max(0, limit - foldedCalibratedSize) : undefined;
         ffDetail += ` ${result.compressedRanges} range(s) folded this turn persist in the session — the next attempt starts from a smaller baseline and continues the fold${shortfall !== undefined ? ` (~${shortfall.toLocaleString("en-US")} tokens short of the target)` : ""}.`;
     }
     const ff = failFast(status, ffDetail, retryable, result.compressedRanges > 0 ? foldedCalibratedSize : undefined, result.rangesRemaining);
-    // #4743 review fix (#4772): the withhold verdict carries the 429 evidence — arm the egress hold HERE, not per-response inside the walk: the fits-case forward runs after preflight and must not be blocked by its own summary probe's 429 (#301). Nothing is forwarded on this request, so the armed hold only answers the NEXT turn's relay forward locally. No retry-after header is available at this layer — base-delay backoff applies.
-    if (f?.kind === "upstream" && f.status === 429) noteUpstreamThrottle429(upstreamUrl, headers, null);
     // (#4079) the #726 dead-end cooldown arming was removed with the whole
     // mechanism — see the block comment where the walk starts. The retry
     // contract lives entirely in this answer's retryable:false/status.
@@ -5990,9 +5344,27 @@ export function isAutoInjectedNotification(text: string): boolean {
     return AUTO_INJECTED_NOTIFICATION_PREFIXES.some((p) => asciiCI(t.slice(0, p.length), p));
 }
 
+// Host-injected XML-wrapped context fragments (WorkBuddy/CodeBuddy, #4776):
+// closed-source harnesses splice machine-generated wrappers into the
+// conversation as USER-role messages ahead of the first real question —
+// `<system-reminder data-role="compact-summary|user-context|memory">…`,
+// `<user_query>…`, `<task-notification>…`, `<cb_summary>…`, `<memory>…`. The
+// marker/prefix permitlists above are per-host and cannot keep up with
+// closed-source harnesses, so this one is a STRUCTURAL rule instead: a
+// tag-shaped opener identifies no human question on any host observed so far,
+// while real user text essentially never opens with a tag. A literal paste
+// that does (e.g. HTML being debugged) only DEFERS the title to the next
+// message — self-healing — whereas adopting it locks a garbage title behind
+// set-once semantics. That consequence asymmetry is what licenses deviating
+// from the evidence-permitlist discipline used by the two checks above.
+export function isTagShapedText(text: string): boolean {
+    const t = text.trim();
+    return /^<\/?[a-z_][\w:.-]*/i.test(t);
+}
+
 /** Derive a short human-readable title from the first real user text message.
  *  Used so the web UI can show "Fix auth bug" instead of an opaque hash.
- *  Contextual fragments (#2118) and host-injected notifications (#2286) are
+ *  Contextual fragments (#2118), host-injected notifications (#2286) and tag-shaped wrappers (#4776) are
  *  skipped — if no real question has arrived yet, no title is set and
  *  derivation retries on later requests. Agent-spawned subagent sessions get
  *  an identical machine-written dispatch prefix + the parent's task in ONE
@@ -6007,6 +5379,7 @@ export function deriveTitle(messages: CoreMessage[]): string | undefined {
         if (!raw.trim()) continue;
         if (isContextualUserFragment(raw)) continue;
         if (isAutoInjectedNotification(raw)) continue;
+        if (isTagShapedText(raw)) continue;
         const task = subagentPromptTask(raw);
         const clean = (task === undefined ? raw : task).replace(/\s+/g, " ").trim();
         if (!clean) continue;
@@ -6099,7 +5472,7 @@ function logMsg(opts: ProxyOptions, level: string, msg: string): void {
     loggerLog(level, msg);
 }
 
-export { getRefusedForeignPathStats, getUnrecognizedPathStats, logDumpFailure, logRefusedForeignPath, logUnrecognizedPath } from "./server/observability.js";
+export { getUnrecognizedPathStats, logDumpFailure, logUnrecognizedPath } from "./server/observability.js";
 export { BILI_HOP_HEADER, parseLauncherModelWindows, anthropicBetaContextWindow, anthropicBetaMessageThreads, capRegistryWindowByStandard, expandedContextSuffixWindow } from "./server/context-window.js";
 export { BILI_TOOL_NAMES, isAudioOutputCall, isSideRequest, isStructuredOutputCall, outputBudgetField, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools, _resetNoOutputCeilingWarningsForTest, _resetDshMidBandWarningsForTest, OUTPUT_RESTORE_ABSOLUTE_FLOOR, type OutputBudgetField } from "./server/side-request.js";
-export { countSystemAndToolsTokens, estimateInputTokens, estimateWireOverhead, estimateWireOverheadBytes, clampOutputBudget, emergencyNudge, projectThinkingMass, type ThinkingMassInput } from "./server/budget.js";
+export { countSystemAndToolsTokens, estimateInputTokens, estimateWireOverhead, clampOutputBudget, emergencyNudge, projectThinkingMass, type ThinkingMassInput } from "./server/budget.js";

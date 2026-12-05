@@ -5,42 +5,18 @@
 // receipt can then claim "the context is already at its minimum" while tens of
 // thousands of raw tokens keep going upstream. This module answers the one
 // question neither surface could ask before: which contiguous runs of messages
-// sit outside every active block and the actionable offer right now — older
-// than the protected window, or inside one of its components?
+// are uncovered by any active block, older than the protected recent window,
+// and not in the actionable offer right now?
 //
 // Zone exclusion is computed EMPIRICALLY as the diff between two kernel offers
 // (normal config vs preserve-0 config) instead of re-implementing
 // computeProtectedRefs host-side: the kernel's zone rules (#2886 pair symmetry,
 // neverPreserveRecentTools, …) evolve without host notice, and an empirical
-// diff self-maintains. The diff therefore only detects the message-window
-// component of the zone: zeroing both preserve knobs also switches off the
-// token rule and the user-anchor rule (kernel Rule 3, coupled to
-// preserveRecentMessages>0), so mass claimed purely by those components reads
-// as zone-hidden — #5780 second repro. The protected-claim estimate below
-// recovers such runs when their head predates the naive claim, and the
-// apply-side screen labels whatever it finds. Both passes run on a
-// structuredClone of the session
+// diff self-maintains. Both passes run on a structuredClone of the session
 // state — processTurn is not idempotent in its nudge cadence stamps
 // (nudge-inject rides lastNudgeShownTokens down and sets it on shouldInject),
 // so the audit must never touch live state. The whole audit is advisory: any
 // failure degrades to "no runs" rather than breaking receipts or status.
-//
-// #5780: listing a run is not claiming it folds. The audit once advertised
-// turn fragments that apply STRUCTURALLY rejects ("Range would split N
-// turn(s)"), costing a round trip and dragging the sibling range down in the
-// atomic batch rollback (#3939). Advertise and execute must share ONE
-// judgment (#3236 doctrine): every final run is now screened through
-// core.applyCompression on a structuredClone of the state with a throwaway
-// summary — the public API (zero kernel surface change), running byte-for-byte
-// the code path a real submission takes. Structurally doomed runs (turn split
-// at the protected boundary / entirely zoned) carry a compact ⚠ note;
-// transient refusals (below the fold-size gate, already covered) stay plain
-// because combined with adjacent mass they DO fold. Any screen failure
-// degrades to "unmarked", consistent with the advisory posture above.
-// Companion fix: a run whose WHOLE body the zone diff claims was silently
-// dropped even when its head predates the protected window (the diff cannot
-// separate "protected" from "structurally withheld") — such runs are now
-// reported and labeled by the screen instead of vanishing.
 
 import {
   BLOCKED_REF,
@@ -48,12 +24,12 @@ import {
   coveredMessageIds,
   countMessageTokens,
   defaultCountTokens,
-  orderedRefPair,
   refForRaw,
   type CompressionCore,
   type CompressionState,
   type Config,
   type CoreMessage,
+  type MessageContentStore,
 } from "acp-kernel";
 import { withoutTurnSeparators } from "./turn-separator.js";
 
@@ -62,71 +38,10 @@ interface UncoveredRun {
   endRef: string;
   count: number;
   tokens: number;
-  /** #5780: set when the apply-side judgment says this exact span cannot fold
-   *  RIGHT NOW for structural reasons (turn split at the protected boundary /
-   *  entirely inside the zone / content protected or filtered). Transient
-   *  refusals leave it unset. */
-  note?: string;
-}
-
-// #5780: throwaway summary for the apply-side foldability screen. It must clear
-// the kernel's summary-length validation (default minSummaryLength = 50 chars);
-// it is deliberately long so sane user-tuned minimums still pass — an
-// over-tuned minimum degrades gracefully to "unmarked", never to a false note.
-const FOLDABILITY_PROBE_SUMMARY =
-  "Foldability screen probe — judged against the live session state through the same apply path a real compression takes; it is never stored and never rendered.";
-
-// Structural-class markers keyed off the STABLE wording of the kernel's
-// projectUnit fatal errors (kernel/src/unit-projection.ts: "Range would
-// split …", "cannot satisfy turn integrity without unfolding", "entirely
-// within the protected zone") AND its #5253-family soft no-ops (kernel/src/
-// compress.ts: "folded nothing — it lies entirely inside the protected
-// zone … do not resend this range", "all of its content is protected or
-// filtered"). Both no-ops are the same structural class as the zone fatal —
-// resending the span folds nothing: the zone no-op until the zone moves, the
-// filtered no-op because the content is protected/filtered, not zone-bound.
-// Transient refusals ("too small", already covered, unknown refs)
-// intentionally fall through to unmarked — they self-teach via their own
-// text.
-const SPLIT_NOTE = "\u26a0 not foldable: would split a turn at the protected boundary";
-const ZONE_NOTE = "\u26a0 not foldable: entirely inside the protected zone";
-const FILTERED_NOTE = "\u26a0 not foldable: content is protected or filtered";
-
-/**
- * #5780: run the run's exact span through the apply-side judgment on a state
- * clone (public core API — byte-for-byte the path a real submission takes).
- * Returns a compact note for structural fatals/no-ops, undefined when the
- * span folds or its refusal is transient. Any failure → undefined (advisory
- * degrades).
- */
-function foldabilityNote(
-  core: CompressionCore,
-  state: CompressionState,
-  config: Config,
-  messages: CoreMessage[],
-  startRef: string,
-  endRef: string,
-): string | undefined {
-  try {
-    const { result } = core.applyCompression({
-      ranges: [{ startRef, endRef, summary: FOLDABILITY_PROBE_SUMMARY }],
-      messages,
-      state: structuredClone(state),
-      config,
-    });
-    if (result.errors.length === 0 && result.blocksCreated > 0) return undefined;
-    for (const err of result.errors) {
-      if (/would split|cannot satisfy turn integrity/.test(err)) return SPLIT_NOTE;
-      if (/entirely within the protected zone/.test(err)) return ZONE_NOTE;
-    }
-    for (const warning of result.warnings) {
-      if (/lies entirely inside the protected zone/.test(warning)) return ZONE_NOTE;
-      if (/all of its content is protected/.test(warning)) return FILTERED_NOTE;
-    }
-    return undefined;
-  } catch {
-    return undefined;
-  }
+  /** Σ msg.text.length over the kept entries — the exact quantity the kernel's
+   *  too-small gate (kernel/src/compress.ts) sums against minCompressRange, so
+   *  a run with chars < minCompressRange can never be folded as submitted. */
+  chars: number;
 }
 
 interface ProtectedCarrier {
@@ -162,6 +77,7 @@ interface UncoveredAuditInput {
   config: Config;
   /** statusInputBaseline — the token level the live-recompute lanes use. */
   tokenCount?: number;
+  contentStore?: MessageContentStore;
   applyView?: CoreMessage[];
   /** Spans the model can act on right now (post-filter offer / remaining list).
    *  Runs overlapping these are NOT reported — they are surfaced elsewhere. */
@@ -180,9 +96,7 @@ interface RunEntry {
   num: number;
   tokens: number;
   msg: CoreMessage;
-  role: string;
-  /** Position within the entries array (contiguous-run walk order). */
-  pos: number;
+  chars: number;
 }
 
 // #7463: below this combined mass the line is noise (a fresh session's zone
@@ -235,31 +149,6 @@ export function formatProtectedMassCompact(mass: ProtectedMassLedger): string {
   );
 }
 
-// #5780: host-side estimate of where the protected claim begins, in ENTRY
-// space. Claim = last `preserveRecentMessages` entries plus the most recent
-// user anchor (the kernel's two core zone rules). Two biases, both safe:
-// (1) the #2886-family zone extensions (pair-closure pullback,
-// neverPreserveRecentTools, token-based protection) protect MORE than this
-// count+anchor estimate, so it sits behind the true zone start — doomed mass
-// just ahead of the zone is reported and screen-labeled instead of vanishing;
-// (2) when covered/zero-token messages sit INSIDE the recent window, the
-// last-N entries span more than N messages, so the estimate can also reach
-// further back than the naive message-space zone — that corner errs toward
-// SILENCE for doomed mass in that band (bounded by the covered count in the
-// window; degrades to pre-#5780 behavior, never to a false "folds" claim).
-// Neither direction claims a span folds that apply rejects: the screen below
-// labels every reported span.
-function protectedClaimStart(entries: RunEntry[], config: Config): number {
-  let start = entries.length - (config.preserveRecentMessages ?? 0);
-  for (let i = entries.length - 1; i >= 0; i--) {
-    if (entries[i].role === "user") {
-      start = Math.min(start, i);
-      break;
-    }
-  }
-  return Math.max(0, Math.min(start, entries.length));
-}
-
 function refNum(ref: string): number {
   const n = Number(ref.replace(/\D/g, ""));
   return Number.isFinite(n) ? n : 0;
@@ -310,7 +199,7 @@ export function uncoveredAudit(input: UncoveredAuditInput): UncoveredAuditResult
     if (tokens <= 0) return;
     const num = refNum(ref);
     if (num <= 0) return;
-    entries.push({ index, ref, num, tokens, msg, role: msg.role, pos: entries.length });
+    entries.push({ index, ref, num, tokens, msg, chars: msg.text?.length ?? 0 });
   });
   if (entries.length === 0) return { runs: [], mass: massOf(hardCarriers, []) };
 
@@ -333,6 +222,7 @@ export function uncoveredAudit(input: UncoveredAuditInput): UncoveredAuditResult
       messages,
       tokenCount: input.tokenCount ?? 0,
       renderTags: "none" as const,
+      contentStore: input.contentStore,
       applyView: input.applyView,
     };
     if (!input.normalRanges) {
@@ -375,34 +265,19 @@ export function uncoveredAudit(input: UncoveredAuditInput): UncoveredAuditResult
     }
   }
   const out: UncoveredRun[] = [];
-  const claimStart = protectedClaimStart(entries, config);
   for (const run of runs) {
     if (run.some((e) => inAnyWindow(e.num, actionable))) continue;
-    let span = run.filter((e) => !(inAnyWindow(e.num, relaxedWindows) && !inAnyWindow(e.num, normalWindows)));
-    if (span.length === 0) {
-      // #5780: the zone diff cannot tell "hidden by the recent window" from
-      // "withheld because structurally doomed" — both are absent from the
-      // normal offer. A head INSIDE the protected claim is a genuine tail
-      // (silent, as before); a head PREDATING it is doomed mass the user can
-      // never fold through ordinary ranges — report the full run and let the
-      // apply-side screen below label it honestly.
-      if (run[0].pos >= claimStart) continue;
-      span = run;
-    }
-    const tokens = span.reduce((sum, e) => sum + e.tokens, 0);
+    const kept = run.filter((e) => !(inAnyWindow(e.num, relaxedWindows) && !inAnyWindow(e.num, normalWindows)));
+    if (kept.length === 0) continue;
+    const tokens = kept.reduce((sum, e) => sum + e.tokens, 0);
     if (tokens < VIABLE_RANGE_MIN_TOKENS) continue;
-    // #5780: advertise only what apply will accept — same judgment as execute.
-    // applyView-first mirrors the production apply call (stream.ts), falling
-    // back to this module's separator-stripped log when no apply view exists.
-    const note = foldabilityNote(core, state, config, input.applyView ?? messages, span[0].ref, span[span.length - 1].ref);
-    const candidate: UncoveredRun = {
-      startRef: span[0].ref,
-      endRef: span[span.length - 1].ref,
-      count: span.length,
+    out.push({
+      startRef: kept[0].ref,
+      endRef: kept[kept.length - 1].ref,
+      count: kept.length,
       tokens,
-    };
-    if (note !== undefined) candidate.note = note;
-    out.push(candidate);
+      chars: kept.reduce((sum, e) => sum + e.chars, 0),
+    });
   }
   return { runs: out, mass: massOf(hardCarriers, zoneCarriers) };
 }
@@ -417,15 +292,13 @@ export function shortTokenCount(n: number): string {
   return `~${k >= 10 ? Math.round(k) : Math.round(k * 10) / 10}K`;
 }
 
+// #5186: the ref span is the strongest signal in this line, and models copied
+// it into compress ranges despite the "not as fold suggestions" parenthetical
+// further down — tag each run explicitly where the eye lands. Runs are by
+// construction outside the actionable offer (uncoveredHistoryRuns), so the tag
+// is true for every row this formatter lists.
 export function describeUncoveredRuns(runs: UncoveredRun[], maxListed = 5): string {
-  // #5680: runs are grouped by array adjacency, so a run straddling a
-  // generation boundary can store numerically descending endpoint labels.
-  // This text reaches the model in compress receipts and acp_status, so it
-  // renders ascending like every other span surface.
-  const listed = runs.slice(0, maxListed).map((r) => {
-    const [lo, hi] = orderedRefPair(r.startRef, r.endRef);
-    return `${lo}–${hi} (${r.count} msgs, ${shortTokenCount(r.tokens)} tok)`;
-  });
+  const listed = runs.slice(0, maxListed).map((r) => `[not foldable] ${r.startRef}–${r.endRef} (${r.count} msgs, ${shortTokenCount(r.tokens)} tok)`);
   const rest = runs.length - listed.length;
   return rest > 0 ? `${listed.join(", ")}, +${rest} more run(s)` : listed.join(", ");
 }

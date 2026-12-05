@@ -1,28 +1,21 @@
-import { createInitialState, defaultConfig, highestUsedIndex, indexToRef, type CompressionBlock, type CompressionState, type Config, type CoreMessage, type MessageContentStore, type NudgeDecision } from "acp-kernel";
+import { createInitialState, defaultConfig, highestUsedIndex, indexToRef, type CompressionState, type Config, type CoreMessage, type MessageContentStore, type NudgeDecision } from "acp-kernel";
 import { createHash } from "node:crypto";
-import { deriveCanonicalMessageId, type BiliMessage } from "acp-kernel/wire";
 import { log as loggerLog } from "./logger.js";
-import { getStore, effectiveFileStorageMode, type SessionStore } from "./persist.js";
+import { getStore, effectiveFileStorageMode } from "./persist.js";
 import { VERSION } from "./version.js";
 import { maxSessions as knobMaxSessions, sessionWarmMax, sessionWarmMaxBytes, sessionResidentMaxBytes } from "./knobs.js";
 import { configFileEpoch, loadConfigFile, loadNamedProviders } from "./config.js";
 import { applyCompressSettings, combineMessageProtectedPredicate, hasCompressSettings, resolveContextLimitValue, type ResolvedKernelConfig } from "./compress-settings.js";
 import { agentProviderRecipes } from "./agent-providers.js";
-import { durableMessageToolPaths, withDurableProtection, type MessageProvenanceEntries } from "./durable-message-guards.js";
+import { durableMessageToolPaths, withDurableProtection } from "./durable-message-guards.js";
 import type { AnonymousProvenance } from "./anon-provenance.js";
 import type { WireProtocol } from "./util.js";
 import type { InboundSlot, SeamSlot } from "./cache-ledger.js";
 import { isResponsesTurnSeparatorId } from "./turn-separator.js";
-import { forgetOrphanStreaks } from "./orphan-gc.js";
 import type { FoldReconcileResult } from "./fold-reconcile.js";
 import type { UnpromptedGateState } from "./unprompted-gate.js";
 
-export type BlockView = {
-    text: string;
-    count: number;
-    /** The full view's source order when repeated originals cannot be told apart by their bytes. */
-    citationOrder?: string[];
-};
+export type BlockView = { text: string; count: number };
 
 /** Original content of a compressed block, captured at compress time. `full`
  *  (all original messages) is always stored. `one` (one-level: direct messages
@@ -50,182 +43,6 @@ export function blockContentSnapshot(
     const content = contents.get(block.blockId);
     if (content !== undefined && content.one === null && content.full.count === 0 && content.full.text === block.summary) return undefined;
     return content;
-}
-
-type BlockCitation = { start: number; at: number; end: number; raw: string; ref: string };
-const blockRefTag = /^(\x3cacp tokens="[^"\n]+" type="[^"\n]+"(?: time="[^"\n]+")?\x3e)(m\d+)\x3c\/acp\x3e\n$/;
-const blockHasRef = /^\[(?:user|assistant|system|tool)(?: • [^\n]+)?\]\n\x3cacp tokens="/m;
-
-function blockMessageHeader(m: CoreMessage): string {
-    return m.toolName && m.contentType !== "text" ? "[" + m.role + " • " + m.toolName + "]\n" : "[" + m.role + "]\n";
-}
-
-/** The wire codec's ClusterCounter already numbers occurrences of the same
- *  canonical text. Opaque host IDs have no such ordering guarantee. */
-function orderedTextOccurrences(first: CoreMessage, second: CoreMessage, body: string): boolean {
-    if (first.contentType !== "text" || second.contentType !== "text" || first.toolName || second.toolName) return false;
-    const occurrence = /^(h_[0-9a-f]{16})(?:_([1-9]\d*))?$/;
-    const a = occurrence.exec(first.id);
-    const b = occurrence.exec(second.id);
-    return !!a && !!b && a[1] === b[1] && Number(a[2] ?? 0) < Number(b[2] ?? 0)
-        && a[1] === deriveCanonicalMessageId(first.role, "text", body);
-}
-
-/** Match whole originals backwards from the end of the kernel view. A role
- *  heading, ref tag or entire quoted transcript inside an original is consumed
- *  as data. Nested summaries occupy the prefix of the one-tier view. */
-function locateBlockCitations(view: BlockView, messages: CoreMessage[], summaries: number, captureOrder?: readonly string[]): BlockCitation[] | null {
-    if (messages.length + summaries !== view.count) return null;
-    if (captureOrder) {
-        if (!Array.isArray(captureOrder) || captureOrder.some(id => typeof id !== "string") || new Set(captureOrder).size !== captureOrder.length) return null;
-        const byId = new Map(messages.map(m => [m.id, m]));
-        // A one-tier view omits the members rendered inside child summaries.
-        const ordered = captureOrder.filter(id => byId.has(id));
-        if (ordered.length !== messages.length) return null;
-        messages = ordered.map(id => byId.get(id)!);
-    }
-    const found: BlockCitation[] = [];
-    const seen = new Map<string, CoreMessage>();
-    let end = view.text.length;
-    for (let i = messages.length - 1; i >= 0; i--) {
-        const m = messages[i]!;
-        const body = m.text ?? "";
-        const header = blockMessageHeader(m);
-        const original = header + body;
-        const next = seen.get(original);
-        if ((!captureOrder && next && !orderedTextOccurrences(m, next, body)) || !view.text.endsWith(body, end)) return null;
-        seen.set(original, m);
-        let headerEnd = end - body.length;
-        if (!view.text.endsWith(header, headerEnd)) {
-            if (view.text[headerEnd - 1] !== "\n") return null;
-            const start = view.text.lastIndexOf("\n", headerEnd - 2) + 1;
-            const tag = blockRefTag.exec(view.text.slice(start, headerEnd));
-            if (!tag || !view.text.endsWith(header, start)) return null;
-            found.push({ start, at: start + tag[1]!.length, end: headerEnd, raw: m.id, ref: tag[2]! });
-            headerEnd = start;
-        }
-        end = headerEnd - header.length;
-        if (i > 0 || summaries) {
-            if (!view.text.endsWith("\n\n", end)) return null;
-            end -= 2;
-        }
-    }
-    return summaries > 0 || end === 0 ? found.reverse() : null;
-}
-
-export function mayHaveHistoricalCitations(session: Session): boolean {
-    return session.state.refLedgerAligned === true && session.metadata.foldedCitationsPreserved !== true;
-}
-
-/** Pre-fix, already-aligned sessions can have two owners for the same printed
- *  number. Prove each archived binding by stable ID, role and exact original
- *  bytes. null means insufficient evidence; [] means no translation needed. */
-export function historicalBlockCitations(session: Session, block: CompressionBlock, view: BlockView, full: boolean): BlockCitation[] | null {
-    return mayHaveHistoricalCitations(session) ? snapshotCitations(session, block, view, full) : [];
-}
-
-function snapshotCitations(session: Session, block: CompressionBlock, view: BlockView, full: boolean, store?: SessionStore): BlockCitation[] | null {
-    if (!blockHasRef.test(view.text)) return [];
-    const captureOrder = (full ? view : session.blockContents.get(block.blockId)?.full)?.citationOrder;
-    const ids = new Set(block.effectiveMessageIds ?? []);
-    let summaries = 0;
-    if (!full) {
-        for (const id of block.directBlockIds ?? []) {
-            const child = session.state.blocks.find(b => b.blockId === id);
-            if (!child?.active) continue;
-            summaries++;
-            for (const raw of child.effectiveMessageIds) ids.delete(raw);
-        }
-    }
-    const byId = new Map<string, BiliMessage>();
-    for (const source of [session.lastMessages, session.pluginSnapshot]) {
-        if (!source?.length) continue;
-        const members = source.filter(m => ids.has(m.id));
-        for (const m of members) byId.set(m.id, m);
-        if (members.length === ids.size && new Set(members.map(m => m.id)).size === ids.size) {
-            const result = locateBlockCitations(view, members, summaries, captureOrder);
-            if (result) return result;
-        }
-    }
-    for (const row of (store ?? getStore()).unifiedMessageContentByIds(session.id, [...ids]) ?? []) {
-        try {
-            const m: BiliMessage = JSON.parse(row.content);
-            if (m?.id === row.msgId && m.role === row.role && (m.text === undefined || typeof m.text === "string")) byId.set(m.id, m);
-        } catch { /* A corrupt historical row cannot prove a citation. */ }
-    }
-    if (byId.size !== ids.size) return null;
-    const rows = [...ids].map(id => byId.get(id)!);
-    const matches = locateBlockCitations(view, rows, summaries, captureOrder);
-    if (matches || captureOrder || !rows.every(m => Number.isSafeInteger(m.wireIndex))) return matches;
-    return locateBlockCitations(view, rows.sort((a, b) => a.wireIndex! - b.wireIndex!), summaries);
-}
-
-/** Numbers can reach a caller in the frozen transcript or in the plugin
- *  snapshot's ordered messages (including tool parts without inline tags).
- *  Block coverage alone does not establish either kind of publication. */
-export function publishedBlockCitationOwners(session: Session, store: SessionStore): { owners: Set<string>; allVerified: boolean } {
-    const owners = new Set<string>();
-    let allVerified = true;
-    const { byRaw, byRef } = session.state.messageRefs;
-    const plugin = session.metadata.publicSnapshotTextComparable === false ? undefined : session.pluginSnapshot;
-    for (const block of session.state.blocks) {
-        const snapshot = blockContentSnapshot(session.blockContents, block);
-        if (!snapshot) continue;
-        let pluginCitations: BlockCitation[] | null = null;
-        if (plugin?.length) {
-            const ids = new Set(block.effectiveMessageIds);
-            const members = plugin.filter(m => ids.has(m.id));
-            if (members.length === ids.size && new Set(members.map(m => m.id)).size === ids.size) {
-                pluginCitations = locateBlockCitations(snapshot.full, members, 0, snapshot.full.citationOrder);
-                if (pluginCitations) {
-                    for (const { id } of members) {
-                        const ref = byRaw[id];
-                        if (ref && byRef[ref] === id) owners.add(id);
-                    }
-                }
-            }
-        }
-        for (const view of [snapshot.full, snapshot.one]) {
-            if (!view) continue;
-            const full = view === snapshot.full;
-            const citations = full && pluginCitations !== null ? pluginCitations : snapshotCitations(session, block, view, full, store);
-            if (!citations) {
-                allVerified = false;
-                continue;
-            }
-            for (const { raw, ref } of citations) {
-                if (byRaw[raw] === ref && byRef[ref] === raw) owners.add(raw);
-                else allVerified = false;
-            }
-        }
-    }
-    return { owners, allVerified };
-}
-
-/** Keep the frozen snapshot available byte-for-byte to archival readers. Only
- *  the actionable presentation gets today's verified message numbers. */
-export function currentBlockView(session: Session, block: CompressionBlock, view: BlockView, full: boolean): BlockView {
-    const citations = historicalBlockCitations(session, block, view, full);
-    if (!citations) return { count: view.count, text: "[Historical transcript: its message numbers could not be verified. Use the text here instead of copying its numbers for range restore.]\n" + view.text };
-    const { byRaw, byRef } = session.state.messageRefs;
-    const chunks: string[] = [];
-    let from = 0;
-    let example: string | undefined;
-    for (const { start, at, end, raw, ref } of citations) {
-        const live = byRaw[raw];
-        if (live === ref && byRef[live] === raw) continue;
-        if (!live || !/^m\d+$/.test(live) || byRef[live] !== raw) {
-            chunks.push(view.text.slice(from, start));
-            from = end;
-            continue;
-        }
-        example ??= live;
-        chunks.push(view.text.slice(from, at), live);
-        from = at + ref.length;
-    }
-    if (!chunks.length) return view;
-    const note = example ? "[Historical message numbers changed. In the owning session, prefix the displayed number with current: for retrieval (for example current:" + example + "). For a range, prefix both endpoints.]\n" : "";
-    return { text: note + chunks.join("") + view.text.slice(from), count: view.count };
 }
 
 /** #3050 R3 ②b: block-contents map that folds away to (almost) nothing once
@@ -337,14 +154,6 @@ export class LazyBlockContents extends Map<string, BlockContent> {
 /** #3050 R3 ②c: dropped lazy-metadata proxies (see lazyMetadata). */
 const droppedMetadataProxies = new WeakSet<object>();
 
-/** Proxies for CCR content stores currently folded away (none in this lineage). */
-const droppedContentStoreProxies = new WeakSet<object>();
-
-/** True when the record is a lazy content-store proxy currently folded away. */
-export function isDroppedContentStore(value: unknown): boolean {
-    return typeof value === "object" && value !== null && droppedContentStoreProxies.has(value);
-}
-
 /** True when the record is a lazy metadata proxy currently folded away. */
 export function isDroppedMetadata(value: unknown): boolean {
     return typeof value === "object" && value !== null && droppedMetadataProxies.has(value);
@@ -407,6 +216,72 @@ export function lazyMetadata(
     return proxy;
 }
 
+/** #4788 phase 2: proxies for CCR content stores currently folded away. */
+const droppedContentStoreProxies = new WeakSet<object>();
+
+/** True when the record is a lazy content-store proxy currently folded away. */
+export function isDroppedContentStore(value: unknown): boolean {
+    return typeof value === "object" && value !== null && droppedContentStoreProxies.has(value);
+}
+
+/** #4788 phase 2 (owner decision 2026-10-31, discussion #3916-E): a session's
+ *  MessageContentStore that folded away after its save landed and re-materializes
+ *  on first touch — the exact shape contentStoreOf restores on a cold load.
+ *  Transparent Proxy over the plain-store shape ({version, byHash, byRef}): no
+ *  call-site changes; saveContentStore / ingest ccr_json+ccr_entries / fork /
+ *  publicSnapshotStoredRefs all walk it like any store and pay ONE narrow read
+ *  per burst. An unrecoverable drop throws on access instead of ever letting a
+ *  save write an EMPTY record where a non-empty one was proven durable (#2674
+ *  payload-first discipline, applied to discharge). */
+export function lazyContentStore(
+    sessionId: string,
+    loader: (id: string) => MessageContentStore | null,
+): MessageContentStore {
+    const target: Record<string, unknown> = {};
+    let dropped = true;
+    const ensure = (): void => {
+        if (!dropped) return;
+        const record = loader(sessionId);
+        if (!record || typeof record !== "object" || !("byRef" in record) || Object.keys(record.byRef as Record<string, unknown>).length === 0) {
+            throw new Error(`[persist] resident content store for ${sessionId} could not be re-materialized from the store — refusing the thinned view`);
+        }
+        Object.assign(target, record);
+        dropped = false;
+        droppedContentStoreProxies.delete(proxy);
+    };
+    const proxy = new Proxy(target, {
+        get(t, prop, receiver) {
+            ensure();
+            return Reflect.get(t, prop, receiver);
+        },
+        has(t, prop) {
+            ensure();
+            return Reflect.has(t, prop);
+        },
+        ownKeys(t) {
+            ensure();
+            return Reflect.ownKeys(t);
+        },
+        getOwnPropertyDescriptor(t, prop) {
+            ensure();
+            return Reflect.getOwnPropertyDescriptor(t, prop);
+        },
+        set(t, prop, value, receiver) {
+            ensure();
+            return Reflect.set(t, prop, value, receiver);
+        },
+        deleteProperty(t, prop) {
+            ensure();
+            return Reflect.deleteProperty(t, prop);
+        },
+        defineProperty(t, prop, desc) {
+            ensure();
+            return Reflect.defineProperty(t, prop, desc);
+        },
+    });
+    droppedContentStoreProxies.add(proxy);
+    return proxy as unknown as MessageContentStore;
+}
 
 /** One successful compress, recorded for #189 observability: correlating a
  *  downstream transient upstream rejection (e.g. GLM 3007 captcha) with the
@@ -442,25 +317,14 @@ export type PendingRetrieval = {
     chars: number;
     queuedAt: number;
     injection: CoreMessage;
+    /** CCR acp_retrieve riders carry the delivery ledger/TTL/counters; other ephemeral carriers (e.g. range restore #1207) only ride along and are removed at the delivery outcome. */
+    ccr?: boolean;
 };
-
-/** A persisted message row was issued `ref` at some point, but the current
- *  refs ledger binds that same number to a different raw message. This is the
- *  residue of the retired cold-load re-stamp: old `messages.ref` values and
- *  the current `refs` table disagree. Any compress that resolves refs would
- *  be ambiguous, so the session-level guard refuses ref-resolving mutations
- *  while keeping raw rows, blocks, and the ledger intact. */
-export interface RefHistoryCollision {
-    ref: string;
-    refNum: number;
-    oldRawId: string;
-    currentRawId: string;
-}
 
 export type Session = {
     /** 派生缓存随会话释放，供驻留字节计量遍历；不进入持久化投影或 wire。 */
     transient?: {
-        pluginMessages?: { processed: CoreMessage[]; original: CoreMessage[]; nudge?: NudgeDecision; provenance?: MessageProvenanceEntries };
+        pluginMessages?: { processed: CoreMessage[]; original: CoreMessage[]; nudge?: NudgeDecision };
         sentBody?: SeamSlot;
         settledBody?: SeamSlot;
         /** #3023 (cache-ledger): the CLIENT's resent message list of the
@@ -518,14 +382,6 @@ export type Session = {
          *  the TTL lapses. In-memory only — a restart replants nothing, and a
          *  restart also drops the truncated stream it described. */
         truncatedUpstream?: { at: number; protocol: string; cause: "eof" | "read-error" };
-        /** #6963: the exact inner request bytes the last v1internal egress
-         *  carried — what upstream minted any continuationToken for. A
-         *  continuation leg replays them byte-identical (splicing back only
-         *  the fresh maxOutputTokens and the token): re-running the stateful
-         *  pipeline would mutate the body and upstream 400s the leg ("does
-         *  not match the continuation token"). Latest-wins, in-memory only —
-         *  a restart lapses to the pre-fix pipeline behavior (cache miss). */
-        v1ContinuationReplay?: { body: string; at: number };
     };
     id: string;
     /** Identity / descriptive metadata. Populated on first request. */
@@ -572,10 +428,6 @@ export type Session = {
          *  (metadata.billingPrice). Absent while no price resolves — the UI
          *  shows tokens only, never fabricated dollars. */
         costUsd?: { input: number; cacheRead: number; cacheWrite: number; output: number };
-        /** #5647: raw token counts that flowed while NO price resolved for
-         *  the session — excluded from costUsd by construction. Nonzero means
-         *  costUsd understates spend ("unknown"), it does not mean free. */
-        unpricedTokens?: { input: number; cacheRead: number; cacheWrite: number; output: number };
         /** Approximate tokens saved by compression (legacy/rough — kept for
          *  backward compat with old session files, not shown in UI). */
         tokensSaved: number;
@@ -609,9 +461,10 @@ export type Session = {
          *  it. Cleared by the next real usage report (settleUsageReport). */
         emergencyShrinkAt?: number;
         emergencyShrinkEstimate?: number;
-        /** #3148: most recent outgoing output-budget clamp event — previously
-         *  visible only in log lines. Display-only: no decision path reads it. */
-        lastOutputClamp?: { raw: number; capped: number; window: number; planningInput: number; at: number };
+        /** #3148: most recent outgoing output-budget clamp event — the #2490
+         *  planning-floor clamps were previously visible only in log lines.
+         *  Display-only: no decision path reads it. */
+        lastOutputClamp?: { raw: number; capped: number; window: number; planningInput: number; ledgerFloor: number; at: number };
         /** #1110: one-shot emergency ceiling armed by an upstream context-
          *  overflow 400 (server.ts overflow handler) — live evidence this
          *  session cannot exceed that size. Kept SEPARATE from lastInputTokens
@@ -672,14 +525,11 @@ export type Session = {
         /** Current effective in-context token count at last processTurn — for usage-grade sources this is the post-fold wire footprint (provenance in contextTokensSource), never the unfolded local history size and never cumulative billing (#2837). */
         contextTokens: number;
         /** #1839: provenance of contextTokens — "usage" = billing-grade
-         *  upstream input_tokens; "overflow-arm" = the rescue-grade overflow
-         *  arm baseline (bounded by the declared window, #1839) — evidence,
-         *  not a measurement: display surfaces fall through to the
-         *  estimate/upper branch instead of presenting the judging limit as
-         *  usage (#8136); "estimate" = locally-derived upper bound (PFA
-         *  forks, never-reporting upstreams). Display surfaces mark
-         *  estimate-grade values instead of presenting them as measurements. */
-        contextTokensSource?: "usage" | "estimate" | "overflow-arm";
+         *  (upstream input_tokens or an overflow arm bounded by the declared
+         *  window); "estimate" = locally-derived upper bound (PFA forks,
+         *  never-reporting upstreams). Display surfaces mark estimate-grade
+         *  values instead of presenting them as measurements. */
+        contextTokensSource?: "usage" | "estimate";
         /** #728: char-count upper bound of the LAST turn's outbound payload
          *  (post-fold processed messages + system/tools overhead + images),
          *  recorded locally in prepare* each turn. Read ONLY while
@@ -726,13 +576,20 @@ export type Session = {
          *  provider says nothing about whether another accepts the payload.
          *  Absent on legacy session files → baseline keeps legacy behavior. */
         lastInputTokensOrigin?: string;
-         /** Identity-fast-path: the REQUEST MODEL that measured lastInputTokens
-          *  — stamped at usage settlement (settleUsageReport / applyUsageSample)
-          *  and at overflow arming, alongside lastInputTokensOrigin. Acceptance
-          *  evidence on one model says nothing about another model's wall on
-          *  the same origin (#2189: 300k billed on claude-big does not bind
-          *  claude-small). Absent on legacy session files → the gate demotes
-          *  conservatively and the protection chain judges. */
+        /** #6430 / identity-fast-path: the REQUEST MODEL that measured
+         *  lastInputTokens — stamped at usage settlement (settleUsageReport /
+         *  applyUsageSample) and at overflow arming, alongside
+         *  lastInputTokensOrigin. Two gates demote on model mismatch: the
+         *  preflight baseline floor (tokenizers bill differently across
+         *  models, so a cross-model baseline — e.g. a 282K opus reading on a
+         *  fable lane — is not authoritative for this request's size; the k̂
+         *  read gate (currentCalibrationFactor) already demotes on model
+         *  mismatch and the baseline floor must match it) and the identity
+         *  fast path (acceptance evidence on one model says nothing about
+         *  another model's wall on the same origin, #2189: 300k billed on
+         *  claude-big does not bind claude-small). Absent on legacy session
+         *  files → the baseline keeps legacy behavior and the fast path
+         *  demotes conservatively. */
         lastInputTokensModel?: string;
          /** #1933 F1: calibrated scale factor k̂ = mean of up to 3 recent
           *  consistent same-route samples of (upstream-billed input ÷ local
@@ -787,10 +644,8 @@ export type Session = {
           *  estimate, undefined for a legacy shared-slot sample. The
           *  published factor's provenance is "text-only-v1" only when every
           *  value in the window carries it; one legacy sample in the window
-          *  keeps the factor inert until the window flushes it out.
-          *  #7778: peakEstimate is this ring's largest eligible text-only wire
-          *  estimate; samples below a quarter cannot replace its evidence. */
-         calibrationRing?: { origin: string; model?: string; values: number[]; provenances?: (string | undefined)[]; peakEstimate?: number };
+          *  keeps the factor inert until the window flushes it out. */
+         calibrationRing?: { origin: string; model?: string; values: number[]; provenances?: (string | undefined)[] };
         /** #1933 F1: pending pairing input — local estimate of the LAST
          *  prepared outbound in BILLED caliber (estimateCoreMessages +
          *  system/tools overhead + image reserve, defaultCountTokens rate;
@@ -810,15 +665,30 @@ export type Session = {
          *  request, so persisting it would be stale by definition. */
         lastCalibrationPolicy?: { disabled?: boolean; max?: number };
         lastCalibrationPolicyOrigin?: string;
-        /** Range-level decompress restores served (ephemeral channel). */
+        /** #1097 content store: total acp_retrieve calls issued this session. */
+        retrieveCalls: number;
+        /** #1097: acp_retrieve calls that resolved to stored content. */
+        retrieveHits: number;
+        /** #1097: acp_retrieve calls that missed (unknown/hallucinated ref). */
+        retrieveMisses: number;
+        /** #1343: acked retrieves whose full text was DROPPED undelivered
+         *  (post-drain upstream failure, disarm, TTL expiry, proxy restart). */
+        retrieveDropped?: number;
+        /** #1343: acked retrieves whose full text was confirmed delivered upstream. */
+        retrieveDelivered?: number;
+        /** #1097: cumulative bytes of unique originals held in the store. */
+        storedBytes: number;
+        /** #1097: cumulative wire bytes saved by placeholder substitution. */
+        storeBytesSaved: number;
+        /** #1179 CCR v2: range-level decompress restores served (ephemeral channel). */
         rangeRestores: number;
         /** #1336: whole-block decompress restores served. Optional — absent in
          *  pre-#1336 records. */
         wholeBlockRestores?: number;
         /** #1336: of those, how many had a cheaper precise path available at
-         *  restore time (the block carried covered refs and a range-restore /
-         *  targeted decompress would have sufficed). The ratio measures the
-         *  precision of whole-block restores. */
+         *  restore time (the block carried covered refs AND CCR was armed, so
+         *  a range-restore / targeted retrieve would have sufficed). The
+         *  ratio is the retrieve-quality proxy for plan-aware retrieval. */
         wholeBlockRestoresPreciseAvailable?: number;
     };
     /** Free-form escape hatch for future fields not yet promoted to typed
@@ -843,12 +713,6 @@ export type Session = {
      *  keep their legacy refs forever (zero cost). Persist consumes the
      *  marker exactly once on the save path. Process-lifetime only. */
     pendingLedgerAlign?: boolean;
-    /** Detectable old-vs-current ref collisions found at cold load. Diagnostic
-     *  rows stay transient; metadata.refLedgerConflict preserves known
-     *  ambiguity when adoption cannot carry the parent's historical rows.
-     *  Detection cannot be universal: pruned, null, BLOCKED, or orphaned
-     *  historical rows may leave no trace. */
-    refLedgerConflict?: RefHistoryCollision[];
     createdAt: number;
     lastSeen: number;
     /** Original content of compressed blocks, captured at compress time when
@@ -892,6 +756,20 @@ export type Session = {
      *  the current revisionEpoch — forkSnapshot() is a pure function of the
      *  session content, so same epoch ⇒ same hash. */
     pluginRevisionCache?: { epoch: number; revision: string };
+    /** Kernel CCR envelope (#1097): originals of ID-referenced tool results,
+    *  owned and mutated only by kernel processTurn (ccr-store node) via
+    *  adoptContentStore. Lazily loaded from the session's content-store.json;
+    *  NOT part of session.state (separate file, separate lifecycle — reset on
+    *  full-state rebase). In-memory only here; buildRecord omits it. */
+    contentStore?: MessageContentStore;
+    /** In-memory only (NOT persisted): content-store.json is rewritten only
+     *  while this is set (adopt grew entries / reset cleared the store). */
+    contentStoreDirty?: boolean;
+    /** #1336 in-memory only (NOT persisted — buildRecord omits it): acp_retrieve
+     *  hit count per ref, used by plan-aware search steering to flag refs the
+     *  model keeps re-fetching. Bounded by trimRetrieveCounts; lost on restart
+     *  (advisory signal only). */
+    retrieveCountsByRef?: Map<string, number>;
     /** #6522 in-memory only (NOT persisted): the "Uncovered history remains"
      *  receipt note has already fired in the current nudge-injection cycle.
      *  The note fires once per cycle — repeating it after every successful
@@ -905,7 +783,11 @@ export type Session = {
      *  never fires and the latch is inert. */
     uncoveredReceiptNoted?: boolean;
     /** In-memory only (NOT persisted): request-only injections riding the
-     *  nudge channel (#1207 range restore). Ephemeral — never persisted. */
+     *  nudge channel. Since the GHSA jc6g v2 rework, acp_retrieve delivers its
+     *  full text in the tool result itself — this carrier now only serves
+     *  non-CCR riders (#1207 range restore, ccr:false). Legacy sessions from
+     *  before the rework may still carry ccr:true entries; the reconcile/
+     *  commit/drop machinery below handles them (they are never re-created). */
     pendingRetrievals: PendingRetrieval[];
     /** #1995 in-memory only (NOT persisted — buildRecord omits it): ref → images
      *  index built per request from the INBOUND body (default media folding
@@ -934,17 +816,15 @@ export type Session = {
      *  session was restored from disk and has seen no request in THIS process
      *  (#404). Restored sessions carry their on-disk savedAt as lastSeen (not
      *  Date.now()), so consumers can tell boot-restore staleness from real
-     * activity; fallback=latest skips restored sessions rather than guessing
-     * among a readdir-order tie. Cleared on the first real request touch. */
+     *  activity; fallback=latest skips restored sessions rather than guessing
+     *  among a readdir-order tie. Cleared on the first real request touch. */
     restored?: boolean;
-    /** In-memory only (NOT persisted — buildRecord omits it): timestamp of
-     *  the last MODEL REQUEST that touched this session in THIS process
-     *  (#4661). Stamped by the request pipeline only — tool calls and
-     *  disk-reload paths must never refresh it, so it stays honest evidence
-     *  of live traffic for stale-binding diagnosis (a statically-bound MCP
-     *  shim querying a quiet session while another session receives model
-     *  requests). Undefined until the first request of this process. */
-    lastModelRequestAt?: number;
+    /** In-memory only (NOT persisted): one-shot set by persist's load (#1343).
+     *  getSession() clears `restored` on the first request touch, but
+     *  reconcileReloadedRetrievals runs LATER in that same request — so it
+     *  keys off this flag, which survives until the reconcile (or a full
+     *  reset) has actually run. */
+    ccrReconcilePending?: boolean;
     /** In-memory only (NOT persisted — buildRecord omits it): timestamp of the
      *  last full re-materialization from disk in THIS process (#5782), stamped
      *  by adoptOrCreate's memory-miss reload branch — the path that pays the
@@ -955,6 +835,12 @@ export type Session = {
      *  sessions are deliberately NOT stamped — their staleness is real and they
      *  must stay first in line to go. */
     coldLoadedAt?: number;
+    /** In-memory only (NOT persisted): on-disk savedAt / updated_at captured at
+     *  cold-load before stampExisting/adoptOrCreate bumps lastSeen (#8206). */
+    persistedSavedAt?: number;
+    /** In-memory only (NOT persisted): true once the one-shot orphaned pre-#7525
+     *  legacy fork-lane check has run for this cold-loaded session (#8206). */
+    legacyForkChecked?: boolean;
     /** In-memory only (NOT persisted — buildRecord omits it): the most recent
      *  successful compress, set by applyRanges and read by the replay/preflight
      *  retry callbacks to correlate a transient upstream rejection with the
@@ -979,10 +865,6 @@ type AnonymousPrefixAffinityStamp = {
     producer?: AnonymousProvenance;
 };
 
-export function hasRefLedgerConflict(session: Session): boolean {
-    return session.metadata.refLedgerConflict === true || (session.refLedgerConflict?.length ?? 0) > 0;
-}
-
 // #833: wire paths resolve the kernel Config per request (global → provider →
 // model compress settings + self-heal + output headroom), while the plugin
 // status/tool API reads sessions with no request context and was falling back
@@ -1000,7 +882,7 @@ export function hasRefLedgerConflict(session: Session): boolean {
 // without that restore the plugin tool path (compress/acp_status) would run
 // without the host predicate and protectedUserPatterns would be inert in
 // plugin mode.
-export function storeEffectiveConfig(session: Session, config: Config, sourceEpoch?: string): void {
+export function storeEffectiveConfig(session: Session, config: Config): void {
     const cloneSafe: Record<string, unknown> = { ...config };
     for (const key of Object.keys(cloneSafe)) {
         if (typeof cloneSafe[key] === "function") delete cloneSafe[key];
@@ -1009,27 +891,15 @@ export function storeEffectiveConfig(session: Session, config: Config, sourceEpo
     // #2960⑥: identity of the config source this snapshot was resolved from.
     // effectiveConfig() refuses the snapshot when the source has moved on
     // (file edited, different BILI_CONFIG_FILE lane) — see the reader below.
-    // #5930: callers pass the epoch of the generation the snapshot was ACTUALLY
-    // resolved from (opts.configSourceEpoch, captured where options loaded) —
-    // never the live hash at store time: a direct file edit between the options
-    // refresh and this request used to mint a fresh stamp onto a pre-edit
-    // snapshot, so the guard could never fire until a reload/restart. Unknown
-    // source identity (no epoch passed) stamps nothing — such snapshots keep
-    // the legacy behavior rather than claiming a freshness they cannot prove.
-    if (typeof sourceEpoch === "string" && sourceEpoch.length > 0) {
-        session.metadata["effectiveConfigEpoch"] = sourceEpoch;
-    }
+    session.metadata["effectiveConfigEpoch"] = configFileEpoch();
 }
 
 /** True when the session's effectiveConfig stamp was resolved from a config
  *  source that no longer matches the live file (file edited since the last
  *  wire request, or a different lane's file whose content diverged — the
  *  epoch is a content hash, so byte-identical files validate across
- *  instances). #5930: the stamp is the options-generation the snapshot was
- *  built from (captured at loadOptions / Apply / reload time), so a direct
- *  file edit goes stale even though no request re-resolved anything. Stamps
- *  without an epoch predate the guard and keep the legacy behavior
- *  (stamp wins). */
+ *  instances). Stamps without an epoch predate the guard and keep the legacy
+ *  behavior (stamp wins). */
 function staleEffectiveStamp(session: Session | undefined): boolean {
     const stamped = session?.metadata?.["effectiveConfigEpoch"];
     return typeof stamped === "string" && stamped !== configFileEpoch();
@@ -1057,8 +927,6 @@ function liveFileOverlayConfig(base: Config): Config {
 
 export function effectiveConfig(session: Session | undefined, fallback: Config): Config {
     const stored = session?.metadata["effectiveConfig"];
-    const entries = session?.transient?.pluginMessages?.provenance;
-    const provenance = entries === undefined ? undefined : new Map(entries);
     // #2960⑥ stale-stamp guard: the snapshot was resolved from a config source
     // that has since changed (edited file / foreign lane). Serving it would
     // execute retired settings — the October externalSummary incident ran a
@@ -1068,7 +936,7 @@ export function effectiveConfig(session: Session | undefined, fallback: Config):
         const live = liveFileOverlayConfig(fallback);
         const lane = typeof session?.metadata["pluginAgent"] === "string" ? session.metadata["pluginAgent"] : undefined;
         const classifier = lane ? durableMessageToolPaths[lane] : undefined;
-        return classifier && !live.messagePathOf ? withDurableProtection(live, classifier, provenance) : live;
+        return classifier && !live.messagePathOf ? withDurableProtection(live, classifier) : live;
     }
     const base = stored && typeof stored === "object" ? { ...fallback, ...(stored as Partial<Config>) } : fallback;
     // #2446 follow-up (CI regression): the per-lane durable classifier is a
@@ -1081,7 +949,7 @@ export function effectiveConfig(session: Session | undefined, fallback: Config):
     const restored = restoreProtectedUserPatterns(base);
     const lane = typeof session?.metadata["pluginAgent"] === "string" ? session.metadata["pluginAgent"] : undefined;
     const classifier = lane ? durableMessageToolPaths[lane] : undefined;
-    return classifier && !restored.messagePathOf ? withDurableProtection(restored, classifier, provenance) : restored;
+    return classifier && !restored.messagePathOf ? withDurableProtection(restored, classifier) : restored;
 }
 
 /** Rebuild the host isMessageProtected predicate from the clone-safe
@@ -1176,26 +1044,6 @@ export function usageAnchorCycleStale(stats: Session["stats"]): boolean {
     return (stats.localInputEstimate ?? 0) > 0;
 }
 
-/** #7603: the per-send local estimate for the stale-cycle fallbacks
- *  (statusInputBaseline, effectiveTokenCount's final branch). The
- *  billing-caliber contextEstimateTokens (#2117, k̂-scaled where its
- *  route+model provenance matched) is the honest reading of what this
- *  route bills for the last send — it wins ONLY when the session carries
- *  a usage-grade anchor (lastInputTokensSource "usage" or a retained
- *  lastUsageGradeTokens): a never-reporting upstream has no evidence the
- *  optimistic rate holds, so it keeps the fail-closed char-count upper
- *  bound (#553/#728 discipline). Uncalibrated (k̂ absent or
- *  provenance-mismatched) → the upper bound too. One-directional: the
- *  upper bound stays the floor for everything the calibration cannot
- *  vouch for. */
-export function calibratedLocalInputEstimate(stats: Session["stats"]): number {
-    const anchored = stats.lastInputTokensSource === "usage" || (stats.lastUsageGradeTokens ?? 0) > 0;
-    if (anchored && stats.contextEstimateCalibrated === true && (stats.contextEstimateTokens ?? 0) > 0) {
-        return stats.contextEstimateTokens!;
-    }
-    return stats.localInputEstimate ?? 0;
-}
-
 /** Last measured usage or bounded overflow evidence, before status fallbacks. */
 export function evidenceInputBaseline(stats: Session["stats"]): number {
     return stats.lastInputTokensSource === "usage" || stats.lastInputTokensSource === "overflow-arm"
@@ -1205,7 +1053,7 @@ export function evidenceInputBaseline(stats: Session["stats"]): number {
 
 export function statusInputBaseline(session: Session): number {
     const stats = session.stats;
-    if (usageAnchorCycleStale(stats)) return calibratedLocalInputEstimate(stats);
+    if (usageAnchorCycleStale(stats)) return stats.localInputEstimate ?? 0;
     const baseline = evidenceInputBaseline(stats);
     return staleSmallAnchorFallback(stats, baseline) ?? baseline;
 }
@@ -1223,11 +1071,8 @@ export function statusInputBaseline(session: Session): number {
  *               but over-counts ASCII-heavy payloads up to ~3.5× — a BOUND,
  *               not a reading; over-window here does NOT mean actually
  *               over-window.
- * The overflow-arm provenance (#1839) is never presented as a usage reading:
- * it is the judging limit (the #3738 clamp), not a measurement — the arm
- * falls through to estimate (while a usage-grade anchor exists) or upper
- * (#8136). Legacy sessions without contextEstimateTokens fall through to
- * upper — exactly today's display. Read-only; decision paths are untouched. */
+ * Legacy sessions without contextEstimateTokens fall through to upper —
+ * exactly today's display. Read-only; decision paths are untouched. */
 export interface ContextBest {
     tokens: number;
     kind: "usage" | "estimate" | "upper";
@@ -1264,39 +1109,6 @@ export function displayContextBest(session: {
  *  grade, and this host mirror is strictly subsumed. The #1595 regression
  *  scenario (estimate-grade overshoot pinning the shown reference) lives on
  *  as a kernel test. */
-
-/** #2683: a mid-session MODEL switch invalidates billing-grade baselines. A
- *  usage report (or overflow evidence) measured under model X bills X's
- *  tokenizer; judging model Y's requests against it forces phantom folds —
- *  case: 566,322 billed under a 1M-window model judged against a 400k window
- *  after the switch fired two ~3-minute emergency folds on a payload that
- *  already fit at 62% of the new window. Retires exactly the model-specific
- *  readings: lastInputTokens while usage/overflow-arm grade (plus its origin
- *  stamp), the usage anchor twin lastUsageGradeTokens, the context mirror, and
- *  the one-shot overflow arm. The last-real-usage TIMESTAMP
- *  (metadata.contextTokensAt) is KEPT — it is forensic display data ("when did
- *  the last real bill arrive"), not a decision input. Estimate-grade values
- *  SURVIVE: they are byte-scale properties of the payload itself, not of the
- *  model that bills it (and estimate-grade values are quarantined from every
- *  decision floor already). The calibration ring keys by model and rolls over
- *  on its own; the cache ledger keeps its history. Same-model window changes
- *  do NOT retire: the bill stays valid when only the declared window moves.
- *  Returns the retired trusted baseline (0 when nothing trusted stood). */
-export function retireCrossModelBaselines(session: Session): number {
-    const st = session.stats;
-    const trusted = st.lastInputTokensSource === "usage" || st.lastInputTokensSource === "overflow-arm";
-    if (!trusted || !(st.lastInputTokens > 0)) return 0;
-    const retired = st.lastInputTokens;
-    st.lastInputTokens = 0;
-    st.lastInputTokensSource = undefined;
-    st.lastInputTokensOrigin = undefined;
-    st.lastUsageGradeTokens = undefined;
-    st.contextTokens = 0;
-    st.contextTokensSource = undefined;
-    delete st.overflowArmTokens;
-    markDirty(session);
-    return retired;
-}
 
 /** #1595: name the third no-usage shape — an upstream SUCCESS that completes
  *  without reporting input usage. Transport failures and upstream 5xx already
@@ -1371,18 +1183,11 @@ export function truncatedUpstreamOf(session: Session): { at: number; protocol: s
 /** Stamp a pending aborted-turn re-anchor; call from the plugin pipe's
  *  client-abort path AFTER settleUsage has landed whatever the interrupted
  *  stream reported (the request's input size — the partial output itself
- *  never reports). A zero/unknown meter carries no information: skip. An
- *  ESTIMATE-grade/unprovenanced meter carries FALSE information (#5500
- *  family): a char-bound arm would delay the re-anchor ~4x — the absorb
- *  never sees the calibrated meter cross it — and #5415 would bank phantom
- *  growth debt (anchor − reference) into the nudge cadence, so those are
- *  skipped too. */
+ *  never reports). A zero/unknown meter carries no information: skip. */
 export function noteAbortedTurn(session: Session): void {
-    const st = session.stats;
-    const trustworthy = st.lastInputTokensSource === "usage" || st.lastInputTokensSource === "overflow-arm";
-    if (!trustworthy || !Number.isFinite(st.lastInputTokens) || st.lastInputTokens <= 0) return;
+    if (!Number.isFinite(session.stats.lastInputTokens) || session.stats.lastInputTokens <= 0) return;
     session.transient ??= {};
-    session.transient.abortReanchor = { anchor: st.lastInputTokens, at: Date.now() };
+    session.transient.abortReanchor = { anchor: session.stats.lastInputTokens, at: Date.now() };
 }
 
 /** Consume a pending aborted-turn re-anchor if — and only if — the meter has
@@ -1479,23 +1284,6 @@ export function setPostRebuildAnchor(session: Session, tokens: number): void {
     markDirty(session);
 }
 
-// #5974 probe baseline write, hardened by the #5880 doctrine: the #5974
-// corrective-pass probe measures the fresh rebuild and writes a local estimate
-// onto the session baseline. An upstream-proven overflow-arm tag must NEVER be
-// demoted to estimate-grade by that probe — demoting drops the evidence floor
-// that keeps an armed session folding instead of trusting optimistic estimates,
-// re-opening the #5880 fold → forward → 400 livelock on the probe path (same
-// doctrine as armFailureShrink, relay.ts #2484). Unarmed and usage-grade
-// behavior is unchanged: a larger local measurement still anchors the baseline
-// (#1987), and a newer larger estimate still retires an older usage sample.
-export function applyProbeBaselineAnchor(session: Session, probeTextSize: number): void {
-    if (session.stats.lastInputTokensSource === "overflow-arm") return;
-    if (probeTextSize > session.stats.lastInputTokens) {
-        session.stats.lastInputTokens = probeTextSize;
-        session.stats.lastInputTokensSource = "estimate";
-    }
-}
-
 /** Metadata is persisted user-editable JSON — re-validate on read; a corrupt
  *  stamp degrades to "no anchor" (legacy sizing) instead of poisoning the meter. */
 export function postRebuildAnchorTokens(session: Session | undefined): number {
@@ -1541,22 +1329,6 @@ function isColdLoadGraced(session: Session): boolean {
     return session.coldLoadedAt !== undefined && Date.now() - session.coldLoadedAt < COLD_LOAD_EVICT_GRACE_MS;
 }
 
-// #5806: how long a recently TOUCHED session stays exempt from BYTE-budget
-// eviction independent of reload history. The 10-minute window above mints
-// only when a session RE-materializes from disk; a hot session that simply
-// stayed resident loses that shield ten minutes later while usage continues,
-// and the next discharge picks it off as "oldest idle" — paying one full
-// reload per window forever instead of never. This shorter window covers that
-// gap: touched within the last minute counts as in use. Count-cap admission
-// ignores it exactly like the cold-load window (availability floor; the victim
-// is flushed to disk before deletion, so overriding costs re-materialization,
-// never state).
-const RECENT_TOUCH_EVICT_GRACE_MS = 60_000;
-
-function isRecentTouchGraced(session: Session): boolean {
-    return Date.now() - session.lastSeen < RECENT_TOUCH_EVICT_GRACE_MS;
-}
-
 // #3918: last-known LIVE weight of evicted sessions, stamped at eviction time.
 // The live weight (transient message caches included) is only measurable while
 // the object is resident — a disk reload carries persisted state alone and
@@ -1564,31 +1336,17 @@ function isRecentTouchGraced(session: Session): boolean {
 // is advisory (it only shapes refusal wording), never load-bearing; bounded so
 // a long-lived process cannot accumulate unbounded entries.
 const evictedWeights = new Map<string, number>();
-// #5111: when each eviction-time measurement was taken — the refusal receipt
-// quotes the stamped weight as "last measured", and reporters comparing it
-// against /__bili/memory minutes later need to know how stale that number is.
-const evictedWeightAt = new Map<string, number>();
 const EVICTED_WEIGHT_CAP = 256;
 
 function stampEvictedWeight(id: string, bytes: number): void {
     if (evictedWeights.has(id)) evictedWeights.delete(id);
     evictedWeights.set(id, bytes);
-    evictedWeightAt.set(id, Date.now());
     while (evictedWeights.size > EVICTED_WEIGHT_CAP) {
         const oldest = evictedWeights.keys().next().value;
         if (oldest === undefined) break;
         evictedWeights.delete(oldest);
-        evictedWeightAt.delete(oldest);
     }
 }
-
-// #5806: lifetime eviction bookkeeping for /__bili/memory (the issue's ask:
-// operators must be able to SEE the pool shedding, and what it last gave up)
-// plus the saturation-warn rate limiter. Module-level; reset with the pool.
-let evictedTotal = 0;
-let lastEviction: { id: string; weightBytes: number; at: number } | undefined;
-let lastSaturationWarnAt = 0;
-const SATURATION_WARN_INTERVAL_MS = 60_000;
 
 /** Estimate retained objects without serializing a second giant copy. Include
  * originals and last-message caches; counting files alone misses both. */
@@ -1602,6 +1360,7 @@ function deepSizeOf(value: unknown): number {
         if (Buffer.isBuffer(v)) return 64 + v.byteLength;
         if (v instanceof LazyBlockContents && v.isDropped) return 64; // #3050 R3 ②b: folded away — measuring must not re-materialize it
         if (droppedMetadataProxies.has(v)) return 64; // #3050 R3 ②c: same for folded metadata records
+        if (droppedContentStoreProxies.has(v)) return 64;
         let bytes = 64;
         if (v instanceof Map) {
             for (const [key, item] of v) bytes += size(key) + size(item) + 32;
@@ -1642,6 +1401,7 @@ export interface ResidentFieldBreakdown {
     lastMessages: number;
     pluginSnapshot: number;
     blockContents: number;
+    contentStore: number;
     state: number;
     metadata: number;
     other: number;
@@ -1653,50 +1413,40 @@ export function residentBreakdown(session: Session): ResidentFieldBreakdown {
     const lastMessages = session.lastMessages ? deepSizeOf(session.lastMessages) : 0;
     const pluginSnapshot = session.pluginSnapshot ? deepSizeOf(session.pluginSnapshot) : 0;
     const blockContents = deepSizeOf(session.blockContents);
+    const contentStore = session.contentStore ? deepSizeOf(session.contentStore) : 0;
     const state = deepSizeOf(session.state);
     const metadata = deepSizeOf(session.metadata);
-    const other = Math.max(0, total - lastMessages - pluginSnapshot - blockContents - state - metadata);
-    return { lastMessages, pluginSnapshot, blockContents, state, metadata, other, total };
+    const other = Math.max(0, total - lastMessages - pluginSnapshot - blockContents - contentStore - state - metadata);
+    return { lastMessages, pluginSnapshot, blockContents, contentStore, state, metadata, other, total };
 }
 
 /** Whole-pool memory report for the /__bili/memory diagnostics endpoint:
  * budget vs resident totals, per-field sums, and the heaviest sessions.
  * Read-only snapshot — safe to call at any time. */
 export interface MemoryReport {
-    pool: {
-        sessions: number;
-        maxSessions: number;
-        residentBytes: number;
-        budgetBytes: number;
-        /** Bytes OVER the budget right now (0 while satisfied). */
-        unsatisfiedBytes: number;
-        /** Lifetime evictions since process boot (#5806 observability). */
-        evictedTotal: number;
-        /** The most recent eviction, if one happened yet. */
-        lastEviction?: { id: string; weightBytes: number; at: number };
-    };
+    pool: { sessions: number; maxSessions: number; residentBytes: number; budgetBytes: number };
     breakdown: ResidentFieldBreakdown;
     sessions: Array<{ id: string; inFlight: number; lastSeen: number; revision: number; coldLoadedAt?: number; fields: ResidentFieldBreakdown }>;
 }
 
 export function memoryReport(): MemoryReport {
     const rows: MemoryReport["sessions"] = [];
-    const sums: ResidentFieldBreakdown = { lastMessages: 0, pluginSnapshot: 0, blockContents: 0, state: 0, metadata: 0, other: 0, total: 0 };
+    const sums: ResidentFieldBreakdown = { lastMessages: 0, pluginSnapshot: 0, blockContents: 0, contentStore: 0, state: 0, metadata: 0, other: 0, total: 0 };
     for (const session of sessions.values()) {
         const fields = residentBreakdown(session);
         sums.lastMessages += fields.lastMessages;
         sums.pluginSnapshot += fields.pluginSnapshot;
         sums.blockContents += fields.blockContents;
         sums.metadata += fields.metadata;
+        sums.contentStore += fields.contentStore;
         sums.state += fields.state;
         sums.other += fields.other;
         sums.total += fields.total;
         rows.push({ id: session.id, inFlight: session.inFlight, lastSeen: session.lastSeen, revision: session.revisionEpoch ?? 0, coldLoadedAt: session.coldLoadedAt, fields });
     }
     rows.sort((a, b) => b.fields.total - a.fields.total);
-    const total = residentBytes();
     return {
-        pool: { sessions: sessions.size, maxSessions: MAX_SESSIONS, residentBytes: total, budgetBytes: MAX_RESIDENT_BYTES, unsatisfiedBytes: Math.max(0, total - MAX_RESIDENT_BYTES), evictedTotal, lastEviction },
+        pool: { sessions: sessions.size, maxSessions: MAX_SESSIONS, residentBytes: residentBytes(), budgetBytes: MAX_RESIDENT_BYTES },
         breakdown: sums,
         sessions: rows,
     };
@@ -1708,42 +1458,25 @@ function residentBytes(): number {
     return bytes;
 }
 
-// #5111: peers with traffic within this window are "active" for permanence
-// accounting — only they can evict a reloaded session back out between requests.
-// Idle peers yield their slot to admission (evictOldest walks by lastSeen), so
-// counting them made the #3918 refusal verdict falsely permanent.
-const PEER_ACTIVE_WINDOW_MS = 5 * 60 * 1000;
-
-/** #3918/#5111: can this session's message view survive BETWEEN model requests?
- * The empty-view compress refusal (#3126) self-heals on the next model request ONLY
- * when the reloaded session stays resident afterwards. Admission (makeResidentRoom)
- * seats any incoming session whose own weight fits the budget by evicting the
- * OLDEST idle residents first — idle peers do not block recovery. The refusal is
- * permanent only when (a) the session's last-known live weight alone exceeds the
- * whole budget (closing others cannot help), or (b) that weight cannot fit alongside
- * the ACTIVE peers (traffic within PEER_ACTIVE_WINDOW_MS): every request cycle then
- * ends with it evicted again (releaseInFlight discharge) and the refusal repeats
- * identically forever — the incident's 444 MiB image session ping-ponged against an
- * 87.5 MiB peer under the 512 MiB default. Returns the measured pressure so the
- * refusal receipt says so plainly instead of promising a heal that will not come.
- * #5782: a RESIDENT session inside its cold-load grace window is protected from
- * that discharge, so the same shape is transient again while graced — the claim
- * must say so or the receipt lies. */
+/** #3918: can this session's message view survive BETWEEN model requests? The
+ * empty-view compress refusal (#3126) self-heals on the next model request ONLY
+ * when the reloaded session stays resident afterwards. When the session's
+ * last-known live weight plus the other residents exceeds the byte budget,
+ * every request cycle ends with it evicted again (releaseInFlight discharge)
+ * and the refusal repeats identically forever — the incident's 444 MiB image
+ * session ping-ponged against an 87.5 MiB peer under the 512 MiB default.
+ * Returns the measured pressure so the refusal receipt says so plainly instead
+ * of promising a heal that will not come. #5782: a RESIDENT session inside its
+ * cold-load grace window is protected from that discharge, so the same shape is
+ * transient again while graced — the claim must say so or the receipt lies. */
 interface ResidentPressure {
     /** True when retrying cannot restore a usable view under the CURRENT pool state. */
     permanent: boolean;
     /** Last-known LIVE weight of this session (eviction-time measurement; falls
      * back to its resident weight when it is resident now). Undefined = unknown. */
     weightBytes?: number;
-    /** Age in ms of the eviction-time measurement behind weightBytes (the pool
-     * drains over time — /__bili/memory minutes later can be far lower);
-     * undefined when the quoted weight is a live resident measurement or unknown. */
-    weightAgeMs?: number;
     /** Resident bytes held by all OTHER sessions (this one excluded). */
     otherBytes: number;
-    /** Resident bytes held by OTHER sessions with traffic within
-     * PEER_ACTIVE_WINDOW_MS — the peers that actually compete for the slot. */
-    activeOtherBytes: number;
     residentBytes: number;
     budgetBytes: number;
 }
@@ -1754,16 +1487,11 @@ export function residentPressure(id: string): ResidentPressure {
     const total = residentBytes();
     const known = evictedWeights.get(id);
     const weightBytes = known !== undefined ? Math.max(known, self) : resident ? self : undefined;
-    const graced = resident !== undefined && (isColdLoadGraced(resident) || isRecentTouchGraced(resident));
+    const graced = resident !== undefined && isColdLoadGraced(resident);
     return {
-        permanent: !graced && weightBytes !== undefined &&
-            (weightBytes > MAX_RESIDENT_BYTES || weightBytes + activeOtherBytes > MAX_RESIDENT_BYTES),
+        permanent: weightBytes !== undefined && !graced && weightBytes + (total - self) > MAX_RESIDENT_BYTES,
         weightBytes,
-        // The quoted figure is only "last measured" when the eviction-time stamp
-        // dominates a live resident weight — then its age is what makes it stale.
-        weightAgeMs: known !== undefined && known >= self && stampedAt !== undefined ? now - stampedAt : undefined,
         otherBytes: total - self,
-        activeOtherBytes,
         residentBytes: total,
         budgetBytes: MAX_RESIDENT_BYTES,
     };
@@ -1790,7 +1518,6 @@ function makeResidentRoom(incoming = 0): void {
     while (sessions.size > 0 && residentBytes() + incoming > MAX_RESIDENT_BYTES) {
         if (!evictOldest()) break;
     }
-    notePoolSaturation("makeResidentRoom");
 }
 
 let initialized = false;
@@ -1809,7 +1536,7 @@ export async function initSessions(): Promise<void> {
 /** Zero-valued stats for a fresh session (#1991) — exported so test fixtures
  *  can build sessions without retyping every field. */
 export function zeroStats(): Session["stats"] {
-    return { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, rangeRestores: 0 };
+    return { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, retrieveDropped: 0, retrieveDelivered: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 };
 }
 
 type SessionMeta = { protocol?: Session["meta"]["protocol"]; upstreamOrigin?: string; label?: string };
@@ -1896,20 +1623,8 @@ export async function getSessionAsync(id: string, meta?: SessionMeta): Promise<S
     makeResidentRoom();
     let pending = pendingSessionLoads.get(id);
     if (!pending) {
-        pending = (async () => {
-            const reloaded = await store.loadAsync(id, meta);
-            if (publishingForks.has(id)) throw new Error("child fork publication in progress");
-            const winner = sessions.get(id);
-            if (winner) {
-                stampExisting(winner, meta);
-                return winner;
-            }
-            // A published fork may already be evicted or committed despite a persistence error.
-            if (pendingSessionLoads.get(id) !== pending) throw new Error("session load superseded by fork publication");
-            return adoptOrCreate(id, meta, reloaded);
-        })().finally(() => {
-            if (pendingSessionLoads.get(id) === pending) pendingSessionLoads.delete(id);
-        });
+        pending = (async () => adoptOrCreate(id, meta, await store.loadAsync(id, meta)))()
+            .finally(() => { pendingSessionLoads.delete(id); });
         pendingSessionLoads.set(id, pending);
     }
     return pending;
@@ -1937,14 +1652,13 @@ const publishingForks = new Set<string>();
 
 // #4942: async — the existence probe must reach the DB on network storage
 // backends, or a fork could silently clobber a DB-only child row.
-export async function publishForkSession(session: Session, parentId: string): Promise<void> {
+export async function publishForkSession(session: Session, parentId: string, throughSeq?: number): Promise<void> {
     if (publishingForks.has(session.id)) throw new Error("child fork publication in progress");
+    if (sessions.has(session.id) || (await getStore().loadAsync(session.id))) throw new Error("child session already exists");
     publishingForks.add(session.id);
     try {
-        pendingSessionLoads.delete(session.id);
-        if (sessions.has(session.id) || (await getStore().loadAsync(session.id))) throw new Error("child session already exists");
         makeResidentRoom(sessionWeight(session));
-        await getStore().persistForkSession(parentId, session);
+        await getStore().persistForkSession(parentId, session, throughSeq);
         session.persisted = getStore().enabled;
         sessions.set(session.id, session);
     } finally {
@@ -1965,7 +1679,6 @@ export function releaseInFlight(session: Session): void {
     // Active sessions are pinned. Once a request finishes, discharge its
     // growth before admitting more historical sessions into the cache.
     while (residentBytes() > MAX_RESIDENT_BYTES && evictOldest()) { /* bounded cache */ }
-    notePoolSaturation("releaseInFlight");
 }
 
 /** Total in-flight requests across all sessions (sum of per-session
@@ -2042,6 +1755,31 @@ export function splitSessionWarnings(sessions: Session[], now: number = Date.now
     return out;
 }
 
+// #4776: splitSessionWarnings is the #2165 stolen-anchor canary — it only fires
+// when several sessions SHARE one id base (`|sub:` children), so it is structurally
+// blind to anonymous prefix-affinity forks: every pfa-* fork owns a unique id, and an
+// anonymous-heavy deployment reads [] while one conversation split dozens of times.
+// This reports what bili actually knows from session metadata: how many in-memory
+// sessions carry no client-provided identity, and how many were born as a fork
+// (diverged shared prefix) or truncated replay (compaction/resume dropped the head)
+// of another anonymous session's history.
+interface AnonymousIdentitySummary {
+    total: number;
+    forkBorn: number;
+    truncatedBorn: number;
+}
+export function anonymousIdentitySummary(sessions: Session[]): AnonymousIdentitySummary {
+    let total = 0, forkBorn = 0, truncatedBorn = 0;
+    for (const s of sessions) {
+        const apa = s.metadata?.anonymousPrefixAffinity as { lineage?: { reason?: string } } | undefined;
+        if (!apa) continue;
+        total++;
+        if (apa.lineage?.reason === "forked") forkBorn++;
+        else if (apa.lineage?.reason === "truncated") truncatedBorn++;
+    }
+    return { total, forkBorn, truncatedBorn };
+}
+
 /** Read-only in-memory lookup. Unlike getSession, never creates or reloads a
  *  session — used by the plugin tool API, which must not conjure state for a
  *  conversation it has never seen. */
@@ -2076,20 +1814,6 @@ function processedEvidence(s: Session): boolean {
 export function dropSessionForGc(id: string): boolean {
     const s = sessions.get(id);
     if (!s || s.inFlight > 0) return false;
-    sessions.delete(id);
-    forgetOrphanStreaks(id);
-    return true;
-}
-
-/** #7271 M2: remove a session from the in-memory map unconditionally
- *  (ignoring the inFlight check). Used for orphan cleanup: the session was
- *  created by prefix-affinity for a dsh compaction request that was refused,
- *  and never processed a real request (stats.requests === 0). Safe to remove
- *  while the creating request is still in flight because releaseInFlight
- *  operates on the session object directly, not the map. */
-export function removeOrphanSession(id: string): boolean {
-    const s = sessions.get(id);
-    if (!s) return false;
     sessions.delete(id);
     return true;
 }
@@ -2136,29 +1860,12 @@ export function findSessionByCanonicalId(canonicalId: string): Session | undefin
     return undefined;
 }
 
-/** #5300: per-session compression opt-out — exact session id, runtime-set via
- *  POST /__bili/session/<id>/compress, read back via GET on the same path.
- *  While true the pipeline forwards that session's model requests verbatim
- *  (the passthrough tail): no fold, no nudge, no tool/philosophy injection,
- *  no preflight; explicit compress tool calls are refused loudly. Prospective
- *  only — spans folded before exclusion stay folded (decompress restores). */
-export function isCompressionDisabled(session: Session): boolean {
-    return session.metadata.compressionDisabled === true;
-}
-
 /** Overwrite the session's full-conversation snapshot with the latest client
  *  raw request messages (originalMessages from prepare*). One array per
  *  session, replaced every request — bounded, always the newest state. Empty
  *  arrays (parse failures) never clobber a good snapshot. */
 export function snapshotMessages(session: Session, messages: CoreMessage[]): void {
     if (messages.length > 0) {
-        // Raw persistence shares these cores with plugin/decomposition
-        // snapshots. Carry the kernel's authoritative first-seen metadata
-        // before any debounced writer can choose its later batch timestamp.
-        for (const message of messages) {
-            const ts = session.state.tsStamps?.[message.id];
-            if (ts !== undefined) message.ts = ts;
-        }
         session.lastMessages = messages;
         session.lastMessagesFolded = false;
         delete session.metadata.handoffResponse;
@@ -2172,145 +1879,14 @@ export function markDirty(session: Session): void {
     getStore().scheduleSave(session);
 }
 
-/** Record original block content at compress time. If two messages would
- *  look identical after removing their rendered tags, keep the order of
- *  their stable IDs while the exact renderer input is still available. */
-export function cacheBlockContent(session: Session, blockId: string, content: BlockContent, source?: { messages: CoreMessage[]; ids: string[] }): void {
-    if (source) {
-        const ids = new Set(source.ids);
-        const members = source.messages.filter(m => ids.has(m.id));
-        const seen = new Map<string, CoreMessage>();
-        for (const m of members) {
-            const text = m.text ?? "";
-            const tag = text.startsWith("\x3cacp ") ? blockRefTag.exec(text.slice(0, text.indexOf("\n") + 1)) : null;
-            const body = tag && tag[2] === session.state.messageRefs.byRaw[m.id] ? text.slice(tag[0].length) : text;
-            const original = blockMessageHeader(m) + body;
-            const previous = seen.get(original);
-            if (previous && !orderedTextOccurrences(previous, m, body)) {
-                content.full.citationOrder = members.map(member => member.id);
-                break;
-            }
-            seen.set(original, m);
-        }
-    }
+/** Record original block content at compress time. */
+export function cacheBlockContent(session: Session, blockId: string, content: BlockContent): void {
     session.blockContents.set(blockId, content);
 }
-
-// ---------------------------------------------------------------------------
-// resetSessionCompression completeness surface (#6181, item 3)
-//
-// resetSessionCompression clears per-turn compression state after a host-native
-// compaction rebase. It is a hand-enumerated field-by-field clear: every line
-// carries an issue comment, so adding a new state field to `Session` without
-// also touching reset silently leaks stale state across the ref-space reset
-// (the #5984 class). These three lists classify EVERY top-level `Session` field
-// into exactly one bucket so that omission becomes a BUILD error, not a runtime
-// surprise. They are the single source of truth for tests/issue6181-reset-
-// completeness.test.ts.
-//
-//   RESET              back to fresh/absent after reset (wholesale-replace,
-//                      clear-in-place, set-undefined, or consumed by the
-//                      markDirty->save boundary reset always invokes)
-//   INTENTIONAL_WRITE  deliberately written to a non-default value by reset's
-//                      control flow
-//   PRESERVED          deliberately left untouched (identity / persistence /
-//                      cumulative billing / recovery markers)
-//
-// Known boundary NOT statically covered here (see #6181 item 1 / discussion
-// #5874 proposal 6): `session.metadata` is a free-form Record<string, unknown>.
-// Reset explicitly clears the canonical compress-failure keys defined below
-// (#5984/#7267), but newly introduced ad-hoc keys still live outside the typed
-// surface and cannot be enumerated. Proposal 6's identity+snapshot
-// reconciliation is the structural replacement for this whole mechanism.
-// ---------------------------------------------------------------------------
-
-export const RESET_SESSION_FIELDS = [
-    // wholesale-replaced by createInitialState()
-    "state",
-    // replaced by undefined (rebuild from storage)
-    "contentStore",
-    // cleared in place (.clear())
-    "blockContents",
-    // cleared in place (.length = 0)
-    "pendingRetrievals",
-    // consumed by the markDirty->scheduleSave boundary reset always invokes
-    // (persist.ts consumePendingLedgerAlign, #5608-D): a deferred fold-alignment
-    // marker that must not survive the rebase. Not an explicit body line — it is
-    // cleared as a side effect of markDirty, which is why it lands here rather
-    // than beside the other explicit clears.
-    "pendingLedgerAlign",
-] as const satisfies readonly (keyof Session)[];
-
-export const INTENTIONAL_WRITE_SESSION_FIELDS = [
-    // set true so the store persists the cleared state
-    "contentStoreDirty",
-    // set false (a pending CCR reconcile is dropped across the rebase)
-    "ccrReconcilePending",
-    // bumped once via markDirty()
-    "revisionEpoch",
-] as const satisfies readonly (keyof Session)[];
-
-export const PRESERVED_SESSION_FIELDS = [
-    "transient",
-    "id",
-    "meta",
-    // cumulative billing counters survive the rebase; only per-turn estimate
-    // sub-fields inside stats are zeroed/deleted (pinned by the test)
-    "stats",
-    // free-form namespace; only named keys below are touched (see test pin)
-    "metadata",
-    "restampSuperseded",
-    "createdAt",
-    "lastSeen",
-    "lastMessages",
-    "lastMessagesFolded",
-    "pluginSnapshot",
-    "decompositionLog",
-    "pluginRevisionCache",
-    "retrieveCountsByRef",
-    "incomingImageIndex",
-    "lastImgPrune",
-    "inFlight",
-    "persisted",
-    "restored",
-    "coldLoadedAt",
-    "lastCompress",
-    "lockChain",
-] as const satisfies readonly (keyof Session)[];
-
-type ResetSurfaceField =
-    | (typeof RESET_SESSION_FIELDS)[number]
-    | (typeof INTENTIONAL_WRITE_SESSION_FIELDS)[number]
-    | (typeof PRESERVED_SESSION_FIELDS)[number];
-
-/**
- * Every `keyof Session` must appear in exactly one of the three lists above.
- * This MUST stay `never`. When a new state field lands on `Session` without
- * being classified, it surfaces here and the gate below fails the build,
- * naming exactly what to add to RESET / INTENTIONAL_WRITE / PRESERVED.
- */
-type UncoveredSessionFields = Exclude<keyof Session, ResetSurfaceField>;
-
-type _RequireCompleteResetCoverage<T extends never> = T;
-type _resetCoverageGate = _RequireCompleteResetCoverage<UncoveredSessionFields>;
-
-// #5984: canonical names of the two compress-failure accounting keys that
-// stream.ts writes — the #2146 consecutive-failure breaker (COMPRESS_LOOP_KEY)
-// and the #847 exact-spec repeat guard (FAIL_STREAK_KEY). Both live on metadata
-// and are cleared on a successful compress (the #2146 breaker only on a
-// SUBSTANTIAL one — #7300); a native-compaction rebase must clear them too,
-// because the ref space they describe is gone (refs restart at m00001). Defined
-// here — not in stream.ts — because resetSessionCompression
-// is the single choke point every rebase funnels through, and session.ts cannot
-// import stream.ts (stream already imports session: a cycle). Exported so both
-// modules share one source of truth for the key names.
-export const COMPRESS_LOOP_KEY = "compressFailStreak";
-export const FAIL_STREAK_KEY = "compressFailKeys";
 
 export function resetSessionCompression(session: Session): void {
     session.state = createInitialState();
     session.blockContents.clear();
-    delete session.metadata.foldedCitationsPreserved;
     // The kernel contract ties the store to the state ('host resets the store
     // with the state'): a full rebase restarts refs at m00001, so old entries
     // would misattribute under reused numbers. contentStoreDirty + markDirty
@@ -2322,6 +1898,9 @@ export function resetSessionCompression(session: Session): void {
     // reconcileReloadedRetrievals would misattribute this expected loss as a
     // proxy-restart drop.
     session.pendingRetrievals.length = 0;
+    delete session.metadata.ccrUndelivered;
+    delete session.metadata.ccrDropNotes;
+    session.ccrReconcilePending = false;
     session.stats.lastInputTokens = 0;
     // #857: a zeroed baseline carries no provenance — drop any stale flag.
     delete session.stats.lastInputTokensSource;
@@ -2349,6 +1928,7 @@ export function resetSessionCompression(session: Session): void {
     // learned against the pre-compaction content class, and the baseline's
     // measuring route no longer bounds this rebuilt session.
     delete session.stats.lastInputTokensOrigin;
+    // #6430: the baseline's model provenance dies with the baseline.
     delete session.stats.lastInputTokensModel;
     delete session.stats.calibratedEstimate;
     delete session.stats.calibratedEstimateOrigin;
@@ -2357,13 +1937,6 @@ export function resetSessionCompression(session: Session): void {
     // #5952: same boundary — the factor's text-only provenance dies with it.
     delete session.stats.calibratedEstimateProvenance;
     delete session.stats.calibrationRing;
-    // #7778: the mass-gate reference dies with the ring — the rebuilt
-    // conversation is a new size regime, and a stale peak would keep gating
-    // out the rebuilt session's own (honest) samples.
-    delete session.stats.calibrationPeakEstimate;
-    // #5370: same boundary — the bias described the pre-compaction payload's
-    // billing scale; the rebuilt conversation re-measures from zero.
-    delete session.stats.overflowBias;
     delete session.stats.lastLocalTextEstimate;
     delete session.stats.lastLocalTextEstimateOrigin;
     delete session.stats.lastCalibrationPolicy;
@@ -2376,157 +1949,8 @@ export function resetSessionCompression(session: Session): void {
     delete session.metadata.postRebuildAnchor;
     session.stats.contextTokens = 0;
     delete session.stats.contextTokensSource;
-    // #5925: the conversation was rebuilt — its host id generation starts
-    // fresh, so the pre-rebase needle is dead. A dead needle would make the
-    // #4805/#5925 fail-closed gate refuse every post-rebase sample forever
-    // (honest main requests carry new ids that never match it); clearing it
-    // re-opens bootstrap until the first id-carrying request replants the
-    // family.
-    if (session.transient) {
-        delete session.transient.latestKnownMsgId;
-        delete session.transient.needlePayloadUpper;
-    }
     session.metadata.nativeCompactionAt = Date.now();
     markDirty(session);
-}
-
-/** Durable, read-only archive of the live history. Payloads go to the
- *  session's generation sidecar first (atomic, encrypted); the metadata index
- *  is the cheap gate that keeps tool-call lookups off the disk. */
-function closeHistoryGeneration(
-    session: Session,
-    input: { cause: string; source?: string; checkpointId?: string; messages?: readonly unknown[] },
-): HistoryGeneration | null {
-    const messages = input.messages ?? session.lastMessages ?? [];
-    if (session.state.blocks.length === 0 && messages.length === 0) return null;
-    let gen: HistoryGeneration | null = null;
-    try {
-        gen = buildHistoryGeneration(session, {
-            cause: input.cause,
-            source: input.source,
-            checkpointId: input.checkpointId,
-            messages,
-        });
-    } catch (err) {
-        loggerLog("warn", `[${session.id}] history generation: snapshot failed (${err instanceof Error ? err.message : String(err)}); live state left untouched`);
-        return null;
-    }
-    if (!gen) return null;
-    const top = maxBlockIdNumber(session.state.blocks);
-    if (top >= session.state.nextBlockId) session.state.nextBlockId = top + 1;
-    const archive = getStore().loadHistoryGenerations(session) ?? memoryHistoryArchive(session.id) ?? { version: 1 as const, sessionId: session.id, generations: [] };
-    archive.generations = [...archive.generations.filter((g) => g.generation !== gen.generation), gen];
-    if (!getStore().saveHistoryGenerations(session, archive)) {
-        if (getStore().enabled) {
-            loggerLog("warn", `[${session.id}] history generation ${gen.generation} could not be persisted; live state left untouched`);
-            return null;
-        }
-        // Persistence off (ephemeral/persist=0 sessions): keep the generation in
-        // process memory. It dies with the process, exactly like the session.
-        rememberMemoryHistory(session.id, archive);
-    }
-    session.metadata[HISTORY_GENERATIONS_KEY] = archive.generations.map(metaOf);
-    markDirty(session);
-    return gen;
-}
-
-// Sessions running with persistence OFF still need a generation to survive the
-// rebase (otherwise the reset would delete the only copy of the history). Keep
-// a bounded, process-local archive for them; the sidecar stays authoritative
-// whenever the store is enabled.
-const MEMORY_HISTORY_SESSIONS = 32;
-const memoryHistory = new Map<string, HistoryArchive>();
-
-function memoryHistoryArchive(sessionId: string): HistoryArchive | null {
-    return memoryHistory.get(sessionId) ?? null;
-}
-
-function rememberMemoryHistory(sessionId: string, archive: HistoryArchive): void {
-    memoryHistory.delete(sessionId);
-    memoryHistory.set(sessionId, archive);
-    while (memoryHistory.size > MEMORY_HISTORY_SESSIONS) {
-        const oldest = memoryHistory.keys().next().value;
-        if (oldest === undefined) break;
-        memoryHistory.delete(oldest);
-    }
-}
-
-/** One-entry cache for the last decoded archive. A turn touches the same
- *  session's generations several times (search + decompress + retrieve), and
- *  re-reading/decrypting a multi-megabyte sidecar for each is pure waste. The
- *  signature is the metadata index, so a newly closed generation invalidates
- *  it; a different session replaces it. */
-let generationCache: { sessionId: string; signature: string; archive: HistoryArchive } | null = null;
-
-function generationSignature(session: Session, index: readonly HistoryGenerationMeta[]): string {
-    const last = index[index.length - 1];
-    const stat = getStore().historyGenerationsStat(session);
-    const sidecar = stat ? `${stat.size}:${stat.mtimeMs}` : "none";
-    return `${index.length}:${last?.generation ?? 0}:${last?.at ?? 0}:${sidecar}`;
-}
-
-/** All closed generations with their payloads. The metadata index gates the
- *  sidecar read: a session that never compacted pays nothing. */
-export function historyGenerationsOf(session: Session): HistoryGeneration[] {
-    const inMemory = memoryHistoryArchive(session.id);
-    if (inMemory) return inMemory.generations;
-    const index = historyIndex(session);
-    if (index.length === 0) {
-        // Crash between the sidecar write and the session-record write leaves
-        // the payload on disk but the index missing — recover it instead of
-        // hiding the archive. The stat is the only cost for sessions that
-        // never compacted.
-        if (!getStore().hasHistoryGenerations(session)) return [];
-        const recovered = getStore().loadHistoryGenerations(session);
-        if (!recovered) return [];
-        session.metadata[HISTORY_GENERATIONS_KEY] = recovered.generations.map(metaOf);
-        markDirty(session);
-        return recovered.generations;
-    }
-    const signature = generationSignature(session, index);
-    if (generationCache && generationCache.sessionId === session.id && generationCache.signature === signature) {
-        return generationCache.archive.generations;
-    }
-    const archive = getStore().loadHistoryGenerations(session);
-    if (!archive) return [];
-    generationCache = { sessionId: session.id, signature, archive };
-    const byNumber = new Map(archive.generations.map((g) => [g.generation, g]));
-    const out: HistoryGeneration[] = [];
-    for (const meta of index) {
-        const gen = byNumber.get(meta.generation);
-        if (gen) out.push(gen);
-    }
-    return out;
-}
-
-/** A cloud compaction item arrived in the RESPONSE we are streaming. The
- *  client opted into server-side compaction on that very request, so the
- *  history it replaced is closed now instead of at the next request: the
- *  boundary lands on the turn that caused it and survives a client that never
- *  comes back. The ordinal advances by one and is recorded, so the replay
- *  (header or input item) on the following request is recognized as the same
- *  event and never rebases twice. */
-export function closeCodexResponseCompaction(session: Session, opts: { itemIds: readonly string[]; messages?: readonly CoreMessage[] | null }): boolean {
-    const record = readCodexCheckpoint(session);
-    const seq = (record?.seq ?? 0) + 1;
-    const checkpointId = opts.itemIds.at(-1) ?? `response-compaction-${seq}`;
-    markNativeCompactionBoundary(session);
-    const rebased = reconcileNativeCompactionBoundary(session, {
-        messages: opts.messages && opts.messages.length > 0 ? [...opts.messages] : undefined,
-        cause: "codex-cloud-compaction",
-        source: "codex-response-item",
-        checkpointId,
-    });
-    if (!rebased) return false;
-    session.metadata[CODEX_CHECKPOINT_METADATA_KEY] = {
-        id: checkpointId,
-        seq,
-        at: Date.now(),
-        covered: record?.covered ?? 0,
-        digest: record?.digest,
-    };
-    markDirty(session);
-    return true;
 }
 
 export function markNativeCompactionBoundary(session: Session): void {
@@ -2537,20 +1961,7 @@ export function markNativeCompactionBoundary(session: Session): void {
     markDirty(session);
 }
 
-type NativeCompactionArchiveInput = {
-    messages?: readonly unknown[];
-    cause?: string;
-    source?: string;
-    checkpointId?: string;
-};
-
-/** Close the live history into a read-only generation, then rebase.
- *
- *  Ordering is load-bearing: the archive snapshots state, block contents, the
- *  ref maps and message snapshots BEFORE resetSessionCompression clears them; the
- *  ref floor and the block-id counter are raised so neither numbers nor block
- *  ids are ever re-issued onto different content. */
-export function reconcileNativeCompactionBoundary(session: Session, opts: NativeCompactionArchiveInput = {}): boolean {
+export function reconcileNativeCompactionBoundary(session: Session): boolean {
     const boundary = session.metadata.nativeCompactionBoundary;
     if (!boundary || typeof boundary !== "object" || !(boundary as Record<string, unknown>).pendingRebase) {
         return false;
@@ -2562,36 +1973,7 @@ export function reconcileNativeCompactionBoundary(session: Session, opts: Native
     // raw content (silent misattribution; refs are never reused within a
     // session, same pin as applyCompactionArchive / fork adoption).
     const highestBefore = highestUsedIndex(session.state.messageRefs);
-    const highestBlockBefore = maxBlockIdNumber(session.state.blocks);
-    const messagesBefore = opts.messages ?? session.lastMessages ?? [];
-    const generation = closeHistoryGeneration(session, {
-        cause: opts.cause ?? "client-native-compaction",
-        source: opts.source,
-        checkpointId: opts.checkpointId,
-        messages: messagesBefore,
-    });
-    // Availability over destruction: if this session HAD history and it could
-    // not be closed into a durable generation, leave the live state intact and
-    // KEEP THE BOUNDARY PENDING so the next request retries the close. Resetting
-    // anyway would delete the only copy; consuming the boundary instead would
-    // strand this checkpoint forever — the dedupe record never re-fires the same
-    // id/seq, so a cleared boundary can only re-enter through the weaker text
-    // heuristics this mechanism exists to replace.
-    if (!generation && (session.state.blocks.length > 0 || messagesBefore.length > 0)) {
-        session.metadata.nativeCompactionBoundary = {
-            ...(boundary as Record<string, unknown>),
-            archiveFailedAt: Date.now(),
-        };
-        markDirty(session);
-        loggerLog("warn", `[${session.id}] native compaction boundary NOT rebased yet: history generation could not be persisted; retrying on the next request`);
-        return false;
-    }
     resetSessionCompression(session);
-    // Block ids restart at b1 in the fresh state; pin the cursor above every
-    // id this session ever issued so a new bN never aliases an archived bN.
-    if (highestBlockBefore > 0) {
-        session.state.nextBlockId = Math.max(session.state.nextBlockId, highestBlockBefore + 1);
-    }
     if (highestBefore > 0 && reserveRefsThrough(session, highestBefore)) {
         markDirty(session);
     }
@@ -2601,15 +1983,6 @@ export function reconcileNativeCompactionBoundary(session: Session, opts: Native
         rebasedAt: Date.now(),
     };
     markDirty(session);
-    // #5542: witness the reset at the rebase moment itself — the compacted
-    // resend starts a fresh m00001 ledger while the visible history keeps
-    // citing pre-compaction refs, so the standing note + [acp-gen-reset]
-    // marker go live from the next turn without waiting for residue detection.
-    witnessGenerationReset(session, {
-        reason: "native-compaction-rebase",
-        detail: "client-native compaction rebased the ACP state onto the compacted history",
-        frontier: highestBefore,
-    }, loggerLog);
     return true;
 }
 
@@ -2618,16 +1991,10 @@ export function reconcileNativeCompactionBoundary(session: Session, opts: Native
  *  reuses the same key with stale state. Consumed by the NEXT processTurn via
  *  applyCompactionArchive (#395). Distinct from nativeCompactionBoundary
  *  (Responses/codex, which rebases by resetting state). */
-export function markCompactionBoundary(
-    session: Session,
-    info: { cause?: string; source?: string; checkpointId?: string } = {},
-): void {
+export function markCompactionBoundary(session: Session): void {
     session.metadata.compactionBoundary = {
         at: Date.now(),
         pending: true,
-        ...(info.cause ? { cause: info.cause } : {}),
-        ...(info.source ? { source: info.source } : {}),
-        ...(info.checkpointId ? { checkpointId: info.checkpointId } : {}),
     };
     markDirty(session);
 }
@@ -2652,11 +2019,13 @@ export function preCompactionArchiveOf(session: Session): PreCompactionArchive {
 // byRaw/byRef are pruned to liveRawIds (stops the #390 additive leak).
 // nextIndex is left alone so a freed ref slot is never re-allocated onto a
 // retained tail's live tag.
-// #5589: defined in state-hydration.js so the storage rebuild seam can skip
-// the floor row without importing the session layer; re-exported for the
-// existing test importers.
-export { REF_FLOOR_RAW_ID } from "./state-hydration.js";
-import { REF_FLOOR_RAW_ID } from "./state-hydration.js";
+/** Synthetic byRaw key pinning a session's ref high-water mark. Its value is
+ *  the highest ref this session must never re-allocate (refs the parent used
+ *  before a fork/resume, or numbers freed by an archive prune); the kernel
+ *  cursor (highestUsedIndex+1) then starts above it. Never a real message id
+ *  (those are SHA-256 hex), so it matches no incoming message and has no
+ *  byRef entry. */
+export const REF_FLOOR_RAW_ID = "bili:ref-floor";
 
 /** Raise `session`'s ref floor to at least `index` (no-op when its map
  *  already reaches that high). */
@@ -2678,18 +2047,6 @@ export function applyCompactionArchive(
     }
     const activeAfter = new Set(session.state.blocks.filter((b) => b.active).map((b) => b.blockId));
     const deactivated = [...activeBefore].filter((id) => !activeAfter.has(id));
-    closeHistoryGeneration(session, {
-        cause: typeof (boundary as Record<string, unknown>).cause === "string"
-            ? (boundary as Record<string, unknown>).cause as string
-            : "client-native-compaction",
-        source: typeof (boundary as Record<string, unknown>).source === "string"
-            ? (boundary as Record<string, unknown>).source as string
-            : undefined,
-        checkpointId: typeof (boundary as Record<string, unknown>).checkpointId === "string"
-            ? (boundary as Record<string, unknown>).checkpointId as string
-            : undefined,
-        messages: session.lastMessages ?? [],
-    });
     if (deactivated.length > 0) {
         const archive = readPreCompactionArchive(session);
         const at = Date.now();
@@ -2727,7 +2084,7 @@ export function applyCompactionArchive(
  *  REF_FLOOR_RAW_ID (refs are never reused within a session, Kernel
  *  Contract). Shared by the announced archive path (#395) and the zombie
  *  reap (#2695). */
-export function pruneRefsToLiveIds(
+function pruneRefsToLiveIds(
     session: Session,
     liveRawIds: Set<string>,
     byRaw: Record<string, string>,
@@ -2897,31 +2254,6 @@ export function foldCoverage(
     return matched < coveredBefore.size ? { expected: coveredBefore.size, matched } : null;
 }
 
-// #4920: last observed fold-coverage drift, surfaced by acp_status — the
-// [acp-drift] warn lands in logs users never open; the panel is the surface
-// agents actually look at (same reasoning as the #1206 conflict section).
-const METADATA_LAST_FOLD_DRIFT = "lastFoldDrift";
-
-export function noteFoldDrift(session: Pick<Session, "metadata">, gap: { expected: number; matched: number }): void {
-    if (!(gap.expected > gap.matched)) return;
-    // Epoch ms like savedAt/lastSeen — canonicalize masks wall-clock numbers
-    // (__TS__) so storage digests stay stable across saves (#2671).
-    session.metadata[METADATA_LAST_FOLD_DRIFT] = { matched: gap.matched, expected: gap.expected, at: Date.now() };
-}
-
-export function foldDriftOf(session: Pick<Session, "metadata">): { matched: number; expected: number; at: string } | undefined {
-    const v = session.metadata?.[METADATA_LAST_FOLD_DRIFT];
-    if (!v || typeof v !== "object") return undefined;
-    const d = v as Record<string, unknown>;
-    if (typeof d.matched !== "number" || typeof d.expected !== "number" || typeof d.at !== "number") return undefined;
-    if (!(d.expected > d.matched)) return undefined;
-    return { matched: d.matched, expected: d.expected, at: new Date(d.at).toISOString() };
-}
-
-export function clearFoldDrift(session: Pick<Session, "metadata">): void {
-    delete session.metadata[METADATA_LAST_FOLD_DRIFT];
-}
-
 // #2627 turn-separator helpers moved to ./turn-separator.ts (zero-dependency leaf
 // — the storage seam needs them without session.ts's built-acp-kernel import;
 // the doc comments live there now). Re-exported so existing consumers keep the
@@ -2944,15 +2276,16 @@ export function coveredRealHistoryIds(blocks: ReadonlyArray<{ readonly active?: 
     return covered;
 }
 
-/** Pick the eviction victim: OLDEST idle session outside every exemption
- * window (#5782 cold-load grace, #5806 recent-touch grace). In-flight sessions
- * never qualify — flushing half-mutated state then reloading a second object
- * causes split-brain writes to the same file. Byte-budget callers pass false
- * so the hot working set may sit over budget instead of thrashing (evict↔
- * cold-load re-mints the giant temporaries that OOM'd #5782's proxy); count-
- * cap callers pass true — availability outranks both grace windows because a
- * full pool must still admit (logged loudly at the eviction site). */
-function findEvictionCandidate(overrideGrace: boolean): string | undefined {
+/** Flush a session to disk and drop it from memory (LRU eviction). Refuses to
+ *  evict sessions that are in-flight or whose flush failed (would lose a
+ *  never-persisted session permanently). Returns true if a slot was freed.
+ *  #5782: byte-budget callers pass no options — sessions inside their cold-load
+ *  grace window are skipped, so the hot working set may sit over budget instead
+ *  of thrashing (evict↔cold-load re-mints the giant temporaries that OOM'd the
+ *  process). Count-cap callers pass { overrideGrace: true }: when EVERY idle
+ *  candidate is graced they still evict the oldest one, because a full pool
+ *  must admit (availability over cache quality, logged loudly). */
+function evictOldest(opts?: { overrideGrace?: boolean }): boolean {
     let oldestId: string | undefined;
     let oldestSeen = Infinity;
     for (const [id, s] of sessions) {
@@ -2960,58 +2293,29 @@ function findEvictionCandidate(overrideGrace: boolean): string | undefined {
         // its half-mutated state then reloading a second object causes
         // split-brain writes to the same file.
         if (s.inFlight > 0) continue;
-        if (!overrideGrace && isColdLoadGraced(s)) continue;
-        if (!overrideGrace && isRecentTouchGraced(s)) continue;
+        if (!opts?.overrideGrace && isColdLoadGraced(s)) continue;
         if (s.lastSeen < oldestSeen) {
             oldestSeen = s.lastSeen;
             oldestId = id;
         }
     }
-    return oldestId;
-}
-
-/** #5806: the byte budget cannot be met right now because every remaining
- * idle session sits inside an exemption window. Say so once per interval
- * instead of sitting over budget silently: until sessions close or the knob
- * moves, memory is bounded by the working set, NOT by sessions.residentMaxBytes.
- */
-function notePoolSaturation(caller: string): void {
-    if (residentBytes() <= MAX_RESIDENT_BYTES) return;
-    if (findEvictionCandidate(false) !== undefined) return;
-    const now = Date.now();
-    if (now - lastSaturationWarnAt < SATURATION_WARN_INTERVAL_MS) return;
-    lastSaturationWarnAt = now;
-    loggerLog("warn", `[session] pool saturated via ${caller}: ${residentBytes()} bytes vs ${MAX_RESIDENT_BYTES} budget while every idle session is exempt (in use or just reloaded) — memory stays over budget until sessions close or BILI_SESSION_RESIDENT_MAX_BYTES / sessions.residentMaxBytes grows (#5806)`);
-}
-
-/** Flush one session to disk and drop it from memory (LRU eviction via
- * findEvictionCandidate). Refuses to delete whenever the flush fails — a
- * failed flush means the latest mutations have no durable copy, so keeping the
- * session resident is always safer. Returns true if a slot was freed. */
-function evictOldest(opts?: { overrideGrace?: boolean }): boolean {
-    const oldestId = findEvictionCandidate(!!opts?.overrideGrace);
     if (!oldestId) return false;
     const s = sessions.get(oldestId)!;
-    // The suffix logs when an EXEMPT session was sacrificed anyway — which can
-    // only happen on the override path (findEvictionCandidate never returns a
-    // graced id when overrideGrace is false).
-    const graceOverride = !!opts?.overrideGrace && (isColdLoadGraced(s) || isRecentTouchGraced(s));
+    const graceOverride = isColdLoadGraced(s);
+    const liveWeight = sessionWeight(s);
     const ok = getStore().flushSync(s);
     if (!ok) {
         // A prior save does not contain the latest mutations. Keep newer
-        // state resident whenever its flush fails, including store failures.
+        // state resident whenever its flush fails, including CCR failures.
         return false;
     }
     sessions.delete(oldestId);
-    forgetOrphanStreaks(oldestId);
-    stampEvictedWeight(oldestId, sessionWeight(s));
-    evictedTotal++;
-    lastEviction = { id: oldestId, weightBytes: sessionWeight(s), at: Date.now() };
+    stampEvictedWeight(oldestId, liveWeight);
     // #3126: eviction is the trigger for the empty-view compress window (the
     // session's message bytes live only here; state reloads from disk but the
     // view self-heals only on the next model request). Log it so operators can
     // correlate ctx=0 receipts with the exact moment a session left memory.
-    loggerLog("info", `[session] evicted ${oldestId} from resident pool (weight ${sessionWeight(s)} bytes, ${sessions.size} session(s) remain, budget ${MAX_RESIDENT_BYTES} bytes${graceOverride ? ", count-cap admission overriding an eviction-exemption window" : ""})`);
+    loggerLog("info", `[session] evicted ${oldestId} from resident pool (weight ${liveWeight} bytes, ${sessions.size} session(s) remain, budget ${MAX_RESIDENT_BYTES} bytes${graceOverride ? ", cold-load grace overridden for count-cap admission" : ""})`);
     return true;
 }
 
@@ -3028,13 +2332,9 @@ export function _resetSessionsForTest(max?: number, maxBytes?: number): void {
     initialized = false;
     for (const s of sessions.values()) {
         if (s.inFlight > 0) s.inFlight = 0;
-        forgetOrphanStreaks(s.id);
     }
     sessions.clear();
     evictedWeights.clear();
-    evictedTotal = 0;
-    lastEviction = undefined;
-    lastSaturationWarnAt = 0;
 }
 
 export function _sessionsSizeForTest(): number {

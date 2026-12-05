@@ -1,45 +1,37 @@
 import { ACP_RETIRE_TOOL_NAME, ACP_RESTORE_TOOL_NAME, ACP_REWRITE_TOOL_NAME, BLOCKED_REF, BLOCK_OP_TOOL_NAMES, COMPRESS_TOOL_NAME, type CompressionCore, type Config, type CoreMessage, type NudgeDecision, type RetrievalExport, type ToolPrompts, applyAcpToolOverrides, applyRetrieve, countMessageTokens, parseStoredPlaceholder, prune } from "acp-kernel";
-import { egressPlaneGateOn, imageRescaleEnabled, pluginMaxToolCallIdLength, publicSnapshotCapBytes } from "./knobs.js";
+import { egressPlaneGateOn, imageRescaleEnabled, publicSnapshotCapBytes } from "./knobs.js";
 import { buildStatusPanel } from "acp-kernel/panel";
 import { fileURLToPath } from "node:url";
-import { DSH_EVENT_TAIL, DSH_MESSAGE_TIMES_HEADER, readDshEventTimes } from "./dsh-message-times.js";
-import { elementOfCore } from "./msgid-pin.js";
 import type { ServerResponse } from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { CORRUPT_SIBLING_CAP, getStore, kvStore, peekStoredTailView, pruneCorruptSiblings, storageStatusLabel } from "./persist.js";
+import { CORRUPT_SIBLING_CAP, getStore, pruneCorruptSiblings, storageStatusLabel, kvStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
 import { stampEgressSeqs } from "./server/egress-lane-io.js";
 import { cloneStoreForRefs } from "./store.js";
-import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, isCompressionDisabled, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, withSessionLock, type Session } from "./session.js";
+import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, withSessionLock, type Session } from "./session.js";
 import { clientConversationHeader } from "./session-id.js";
-import { otherForwardsInFlight } from "./concurrent-forwards.js";
 import { buildContextView } from "./context-view.js";
-import { ABSORB_TOOL_NAME, BILI_ACP_TOOLS_ANTHROPIC_NO_RANGE, BILI_ACP_TOOLS_OPENAI_NO_RANGE, BILI_ACP_TOOLS_RESPONSES_NO_RANGE, PROXY_TOOL_NAMES, READ_ORIGINAL_IMAGE_TOOL, READ_ORIGINAL_IMAGE_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_OPENAI, READ_ORIGINAL_IMAGE_TOOL_RESPONSES, RULE_TOOL, RULE_TOOL_NAME, RULE_TOOL_OPENAI, RULE_TOOL_RESPONSES, SEARCH_CONTEXT_TOOL_NAME, absorbToolsFor, blockOpsTools, withAcpNotes, withAcpNotesOpenAI } from "./compress-tool.js";
+import { ABSORB_TOOL_NAME, BILI_ACP_TOOLS_ANTHROPIC, BILI_ACP_TOOLS_ANTHROPIC_NO_RANGE, BILI_ACP_TOOLS_OPENAI, BILI_ACP_TOOLS_OPENAI_NO_RANGE, BILI_ACP_TOOLS_RESPONSES_NO_RANGE, PROXY_TOOL_NAMES, READ_ORIGINAL_IMAGE_TOOL, READ_ORIGINAL_IMAGE_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_OPENAI, READ_ORIGINAL_IMAGE_TOOL_RESPONSES, RETRIEVE_TOOL_NAME, RULE_TOOL, RULE_TOOL_NAME, RULE_TOOL_OPENAI, RULE_TOOL_RESPONSES, SEARCH_CONTEXT_TOOL_NAME, absorbToolsFor, blockOpsTools, retrieveToolsFor, withAcpNotes, withAcpNotesOpenAI } from "./compress-tool.js";
 import { blockOpsEnabled, effectiveBlockOpsConfig } from "./acp-block-ops.js";
 import { externalSummaryEnabled, externalSummaryMaxToolDurationMs, withExternalSummaryTools } from "./external-summary-surface.js";
-import { HOSTID_BODY_FIELD, HOSTID_MAX_UNITS } from "./hostid-channel.js";
 import { salvageCompressArgs } from "./plugin-compress-salvage.js";
 import { absorbEnabled, effectiveAbsorbConfig, isProxyToolFor } from "./absorb.js";
 import { effectiveRulesEnabled, rulesEnabled } from "./rules-feature.js";
 import { executeProxyToolAsync } from "./loop/core.js";
 import type { ProxyToolResult } from "./proxy-tool-result.js";
 import { normalizeSseLineEndings, finalizeSseLineEndings } from "./sse-util.js";
-import { composeStreamFilters, containsBiliInternalText, containsDsmlCloseText, containsEchoResidue, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, containsToolCallXmlFragment, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter, isOrphanMarkupText, mayStartBiliInternal, mayStartDegenerateRenderTag, mayStartMarkerLine, mayStartRenderTag, mayStartToolCallEmission, stripAcpTags, stripAnthropicText, stripOpenaiChatText, stripResponsesText, type TagEchoFilter } from "./loop/tag-echo-filter.js";
+import { composeStreamFilters, containsBiliInternalText, containsEchoResidue, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, containsToolCallXmlFragment, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter, isOrphanMarkupText, mayStartBiliInternal, mayStartDegenerateRenderTag, mayStartMarkerLine, mayStartRenderTag, mayStartToolCallEmission, stripAcpTags, stripAnthropicText, stripOpenaiChatText, stripResponsesText, type TagEchoFilter } from "./loop/tag-echo-filter.js";
 import { log as loggerLog } from "./logger.js";
 import { scanModelOutputForPhantomAttachments } from "./phantom-attachment.js";
-import { deleteSessionArtifacts, personaForkIds } from "./session-delete.js";
 import { ccrEnabled, ccrLoopConfig, contentStoreOf, retrieveToolName } from "./store.js";
 import { formatProtectedMass, uncoveredAudit, type ProtectedMassLedger } from "./uncovered.js";
 import { emitStreamError, emitUpstreamTruncation } from "./stream-error.js";
 import type { TruncationDiag } from "./stream-error.js";
 import { recordAttributionReport } from "./server/attribution-status.js";
-import { logUnroutedModelEndpoint } from "./server/observability.js";
 import type { HandoffReply } from "./server/handoff-response.js";
 import { captureHandoffJson, HANDOFF_REPLY_MAX_BYTES } from "./server/handoff-response.js";
-import { recordUnroutedReport, unroutedPathsUnion } from "./server/unrouted-status.js";
-import { recordServerSideFold } from "./server/fastpath-v6-render.js";
 
 /** #2328 Q2: what the pipes know about the upstream HTTP response whose body
  *  they are piping — threaded in by server.ts so the truncation diag can cite
@@ -73,9 +65,7 @@ function tailLooksTerminal(tail: string, protocol: WireProtocol | "responses"): 
     return /event: response\.(?:completed|failed|incomplete)/.test(tail.slice(0, 64)) ||
         /"type"\s*:\s*"response\.(?:completed|failed|incomplete)"/.test(tail);
 }
-import { degenerateTurnWarning, isDraftDump, draftTailKind, endsWithAnnouncement, endsWithDraftClose, requestExpectsProseSummary } from "./degenerate-turn.js";
-import type { ContinuationRefetch } from "./degenerate-retry.js";
-import { DRAFT_TAIL_RETRY_NUDGE_COMPLETE, DRAFT_TAIL_RETRY_NUDGE_TRUNCATED, type ContinuationRetryHint } from "./degenerate-retry.js";
+import { degenerateTurnWarning, endsWithAnnouncement, endsWithDraftClose, requestExpectsProseSummary } from "./degenerate-turn.js";
 import { getChangelog, latestChangelog, warmChangelogOnce } from "./web/changelog.js";
 import { warmBlogRefreshOnce } from "./web/blog-refresh.js";
 import { PANEL_BOX_FOOTER } from "./acp-panel.js";
@@ -86,13 +76,12 @@ import { warnCacheCollapse } from "./cache-warn.js";
 import { currentContextObservation, recordContextObservation, settleUsageReport } from "./cache-ledger.js";
 import { billOutputUsage } from "./billing.js";
 import { promptInputTotal, declaredInclusiveFromUsage, lastIterationContext, type WireProtocol } from "./util.js";
-import { retrievalExportDir, stateDir } from "./paths.js";
+import { stateDir } from "./paths.js";
 import { lookupToolUseIdSession, lookupToolWitness, normalizeToolName, recordToolUseId, recordToolWitness } from "./tool-ring.js";
 import { awaitDrain } from "./server/stream-io.js";
 import { incomingCoreMessages, seedTimestampsFromParent } from "./fork-adoption.js";
 import { BUILD_COMMIT } from "./version.js";
 import { isExternalSummaryBlock } from "./external-summary-marker.js";
-import type { MessageProvenanceEntries } from "./durable-message-guards.js";
 
 // The proxy's own version, read from package.json at runtime (works in both dev
 // via tsx and bundled via tsup). Shown in the /acp panel header, aligned with
@@ -153,13 +142,6 @@ const PLUGIN_COMPRESSION_HEADER = "x-bili-plugin-compression";
  *  vestigial: hosts keep stamping it for protocol compatibility with older
  *  proxies, but current proxies key verbatim regardless. */
 const PLUGIN_INSTRUCTIONS_MUTABLE_HEADER = "x-bili-plugin-instructions-mutable";
-/** #1406: the client's project directory (the agent host's process.cwd()).
- *  The proxy records it as session metadata for project-level rules file
- *  resolution (<cwd>/rules.md, acp-kernel#446 follow-up). Protocol-internal
- *  like the other runtime headers; launcher lanes that cannot stamp headers
- *  ride the register payload instead. */
-const PLUGIN_CWD_HEADER = "x-bili-plugin-cwd";
-const MAX_CLIENT_CWD_LENGTH = 4096;
 /** #1699: the host's per-request persona/agent id (opencode v2 stamps its own
  *  taxonomy — "title", "build", "plan", ...). Carries INTENT the request body
  *  cannot express: opencode v2 title-gen requests carry NO max_tokens (options
@@ -266,14 +248,7 @@ export function reconcilePluginFoldCallIds(session: Session, messages: CoreMessa
         const ids = calls.get(key);
         if (sameRange.length !== 1 || !isPluginFoldCallId(block.compressCallId) || ids?.size !== 1) continue;
         const id = ids.values().next().value!;
-        const rawReceipt = results.get(id);
-        let receipt = rawReceipt;
-        if (rawReceipt?.trimStart().startsWith("{")) {
-            try {
-                const parsedReceipt = JSON.parse(rawReceipt) as { text?: unknown };
-                if (typeof parsedReceipt?.text === "string") receipt = parsedReceipt.text;
-            } catch { /* keep rawReceipt */ }
-        }
+        const receipt = results.get(id);
         if (!receipt?.startsWith("[Compressed ") || !receipt.split("\n").some((line) => line.startsWith(` · ${block.blockId} full summary `))) continue;
         block.compressCallId = id;
         changed++;
@@ -300,26 +275,6 @@ function headerValue(headers: Record<string, string | string[] | undefined>, nam
     const s = typeof v === "string" ? v : Array.isArray(v) ? v[0] : undefined;
     const t = s?.trim();
     return t && t.length > 0 ? t : undefined;
-}
-
-/** Attach a DSH event time only after the lane proved the host identity.
- *  Visit the bounded element tail, including siblings of a split wire message.
- *  Existing refs and stamps retain their original render across replays. */
-export function applyDshEventTimes(pinned: CoreMessage[], session: Session, headers: import("node:http").IncomingHttpHeaders): void {
-    const raw = headers[DSH_MESSAGE_TIMES_HEADER];
-    if (typeof raw !== "string" || pluginAgentHeader(headers) !== "dsh" ||
-        pluginConversationHeader(headers) !== session.id || pluginPurposeHeader(headers) !== PLUGIN_PURPOSE_CONVERSATION) return;
-    const times = readDshEventTimes(raw);
-    if (!times) return;
-    let elements = 0;
-    for (let i = pinned.length - 1; i >= 0 && elements < DSH_EVENT_TAIL; i--) {
-        const m = pinned[i]!;
-        const { element, ordinal } = elementOfCore(m.id);
-        if (ordinal === 0) elements++;
-        const ts = times.get(element);
-        if (ts !== undefined && m.ts === undefined && !Object.hasOwn(session.state.messageRefs.byRaw, m.id)
-            && !Object.hasOwn(session.state.tsStamps ?? {}, m.id)) m.ts = ts;
-    }
 }
 
 export function pluginPurposeHeader(headers: Record<string, string | string[] | undefined>): string | undefined {
@@ -367,24 +322,6 @@ export function pluginReportedMaxOutput(headers: Record<string, string | string[
     if (raw === undefined) return undefined;
     const n = Number.parseInt(raw, 10);
     return Number.isFinite(n) && n > 0 ? n : undefined;
-}
-
-/** #1406: client project directory — validated at EVERY entry (header value
- *  or register payload) so session metadata can never carry control
- *  characters or unbounded strings. */
-export function sanitizeClientCwd(v: unknown): string | undefined {
-    if (typeof v !== "string") return undefined;
-    const t = v.trim();
-    if (t.length === 0 || t.length > MAX_CLIENT_CWD_LENGTH) return undefined;
-    if (t.includes("\n") || t.includes("\r")) return undefined;
-    return t;
-}
-
-/** #1406: per-request cwd report from a cooperative plugin. Same gate as the
- *  other x-bili-plugin-* runtime headers: honored only when the request also
- *  announces itself with x-bili-plugin. */
-export function pluginReportedCwd(headers: Record<string, string | string[] | undefined>): string | undefined {
-    return pluginAgentHeader(headers) !== undefined ? sanitizeClientCwd(headerValue(headers, PLUGIN_CWD_HEADER)) : undefined;
 }
 
 /** Current model id (runtime-info protocol #955). Informational + lets the
@@ -463,6 +400,13 @@ function parseConvTable(value: unknown): Record<string, ConversationEntry> | nul
 }
 
 const conversations = new Map<string, ConversationEntry>();
+// #2077: which content-store object each session's stored-refs list was last
+// evaluated against. Store updates are immutable (storeOriginal returns a new
+// object), so a changed object identity is the exact signal that the refs
+// list needs re-evaluation — an unchanged-view resend can skip even the refs
+// walk. Restored sessions are fresh objects, so their first remember
+// re-evaluates automatically.
+const snapshotRefsEvaluatedStore = new WeakMap<Session, unknown>();
 
 // #1158: one-shot "no model requests arrived" warnings, keyed by conversation
 // id. A tool call proves the model already answered, so an id with ZERO model
@@ -474,59 +418,6 @@ const WARNED_NO_MODEL_REQUESTS_CAP = 4096;
 /** #1685 freshness window for single-active arbitration — same scale as the
  *  tool-witness TTL in tool-ring.ts. */
 const WITNESS_TTL_MS_PLUGIN = 10 * 60 * 1000;
-
-// #4661: quiet window for stale-binding diagnosis. Hosts that pin a static
-// session id into their MCP shim (ZCode's BILI_CONVERSATION_ID config pin; a
-// CLAUDE_CODE_SESSION_ID captured before a host resume) keep querying a
-// session that no longer receives model traffic while the host's REAL
-// conversation runs under a new id — every tool then answers from the frozen
-// old ledger with zero diagnostics. A bound session quiet past this window
-// (or never seen in this process) while ANOTHER non-restored session has
-// strictly newer model traffic is flagged as a suspected stale binding.
-const STALE_BINDING_QUIET_MS = 15 * 60 * 1000;
-
-// #4661: evidence floor for sessions never touched by a model request in THIS
-// process — their quiet window is measured from proxy start, not the epoch
-// (traffic before a restart is invisible here, so claiming "quiet for 365d"
-// would be dishonest).
-const STALE_BINDING_PROCESS_START_MS = Date.now();
-
-// #4661: one-shot warn log per bound conversation (same rate-limit shape as
-// warnedNoModelRequests).
-const warnedStaleBindings = new Set<string>();
-const WARNED_STALE_BINDINGS_CAP = 4096;
-
-type StaleBindingDiagnosis = {
-    /** The conversation id the caller sent (the suspected stale binding). */
-    boundConversationId: string;
-    /** The session whose runtime traffic evidence says it is the live one. */
-    candidateSessionId: string;
-    /** The candidate's registered conversation id when one exists. */
-    candidateConversationId?: string;
-    /** Milliseconds since the bound session's last model request in this
-     *  process (never-seen sessions measure from proxy start). */
-    quietMs: number;
-};
-
-function staleBindingDiagnosis(bound: Session, boundConversationId: string, now: number): StaleBindingDiagnosis | undefined {
-    const boundAt = bound.lastModelRequestAt ?? STALE_BINDING_PROCESS_START_MS;
-    if (now - boundAt < STALE_BINDING_QUIET_MS) return undefined;
-    let best: Session | undefined;
-    for (const s of listSessions()) {
-        if (s.id === bound.id || s.restored === true) continue;
-        const at = s.lastModelRequestAt;
-        if (at !== undefined && at > boundAt && (best === undefined || at > (best.lastModelRequestAt ?? 0))) best = s;
-    }
-    if (!best) return undefined;
-    return { boundConversationId, candidateSessionId: best.id, candidateConversationId: conversationIdForSession(best.id), quietMs: now - boundAt };
-}
-
-function formatQuietMs(ms: number): string {
-    const min = Math.max(1, Math.round(ms / 60000));
-    if (min < 60) return `${min} min`;
-    const h = Math.floor(min / 60);
-    return `${h}h ${min % 60}m`;
-}
 
 // The conversationId → session mapping is in-memory. Persist it so a resumed
 // or restarted proxy can still resolve /acp + tool calls to the (persisted)
@@ -749,7 +640,7 @@ export function preparePluginWireMetadata(rawWire: Buffer, parsedWire: unknown):
 /** Keep the last prepare()'s view for a plugin session so tool-API execution
  *  sees the exact refs the model was shown (mirrors the wire-mode loop, which
  *  runs executeProxyTool against prepared.processedMessages). */
-export function rememberPluginMessages(sessionId: string, processed: CoreMessage[], original: CoreMessage[], nudge?: NudgeDecision, rawWire?: Buffer | PluginWireMetadata, provenance?: MessageProvenanceEntries): void {
+export function rememberPluginMessages(sessionId: string, processed: CoreMessage[], original: CoreMessage[], nudge?: NudgeDecision, rawWire?: Buffer | PluginWireMetadata): void {
     // #1307: auxiliary requests (auto-review / classifier prompts) bound to the
     // same session key can carry a normal output budget and any message count,
     // so both the ≤200 heuristic and size-based guards are proxies that a new
@@ -775,7 +666,7 @@ export function rememberPluginMessages(sessionId: string, processed: CoreMessage
             if (!incoming.some((m) => knownIds.has(m.id))) return;
         }
     }
-    transient.pluginMessages = { processed, original, nudge, provenance };
+    transient.pluginMessages = { processed, original, nudge };
     if (typeof session.metadata.pluginAgent === "string" && original.length > 0) {
         // #2077: copy-on-write snapshot maintenance. A raw id is a SHA-256 of
         // the message identity plus a deterministic within-conversation
@@ -853,6 +744,22 @@ export function rememberPluginMessages(sessionId: string, processed: CoreMessage
                 changed = true;
             }
         }
+        // The refs list must re-evaluate whenever the store object changed —
+        // CCR can gain entries between remembers without any history change,
+        // and the fork-time fail-closed check reads this list against the
+        // CURRENT store.
+        const storeChanged = snapshotRefsEvaluatedStore.get(session) !== session.contentStore;
+        if (changed || storeChanged) {
+            const previousRefs = session.metadata.publicSnapshotStoredRefs;
+            session.metadata.publicSnapshotStoredRefs = [...new Set([
+                ...(Array.isArray(previousRefs) ? previousRefs : []),
+                ...(session.pluginSnapshot ?? []).flatMap((m) => {
+                    const ref = session.state.messageRefs.byRaw[m.id];
+                    return ref && session.contentStore?.byRef[ref] ? [ref] : [];
+                }),
+            ])];
+            snapshotRefsEvaluatedStore.set(session, session.contentStore);
+        }
         if (rawWire !== undefined) {
             // The handler captures this evidence before forwarding so it need
             // not retain the raw body. Buffer callers keep the hash-gated parse.
@@ -878,7 +785,7 @@ export function rememberPluginMessages(sessionId: string, processed: CoreMessage
                 }
             }
         }
-        if (changed) markDirty(session);
+        if (changed || storeChanged) markDirty(session);
     }
 }
 
@@ -890,7 +797,7 @@ export function rememberPluginMessages(sessionId: string, processed: CoreMessage
 // (server.ts binding step): that session becomes plugin-mode (native tools,
 // wire injection suppressed) and the conversation id becomes its tool-API key
 // — no x-bili-plugin headers required.
-type PendingPluginRegister = { conversationId: string; agent: string; ts: number; parentConversationId?: string; cwd?: string };
+type PendingPluginRegister = { conversationId: string; agent: string; ts: number; parentConversationId?: string };
 
 /** Runtime-info protocol entry (#955): what the client's OWN config says it
  *  will run — reported at plugin bootstrap and on model switch, before (and
@@ -951,7 +858,7 @@ export function pluginRuntimeInfoFor(agent: string | undefined, model: string | 
 const CHILD_CONVERSATION_SUFFIX = /:(?:side(?::conversation)?|sub):[^:]+$/;
 const MAX_CHILD_CONVERSATION_DEPTH = 4;
 
-export function parentConversationId(conversationId: string): string | undefined {
+function parentConversationId(conversationId: string): string | undefined {
     const parent = conversationId.replace(CHILD_CONVERSATION_SUFFIX, "");
     return parent !== conversationId && parent.length > 0 ? parent : undefined;
 }
@@ -1047,7 +954,7 @@ export function handlePluginAttribution(payload: string, res: import("node:http"
         res.end(JSON.stringify({ ok: false, error: "invalid JSON" }));
         return;
     }
-    const body = parsed as { agent?: unknown; state?: unknown; refusals?: unknown; since?: unknown; error?: unknown; endpoint?: unknown; wedged?: unknown };
+    const body = parsed as { agent?: unknown; state?: unknown; refusals?: unknown; since?: unknown; error?: unknown; endpoint?: unknown };
     const str = (v: unknown, max: number) => (typeof v === "string" && v.length > 0 && v.length <= max ? v : undefined);
     const nonNeg = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.floor(v) : undefined);
     const agent = str(body.agent, 64);
@@ -1058,89 +965,15 @@ export function handlePluginAttribution(payload: string, res: import("node:http"
     }
     const error = str(body.error, 300);
     const endpoint = str(body.endpoint, 200);
-    // #5066: strict boolean — a truthy string must not light the wedged banner.
-    const wedged = typeof body.wedged === "boolean" ? body.wedged : undefined;
     recordAttributionReport(agent, {
         state: body.state,
         refusals: nonNeg(body.refusals) ?? 0,
         since: nonNeg(body.since) ?? 0,
         ...(error !== undefined ? { error } : {}),
         ...(endpoint !== undefined ? { endpoint } : {}),
-        ...(wedged === true ? { wedged: true } : {}),
     });
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({ ok: true }));
-}
-
-// #3714: a host plugin reports model-shaped URLs its fetch gate did not recognize
-// (sent DIRECT, never reaching this proxy). Inputs are bounded so a pathological
-// host cannot grow memory or bloat the status wire; latest report wins per agent.
-const UNROUTED_PATH_MAX = 512;
-const UNROUTED_PATH_CAP = 256;
-
-export function handlePluginUnrouted(payload: string, res: import("node:http").ServerResponse): void {
-    let parsed: unknown;
-    try {
-        parsed = JSON.parse(payload);
-    } catch {
-        res.writeHead(400, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: false, error: "invalid JSON" }));
-        return;
-    }
-    const body = parsed as { agent?: unknown; paths?: unknown };
-    const str = (v: unknown, max: number) => (typeof v === "string" && v.length > 0 && v.length <= max ? v : undefined);
-    const agent = str(body.agent, 64);
-    if (agent === undefined || !Array.isArray(body.paths)) {
-        res.writeHead(400, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: false, error: "agent and paths[] are required" }));
-        return;
-    }
-    const cleaned: string[] = [];
-    for (const p of body.paths) {
-        if (typeof p !== "string") continue;
-        const v = p.trim();
-        if (v.length === 0 || v.length > UNROUTED_PATH_MAX || cleaned.includes(v)) continue;
-        cleaned.push(v);
-        if (cleaned.length >= UNROUTED_PATH_CAP) break;
-    }
-    recordUnroutedReport(agent, cleaned);
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ ok: true }));
-}
-
-/** Report a host-detected direct model endpoint. */
-export function handlePluginBypass(payload: string, res: import("node:http").ServerResponse): void {
-    let parsed: unknown;
-    try {
-        parsed = JSON.parse(payload);
-    } catch {
-        res.writeHead(400, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: false, error: "invalid JSON" }));
-        return;
-    }
-    const body = parsed as { url?: unknown };
-    const url = typeof body.url === "string" && body.url.length > 0 && body.url.length <= 2048 ? body.url : undefined;
-    if (url === undefined) {
-        res.writeHead(400, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: false, error: "url (<=2048 chars) is required" }));
-        return;
-    }
-    logUnroutedModelEndpoint(url);
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ ok: true }));
-}
-
-// #3714: when the instance has host-reported direct-through-unrecognized
-// endpoints, an unknown-conversation 404 (no model request ever arrived) is very
-// likely THAT cause — name the endpoints instead of leaving the reply generic.
-// Instance-level evidence: it says what this instance observed, not a per-id claim.
-const UNROUTED_NOTE_MAX = 8;
-function directThroughUnroutedNote(): string {
-    const paths = unroutedPathsUnion();
-    if (paths.length === 0) return "";
-    const shown = paths.slice(0, UNROUTED_NOTE_MAX).join(", ");
-    const more = paths.length > UNROUTED_NOTE_MAX ? ` (+${paths.length - UNROUTED_NOTE_MAX} more)` : "";
-    return ` NOTE: on this instance, model traffic was observed going DIRECT (uncompressed) through unrecognized endpoint(s) — ${shown}${more} — which bypass the proxy entirely, so this conversation has no compressible history here. To compress such an endpoint, declare it via modelEndpointPatterns (#1295)`;
 }
 
 const MAX_PENDING_REGISTERS = 64;
@@ -1153,7 +986,7 @@ const pendingRegisters: PendingPluginRegister[] = [];
  *  false` (headless codex spawn) means requests carry no matching id — bind
  *  the next NEW session instead. Splitting the two keeps a foreign session
  *  from eating an identity registration it can never claim. */
-export function queuePluginRegister(conversationId: string, agent: string, identity: boolean, parentConversationId?: string, cwd?: string): void {
+export function queuePluginRegister(conversationId: string, agent: string, identity: boolean, parentConversationId?: string): void {
     if (!identity) {
         for (let i = 0; i < pendingRegisters.length; i++) {
             if (pendingRegisters[i]!.conversationId === conversationId) {
@@ -1161,14 +994,14 @@ export function queuePluginRegister(conversationId: string, agent: string, ident
                 break;
             }
         }
-        pendingRegisters.push({ conversationId, agent, ts: Date.now(), ...(parentConversationId ? { parentConversationId } : {}), ...(cwd ? { cwd } : {}) });
+        pendingRegisters.push({ conversationId, agent, ts: Date.now(), ...(parentConversationId ? { parentConversationId } : {}) });
         while (pendingRegisters.length > MAX_PENDING_REGISTERS) pendingRegisters.shift();
     } else {
         // #2408: a parent declaration is sticky for a conversation — a
         // follow-up register WITHOUT one (claude's MCP shim re-registering the
         // session the fork hook already declared) must not erase it.
         const parent = parentConversationId ?? registeredIds.get(conversationId)?.parentConversationId;
-        registeredIds.set(conversationId, { agent, ...(parent ? { parentConversationId: parent } : {}), ...(cwd ? { cwd } : {}) });
+        registeredIds.set(conversationId, { agent, ...(parent ? { parentConversationId: parent } : {}) });
         while (registeredIds.size > MAX_PENDING_REGISTERS) {
             const oldest = registeredIds.keys().next().value;
             if (oldest !== undefined) registeredIds.delete(oldest);
@@ -1198,23 +1031,14 @@ export function takePendingPluginRegister(
     const index = pendingRegisters.findIndex(eligible);
     return index < 0 ? undefined : pendingRegisters.splice(index, 1)[0];
 }
-const registeredIds = new Map<string, { agent: string; parentConversationId?: string; cwd?: string }>();
-
-/** A shared provider key naming an OMP parent cannot identify which fork sent a legacy turn. */
-export function hasRegisteredOmpChild(parent: unknown): boolean {
-    if (typeof parent !== "string" || !parent) return false;
-    for (const entry of registeredIds.values()) {
-        if (entry.agent === "omp" && entry.parentConversationId === parent) return true;
-    }
-    return false;
-}
+const registeredIds = new Map<string, { agent: string; parentConversationId?: string }>();
 
 /** Identity-driven binding (#162): hosts whose model requests carry the SAME
  *  id the MCP shell registered (claude code: every request has
  *  x-claude-code-session-id === CLAUDE_CODE_SESSION_ID === the registered
  *  conversation id) bind the moment any of their requests shows up — no
  *  ordering race with the shell's initialize. */
-export function consumePluginRegisterFor(conversationId: string): { agent: string; parentConversationId?: string; cwd?: string } | undefined {
+export function consumePluginRegisterFor(conversationId: string): { agent: string; parentConversationId?: string } | undefined {
     const entry = registeredIds.get(conversationId);
     if (entry !== undefined) {
         // The registration describes the CONVERSATION, not a one-shot token:
@@ -1230,9 +1054,9 @@ export function consumePluginRegisterFor(conversationId: string): { agent: strin
 }
 
 export function handlePluginRegister(payload: string, res: import("node:http").ServerResponse): void {
-    let parsed: { conversationId?: unknown; agent?: unknown; identity?: unknown; parentConversationId?: unknown; cwd?: unknown };
+    let parsed: { conversationId?: unknown; agent?: unknown; identity?: unknown; parentConversationId?: unknown };
     try {
-        parsed = JSON.parse(payload) as { conversationId?: unknown; agent?: unknown; identity?: unknown; cwd?: unknown };
+        parsed = JSON.parse(payload) as { conversationId?: unknown; agent?: unknown; identity?: unknown };
     } catch {
         res.writeHead(400, { "content-type": "application/json" });
         res.end(JSON.stringify({ ok: false, error: "invalid JSON body" }));
@@ -1249,10 +1073,7 @@ export function handlePluginRegister(payload: string, res: import("node:http").S
     // conversation the proxy should seed this conversation from.
     let parentConversationId = typeof parsed.parentConversationId === "string" ? parsed.parentConversationId.trim() : "";
     if (parentConversationId === conversationId) parentConversationId = "";
-    // #1406: optional client project directory (launcher lanes can't stamp
-    // headers); validated like every other external field.
-    const cwd = sanitizeClientCwd(parsed.cwd);
-    queuePluginRegister(conversationId, agent, parsed.identity === true, parentConversationId || undefined, cwd);
+    queuePluginRegister(conversationId, agent, parsed.identity === true, parentConversationId || undefined);
     res.end(JSON.stringify({ ok: true, conversationId, agent }));
 }
 
@@ -1284,64 +1105,9 @@ export function handlePluginCompact(payload: string, res: import("node:http").Se
         }));
         return;
     }
-    markCompactionBoundary(session, { cause: "client-announced-compaction", source: "plugin-compact-endpoint" });
+    markCompactionBoundary(session);
     if (entry) entry.lastSeen = Date.now();
     res.end(JSON.stringify({ ok: true, conversationId }));
-}
-
-// #6199: the last preflight call of each plugin session, kept in memory so
-// the host can ask for the fold before its own compaction runs. The request
-// it carries (headers included) is replaced by the session's next request and
-// dropped with the session; it is never logged, persisted or served.
-type RetainedPreflight = (res: ServerResponse) => Promise<"folded" | "unchanged" | "failed">;
-const retainedPreflight = new WeakMap<Session, RetainedPreflight>();
-
-export function retainPreflight(session: Session, run: RetainedPreflight): void {
-    retainedPreflight.set(session, run);
-}
-
-/** The host's compaction is about to run (pi session_before_compact): walk
- *  the session's last request through preflight now. Answers 200 with
- *  {folded} or {skipped}; the walk may hold the socket with whitespace before
- *  the JSON, as preflight holds a non-streaming client. */
-export async function handlePluginCompress(payload: string, res: ServerResponse): Promise<void> {
-    const answer = (status: number, body: Record<string, unknown>): void => {
-        if (res.writableEnded || res.destroyed) return;
-        if (!res.headersSent) res.writeHead(status, { "content-type": "application/json" });
-        res.end(JSON.stringify(body));
-    };
-    let parsed: { conversationId?: unknown };
-    try {
-        parsed = JSON.parse(payload) as { conversationId?: unknown };
-    } catch {
-        answer(400, { ok: false, error: "invalid JSON body" });
-        return;
-    }
-    const conversationId = typeof parsed.conversationId === "string" ? parsed.conversationId.trim() : "";
-    if (!conversationId) {
-        answer(400, { ok: false, error: "conversationId is required" });
-        return;
-    }
-    const { session } = resolveConversation(conversationId);
-    if (!session) {
-        answer(404, { ok: false, error: `unknown plugin conversation id "${conversationId}"` });
-        return;
-    }
-    const run = retainedPreflight.get(session);
-    if (run === undefined) {
-        answer(200, { ok: true, conversationId, skipped: "no-request" });
-        return;
-    }
-    acquireInFlight(session);
-    try {
-        const outcome = await withSessionLock(session, () => run(res));
-        answer(200, outcome === "failed" ? { ok: false, conversationId, error: "preflight could not fold" } : { ok: true, conversationId, folded: outcome === "folded" });
-    } catch (err) {
-        loggerLog("warn", `[${session.id}] /__bili/plugin/compress: preflight threw ${err instanceof Error ? err.name : typeof err}`);
-        answer(500, { ok: false, conversationId, error: "preflight threw" });
-    } finally {
-        releaseInFlight(session);
-    }
 }
 
 // #2322: the host named the conversation (pi /name) — remember it as the
@@ -1391,70 +1157,13 @@ export function handlePluginSessionName(payload: string, res: import("node:http"
     res.end(JSON.stringify({ ok: true, conversationId }));
 }
 
-// #2935: host-side conversation deletion (dsh / other agents) co-deletes this
-// conversation's compression artifacts. Loopback-gated like every /__bili/
-// route (src/server/admin.ts). Fires only for THIS conversation's own sessions
-// plus its persona forks (<id>|sub:*); independent child conversations keep
-// their own ids and are left alone. Fire-and-forget friendly: always 200 with
-// what was actually removed, even when nothing was resident (idempotent no-op),
-// because the caller is a periodic reconcile that must not treat "nothing here"
-// as an error.
-export function handlePluginDelete(payload: string, res: import("node:http").ServerResponse): void {
-    let parsed: { conversationId?: unknown };
-    try {
-        parsed = JSON.parse(payload) as { conversationId?: unknown };
-    } catch {
-        res.writeHead(400, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: false, error: "invalid JSON body" }));
-        return;
-    }
-    const conversationId = typeof parsed.conversationId === "string" ? parsed.conversationId.trim() : "";
-    if (!conversationId) {
-        res.writeHead(400, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: false, error: "conversationId is required" }));
-        return;
-    }
-    void (async () => {
-        const resident = listSessions();
-        const targets = new Set<string>();
-        for (const s of resident) if (s.id === conversationId) targets.add(s.id);
-        for (const id of personaForkIds(conversationId, resident)) targets.add(id);
-        // The map may bind this conversation to a session whose id differs from
-        // the verbatim id (canonical/pck alias) — sweep that too.
-        const entry = conversations.get(conversationId);
-        if (entry) {
-            const bound = peekSession(entry.sessionId) ?? findSessionByCanonicalId(entry.sessionId);
-            if (bound) targets.add(bound.id);
-        }
-        const canonical = findSessionByCanonicalId(conversationId);
-        if (canonical) targets.add(canonical.id);
-        const deleted: string[] = [];
-        const deferred: string[] = [];
-        for (const id of [...targets]) {
-            const outcome = await deleteSessionArtifacts(id);
-            if (outcome.deleted) deleted.push(id);
-            else deferred.push(id);
-        }
-        for (const key of [...conversations.keys()]) {
-            if (key === conversationId || key.startsWith(`${conversationId}|sub:`)) conversations.delete(key);
-        }
-        flushConversations();
-        loggerLog("info", `[plugin-delete] conversation ${conversationId}: deleted=[${deleted.join(", ")}] deferred=[${deferred.join(", ")}]`);
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: true, conversationId, deleted, deferred }));
-    })().catch((err: unknown) => {
-        res.writeHead(500, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
-    });
-}
-
 // #1685: the conversation_id tool parameter is GONE from the manifest — the
 // model must never see or echo a conversation id (zero-injection identity:
 // the proxy routes by outbound tool_use witness / body id / single-active
 // arbitration; see tool-ring.ts). Wire-mode injection serves the kernel
 // constants directly, which never carried the param.
 
-export function handlePluginManifest(res: import("node:http").ServerResponse, config: Config, toolPrompts?: ToolPrompts, maxToolDurationMs?: number): void {
+export function handlePluginManifest(res: import("node:http").ServerResponse, config: Config, toolPrompts?: ToolPrompts): void {
     // #1192: hosts register whatever the manifest serves verbatim (pi/omp/dsh/
     // opencode native plugins, MCP shims), so advertising an opt-in tool this
     // proxy's config leaves disabled guarantees a rejected call the moment the
@@ -1479,12 +1188,25 @@ export function handlePluginManifest(res: import("node:http").ServerResponse, co
     const blockOpsOn = blockOpsEnabled(config);
     const blockOps = blockOpsOn ? blockOpsTools() : undefined;
     const rulesOn = rulesEnabled(config);
+    // [#1271] acp_retrieve is advertised only while the base config enables CCR (same
+    // #1192 conservative rule as absorb/acp_rule). The proxy wires it on the anthropic/
+    // openai lanes in plugin mode; the responses wire is deliberately NOT advertised —
+    // that proxy disarms CCR there, so advertising would break #1192.
+    const ccrOn = config.ccr?.enabled === true;
+    const ccrName = config.ccr?.toolName ?? RETRIEVE_TOOL_NAME;
+    const ccrTools = ccrOn ? retrieveToolsFor(ccrName) : undefined;
     // #3400: acp_read_original_image restores the full-resolution original of a
-    // downscaled image from local session storage. Advertised only while the base
-    // knob enables the rescale pass (disabled ⇒ no [bili] note ever names it, so a
-    // registered copy could only be dead weight). Execution stays always-allowed:
-    // it is an idempotent local read, never a state mutation.
+    // downscaled image from local session storage. Same conservative #1192
+    // rule as acp_retrieve: advertised only while the base knob enables the
+    // rescale pass (disabled ⇒ no [bili] note ever names it, so a registered
+    // copy could only be dead weight). Execution stays always-allowed: it is
+    // an idempotent local read, never a state mutation.
     const rescaleOn = imageRescaleEnabled();
+    // #1712: decompress's startId/endId (range restore) executes only on CCR-armed
+    // sessions, so the manifest advertises them only when the base config enables
+    // CCR (#1345 plugin policy = base block verbatim) — same conservative #1192
+    // rule as acp_retrieve above. CCR-off manifests serve the no-range variants so
+    // a registered agent never sees range fields execution would refuse.
     const externalSummary = externalSummaryEnabled(config);
     // #3252: the manifest serves code-mode harnesses too (dsh registers the
     // dsh-bili plugin and its "PTC" preset renders these descriptions as the
@@ -1493,8 +1215,12 @@ export function handlePluginManifest(res: import("node:http").ServerResponse, co
     // harness will reject nor dodges the direct call native hosts expect.
     // #3243: the pack surface's tool descriptions (toolPrompts) override the
     // stock descriptions where a promptPack declares its own.
-    const acpAnthropic = withAcpNotes(withExternalSummaryTools(applyAcpToolOverrides(BILI_ACP_TOOLS_ANTHROPIC_NO_RANGE, toolPrompts), externalSummary), "binding");
-    const acpOpenai = withAcpNotesOpenAI(withExternalSummaryTools(applyAcpToolOverrides(BILI_ACP_TOOLS_OPENAI_NO_RANGE, toolPrompts), externalSummary), "binding");
+    const acpAnthropic = withAcpNotes(withExternalSummaryTools(applyAcpToolOverrides(ccrOn ? BILI_ACP_TOOLS_ANTHROPIC : BILI_ACP_TOOLS_ANTHROPIC_NO_RANGE, toolPrompts), externalSummary), "binding");
+    const acpOpenai = withAcpNotesOpenAI(withExternalSummaryTools(applyAcpToolOverrides(ccrOn ? BILI_ACP_TOOLS_OPENAI : BILI_ACP_TOOLS_OPENAI_NO_RANGE, toolPrompts), externalSummary), "binding");
+    // Responses wire: plugin mode structurally disarms CCR there (#1271 —
+    // PLUGIN_CCR_WIRES excludes it), so range restore can never execute for a
+    // registered agent on that wire — always the no-range variant, mirroring
+    // how ccrTools above is never spread into the responses array.
     const acpResponses = withAcpNotes(withExternalSummaryTools(applyAcpToolOverrides(BILI_ACP_TOOLS_RESPONSES_NO_RANGE, toolPrompts), externalSummary), "binding");
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({
@@ -1503,23 +1229,20 @@ export function handlePluginManifest(res: import("node:http").ServerResponse, co
         proxy: "billion-context",
         version: VERSION,
         commit: BUILD_COMMIT,
-        toolNames: [...PROXY_TOOL_NAMES, ...(absorbTools ? [absorbName] : []), ...(rulesOn ? [RULE_TOOL_NAME] : []), ...(rescaleOn ? [READ_ORIGINAL_IMAGE_TOOL_NAME] : []), ...(blockOpsOn ? [ACP_RETIRE_TOOL_NAME, ACP_RESTORE_TOOL_NAME, ACP_REWRITE_TOOL_NAME] : [])],
+        toolNames: [...PROXY_TOOL_NAMES, ...(absorbTools ? [absorbName] : []), ...(rulesOn ? [RULE_TOOL_NAME] : []), ...(ccrOn ? [ccrName] : []), ...(rescaleOn ? [READ_ORIGINAL_IMAGE_TOOL_NAME] : []), ...(blockOpsOn ? [ACP_RETIRE_TOOL_NAME, ACP_RESTORE_TOOL_NAME, ACP_REWRITE_TOOL_NAME] : [])],
         tools: {
-            anthropic: [...acpAnthropic, ...(absorbTools ? [absorbTools.anthropic] : []), ...(rulesOn ? [RULE_TOOL] : []), ...(rescaleOn ? [READ_ORIGINAL_IMAGE_TOOL] : []), ...(blockOps ? blockOps.anthropic : [])],
-            openai: [...acpOpenai, ...(absorbTools ? [absorbTools.openai] : []), ...(rulesOn ? [RULE_TOOL_OPENAI] : []), ...(rescaleOn ? [READ_ORIGINAL_IMAGE_TOOL_OPENAI] : []), ...(blockOps ? blockOps.openai : [])],
+            anthropic: [...acpAnthropic, ...(absorbTools ? [absorbTools.anthropic] : []), ...(rulesOn ? [RULE_TOOL] : []), ...(ccrTools ? [ccrTools.anthropic] : []), ...(rescaleOn ? [READ_ORIGINAL_IMAGE_TOOL] : []), ...(blockOps ? blockOps.anthropic : [])],
+            openai: [...acpOpenai, ...(absorbTools ? [absorbTools.openai] : []), ...(rulesOn ? [RULE_TOOL_OPENAI] : []), ...(ccrTools ? [ccrTools.openai] : []), ...(rescaleOn ? [READ_ORIGINAL_IMAGE_TOOL_OPENAI] : []), ...(blockOps ? blockOps.openai : [])],
             responses: [...acpResponses, ...(absorbTools ? [absorbTools.responses] : []), ...(rulesOn ? [RULE_TOOL_RESPONSES] : []), ...(rescaleOn ? [READ_ORIGINAL_IMAGE_TOOL_RESPONSES] : []), ...(blockOps ? blockOps.responses : [])],
         },
-        headers: { agent: PLUGIN_AGENT_HEADER, conversation: PLUGIN_CONVERSATION_HEADER, contextWindow: PLUGIN_CONTEXT_WINDOW_HEADER, maxOutput: PLUGIN_MAX_OUTPUT_HEADER, model: PLUGIN_MODEL_HEADER, instructionsMutable: PLUGIN_INSTRUCTIONS_MUTABLE_HEADER, compression: PLUGIN_COMPRESSION_HEADER, dshMessageTimes: DSH_MESSAGE_TIMES_HEADER },
+        headers: { agent: PLUGIN_AGENT_HEADER, conversation: PLUGIN_CONVERSATION_HEADER, contextWindow: PLUGIN_CONTEXT_WINDOW_HEADER, maxOutput: PLUGIN_MAX_OUTPUT_HEADER, model: PLUGIN_MODEL_HEADER, instructionsMutable: PLUGIN_INSTRUCTIONS_MUTABLE_HEADER, compression: PLUGIN_COMPRESSION_HEADER },
         toolEndpoint: "/__bili/plugin/tool",
         statusEndpoint: "/__bili/plugin/status",
         runtimeInfoEndpoint: "/__bili/plugin/runtime-info",
         // #2652: maxToolDurationMs = the budget's totalTimeoutMs ceiling, so agent-side
         // bridges size their compress-call HTTP wait to the real server bound instead of a
         // fixed constant. Absent when the chain is off (classic summaries commit locally).
-        // #8156: the caller passes the max over ALL statically-known chains (global +
-        // every provider/model) when it has the raw cascade; the fallback reads the
-        // resolved global config only (test harnesses / embeds without route context).
-        capabilities: { ...(externalSummary ? { externalSummary: { enabled: true, summaryOptional: true, submittedSummary: "hint", maxToolDurationMs: maxToolDurationMs ?? externalSummaryMaxToolDurationMs(config) } } : {}), fork: { protocolVersion: 2, acceptsProtocolVersions: [1, 2], endpoint: "/__bili/plugin/fork", snapshotEndpoint: "/__bili/plugin/snapshot" }, hostIdChannel: { bodyField: HOSTID_BODY_FIELD, maxUnits: HOSTID_MAX_UNITS } },
+        capabilities: { ...(externalSummary ? { externalSummary: { enabled: true, summaryOptional: true, submittedSummary: "hint", maxToolDurationMs: externalSummaryMaxToolDurationMs(config) } } : {}), fork: { protocolVersion: 2, acceptsProtocolVersions: [1, 2], durableFork: true, endpoint: "/__bili/plugin/fork", snapshotEndpoint: "/__bili/plugin/snapshot" } },
     }));
 }
 
@@ -1559,9 +1282,6 @@ function conversationIdForSession(sessionId: string): string | undefined {
  *  on lookup; unknown ids still create no session. */
 export function resolveConversation(conversationId: string): { session: Session | undefined; entry?: ConversationEntry } {
     let entry = conversations.get(conversationId);
-    if (registeredIds.get(conversationId)?.agent === "omp") {
-        return { session: peekSession(conversationId), entry: entry?.sessionId === conversationId ? entry : undefined };
-    }
     let session = peekSession(conversationId) ?? (entry ? peekSession(entry.sessionId) : undefined);
     if (!session) {
         session = findSessionByCanonicalId(conversationId);
@@ -1605,6 +1325,8 @@ function comparableHistory(value: unknown): boolean {
 }
 type ForkRequest = {
     protocolVersion: 1 | 2;
+    comparison?: "raw";
+    durableFork?: { messages: { rawId: string; identityHash: string }[] };
     parentConversationId: string;
     childConversationId: string;
     parentRevision: string;
@@ -1643,20 +1365,6 @@ function forkToolIsError(message: CoreMessage): boolean {
     return (message as CoreMessage & { toolIsError?: boolean }).toolIsError === true;
 }
 
-// #5122/#5123: must stay byte-identical to src/agent/fork-adopt.ts
-// forkCanonicalText + forkMessageIdentityHash. Serialization/projection noise
-// must not truncate fork prefix matching on either side of the wire: a
-// reasoning cell and a text cell with the same text ARE the same history cell
-// (hosts re-project reasoning↔text), and re-stringified tool-call arguments
-// differ only in whitespace. Signed-thinking cells stay distinguished because
-// their carrier rides thinkingSignature / googleThoughtSignature below.
-function forkCanonicalText(text: unknown, contentType: unknown): unknown {
-    if (contentType === "tool-call" && typeof text === "string") {
-        try { return JSON.stringify(JSON.parse(text)); } catch { return text; }
-    }
-    return text ?? null;
-}
-
 // Fork identity digests ONLY fields present on BOTH sides of the comparison:
 // the parent snapshot cells AND the child's replayed bytes re-projected at
 // ingress. thinkingTokens is deliberately EXCLUDED — the host projects it onto
@@ -1678,22 +1386,116 @@ function redactedPayloadDigest(message: CoreMessage): string | null {
 
 export function forkMessageIdentityHash(message: CoreMessage): string {
     const m = message as CoreMessage & { thinkingSignature?: string; googleThoughtSignature?: string };
-    return forkHash([m.role, forkCanonicalText(m.text, m.contentType), m.toolName ?? null, m.toolCallId ?? null, m.thinkingSignature ?? null, m.googleThoughtSignature ?? null, m.summaryOfBlockId ?? null, forkToolIsError(m), redactedPayloadDigest(m)]);
+    return forkHash([m.role, m.contentType, m.text ?? null, m.toolName ?? null, m.toolCallId ?? null, m.thinkingSignature ?? null, m.googleThoughtSignature ?? null, m.summaryOfBlockId ?? null, forkToolIsError(m), redactedPayloadDigest(m)]);
+}
+
+function durableResponsesPayload(message: CoreMessage & Record<string, unknown>): unknown {
+    const value = message.rawResponsesItem;
+    if (!value || typeof value !== "object" || Array.isArray(value)) return value ?? null;
+    const item = value as Record<string, unknown>;
+    const keysOnly = (keys: string[]) => Object.keys(item).every((key) => keys.includes(key));
+    if (item.type === "function_call" && message.contentType === "tool-call" && item.name === message.toolName && item.arguments === message.text && keysOnly(["type", "id", "status", "call_id", "name", "arguments"])) return null;
+    if (item.type === "function_call_output" && message.contentType === "tool-result" && typeof item.output === "string" && item.output === message.text && keysOnly(["type", "id", "status", "call_id", "output"])) return null;
+    if (item.type === "message" && item.role === message.role && message.contentType === "text" && keysOnly(["type", "id", "status", "phase", "role", "content"])) {
+        if (typeof item.content === "string" && item.content === message.text) return null;
+        if (Array.isArray(item.content) && item.content.every((part: unknown) => {
+            if (!part || typeof part !== "object" || Array.isArray(part)) return false;
+            const p = part as Record<string, unknown>;
+            return ["input_text", "output_text", "text"].includes(String(p.type)) && typeof p.text === "string" &&
+                Object.keys(p).every((key) => ["type", "text", "annotations"].includes(key)) &&
+                (p.annotations === undefined || (Array.isArray(p.annotations) && p.annotations.length === 0));
+        }) && item.content.map((part: { text: string }) => part.text).join("") === message.text) return null;
+    }
+    return item;
+}
+
+export function forkDurableMessageIdentityHash(message: CoreMessage): string {
+    const m = message as CoreMessage & Record<string, unknown>;
+    return forkHash([
+        m.role, m.contentType, m.text ?? null, m.toolName ?? null,
+        m.contentType === "tool-call" || m.contentType === "tool-result" ? null : m.toolCallId ?? null,
+        m.thinkingSignature ?? null, m.googleThoughtSignature ?? null, m.summaryOfBlockId ?? null, m.toolIsError === true,
+        ...["rawAnthropicBlock", "rawAnthropicMessage", "rawOpenaiMessage", "rawOpenaiContent", "rawOpenaiContentParts", "rawGoogleParts", "imageBase64", "imageMediaType", "imagePart", "reasoningContent", "reasoningPresent", "originalRole"].map((key) => m[key] ?? null),
+        durableResponsesPayload(m),
+    ]);
+}
+
+function durablePairedPayload(message: CoreMessage): CoreMessage | null {
+    const m = message as CoreMessage & Record<string, unknown>;
+    const normalized = { ...m };
+    const isCall = m.contentType === "tool-call";
+    const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
+    const normalizeId = (value: Record<string, unknown>, key: string): Record<string, unknown> | null => {
+        if (value[key] === undefined) return value;
+        return value[key] === m.toolCallId ? { ...value, [key]: null } : null;
+    };
+    if (record(m.rawAnthropicBlock) && m.rawAnthropicBlock.type === (isCall ? "tool_use" : "tool_result")) {
+        normalized.rawAnthropicBlock = normalizeId(m.rawAnthropicBlock, isCall ? "id" : "tool_use_id");
+        if (normalized.rawAnthropicBlock === null) return null;
+    }
+    if (record(m.rawResponsesItem) && (isCall ? ["function_call", "custom_tool_call"] : ["function_call_output", "custom_tool_call_output"]).includes(String(m.rawResponsesItem.type))) {
+        normalized.rawResponsesItem = normalizeId(m.rawResponsesItem, "call_id");
+        if (normalized.rawResponsesItem === null) return null;
+    }
+    if (Array.isArray(m.rawGoogleParts)) {
+        const parts: unknown[] = [];
+        const key = isCall ? "functionCall" : "functionResponse";
+        for (const part of m.rawGoogleParts) {
+            if (!record(part) || !record(part[key])) { parts.push(part); continue; }
+            const value = normalizeId(part[key], "id");
+            if (value === null) return null;
+            parts.push({ ...part, [key]: value });
+        }
+        normalized.rawGoogleParts = parts;
+    }
+    return normalized;
+}
+
+/** Empty hashes are unprovable tool edges, never reusable evidence. Callers
+ * sending a fork receipt omit them; server mirrors must not match empty hashes. */
+function forkDurableMessageIdentities(messages: CoreMessage[]): Array<{ rawId: string; identityHash: string }> {
+    const byToolId = new Map<string, number[]>();
+    const rawIdCounts = new Map<string, number>();
+    const identities = messages.map((message, index) => {
+        rawIdCounts.set(message.id, (rawIdCounts.get(message.id) ?? 0) + 1);
+        if (typeof message.toolCallId === "string" && message.toolCallId.length > 0) {
+            const indices = byToolId.get(message.toolCallId) ?? [];
+            indices.push(index);
+            byToolId.set(message.toolCallId, indices);
+        }
+        return {
+            rawId: message.id,
+            identityHash: message.contentType === "tool-call" || message.contentType === "tool-result" ? "" : forkDurableMessageIdentityHash(message),
+        };
+    });
+    for (const indices of byToolId.values()) {
+        if (indices.length !== 2) continue;
+        const [callIndex, resultIndex] = indices as [number, number];
+        const call = messages[callIndex]!;
+        const result = messages[resultIndex]!;
+        if (call.contentType !== "tool-call" || call.role !== "assistant" || result.contentType !== "tool-result" || result.role !== "tool" ||
+            typeof call.id !== "string" || call.id.length === 0 || typeof result.id !== "string" || result.id.length === 0 ||
+            rawIdCounts.get(call.id) !== 1 || rawIdCounts.get(result.id) !== 1 ||
+            typeof call.toolName !== "string" || call.toolName.length === 0 ||
+            (result.toolName !== undefined && result.toolName !== call.toolName)) continue;
+        const callPayload = durablePairedPayload(call);
+        const resultPayload = durablePairedPayload(result);
+        if (callPayload === null || resultPayload === null) continue;
+        const callHash = forkDurableMessageIdentityHash(callPayload);
+        const resultHash = forkDurableMessageIdentityHash(resultPayload);
+        identities[callIndex]!.identityHash = forkHash([callHash, ["paired-tool-result", result.id, resultHash]]);
+        identities[resultIndex]!.identityHash = forkHash([resultHash, ["paired-tool-call", call.id, callHash]]);
+    }
+    return identities;
 }
 
 /** #2077 CoW view equality for rememberPluginMessages' prefix walk: compares
- *  the RAW fields plus id — deliberately STRICTER than forkMessageIdentityHash,
- *  which is serialization-tolerant for fork matching (drops contentType,
- *  JSON-canonicalizes tool-call text, excludes the thinkingTokens value, rides
- *  signed content via thinkingSignature / googleThoughtSignature, digests the
- *  redacted_thinking payload). Keeping this byte-exact — including contentType
- *  and raw text — means a resent history that flips reasoning↔text or
- *  re-whitespace-strings a tool call still forces a fresh snapshot instead of
- *  retaining a stale one. An id prefix match alone would keep a stale snapshot
- *  when a resent history flips an adapter-attached flag (toolIsError) under
- *  unchanged ids — the snapshot must track every byte. If an adapter ever
- *  attaches a new runtime field, it MUST be added here (and to
- *  forkMessageIdentityHash if fork matching should see it). */
+ *  exactly the field set forkMessageIdentityHash digests, plus id. An id
+ *  prefix match alone would keep a stale snapshot when a resent history flips
+ *  an adapter-attached flag (toolIsError) under unchanged ids — the snapshot
+ *  must track every byte fork matching can see. If an adapter ever attaches a
+ *  new runtime field, it MUST be added here and to forkMessageIdentityHash
+ *  together. */
 // thinkingTokens compares PRESENCE only (see forkMessageIdentityHash: the
 // value itself is one-sided metering noise, re-derived every turn — comparing
 // it would stop the CoW walk at every stamped cell and replace the whole
@@ -1734,6 +1536,82 @@ function forkPrefixPreview(value: string): string {
  *  flags like toolIsError flipped under unchanged bytes), and structural shape
  *  changes (shorter replay, unmappable body). Any unexpected error stays
  *  fail-closed exactly as before. */
+export async function reconcilePublicForkInput(session: Session, protocol: WireProtocol, parsed: unknown): Promise<PublicForkPrefixVerdict | undefined> {
+    const receipt = session.metadata.publicForkReceipt as { durableInput?: { rawId: string; identityHash: string }[]; reasoningInput?: { rawId: string; identityHash: string }[] } | undefined;
+    if (!Array.isArray(receipt?.durableInput)) return undefined;
+    const incoming = incomingCoreMessages(protocol, parsed);
+    const identities = incoming ? forkDurableMessageIdentities(incoming) : [];
+    const seen = new Set<string>();
+    const repeated = new Set<string>();
+    for (const identity of identities) {
+        if (seen.has(identity.rawId)) repeated.add(identity.rawId);
+        seen.add(identity.rawId);
+    }
+    const actual = new Map(identities.map((m, index) => [m.rawId, { ...m, index }]));
+    const expected = new Map(receipt.durableInput.map((m, index) => [m.rawId, { ...m, index }]));
+    const reasoning = new Map(receipt.reasoningInput?.map((m) => [m.rawId, m.identityHash]));
+    const invalid = new Set(receipt.durableInput.filter((m) => {
+        const ref = session.state.messageRefs.byRaw[m.rawId];
+        const omittedReasoning = !actual.has(m.rawId) && reasoning.get(m.rawId) === m.identityHash;
+        return repeated.has(m.rawId) || !m.identityHash || (!omittedReasoning && actual.get(m.rawId)?.identityHash !== m.identityHash) || ref === undefined || (ref !== BLOCKED_REF && session.state.messageRefs.byRef[ref] !== m.rawId);
+    }).map((m) => m.rawId));
+    for (const omitted of receipt.reasoningInput ?? []) {
+        const ref = session.state.messageRefs.byRaw[omitted.rawId];
+        if (ref === undefined || (ref !== BLOCKED_REF && session.state.messageRefs.byRef[ref] !== omitted.rawId) ||
+            (actual.has(omitted.rawId) && (repeated.has(omitted.rawId) || actual.get(omitted.rawId)?.identityHash !== omitted.identityHash))) invalid.add(omitted.rawId);
+    }
+    const discarded = new Set<string>();
+    for (const block of session.state.blocks) {
+        const ordered = block.effectiveMessageIds.filter((id) => expected.has(id) && actual.has(id)).sort((a, b) => expected.get(a)!.index - expected.get(b)!.index);
+        if (block.effectiveMessageIds.some((id) => invalid.has(id)) || ordered.some((id, index) => index > 0 && actual.get(ordered[index - 1]!)!.index >= actual.get(id)!.index)) discarded.add(block.blockId);
+    }
+    for (let changed = true; changed;) {
+        changed = false;
+        for (const block of session.state.blocks) {
+            if (!discarded.has(block.blockId) && block.directBlockIds.some((id) => discarded.has(id))) {
+                discarded.add(block.blockId);
+                changed = true;
+            }
+        }
+    }
+    if (invalid.size === 0 && discarded.size === 0) return { ok: true };
+    session.state.blocks = session.state.blocks.filter((b) => !discarded.has(b.blockId));
+    for (const blockId of discarded) session.blockContents.delete(blockId);
+    const refs = new Set([...invalid].flatMap((id) => {
+        const ref = session.state.messageRefs.byRaw[id];
+        return ref && ref !== BLOCKED_REF ? [ref] : [];
+    }));
+    session.state.hiddenOrphanRefs = session.state.hiddenOrphanRefs?.filter((ref) => !refs.has(ref));
+    session.state.emergencyTruncateLatch = session.state.emergencyTruncateLatch?.filter((entry) => !refs.has(entry.ref));
+    session.state.renderDeferredRefs = session.state.renderDeferredRefs?.filter((ref) => !refs.has(ref));
+    session.state.deadRefs = session.state.deadRefs?.filter((ref) => !refs.has(ref));
+    if (session.state.viewLatches) session.state.viewLatches = Object.fromEntries(Object.entries(session.state.viewLatches).filter(([ref]) => !refs.has(ref)));
+    for (const ref of refs) delete session.state.tokenSnapshot[ref];
+    session.state.absorbed = session.state.absorbed?.filter((entry) => !invalid.has(entry.callMessageId) && !invalid.has(entry.resultMessageId) && (
+        (entry.absorbCallId !== undefined && incoming?.some((m) => m.contentType === "tool-call" && m.toolCallId === entry.absorbCallId)) ||
+        session.state.blocks.some((b) => b.active && !b.expanded && entry.summary.length > 0 && b.summary.includes(entry.summary))
+    ));
+    const store = contentStoreOf(session);
+    session.contentStore = cloneStoreForRefs(store, Object.keys(store.byRef).filter((ref) => !refs.has(ref))) ?? undefined;
+    session.contentStoreDirty = true;
+    session.metadata.publicSnapshotStoredRefs = Object.keys(session.contentStore?.byRef ?? {});
+    receipt.durableInput = receipt.durableInput.filter((m) => !invalid.has(m.rawId));
+    receipt.reasoningInput = receipt.reasoningInput?.filter((m) => !invalid.has(m.rawId));
+    session.pluginSnapshot = structuredClone(incoming ?? []);
+    session.lastMessages = structuredClone(session.pluginSnapshot);
+    session.lastMessagesFolded = false;
+    session.state.lastPassIds = session.pluginSnapshot.map((m) => m.id);
+    (session.transient ??= {}).pluginMessages = { processed: structuredClone(session.pluginSnapshot), original: structuredClone(session.pluginSnapshot) };
+    session.state.stats.tokensCompressed = session.state.blocks.filter((b) => b.active && !b.expanded).reduce((sum, b) => sum + b.compressedTokens, 0);
+    session.stats.contextTokens = prune(session.pluginSnapshot, session.state).reduce((sum, m) => sum + countMessageTokens(m), 0) + (typeof session.metadata.systemPromptTokens === "number" ? session.metadata.systemPromptTokens : 0);
+    session.stats.contextTokensSource = "estimate";
+    session.stats.localInputEstimate = session.stats.contextTokens;
+    markDirty(session);
+    await getStore().writeNow(session);
+    loggerLog("warn", `[fork-durable] ${session.id}: discarded ${discarded.size} inherited block(s) after input drift (${invalid.size} changed/missing identities)`);
+    return { ok: false, reason: `durable-input-drift (messages=${invalid.size} blocks=${discarded.size})` };
+}
+
 export function publicForkInputCheck(session: Session, protocol: WireProtocol, parsed: unknown): PublicForkPrefixVerdict {
     const prefix = session.pluginSnapshot;
     if (session.metadata.publicForkReceipt === undefined) return { ok: false, reason: "receipt-missing" };
@@ -1768,7 +1646,7 @@ export function publicForkInputCheck(session: Session, protocol: WireProtocol, p
 
 /** Cheap, cache-backed read of the fork parentRevision. forkSnapshot() is a
  *  pure function of the session content and status polling would otherwise
- *  re-hash the entire history (plus the store, payload by payload) on
+ *  re-hash the entire history (plus the CCR store, payload by payload) on
  *  every call (#2017 review item E); revisionEpoch — bumped by markDirty on
  *  every mutation — keys the cache, so an unchanged session costs O(1).
  *  Same fail-closed errors as forkSnapshot itself propagate to the caller. */
@@ -1779,36 +1657,6 @@ function sessionRevisionOf(session: Session): string {
     const revision = forkSnapshot(session).parentRevision;
     session.pluginRevisionCache = { epoch, revision };
     return revision;
-}
-
-/** #3011: pick the raw view forkSnapshot serves. pluginSnapshot is the
- *  canonical guarded copy (#2077), but it is only PERSISTED after a fork
- *  receipt or explicit retention — any residency gap (LRU evict / host
- *  restart) loses it until the parent's next model request, which is exactly
- *  when a fork child needs it most (the child's adoption window precedes its
- *  first forwarded request). session.lastMessages — written by EVERY prepare*
- *  with the raw incoming view and persisted unconditionally — covers that
- *  gap. It also wins when its head diverges from a stale snapshot: after a
- *  full-cover native compaction the zero-overlap guard freezes pluginSnapshot
- *  pre-compaction while the state rebase re-issues the refs, so serving the
- *  stale copy fails closed on "raw/ref mapping inconsistent" forever; the
- *  head-divergent tail is the freshest raw view the client will replay next.
- *  A folded tail (lastMessagesFolded) is never a raw source. An EMPTY retained
- *  copy is still a valid source: a zero-branchpoint fork child legitimately
- *  holds pluginSnapshot === [] and its own forkSnapshot() (childRevision) must
- *  serve that emptiness, not report "unavailable". When neither in-memory
- *  view survived (shadow-mode cold restore, #5140), the verified storage
- *  reconstruction below is the last rung — same fail-closed contract. */
-function forkSourceMessages(session: Session): { messages: CoreMessage[]; fromTail: boolean } | null {
-    const primary = Array.isArray(session.pluginSnapshot) ? session.pluginSnapshot : undefined;
-    const tail = session.lastMessages && session.lastMessagesFolded !== true && session.lastMessages.length > 0 ? session.lastMessages : undefined;
-    if (!primary) {
-        if (tail) return { messages: tail, fromTail: true };
-        const rebuilt = reconstructRawTailForFork(session);
-        return rebuilt ? { messages: rebuilt, fromTail: true } : null;
-    }
-    if (tail && primary.length > 0 && forkMessageIdentityHash(tail[0]!) !== forkMessageIdentityHash(primary[0]!)) return { messages: tail, fromTail: true };
-    return { messages: primary, fromTail: false };
 }
 
 /** #5140 item 4: a non-retained parent cold-restored in shadow mode loses its
@@ -1866,7 +1714,19 @@ function reconstructRawTailForFork(session: Session): CoreMessage[] | null {
     const expected = session.state.lastPassIds;
     if (!expected || expected.length === 0) return reconMiss(session, "empty-lastPassIds");
     const store = getStore();
-    if (!store.replicasAvailable()) return reconMiss(session, "replicasUnavailable", store.sidecarDownReason());
+    if (!store.replicasAvailable()) {
+        // #5595/F4: name the bail by its ACTUAL cause. Structurally legacy-only
+        // instances will never have unified tail rows — say so with the
+        // actionable knob. Unified-configured instances whose sidecar is down
+        // right now keep the #5188 transient-vs-latched reason. liveStorageStamp
+        // cannot make this call: it reads "legacy" whenever replicasAvailable()
+        // is false, which would stamp every latched/corrupt-index instance as
+        // legacy-only.
+        const detail = !store.configuredUnified
+            ? "durable storage is legacy-only (json) — fork inheritance needs the unified store (storage.unified=shadow|full); this child rebuilds raw history (a large first request)"
+            : store.sidecarDownReason();
+        return reconMiss(session, "replicasUnavailable", detail);
+    }
     const seqs = store.unifiedTailSeqs(session.id);
     if (!seqs || seqs.length === 0) return reconMiss(session, "empty-tailSeqs", `expected=${expected.length}`);
     const rows = store.unifiedTailViewRows(session.id);
@@ -1923,22 +1783,14 @@ function egressOpLogSource(session: Session): CoreMessage[] | null {
  *  child's inherited pluginSnapshot — the two must agree, so both ride
  *  this helper (the fork route used to compute the first two links on its
  *  own and null-slice when only the op-log fallback had a source). */
-function forkSourceOf(session: Session, source?: CoreMessage[] | null): { messages: CoreMessage[]; fromTail: boolean } | null {
-    if (source) return { messages: source, fromTail: source !== session.pluginSnapshot };
-    // #3011: retained copy -> fresh raw tail -> verified storage reconstruction.
-    // #7658: a capped raw snapshot stays refused, but an authoritative egress
-    // log can reconstruct it without retaining an unbounded duplicate raw copy.
-    if (session.metadata.publicSnapshotCapped !== true) {
-        const picked = forkSourceMessages(session);
-        if (picked) return picked;
-    }
-    const logged = egressOpLogSource(session);
-    return logged ? { messages: logged, fromTail: true } : null;
+function forkSourceOf(session: Session, source?: CoreMessage[] | null): CoreMessage[] | null {
+    return source ?? session.pluginSnapshot ?? reconstructRawTailForFork(session) ?? egressOpLogSource(session);
 }
 
-function forkSnapshot(session: Session, source?: CoreMessage[] | null) {
-    const picked = forkSourceOf(session, source);
-    if (!picked) {
+function forkSnapshot(session: Session, source?: CoreMessage[] | null, opts?: { comparison?: "raw" }) {
+    const rawComparison = opts?.comparison === "raw";
+    const messages = forkSourceOf(session, source);
+    if (!messages) {
         const capped = session.metadata.publicSnapshotCapped === true;
         const base = capped ? "raw snapshot exceeded the retention cap (BILI_PUBLIC_SNAPSHOT_CAP_BYTES); fork is refused rather than retaining an unbounded raw copy" : "raw snapshot unavailable; send a fresh plugin model request";
         // the capped base names the refusal itself; a gate recorded under it is
@@ -1946,7 +1798,6 @@ function forkSnapshot(session: Session, source?: CoreMessage[] | null) {
         const why = capped ? undefined : reconMissReason(session.id);
         throw new Error(why ? `${base} [reconstruction: ${why}]` : base);
     }
-    const messages = picked.messages;
     // #4266 mechanism 1: signed thinking is no longer an opaque refusal. Wire
     // thinking/redacted_thinking blocks project to a named reasoning message
     // (anthropicToCore), so they are comparable by view. The host-projected
@@ -1956,8 +1807,15 @@ function forkSnapshot(session: Session, source?: CoreMessage[] | null) {
     // flag every stamped cell as spurious drift on the child's first request.
     // Signed content rides thinkingSignature/googleThoughtSignature inside the
     // identity hash, so only genuinely uncomparable content (images, audio,
-    // publicSnapshotTextComparable === false) still refuses.
-    if (session.metadata.publicSnapshotTextComparable === false) throw new Error("multimodal or opaque content cannot be compared by text");
+    // publicSnapshotTextComparable === false) still refuses. Raw comparison is
+    // an explicit verified DSH seeded-child path for otherwise opaque messages.
+    if (!rawComparison && session.metadata.publicSnapshotTextComparable === false) throw new Error("multimodal or opaque content cannot be compared by text");
+    const store = contentStoreOf(session);
+    const expectedStoredRefs = session.metadata.publicSnapshotStoredRefs;
+    if (Array.isArray(expectedStoredRefs) && expectedStoredRefs.some((ref) => typeof ref !== "string" || !store.byRef[ref])) throw new Error("CCR original index unavailable");
+    const indexedHashes = new Set(Object.values(store.byRef).map((entry) => entry.hash));
+    if (Object.entries(store.byHash).some(([hash, text]) => !indexedHashes.has(hash) || typeof text !== "string" || createHash("sha256").update(text, "utf8").digest("hex") !== hash)) throw new Error("CCR original payload/index inconsistent");
+    if (Object.entries(store.byRef).some(([ref, entry]) => typeof store.byHash[entry.hash] !== "string" || (session.state.messageRefs.byRaw[entry.rawId] !== undefined && (session.state.messageRefs.byRaw[entry.rawId] !== ref || session.state.messageRefs.byRef[ref] !== entry.rawId)))) throw new Error("CCR original alias inconsistent");
     const orderedMessages = messages.map((m, i): ForkIdentity => {
         const ref = session.state.messageRefs.byRaw[m.id];
         // #2620: protected tool calls/results map to the kernel BLOCKED sentinel by design
@@ -1966,35 +1824,39 @@ function forkSnapshot(session: Session, source?: CoreMessage[] | null) {
         // #2676: name the offending message in the error — a bare invariant string gave no
         // clue which of hundreds of snapshot entries broke the mapping.
         if (!ref || (ref !== BLOCKED_REF && session.state.messageRefs.byRef[ref] !== m.id)) throw new Error(`raw/ref mapping inconsistent (msg ${i + 1}/${messages.length} role=${m.role} tool=${m.toolName ?? "-"} ref=${ref ?? "MISSING"} rawId=${m.id.slice(0, 16)})`);
+        const entry = store.byRef[ref];
+        const placeholder = m.text ? parseStoredPlaceholder(m.text) : null;
+        if ((entry && (entry.rawId !== m.id || typeof store.byHash[entry.hash] !== "string")) || (placeholder && (placeholder.ref !== ref || !entry))) throw new Error("CCR original unavailable or alias inconsistent");
         return { rawId: m.id, ref: ref === BLOCKED_REF ? null : ref, identityHash: forkMessageIdentityHash(m) };
     });
     // #2671 Phase 2b (fork protocol v2): the revision token is now
     // {sessionId, seq, active block set} — stable across any churn that does
     // not move the ordered snapshot or the active blocks (v1 hashed the whole
-    // state incl. every store payload, so unrelated store activity flipped it;
+    // state incl. every CCR payload, so unrelated store activity flipped it;
     // see forkParentRevisionLegacy). The deep fork checks (orderHash +
     // byte-exact prefix comparison below) remain the correctness boundary;
     // the revision is only the cheap early-exit token.
     const activeBlockSet = session.state.blocks.filter((b) => b.active).map((b) => b.blockId).sort();
     const parentRevision = forkHash({ sessionId: session.id, seq: orderedMessages.length, blockSet: activeBlockSet });
-    return { protocolVersion: 2, status: "exact", sessionId: session.id, parentRevision, orderHash: forkOrderHash(orderedMessages), orderedMessages, messages: messages.map((m, i) => ({ rawId: m.id, ref: orderedMessages[i]!.ref, role: m.role, text: m.text, toolName: m.toolName, toolCallId: m.toolCallId, contentType: m.contentType, toolIsError: forkToolIsError(m) })) };
+    return { protocolVersion: 2, status: "exact", durableFork: getStore().replicasAvailable(), ...(rawComparison ? { comparison: "raw" as const } : {}), sessionId: session.id, parentRevision, orderHash: forkOrderHash(orderedMessages), orderedMessages, messages: messages.map((m, i) => ({ rawId: m.id, ref: orderedMessages[i]!.ref, role: m.role, text: m.text, toolName: m.toolName, toolCallId: m.toolCallId, contentType: m.contentType, toolIsError: forkToolIsError(m) })) };
 }
 
 /** #2671 Phase 2b transition digest: fork protocol v1 hashed the ENTIRE
- *  snapshot ({sessionId, messages, state, blockContents}) so any unrelated
- *  state churn (stats nudges, image-restore rewrites) flipped parentRevision
- *  and forced spurious 409s. v2 hashes only {sessionId, seq, active block
- *  set}. The POST handler still ACCEPTS a v1 hash for one transition version
- *  (clients that snapshotted under an older proxy); this legacy digest is
- *  recomputed ONLY on that fallback path — GET snapshot and status polling
- *  never pay O(state) hashing. Drop this (and the fallback) once no v1 client
- *  can exist. */
- export function forkParentRevisionLegacy(session: Session): string {
-     const messages = session.pluginSnapshot;
-     if (!messages) throw new Error("raw snapshot unavailable");
-     const state = { ...session.state };
-     return forkHash({ sessionId: session.id, messages, state, blockContents: Object.fromEntries(session.blockContents) });
- }
+ *  snapshot ({sessionId, messages, state, blockContents, contentStore}) so
+ *  any unrelated store churn (post-snapshot CCR activity, stats nudges,
+ *  image-restore rewrites) flipped parentRevision and forced spurious 409s.
+ *  v2 hashes only {sessionId, seq, active block set}. The POST handler still
+ *  ACCEPTS a v1 hash for one transition version (clients that snapshotted
+ *  under an older proxy); this legacy digest is recomputed ONLY on that
+ *  fallback path — GET snapshot and status polling never pay O(store)
+ *  hashing. Drop this (and the fallback) once no v1 client can exist. */
+export function forkParentRevisionLegacy(session: Session): string {
+    const messages = session.pluginSnapshot;
+    if (!messages) throw new Error("raw snapshot unavailable");
+    const store = contentStoreOf(session);
+    const state = { ...session.state };
+    return forkHash({ sessionId: session.id, messages, state, blockContents: Object.fromEntries(session.blockContents), contentStore: store });
+}
 
 // #4942: async — on network storage backends the existence probes must be
 // able to reach the DB (the sync facade misses by design there). Materialization
@@ -2003,29 +1865,11 @@ function forkSnapshot(session: Session, source?: CoreMessage[] | null) {
 // every later getSessionAsync of the id for the process lifetime.
 async function resolveForkConversation(id: string): Promise<Session | undefined> {
     if (peekSession(id)) return peekSession(id);
-    // #394/#5624: adopting a session a LIVE peer instance is actively
-    //  writing is the split-brain state (two writers, one envelope — drift,
-    //  frozen rows). Management calls WRITE (withSessionLock + scheduleSave),
-    //  so refuse the disk adoption and let callers answer their honest
-    //  404/fail-closed; the error line names the peer. After the peer exits
-    //  its marker stops contesting and the id resolves again (handoff safe).
-    if (await getStore().loadAsync(id)) {
-        const hot = hotWritersOf(id);
-        if (hot.length > 0) {
-            loggerLog("error", `[plugin] conversation ${id} exists but another live instance is writing it (${hot.map(describeHotWriter).join(", ")}) — refusing to adopt it here; compress/status calls for it fail until that instance exits (#394)`);
-            return undefined;
-        }
-        return getSessionAsync(id);
-    }
+    if (await getStore().loadAsync(id)) return getSessionAsync(id);
     const { session, entry } = resolveConversation(id);
     if (session) return session;
     const persistedId = entry?.sessionId ?? id;
     if (!(await getStore().loadAsync(persistedId))) return undefined;
-    const persistedHot = hotWritersOf(persistedId);
-    if (persistedHot.length > 0) {
-        loggerLog("error", `[plugin] conversation ${id} (alias of ${persistedId}) exists but another live instance is writing it (${persistedHot.map(describeHotWriter).join(", ")}) — refusing to adopt it here; compress/status calls for it fail until that instance exits (#394)`);
-        return undefined;
-    }
     return getSessionAsync(persistedId);
 }
 
@@ -2131,26 +1975,6 @@ function livePersonaDescendant(parent: Session, maxCited?: number): Session | un
     return cands[0];
 }
 
-/** #7075: stale persona descendant that holds the cited refs — the #6883
- *  purpose-header transition shape: pre-#6883 traffic minted refs in a
- *  `|sub:` fork, post-#6883 compress forwards stamp the raw id and the
- *  purpose header routes them to the parent. The fork went stale (no model
- *  traffic for >10 min) so `livePersonaDescendant`'s freshness filter
- *  excludes it, but its ref space still holds the refs the compress cites.
- *  No freshness gate — the refs are the discriminator, not recency. */
-function stalePersonaWithRefs(parent: Session, maxCited: number): Session | undefined {
-    if (parent.id.includes("|sub:") || maxCited <= 0) return undefined;
-    const prefix = `${parent.id}|sub:`;
-    for (const s of listSessions()) {
-        if (!s.id.startsWith(prefix)) continue;
-        if ((s.stats?.requests ?? 0) === 0) continue;
-        if (!holdsRefs(s)) continue;
-        if (highestMintedRefNum(s) < maxCited) continue;
-        return s;
-    }
-    return undefined;
-}
-
 /** #2601: pick the witness session when it is a fresh `|sub:` fork of the
  *  stale parent — the #2601 incident shape: the host-stamped native caller
  *  (raw id) conflicts with the outbound witness because the tool call was
@@ -2170,51 +1994,175 @@ function personaLineageWitness(witnessIds: Set<string>, resolvedId: string): Ses
     return undefined;
 }
 
-/** #8189: pick the witness session when it is a VERIFIED derived child of the
- *  stale parent — the #1486 resume-inheritance shape: the host-stamped native
- *  caller (raw id) conflicts with the outbound witness because the tool call
- *  was minted in the resumed child's ref space (new refs allocated above the
- *  parent's frontier). The child's `metadata.derivedFromSessionId` (or
- *  `derivedFrom`) link is proxy-verified — persisted at inheritance time — so
- *  it is definitive evidence the two ids belong to the same host conversation:
- *  a lineage witness is not a spoof, same class of decision as #2601. A
- *  FOREIGN witness (no verified link) keeps the #2024 rules unchanged.
- *  Freshness + ref-holding are required for the same reason as #2948: a
- *  ref-less or stale child is not a routing target. SUFFIX-LANE witnesses
- *  (`resolvedId|…`, a `|aux:` worker / `|sub:` lane) are parallel
- *  conversations of the same root, not continuations — excluded for the same
- *  reason as liveDerivedChild (#8190 CI: main management must not follow the
- *  worker). `|sub:` witnesses are already handled by personaLineageWitness. */
-function derivedChildWitness(witnessIds: Set<string>, resolvedId: string): Session | undefined {
-    for (const w of witnessIds) {
-        if (w === resolvedId) continue;
-        if (w.startsWith(resolvedId + "|")) continue;
-        const s = peekSession(w);
-        if (!s) continue;
-        if (s.metadata?.derivedFromSessionId !== resolvedId && s.metadata?.derivedFrom !== resolvedId) continue;
-        if ((s.stats?.requests ?? 0) > 0 && Date.now() - (s.lastSeen ?? 0) <= PERSONA_LINEAGE_FRESH_MS && holdsRefs(s)) return s;
-    }
-    return undefined;
-}
-
 function forkReply(res: ServerResponse, status: number, body: unknown): void {
     res.writeHead(status, { "content-type": "application/json" });
     res.end(JSON.stringify(body));
 }
 
-export async function handlePluginSnapshot(conversationId: string, res: ServerResponse): Promise<void> {
+export async function handlePluginSnapshot(conversationId: string, res: ServerResponse, comparison?: "raw"): Promise<void> {
     if (!conversationId) return forkReply(res, 400, { ok: false, code: "INVALID_REQUEST", error: "conversationId is required" });
     const session = await resolveForkConversation(conversationId);
     if (!session) return forkReply(res, 404, { ok: false, code: "PARENT_NOT_FOUND", error: "unknown plugin conversation" });
     acquireInFlight(session);
     try {
         await waitForReconstructionReplicas(session); // #5188 round 3: don't race self-recovery into a 409
-        await withSessionLock(session, () => forkReply(res, 200, { ok: true, conversationId, ...forkSnapshot(session) }));
+        await withSessionLock(session, () => forkReply(res, 200, { ok: true, conversationId, ...forkSnapshot(session, undefined, comparison ? { comparison } : undefined) }));
     } catch (err) {
         forkReply(res, 409, { ok: false, status: "unavailable", code: "SNAPSHOT_UNAVAILABLE", error: String(err) });
     } finally {
         releaseInFlight(session);
     }
+}
+
+type DurableForkSelection = {
+    rawIds: Set<string>;
+    refs: Set<string>;
+    messages: CoreMessage[];
+    throughSeq: number;
+    reasoningInput: { rawId: string; identityHash: string }[];
+    blockIds: Set<string>;
+};
+
+function unresolvedForkMedia(message: CoreMessage): boolean {
+    const media = message as CoreMessage & Record<string, unknown>;
+    return (media.imageBase64 !== undefined && typeof media.imageBase64 !== "string") ||
+        ["rawAnthropicBlock", "rawAnthropicMessage", "rawOpenaiMessage", "rawOpenaiContent", "rawOpenaiContentParts", "rawResponsesItem", "rawGoogleParts"]
+            .some((key) => JSON.stringify(media[key])?.includes("{$media:"));
+}
+
+async function durableForkSelection(parent: Session, source: CoreMessage[], incoming: NonNullable<ForkRequest["durableFork"]>): Promise<DurableForkSelection | null> {
+    const wanted = new Map(incoming.messages.map((m) => [m.rawId, m.identityHash]));
+    const candidates = new Map<string, { message: CoreMessage; seq: number }>();
+    const generations = new Map<string, string>();
+    const ambiguous = new Set<string>();
+    const rows = await getStore().forkMessageRowsAsync(parent.id);
+    if (rows === null) return null;
+    const archived: { message: CoreMessage; seq: number }[] = [];
+    try {
+        for (const row of rows) {
+            const message = JSON.parse(row.content) as CoreMessage;
+            if (message.id !== row.msgId || typeof message.role !== "string") return null;
+            archived.push({ message, seq: row.seq });
+        }
+    } catch { return null; }
+    const remember = (message: CoreMessage, seq: number, digest: string) => {
+        if (!digest) { ambiguous.add(message.id); return; }
+        const previous = generations.get(message.id);
+        if (previous !== undefined && previous !== digest) ambiguous.add(message.id);
+        generations.set(message.id, digest);
+        if (wanted.get(message.id) !== digest) return;
+        const previousCandidate = candidates.get(message.id);
+        candidates.set(message.id, { message, seq: Math.min(previousCandidate?.seq ?? seq, seq) });
+    };
+    const tools = new Map<string, typeof archived>();
+    for (const row of archived) {
+        const message = row.message;
+        if (message.contentType !== "tool-call" && message.contentType !== "tool-result") {
+            remember(message, row.seq, forkDurableMessageIdentityHash(message));
+            continue;
+        }
+        if (!message.toolCallId) { ambiguous.add(message.id); continue; }
+        const group = tools.get(message.toolCallId) ?? [];
+        group.push(row);
+        tools.set(message.toolCallId, group);
+    }
+    for (const group of tools.values()) {
+        const pairs: { calls: typeof archived; results: typeof archived }[] = [];
+        let pair: typeof pairs[number] | undefined;
+        let valid = true;
+        for (const row of group) {
+            if (row.message.contentType === "tool-call") {
+                if (!pair || pair.results.length > 0) {
+                    pair = { calls: [], results: [] };
+                    pairs.push(pair);
+                }
+                if (pair.calls.length > 0 && pair.calls[0]!.message.id !== row.message.id) valid = false;
+                pair.calls.push(row);
+            } else {
+                if (!pair || pair.calls.length === 0) { valid = false; continue; }
+                if (pair.results.length > 0 && pair.results[0]!.message.id !== row.message.id) valid = false;
+                pair.results.push(row);
+            }
+        }
+        if (!valid || pairs.some((entry) => entry.results.length === 0)) {
+            for (const row of group) ambiguous.add(row.message.id);
+            continue;
+        }
+        for (const entry of pairs) {
+            for (const call of entry.calls) for (const result of entry.results) {
+                const identities = forkDurableMessageIdentities([call.message, result.message]);
+                remember(call.message, call.seq, identities[0]!.identityHash);
+                remember(result.message, result.seq, identities[1]!.identityHash);
+            }
+        }
+    }
+    const sourceIdentities = forkDurableMessageIdentities(source);
+    source.forEach((message, index) => {
+        const candidate = candidates.get(message.id);
+        const digest = sourceIdentities[index]!.identityHash;
+        if (wanted.has(message.id)) remember(message, candidate?.seq ?? -1, digest);
+        if (candidate && digest && wanted.get(message.id) === digest) candidates.set(message.id, { message, seq: candidate.seq });
+    });
+    const rawIds = new Set<string>();
+    const refs = new Set<string>();
+    const messages: CoreMessage[] = [];
+    let throughSeq = -1;
+    const includeRef = (rawId: string): boolean => {
+        const ref = parent.state.messageRefs.byRaw[rawId];
+        if (ref === undefined || (ref !== BLOCKED_REF && parent.state.messageRefs.byRef[ref] !== rawId)) return false;
+        rawIds.add(rawId);
+        if (ref !== BLOCKED_REF) refs.add(ref);
+        return true;
+    };
+    for (const { rawId } of incoming.messages) {
+        const candidate = candidates.get(rawId);
+        if (!candidate || candidate.seq < 0 || ambiguous.has(rawId)) continue;
+        if (unresolvedForkMedia(candidate.message) || !includeRef(rawId)) return null;
+        messages.push(candidate.message);
+        throughSeq = Math.max(throughSeq, candidate.seq);
+    }
+    const coveredIds = new Set(parent.state.blocks.flatMap((block) => block.effectiveMessageIds));
+    const reasoning = new Map<string, { message: CoreMessage; seq: number }>();
+    for (const row of archived) {
+        if (row.seq > throughSeq || (wanted.has(row.message.id) && !rawIds.has(row.message.id)) || !coveredIds.has(row.message.id)) continue;
+        if (row.message.role === "assistant" && row.message.contentType === "reasoning" && !row.message.summaryOfBlockId) reasoning.set(row.message.id, row);
+    }
+    const reasoningInput: DurableForkSelection["reasoningInput"] = [];
+    for (const [rawId, row] of reasoning) {
+        if (ambiguous.has(rawId) || !includeRef(rawId)) continue;
+        reasoningInput.push({ rawId, identityHash: forkDurableMessageIdentityHash(row.message) });
+    }
+    const incomingOrder = new Map(incoming.messages.map((message, index) => [message.rawId, index]));
+    const sourceOrder = new Map(source.map((message, index) => [message.id, index]));
+    const completeBlocks = new Set<string>();
+    const witnessedBlocks = new Set<string>();
+    for (const block of parent.state.blocks) {
+        if (block.effectiveMessageIds.length === 0 || !block.effectiveMessageIds.every((id) => rawIds.has(id))) continue;
+        const witnesses = block.effectiveMessageIds.filter((id) => candidates.has(id) && rawIds.has(id));
+        if (witnesses.some((id) => !sourceOrder.has(id))) continue;
+        witnesses.sort((a, b) => sourceOrder.get(a)! - sourceOrder.get(b)!);
+        if (witnesses.some((id, index) => index > 0 && incomingOrder.get(witnesses[index - 1]!)! >= incomingOrder.get(id)!)) continue;
+        completeBlocks.add(block.blockId);
+        if (witnesses.some((id) => candidates.get(id)!.message.contentType !== "reasoning")) witnessedBlocks.add(block.blockId);
+    }
+    for (let changed = true; changed;) {
+        changed = false;
+        for (const block of parent.state.blocks) {
+            if (completeBlocks.has(block.blockId) && block.directBlockIds.some((id) => !completeBlocks.has(id))) {
+                completeBlocks.delete(block.blockId);
+                changed = true;
+            }
+        }
+    }
+    const byBlockId = new Map(parent.state.blocks.map((block) => [block.blockId, block]));
+    const blockIds = new Set<string>();
+    const includeBlock = (blockId: string): void => {
+        if (blockIds.has(blockId)) return;
+        blockIds.add(blockId);
+        for (const childId of byBlockId.get(blockId)!.directBlockIds) includeBlock(childId);
+    };
+    for (const blockId of witnessedBlocks) if (completeBlocks.has(blockId)) includeBlock(blockId);
+    return messages.length > 0 ? { rawIds, refs, messages, throughSeq, reasoningInput, blockIds } : null;
 }
 
 function parseForkRequest(payload: string): ForkRequest {
@@ -2224,6 +2172,23 @@ function parseForkRequest(payload: string): ForkRequest {
     const identifier = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length <= 256 && v.trim() === v && !/[\x00-\x1f\x7f]/.test(v);
     const hash = (v: unknown): v is string => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
     if (b.protocolVersion !== 1 && b.protocolVersion !== 2) throw new Error("unsupported fork protocolVersion (expected 1 or 2)");
+    if (b.comparison !== undefined && b.comparison !== "raw") throw new Error("unsupported fork comparison (expected raw)");
+    let durableFork: ForkRequest["durableFork"];
+    if (b.durableFork !== undefined) {
+        if (!b.durableFork || typeof b.durableFork !== "object" || Array.isArray(b.durableFork)) throw new Error("invalid durableFork");
+        const raw = b.durableFork as Record<string, unknown>;
+        if (!Array.isArray(raw.messages) || raw.messages.length === 0) throw new Error("invalid durableFork.messages");
+        const seen = new Set<string>();
+        const messages = raw.messages.map((v: unknown) => {
+            if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error("invalid durable fork identity");
+            const item = v as Record<string, unknown>;
+            if (!identifier(item.rawId) || !hash(item.identityHash) || seen.has(item.rawId)) throw new Error("invalid or duplicate durable fork identity");
+            seen.add(item.rawId);
+            return { rawId: item.rawId, identityHash: item.identityHash };
+        });
+        durableFork = { messages };
+    }
+    if ((b.comparison === "raw" || durableFork) && b.protocolVersion !== 2) throw new Error("raw/durable fork comparison requires protocolVersion 2");
     if (!identifier(b.parentConversationId) || !identifier(b.childConversationId) || !identifier(b.idempotencyKey) || !hash(b.parentRevision)) throw new Error("invalid fork identity/revision");
     if (b.parentConversationId === b.childConversationId) throw new Error("parent and child must differ");
     const point = b.branchPoint as Record<string, unknown> | null;
@@ -2247,7 +2212,7 @@ function parseForkRequest(payload: string): ForkRequest {
         if (prefixMsgIds === undefined || !Number.isSafeInteger(b.driftFrom) || (b.driftFrom as number) < 0 || (b.driftFrom as number) > (point.messageCount as number)) throw new Error("invalid driftFrom");
         driftFrom = (b.driftFrom as number) < (point.messageCount as number) ? (b.driftFrom as number) : undefined;
     }
-    return { protocolVersion: b.protocolVersion, parentConversationId: b.parentConversationId, childConversationId: b.childConversationId, parentRevision: b.parentRevision, branchPoint: { messageCount: point.messageCount as number, orderHash: point.orderHash }, orderedMessages, idempotencyKey: b.idempotencyKey, ...(prefixMsgIds !== undefined ? { prefixMsgIds } : {}), ...(driftFrom !== undefined ? { driftFrom } : {}) };
+    return { protocolVersion: b.protocolVersion, ...(b.comparison === "raw" ? { comparison: "raw" as const } : {}), ...(durableFork ? { durableFork } : {}), parentConversationId: b.parentConversationId, childConversationId: b.childConversationId, parentRevision: b.parentRevision, branchPoint: { messageCount: point.messageCount as number, orderHash: point.orderHash }, orderedMessages, idempotencyKey: b.idempotencyKey, ...(prefixMsgIds !== undefined ? { prefixMsgIds } : {}), ...(driftFrom !== undefined ? { driftFrom } : {}) };
 }
 
 /** [#2399 stage 2] omp/pi identity-register their session ids at session_start
@@ -2263,199 +2228,6 @@ function forkChildHeldBySameParent(child: string, parent: string): boolean {
     return registeredIds.get(child)?.parentConversationId === parent;
 }
 
-/** #3025: materialize fork inheritance onto `child` — shared by the fresh-fork
- *  path (`late=false`, target just minted) and the late-completion path
- *  (`late=true`, an existing UNFORKED child whose stamped request landed
- *  before adoption and latched it behind CHILD_CONFLICT). A late child already
- *  ran a real request: its own rules/nudge/stats/metadata/transient
- *  bookkeeping stay untouched (overwriting would regress measured values) —
- *  what it receives is exactly the inheritance: blocks, refs, counters, raw
- *  baseline and receipt. Replies 409 when the parent state cannot
- *  support the inheritance; replies 201 on success. */
-async function completeForkTarget(res: ServerResponse, child: Session, parent: Session, snapshot: ReturnType<typeof forkSnapshot>, request: ForkRequest, requestHash: string, source: NonNullable<ReturnType<typeof forkSourceOf>>, late: boolean): Promise<void> {
-    const prefix = snapshot.orderedMessages.slice(0, request.branchPoint.messageCount);
-    // #6262 principle 1 (msgid identity track): the byte check above is
-    // final for the prefix AS CLAIMED (the client copies the parent's
-    // identities verbatim, including the drift region). When the client
-    // additionally claims host-stable ids for the prefix and every one
-    // equals the parent's rawId at its slot (host-pinned parents: the
-    // rawId IS the host id), the region [driftFrom, messageCount) is
-    // identity-stable byte drift — the host re-rendered those messages
-    // after the parent saw them but kept their ids. Blocks and refs are
-    // keyed by rawId, and the child's pinned ids match the parent's, so
-    // everything copied below stays valid in the child: accept and mark
-    // the receipt. Gate failure (parent not host-pinned — its rawIds are
-    // content digests, never host ids — or any id/length mismatch) → the
-    // byte-verified fork proceeds EXACTLY as before: strict, no 409.
-    let forkDriftFrom: number | undefined;
-    if (request.prefixMsgIds !== undefined && request.prefixMsgIds.length === prefix.length && request.prefixMsgIds.every((id, k) => id === prefix[k]!.rawId)) {
-        forkDriftFrom = request.driftFrom;
-    }
-    const rawIds = new Set(prefix.map((m) => m.rawId));
-    const crossing = parent.state.blocks.filter((b) => b.effectiveMessageIds.some((id) => rawIds.has(id)) && !b.effectiveMessageIds.every((id) => rawIds.has(id)));
-    const blocks = parent.state.blocks.filter((b) => b.effectiveMessageIds.length > 0 && b.effectiveMessageIds.every((id) => rawIds.has(id)));
-    const blockIds = new Set(blocks.map((b) => b.blockId));
-    const expandedChildren = new Set(crossing.flatMap((b) => b.directBlockIds));
-    for (const b of [...blocks, ...crossing]) {
-        const content = parent.blockContents.get(b.blockId);
-        if (!content || !content.full || typeof content.full.text !== "string" || !content.full.text || b.directBlockIds.some((id) => !parent.state.blocks.some((childBlock) => childBlock.blockId === id))) return forkReply(res, 409, { ok: false, status: "unavailable", code: "PARENT_STATE_INCOMPLETE", error: "nested block/original content unavailable" });
-    }
-    for (const b of blocks) {
-        if (b.directBlockIds.some((id) => !blockIds.has(id))) return forkReply(res, 409, { ok: false, status: "unavailable", code: "PARENT_STATE_INCOMPLETE", error: "nested block outside matched prefix" });
-        child.state.blocks.push({ ...structuredClone(b), ...(expandedChildren.has(b.blockId) ? { active: false, expanded: true } : {}) });
-        child.blockContents.set(b.blockId, structuredClone(parent.blockContents.get(b.blockId)!));
-    }
-    // Keep the issued ref namespace reserved, including dead refs, to prevent reuse.
-    child.state.messageRefs = structuredClone(parent.state.messageRefs);
-    for (const { rawId, ref } of prefix) {
-        // #2620: ref null = intentionally unaddressable; keep the raw id reserved under
-        // the kernel sentinel exactly as the parent holds it. byRef/tokenSnapshot are
-        // numeric-ref spaces and never see the sentinel.
-        child.state.messageRefs.byRaw[rawId] = ref ?? BLOCKED_REF;
-        if (ref !== null) {
-            child.state.messageRefs.byRef[ref] = rawId;
-            if (parent.state.tokenSnapshot[ref] !== undefined) child.state.tokenSnapshot[ref] = parent.state.tokenSnapshot[ref];
-        }
-    }
-    child.state.nextBlockId = parent.state.nextBlockId;
-    child.state.nextRunId = parent.state.nextRunId;
-    child.state.lastPassIds = prefix.map((m) => m.rawId);
-    if (!late) child.state.rules = structuredClone(parent.state.rules);
-    if (!late) child.state.nextRuleId = parent.state.nextRuleId;
-    const forkRefs = new Set(prefix.map((m) => m.ref));
-    child.state.hiddenOrphanRefs = parent.state.hiddenOrphanRefs?.filter((ref) => forkRefs.has(ref));
-    // #3939 ③: only latch entries whose messages rode the forked
-    // prefix — the child never sees the others, so their entries
-    // would be dead weight (and retire on the next latch pass anyway).
-    child.state.emergencyTruncateLatch = parent.state.emergencyTruncateLatch?.filter((e) => forkRefs.has(e.ref));
-    // #3939 ②: deferred refs are content-keyed (byRaw ids) — keep only
-    // the ones whose carrier rode the forked prefix.
-    child.state.renderDeferredRefs = parent.state.renderDeferredRefs?.filter((r) => forkRefs.has(r));
-    // #3939 ⑤: view-latch entries are ref-keyed — keep only the
-    // carriers that rode the forked prefix.
-    if (parent.state.viewLatches) {
-        child.state.viewLatches = Object.fromEntries(
-            Object.entries(parent.state.viewLatches).filter(([r]) => forkRefs.has(r)),
-        );
-    }
-    if (parent.state.viewLatchConfigDigest) {
-        child.state.viewLatchConfigDigest = parent.state.viewLatchConfigDigest;
-    }
-    if (!late) {
-        // #5608/#5609: carry the timestamp ledger (raw-id-keyed cache bytes,
-        // same content-addressed discipline as the ref seeding above) so the
-        // child's first replay re-renders the provider-cached time= attrs
-        // instead of minting "now" for inherited history.
-        seedTimestampsFromParent(child, parent);
-        // #5608-B: uniform arm on recognized continuations — carried
-        // parent stamps win over mints; bounds boundary-turn fresh ids.
-        child.state.suppressMintingOnce = true;
-        // #5608-C: inherit the parent's visibility mark with its number
-        // space (see fork-adoption.ts for the byte-parity rationale).
-        // Guarded: a markless parent must not materialize the key on the child.
-        if (parent.state.timestampsHighWaterRefSeq !== undefined)
-            child.state.timestampsHighWaterRefSeq = parent.state.timestampsHighWaterRefSeq;
-    }
-    // #2362: inverse of the orphan filter — a dead ref whose message IS
-    // in the forked prefix is visible again in the child; refs outside
-    // it stay dead (their messages are absent from the child too).
-    child.state.deadRefs = parent.state.deadRefs?.filter((ref) => !forkRefs.has(ref));
-    child.state.stats.tokensCompressed = child.state.blocks.filter((b) => b.active).reduce((sum, b) => sum + b.compressedTokens, 0);
-    child.state.stats.compressionCount = blocks.length;
-    if (!late && prefix.length === snapshot.orderedMessages.length) child.state.nudge = structuredClone(parent.state.nudge);
-    child.pluginSnapshot = structuredClone(source.messages.slice(0, request.branchPoint.messageCount));
-    const viewEffective = (late ? child : parent).metadata.effectiveConfig as { preserveFirstUser?: boolean } | undefined;
-    const forkView = prune(child.pluginSnapshot, child.state, { preserveFirstUser: viewEffective?.preserveFirstUser });
-    // Hiding the original pair is safe only if its summary survives the fork.
-    child.state.absorbed = structuredClone(parent.state.absorbed?.filter((a) =>
-        rawIds.has(a.callMessageId) && rawIds.has(a.resultMessageId) && (
-            (a.absorbCallId !== undefined && forkView.some((m) => m.contentType === "tool-call" && m.toolCallId === a.absorbCallId)) ||
-            child.state.blocks.some((b) => b.active && !b.expanded && a.summary.length > 0 && b.summary.includes(a.summary))
-        )) ?? []);
-    child.lastMessages = structuredClone(child.pluginSnapshot);
-    child.lastMessagesFolded = false;
-    if (hasRefLedgerConflict(parent)) child.metadata.refLedgerConflict = true;
-    child.metadata.publicSnapshotTextComparable = true;
-    if (!late) for (const key of ["pluginAgent", "lastModel", "effectiveConfig", "effectiveConfigEpoch", "effectiveContextLimit", "reservedContextLimit", "lastWindowSource", "systemPromptTokens", "egressAuthority"]) if (parent.metadata[key] !== undefined) child.metadata[key] = structuredClone(parent.metadata[key]);
-    child.metadata.parentConversationId = request.parentConversationId;
-    child.metadata.parentRevision = request.parentRevision;
-    if (!late) {
-        child.stats.contextTokens = prune(child.pluginSnapshot, child.state, { preserveFirstUser: viewEffective?.preserveFirstUser }).reduce((sum, m) => sum + countMessageTokens(m), 0) + (typeof child.metadata.systemPromptTokens === "number" ? child.metadata.systemPromptTokens : 0);
-        child.stats.contextTokensSource = "estimate";
-        recordContextObservation(child, child.stats.contextTokens, "estimate");
-        // Seed the nudge sizing fallback (#728 lane). The receipt starts
-        // the child on a FRESH stats block: no usage-grade baseline (billing
-        // isolation is deliberate) and no per-turn localInputEstimate yet,
-        // so effectiveTokenCount feeds the kernel tokenCount 0 and every
-        // nudge trigger goes dark on the child's first turn — exactly when
-        // the inherited context is at its fullest. A mid-history model
-        // switch onto a smaller window then falls straight into the
-        // preflight summarization marathon on every request (field repro:
-        // dsh fork at branch point 93, 671 msgs, "nudge idle: usage=0%
-        // (0/936000)" with 929710 pending, 19-round preflight per request).
-        // The receipt's own estimate describes the child's exact next
-        // outbound view: seeding it keeps the nudge live from turn 1. It
-        // errs EARLY only (char-count upper bound), a real usage report
-        // takes precedence immediately (#728 invariant), and every prepare*
-        // overwrites it with the measured outbound each turn.
-        child.stats.localInputEstimate = child.stats.contextTokens;
-    }
-    // #4805: the child inherits the parent's membership needle — its
-    // resent history IS the parent's, so the probe must not
-    // cold-start (an auxiliary persona striking the fork child first
-    // would sail through an unplanted needle and pollute the fresh
-    // anchor before any guard has evidence).
-    if (!late && parent.transient?.latestKnownMsgId) {
-        (child.transient ??= {}).latestKnownMsgId = parent.transient.latestKnownMsgId;
-        child.transient.needlePayloadUpper = parent.transient.needlePayloadUpper;
-    }
-    // #5123: inheriting zero fold state while the parent held blocks means the
-    // branch point collapsed below every block — the child will replay raw on
-    // its next turn. Flag it `degraded` in the response (server-authoritative,
-    // computed from the server's own ledger — the client need not re-derive it
-    // from a count it may not have) so the client degrades instead of claiming
-    // "adopted" (which sets publicForkReceipt and skips the #1486
-    // resume-inheritance recovery path). Old clients ignore the additive flag.
-    const forkDegraded = blocks.length === 0 && parent.state.blocks.length > 0;
-    // #5123: block-inheritance status independent of prefix-match status — an
-    // "exact" prefix can still inherit zero folds, which misleads receipt readers.
-    const blockStatus = blocks.length > 0 ? "inherited" : forkDegraded ? "none-inherited" : "nothing-to-inherit";
-    if (forkDegraded) {
-        loggerLog("warn", `fork ${request.childConversationId} from ${parent.id}: inherited 0 of ${parent.state.blocks.length} parent blocks (branch point ${request.branchPoint.messageCount}/${snapshot.orderedMessages.length}); child replays raw until resume-inheritance recovers (#5123)`);
-    }
-    const response = { ok: true, status: forkDriftFrom !== undefined ? (crossing.length > 0 ? "expanded+drifted" : "drifted") : crossing.length > 0 ? "expanded" : "exact", protocolVersion: 2, parentConversationId: request.parentConversationId, childConversationId: request.childConversationId, sessionId: child.id, parentRevision: request.parentRevision, childRevision: forkSnapshot(child).parentRevision, branchPoint: request.branchPoint, blockStatus, degraded: forkDegraded, parentBlocks: parent.state.blocks.length, ...(forkDriftFrom !== undefined ? { driftFrom: forkDriftFrom } : {}), expandedBlocks: crossing.map((b) => b.blockId), inheritedBlocks: child.state.blocks.map((b) => ({ id: b.blockId, tier: b.tier, active: b.active, expanded: b.expanded === true })), replayed: false, ...(late ? { lateAdopted: true } : {}) };
-    child.metadata.publicForkReceipt = { requestHash, response };
-    if (late) {
-        // The existing child already carried traffic. Persist its receipt and
-        // inherited state together without re-publishing a fresh session.
-        if (!getStore().flushSync(child)) loggerLog("warn", `fork ${request.childConversationId}: late-adopted child flush failed (${child.id}); the debounced save will retry`);
-    } else {
-        await publishForkSession(child, parent.id);
-    }
-    recordPluginSession(request.childConversationId, child.id);
-    // [#2399 stage 2] the host's session_start identity register claimed
-    // this id with the same parent (see forkChildHeldBySameParent) — the
-    // fork-created conversation supersedes it; a lingering entry would
-    // re-bind plugin mode on the child's next request, which the map
-    // binding already does without dragging the derived-parent path in.
-    registeredIds.delete(request.childConversationId);
-    if (!late) (child.transient ??= {}).pluginMessages = { processed: structuredClone(child.pluginSnapshot), original: structuredClone(child.pluginSnapshot) };
-    // #2077: the parent snapshot is now an external contract — this child
-    // was cut from it, and later forks/replays depend on its continuity.
-    // The receipt lives on the CHILD only, so without this sticky flag a
-    // lazily-persisted parent would drop its snapshot on disk and the next
-    // restart would 409. Flush eagerly (publishForkSession precedent) so
-    // the flag and the snapshot land in one write.
-    // #5140 item 4 / #3011: only a SUCCESSFUL fork retains the served source —
-    // when it came from a non-resident view (recent raw tail or verified
-    // storage reconstruction), materialize it on the parent so the flushSync
-    // below persists the real raw copy for continuity (GET never does).
-    if (source.fromTail) parent.pluginSnapshot = structuredClone(source.messages);
-    parent.metadata.publicSnapshotRetained = true;
-    if (!getStore().flushSync(parent)) loggerLog("warn", `fork ${request.childConversationId}: parent snapshot flush failed (${parent.id}); the debounced save will retry`);
-    forkReply(res, 201, response);
-}
-
 export async function handlePluginFork(payload: string, res: ServerResponse): Promise<void> {
     let request: ForkRequest;
     try { request = parseForkRequest(payload); }
@@ -2466,34 +2238,12 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
         const existing = await resolveForkConversation(request.childConversationId);
         if (!existing) return false;
         const receipt = existing.metadata.publicForkReceipt as { requestHash?: unknown; response?: unknown } | undefined;
-        if (receipt?.requestHash === requestHash) { forkReply(res, 200, { ...(receipt.response as Record<string, unknown>), replayed: true }); return true; }
-        // #3025: an existing child WITHOUT a matching receipt is not settled
-        // here — it may be a stamped-first race victim still eligible for
-        // in-place late completion. The locked section decides under both
-        // locks; genuine conflicts still end in CHILD_CONFLICT.
-        return false;
+        if (receipt?.requestHash === requestHash) forkReply(res, 200, { ...(receipt.response as Record<string, unknown>), replayed: true });
+        else forkReply(res, 409, { ok: false, code: "CHILD_CONFLICT", error: "child conversation already exists or idempotency payload differs" });
+        return true;
     };
     try { if (await replay()) return; }
     catch (err) { return forkReply(res, 503, { ok: false, status: "unavailable", code: "FORK_FAILED", error: String(err) }); }
-    // #394/#5624: a fork POST landing while a LIVE peer instance is writing
-    //  either side of the pair fails closed BEFORE the create branch. The
-    //  idempotent-retry shape (first attempt succeeded on the peer) would
-    //  otherwise re-create the child here — replay() finds no adopted
-    //  session now that hot disk adoption is refused — and
-    //  recordPluginSession + flushSync(parent) would clobber the peer's rows:
-    //  the exact last-writer-wins damage this guard exists to stop (#3923).
-    //  Sits AFTER replay(): replay is read-only-safe (early-returns on the
-    //  child's committed envelope, else rewrites only the child's own record
-    //  — never the parent), so retries keep succeeding while the parent is
-    //  hot; only the create path needs the refusal.
-    {
-        const held = [...hotWritersOf(request.parentConversationId), ...hotWritersOf(request.childConversationId)];
-        if (held.length > 0) {
-            const peers = [...new Set(held.map(describeHotWriter))].join(", ");
-            loggerLog("error", `[plugin] fork ${request.parentConversationId} → ${request.childConversationId} refused: another live instance is writing it (${peers}) — stop that instance or route this client to it, then retry (#394)`);
-            return forkReply(res, 409, { ok: false, status: "unavailable", code: "HELD_BY_PEER_INSTANCE", error: `this conversation is currently being served by another bili instance (${peers}); stop that instance or route this client to it, then retry` });
-        }
-    }
     if (conversations.has(request.childConversationId) || pendingRegisters.some((r) => r.conversationId === request.childConversationId) || (registeredIds.has(request.childConversationId) && !forkChildHeldBySameParent(request.childConversationId, request.parentConversationId))) return forkReply(res, 409, { ok: false, code: "CHILD_CONFLICT", error: "child conversation already registered" });
     const parent = await resolveForkConversation(request.parentConversationId);
     if (!parent) return forkReply(res, 404, { ok: false, code: "PARENT_NOT_FOUND", error: "parent conversation not found" });
@@ -2505,18 +2255,12 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
         // Promise<T>, so the lock scope and ordering are unchanged.
         await withSessionLock(parent, async () => {
             if (await replay()) return;
-            if (!(await lateCandidate()) && registrationConflict()) return forkReply(res, 409, { ok: false, code: "CHILD_CONFLICT", error: "child conversation already registered" });
-            // #3011/#5140: the child's raw baseline must come from the SAME source
-            // view the snapshot is served from — retained copy, recent raw view,
-            // verified storage reconstruction, or the authoritative egress log (residency gaps lose the first;
-            // shadow-mode cold restores can leave none until the next model call).
+            if (conversations.has(request.childConversationId) || pendingRegisters.some((r) => r.conversationId === request.childConversationId) || (registeredIds.has(request.childConversationId) && !forkChildHeldBySameParent(request.childConversationId, request.parentConversationId))) return forkReply(res, 409, { ok: false, code: "CHILD_CONFLICT", error: "child conversation already registered" });
+            // #5140 item 4: a cold non-retained parent has no resident snapshot;
+            // stand in with the verified unified raw tail (no fresh model call).
             const source = forkSourceOf(parent);
-            if (!source) {
-                const why = reconMissReason(parent.id);
-                return forkReply(res, 409, { ok: false, status: "unavailable", code: "SNAPSHOT_UNAVAILABLE", error: why ? `raw snapshot unavailable; send a fresh plugin model request [reconstruction: ${why}]` : "raw snapshot unavailable; send a fresh plugin model request" });
-            }
             let snapshot: ReturnType<typeof forkSnapshot>;
-            try { snapshot = forkSnapshot(parent, source.messages); }
+            try { snapshot = forkSnapshot(parent, source, request.comparison === "raw" ? { comparison: "raw" } : undefined); }
             catch (err) { return forkReply(res, 409, { ok: false, status: "unavailable", code: "SNAPSHOT_UNAVAILABLE", error: String(err) }); }
             if (snapshot.parentRevision !== request.parentRevision) {
                 // #2671 Phase 2b: accept a stale v1 revision (whole-store hash) from
@@ -2528,41 +2272,62 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             }
             const prefix = snapshot.orderedMessages.slice(0, request.branchPoint.messageCount);
             if (prefix.length !== request.branchPoint.messageCount || forkOrderHash(request.orderedMessages) !== request.branchPoint.orderHash || stableJson(prefix) !== stableJson(request.orderedMessages)) return forkReply(res, 409, { ok: false, code: "BRANCH_POINT_CONFLICT", error: "ordered prefix/hash does not match parent" });
-            const lateChild = await resolveForkConversation(request.childConversationId);
-            if (lateChild) {
-                // #3025 late completion: the child's stamped request landed before
-                // adoption. Complete the inheritance IN PLACE only while the child
-                // is provably still the pure prefix — strict full-length identity
-                // (any own turn or self-fold disqualifies) plus a per-ref
-                // consistency assertion: numbering divergence means refuse, never
-                // corrupt. Re-checked after taking the child lock: state may have
-                // moved meanwhile. Parent → child is the only two-lock order in
-                // the proxy, so this cannot deadlock.
-                const eligible = (): boolean => lateChild.metadata.publicForkReceipt === undefined
-                    && lateChild.metadata.parentConversationId === undefined
-                    && lateChild.state.blocks.length === 0
-                    && Array.isArray(lateChild.lastMessages)
-                    && lateChild.lastMessages.length === request.orderedMessages.length
-                    && lateChild.lastMessages.every((m, i) => forkMessageIdentityHash(m) === request.orderedMessages[i]!.identityHash)
-                    && request.orderedMessages.every(({ rawId, ref }) => lateChild.state.messageRefs.byRaw[rawId] === (ref ?? BLOCKED_REF));
-                if (!eligible()) return forkReply(res, 409, { ok: false, code: "CHILD_CONFLICT", error: "child conversation already exists or idempotency payload differs" });
-                acquireInFlight(lateChild);
-                try {
-                    await withSessionLock(lateChild, async () => {
-                        if (!eligible()) return forkReply(res, 409, { ok: false, code: "CHILD_CONFLICT", error: "child conversation already exists or idempotency payload differs" });
-                        await completeForkTarget(res, lateChild, parent, snapshot, request, requestHash, source, true);
-                    });
-                } finally {
-                    releaseInFlight(lateChild);
+            // #6262 principle 1 (msgid identity track): the byte check above is
+            // final for the prefix AS CLAIMED (the client copies the parent's
+            // identities verbatim, including the drift region). When the client
+            // additionally claims host-stable ids for the prefix and every one
+            // equals the parent's rawId at its slot (host-pinned parents: the
+            // rawId IS the host id), the region [driftFrom, messageCount) is
+            // identity-stable byte drift — the host re-rendered those messages
+            // after the parent saw them but kept their ids. Blocks and refs are
+            // keyed by rawId, and the child's pinned ids match the parent's, so
+            // everything copied below stays valid in the child: accept and mark
+            // the receipt. Gate failure (parent not host-pinned — its rawIds are
+            // content digests, never host ids — or any id/length mismatch) → the
+            // byte-verified fork proceeds EXACTLY as before: strict, no 409.
+            let forkDriftFrom: number | undefined;
+            if (request.prefixMsgIds !== undefined && request.prefixMsgIds.length === prefix.length && request.prefixMsgIds.every((id, k) => id === prefix[k]!.rawId)) {
+                forkDriftFrom = request.driftFrom;
+            }
+            const durable = request.durableFork ? await durableForkSelection(parent, source!, request.durableFork) : null;
+            if (request.durableFork && durable === null) return forkReply(res, 409, { ok: false, status: "unavailable", code: "DURABLE_FORK_UNAVAILABLE", error: "durable fork ledger is unavailable or incomplete" });
+            const rawIds = durable?.rawIds ?? new Set(prefix.map((m) => m.rawId));
+            const forkRefs = durable?.refs ?? new Set(prefix.flatMap((m) => m.ref === null ? [] : [m.ref]));
+            const forkMessageRefs = durable
+                ? [...rawIds].map((rawId) => ({ rawId, ref: parent.state.messageRefs.byRaw[rawId]! }))
+                : prefix;
+            const child = createSession(request.childConversationId, { ...parent.meta, label: request.childConversationId });
+            const eligible = (block: Session["state"]["blocks"][number]): boolean => durable ? durable.blockIds.has(block.blockId) : block.effectiveMessageIds.length > 0 && block.effectiveMessageIds.every((id) => rawIds.has(id));
+            const crossing = parent.state.blocks.filter((b) => b.effectiveMessageIds.some((id) => rawIds.has(id)) && !eligible(b));
+            const blocks = parent.state.blocks.filter(eligible);
+            const blockIds = new Set(blocks.map((b) => b.blockId));
+            const expandedChildren = new Set(crossing.flatMap((b) => b.directBlockIds));
+            for (const b of [...blocks, ...crossing]) {
+                const content = parent.blockContents.get(b.blockId);
+                if (!content || !content.full || typeof content.full.text !== "string" || !content.full.text || b.directBlockIds.some((id) => !parent.state.blocks.some((childBlock) => childBlock.blockId === id))) return forkReply(res, 409, { ok: false, status: "unavailable", code: "PARENT_STATE_INCOMPLETE", error: "nested block/original content unavailable" });
+            }
+            for (const b of blocks) {
+                if (b.directBlockIds.some((id) => !blockIds.has(id))) return forkReply(res, 409, { ok: false, status: "unavailable", code: "PARENT_STATE_INCOMPLETE", error: "nested block outside matched prefix" });
+                child.state.blocks.push({ ...structuredClone(b), ...(expandedChildren.has(b.blockId) ? { active: false, expanded: true } : {}) });
+                child.blockContents.set(b.blockId, structuredClone(parent.blockContents.get(b.blockId)!));
+            }
+            // Keep the issued ref namespace reserved, including dead refs, to prevent reuse.
+            child.state.messageRefs = structuredClone(parent.state.messageRefs);
+            for (const { rawId, ref } of forkMessageRefs) {
+                // #2620: ref null = intentionally unaddressable; keep the raw id reserved under
+                // the kernel sentinel exactly as the parent holds it. byRef/tokenSnapshot are
+                // numeric-ref spaces and never see the sentinel.
+                child.state.messageRefs.byRaw[rawId] = ref ?? BLOCKED_REF;
+                if (ref !== null && ref !== BLOCKED_REF) {
+                    child.state.messageRefs.byRef[ref] = rawId;
+                    if (parent.state.tokenSnapshot[ref] !== undefined) child.state.tokenSnapshot[ref] = parent.state.tokenSnapshot[ref];
                 }
-                return;
             }
             child.state.nextBlockId = parent.state.nextBlockId;
             child.state.nextRunId = parent.state.nextRunId;
-            child.state.lastPassIds = prefix.map((m) => m.rawId);
+            child.state.lastPassIds = [...rawIds];
             child.state.rules = structuredClone(parent.state.rules);
             child.state.nextRuleId = parent.state.nextRuleId;
-            const forkRefs = new Set(prefix.map((m) => m.ref));
             child.state.hiddenOrphanRefs = parent.state.hiddenOrphanRefs?.filter((ref) => forkRefs.has(ref));
             // #3939 ③: only latch entries whose messages rode the forked
             // prefix — the child never sees the others, so their entries
@@ -2600,8 +2365,9 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             child.state.deadRefs = parent.state.deadRefs?.filter((ref) => !forkRefs.has(ref));
             child.state.stats.tokensCompressed = child.state.blocks.filter((b) => b.active).reduce((sum, b) => sum + b.compressedTokens, 0);
             child.state.stats.compressionCount = blocks.length;
-            if (prefix.length === snapshot.orderedMessages.length) child.state.nudge = structuredClone(parent.state.nudge);
-            child.pluginSnapshot = structuredClone(source!.slice(0, request.branchPoint.messageCount));
+            const fullFork = durable ? source!.every((m) => rawIds.has(m.id)) : prefix.length === snapshot.orderedMessages.length;
+            if (fullFork) child.state.nudge = structuredClone(parent.state.nudge);
+            child.pluginSnapshot = structuredClone(durable?.messages ?? source!.slice(0, request.branchPoint.messageCount));
             const forkView = prune(child.pluginSnapshot, child.state);
             // Hiding the original pair is safe only if its summary survives the fork.
             child.state.absorbed = structuredClone(parent.state.absorbed?.filter((a) =>
@@ -2612,13 +2378,13 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             child.lastMessages = structuredClone(child.pluginSnapshot);
             child.lastMessagesFolded = false;
             const parentStore = contentStoreOf(parent);
-            for (const { ref, rawId } of prefix) {
-                if (ref === null) continue;
+            for (const { ref, rawId } of forkMessageRefs) {
+                if (ref === null || ref === BLOCKED_REF) continue;
                 const entry = parentStore.byRef[ref];
                 if (entry && (entry.rawId !== rawId || typeof parentStore.byHash[entry.hash] !== "string")) return forkReply(res, 409, { ok: false, status: "unavailable", code: "PARENT_STATE_INCOMPLETE", error: "CCR original unavailable or alias inconsistent" });
             }
-            child.contentStore = cloneStoreForRefs(parentStore, new Set(prefix.filter((m) => m.ref !== null).map((m) => m.ref!))) ?? undefined;
-            child.metadata.publicSnapshotTextComparable = true;
+            child.contentStore = cloneStoreForRefs(parentStore, forkRefs) ?? undefined;
+            child.metadata.publicSnapshotTextComparable = request.durableFork || request.comparison === "raw" ? false : true;
             child.metadata.publicSnapshotStoredRefs = Object.keys(child.contentStore?.byRef ?? {});
             for (const key of ["pluginAgent", "lastModel", "effectiveConfig", "effectiveConfigEpoch", "effectiveCcr", "effectiveContextLimit", "reservedContextLimit", "lastWindowSource", "systemPromptTokens", "egressAuthority"]) if (parent.metadata[key] !== undefined) child.metadata[key] = structuredClone(parent.metadata[key]);
             child.metadata.parentConversationId = request.parentConversationId;
@@ -2647,13 +2413,13 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             // cold-start (an auxiliary persona striking the fork child first
             // would sail through an unplanted needle and pollute the fresh
             // anchor before any guard has evidence).
-            if (parent.transient?.latestKnownMsgId) {
+            if (parent.transient?.latestKnownMsgId && rawIds.has(parent.transient.latestKnownMsgId)) {
                 (child.transient ??= {}).latestKnownMsgId = parent.transient.latestKnownMsgId;
                 child.transient.needlePayloadUpper = parent.transient.needlePayloadUpper;
             }
-            const response = { ok: true, status: forkDriftFrom !== undefined ? (crossing.length > 0 ? "expanded+drifted" : "drifted") : crossing.length > 0 ? "expanded" : "exact", protocolVersion: 2, parentConversationId: request.parentConversationId, childConversationId: request.childConversationId, sessionId: child.id, parentRevision: request.parentRevision, childRevision: forkSnapshot(child).parentRevision, branchPoint: request.branchPoint, ...(forkDriftFrom !== undefined ? { driftFrom: forkDriftFrom } : {}), expandedBlocks: crossing.map((b) => b.blockId), inheritedBlocks: child.state.blocks.map((b) => ({ id: b.blockId, tier: b.tier, active: b.active, expanded: b.expanded === true })), replayed: false };
-            child.metadata.publicForkReceipt = { requestHash, response };
-            await publishForkSession(child, parent.id);
+            const response = { ok: true, status: forkDriftFrom !== undefined ? (crossing.length > 0 ? "expanded+drifted" : "drifted") : crossing.length > 0 ? "expanded" : "exact", protocolVersion: 2, parentConversationId: request.parentConversationId, childConversationId: request.childConversationId, sessionId: child.id, parentRevision: request.parentRevision, childRevision: forkSnapshot(child, undefined, request.comparison === "raw" || request.durableFork ? { comparison: "raw" } : undefined).parentRevision, branchPoint: request.branchPoint, ...(forkDriftFrom !== undefined ? { driftFrom: forkDriftFrom } : {}), expandedBlocks: crossing.map((b) => b.blockId), inheritedBlocks: child.state.blocks.map((b) => ({ id: b.blockId, tier: b.tier, active: b.active, expanded: b.expanded === true })), replayed: false };
+            child.metadata.publicForkReceipt = { requestHash, response, ...(durable ? { durableInput: request.durableFork!.messages.filter((m) => rawIds.has(m.rawId)), reasoningInput: durable.reasoningInput } : {}) };
+            await publishForkSession(child, parent.id, durable?.throughSeq);
             recordPluginSession(request.childConversationId, child.id);
             // [#2399 stage 2] the host's session_start identity register claimed
             // this id with the same parent (see forkChildHeldBySameParent) — the
@@ -2661,12 +2427,7 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             // re-bind plugin mode on the child's next request, which the map
             // binding already does without dragging the derived-parent path in.
             registeredIds.delete(request.childConversationId);
-            const provenance = parent.transient?.pluginMessages?.provenance;
-            (child.transient ??= {}).pluginMessages = {
-                processed: structuredClone(child.pluginSnapshot),
-                original: structuredClone(child.pluginSnapshot),
-                ...(provenance ? { provenance: provenance.map(([id, kind]) => [id, kind] as const) } : {}),
-            };
+            (child.transient ??= {}).pluginMessages = { processed: structuredClone(child.pluginSnapshot), original: structuredClone(child.pluginSnapshot) };
             // #2077: the parent snapshot is now an external contract — this child
             // was cut from it, and later forks/replays depend on its continuity.
             // The receipt lives on the CHILD only, so without this sticky flag a
@@ -2696,6 +2457,7 @@ function disabledOptionalToolNote(tool: string, session: Session, config: Config
     const absorbName = effectiveAbsorbConfig(session, config)?.toolName ?? ABSORB_TOOL_NAME;
     if (tool === absorbName) return `${tool} is not enabled on this bili proxy (compress.absorb.enabled is not true) — nothing was absorbed.`;
     if (tool === RULE_TOOL_NAME) return `${tool} is not enabled on this bili proxy (compress.rules.enabled is not true) — nothing was recorded.`;
+    if (!ccrEnabled(session) && tool === retrieveToolName(session)) return `${tool} is not enabled on this bili proxy (compress.ccr.enabled is not true) — nothing was retrieved.`;
     // #5765: block-lifecycle tools — per-session effective config (a manifest
     // served while enabled may outlive a config change).
     if (BLOCK_OP_TOOL_NAMES.has(tool) && effectiveBlockOpsConfig(session, config)?.enabled !== true) {
@@ -2775,45 +2537,9 @@ export async function handlePluginStatus(conversationId: string, res: import("no
         return h;
     };
     let session = await resolveForkConversation(conversationId);
-    // #394/#5716: a refused hot adoption must NOT fall through to the
-    //  fallback-latest branch below — that would answer with a DIFFERENT
-    //  session's state under the requested id (wrong-session misroute).
-    //  Name the holder instead; liveness-scoped like every other refusal.
-    if (!session) {
-        const held = hotWritersOf(conversationId);
-        if (held.length > 0) {
-            const peers = [...new Set(held.map(describeHotWriter))].join(", ");
-            loggerLog("error", `[plugin] status ${conversationId} refused: another live instance is writing it (${peers}) (#394)`);
-            res.writeHead(409, jsonHeaders());
-            res.end(JSON.stringify({ ok: false, code: "HELD_BY_PEER_INSTANCE", error: `this conversation is currently being served by another bili instance (${peers}); stop that instance or route this client to it, then retry` }));
-            return;
-        }
-    }
     const entry = conversations.get(conversationId);
     let viaFallback = false;
-    let followedLiveFork = false;
     let resolvedConversationId = conversationId;
-    // #4686: the host stamps its RAW conversation id on every status read even
-    // after the conversation's traffic moved to a `|sub:` fork — the same
-    // shape #2601 cured for tool calls, which this READ path never got: an
-    // exact hit on the stale parent beats fallback=latest (that only fires
-    // when the id has NO record), so the dsh Context tab pins its embedded
-    // frame on the frozen row forever while the live lane keeps folding.
-    // Follow the live fork under the exact #2601/#2948/#3397 criteria: while
-    // the parent is still the live session there is no candidate and the read
-    // stays bound to it, a ref-less aux lane can never be picked, and the
-    // binding returns home automatically when traffic does. The response
-    // keeps the requested conversationId (the client's ownership gate trusts
-    // exact hits) and adds personaFork so consumers can see the served row
-    // is the lineage's live lane rather than the asked-for id.
-    if (session !== undefined) {
-        const live = livePersonaDescendant(session);
-        if (live !== undefined) {
-            deps.log("info", `[plugin] plugin/status "${conversationId}" resolves to a stale persona parent — following live fork "${live.id}" (#4686)`);
-            session = live;
-            followedLiveFork = true;
-        }
-    }
     if (!session && fallbackLatest) {
         // #404: only sessions with real activity in THIS process qualify.
         // Before the fix every boot-restored session carried lastSeen =
@@ -2863,10 +2589,6 @@ export async function handlePluginStatus(conversationId: string, res: import("no
         return;
     }
     if (entry) entry.lastSeen = Date.now();
-    // #4661: additive diagnostic for statically-bound shims polling status —
-    // same evidence as the tool-route diagnosis, surfaced so a suspected stale
-    // binding is visible BEFORE any tool call answers from the frozen ledger.
-    const staleBinding = !viaFallback && conversationId ? staleBindingDiagnosis(session, conversationId, Date.now()) : undefined;
     const limit = session.metadata.effectiveContextLimit;
     const observation = currentContextObservation(session);
     const contextTokensSource = observation?.source ?? "unavailable";
@@ -2883,37 +2605,10 @@ export async function handlePluginStatus(conversationId: string, res: import("no
     // as acp_status; on failure omit the nudge/ranges sections instead of
     // serving the stale snapshot.
     let nudge: NudgeDecision | undefined;
-    let panelViewUnreadable = false;
-    let panelRetained: { refs: number; blocks: number } | undefined;
-    let unprunedSource: CoreMessage[] | undefined = mem && mem.original.length > 0 ? mem.original : undefined;
     // Hoisted out of the nudge try so the #7463 protected-mass audit below
     // sees the same message view and resolved config (advisory surfaces must
     // never classify against a different input than the panel did).
-    let messages: CoreMessage[] = mem ? (mem.processed.length > 0 ? mem.processed : mem.original) : (session.pluginSnapshot ?? []);
-    // #4975: eviction drops the transient view and cold-load rebuilds only
-    // persisted state — and pluginSnapshot persists for FORK sessions only,
-    // so an ordinary evicted session reads back with NO view while its
-    // refs/blocks survive. The panel then rendered "0 tool / 0 text" +
-    // max-compressible 0, indistinguishable from a fresh session. Bridge
-    // the same gap the compress lane bridges (#3982): peek the unified
-    // store's raw tail rows. Gated on the empty-view case — steady-state
-    // status reads pay nothing.
-    if (messages.length === 0) {
-        const refs = Object.keys(session.state.messageRefs?.byRef ?? {}).length;
-        const blocks = session.state.blocks.filter((b) => b.active).length;
-        if (refs > 0 || blocks > 0) {
-            const stored = peekStoredTailView(session.id);
-            if (stored !== null && stored.length > 0) {
-                messages = stored;
-                // the raw client view IS the apply class (#2627/#3236)
-                unprunedSource = stored;
-                deps.log("info", `[${session.id}] [plugin] status: live view empty after eviction/cold-load — served ${stored.length} message(s) from the unified store's raw tail rows (#4975, same net as #3982)`);
-            } else {
-                panelViewUnreadable = true;
-                panelRetained = { refs, blocks };
-            }
-        }
-    }
+    const messages: CoreMessage[] = mem ? (mem.processed.length > 0 ? mem.processed : mem.original) : (session.pluginSnapshot ?? []);
     // #833: base kernelConfig carries no file/provider/model compress
     // settings — render from the session's last resolved Config so the
     // panel matches actual injection behavior.
@@ -2923,12 +2618,13 @@ export async function handlePluginStatus(conversationId: string, res: import("no
             nudge = deps.core.processTurn({
                 messages,
                 state: session.state,
-                config: pluginCfg,
+                config: ccrLoopConfig(session, pluginCfg),
                 tokenCount: statusInputBaseline(session),
                 renderTags: "none",
+                contentStore: contentStoreOf(session),
                 // #3236: screen advertised ranges on the apply class — the raw
                 // history, not this panel's processed view (#2627 split).
-                applyView: unprunedSource,
+                applyView: mem && mem.original.length > 0 ? mem.original : undefined,
             }).nudge;
         } catch {
             nudge = undefined;
@@ -2954,8 +2650,9 @@ export async function handlePluginStatus(conversationId: string, res: import("no
                 core: deps.core,
                 messages,
                 state: session.state,
-                config: pluginCfg,
+                config: ccrLoopConfig(session, pluginCfg),
                 tokenCount: statusInputBaseline(session),
+                contentStore: contentStoreOf(session),
                 applyView: mem && mem.original.length > 0 ? mem.original : undefined,
                 normalRanges: nudge?.compressibleRanges,
             });
@@ -2996,10 +2693,8 @@ export async function handlePluginStatus(conversationId: string, res: import("no
             modelContextLimit,
             // #1320: countMessageTokens includes host-projected thinking mass
             // (signature-only blocks) on the same scale as the breakdown rows.
-            // #4975: unprunedSource also carries the store-recovered view when
-            // the live one is gone — same scale, so Session-only derivation holds.
-            unprunedTokens: unprunedSource !== undefined
-                ? unprunedSource.reduce((sum, m) => sum + countMessageTokens(m), 0) + systemPromptTokens
+            unprunedTokens: mem && mem.original.length > 0
+                ? mem.original.reduce((sum, m) => sum + countMessageTokens(m), 0) + systemPromptTokens
                 : undefined,
         });
     } catch {
@@ -3028,11 +2723,6 @@ export async function handlePluginStatus(conversationId: string, res: import("no
     const lastModel = typeof session.metadata.lastModel === "string" ? session.metadata.lastModel : undefined;
     if (obd !== undefined && obd.model !== undefined && obd.value !== undefined && obd.model === lastModel) {
         preFooter.push(`⚠️ OUTPUT BUDGET: model "${obd.model}" has NO known output ceiling — outgoing max_tokens restored to ${obd.value} tokens from the client's own estimate (no ceiling to back it); longer replies may cut off at the output limit. Declare an output limit in bili config or set maxTokens on the host model item (#2904).`);
-    }
-    // #4975: the breakdown above shows zeros by ARTIFACT (no readable view),
-    // not by measurement — name it before the footer, same slot as advisory.
-    if (panelViewUnreadable && panelRetained !== undefined) {
-        preFooter.push(`⚠️ LIVE VIEW UNREADABLE: the message view is not in memory (resident-pool eviction or process restart) and the unified store has no readable copy — the "0 tool / 0 text" breakdown above reflects the MISSING VIEW, NOT an empty conversation (${panelRetained.refs} ref(s), ${panelRetained.blocks} active block(s) retained). Any model request restores the view (#3126); until then compressible ranges cannot be derived.`);
     }
     const upd = getUpdateVisibility(VERSION);
     if (upd.visible) {
@@ -3072,10 +2762,6 @@ export async function handlePluginStatus(conversationId: string, res: import("no
         sessionId: session.id,
         sessionRevision,
         fallback: viaFallback || undefined,
-        // #4686: true when the served row is the requested conversation's live
-        // |sub: fork (stale parent) instead of the asked-for id. Additive;
-        // absent on every pre-existing resolution shape.
-        personaFork: followedLiveFork || undefined,
         label: session.meta.label ?? null,
         pluginAgent: session.metadata.pluginAgent ?? null,
         model: session.metadata.lastModel ?? null,
@@ -3103,7 +2789,6 @@ export async function handlePluginStatus(conversationId: string, res: import("no
         panel,
         webUrl: webUrl ?? null,
         lastSeen: session.lastSeen,
-        ...(staleBinding ? { staleBinding } : {}),
     }));
 }
 
@@ -3121,17 +2806,9 @@ export async function handlePluginTool(
         res.end(JSON.stringify({ ok: false, error: "invalid JSON body" }));
         return;
     }
-    // #6433: normalize the zcode `sess_` prefix (sess_<uuid> → <uuid>) so an
-    // older shim or another client sending the prefixed form still resolves the
-    // bare-uuid session the proxy created from the model request header.
-    const conversationId = stripSessPrefix(typeof parsed.conversationId === "string" ? parsed.conversationId : undefined) ?? "";
+    const conversationId = typeof parsed.conversationId === "string" ? parsed.conversationId.trim() : "";
     const tool = typeof parsed.tool === "string" ? parsed.tool : "";
-    if (parsed.toolCallId !== undefined) {
-        const maxLength = pluginMaxToolCallIdLength();
-        if (typeof parsed.toolCallId !== "string" || parsed.toolCallId.length > maxLength || !parsed.toolCallId.trim()) {
-            return forkReply(res, 400, { ok: false, code: "INVALID_REQUEST", error: `toolCallId must be a non-empty string of at most ${maxLength} characters` });
-        }
-    }
+    if (parsed.toolCallId !== undefined && (typeof parsed.toolCallId !== "string" || !parsed.toolCallId.trim() || parsed.toolCallId.length > 512)) return forkReply(res, 400, { ok: false, code: "INVALID_REQUEST", error: "toolCallId must be a non-empty string of at most 512 characters" });
     if (parsed.expectedRevision !== undefined && (typeof parsed.expectedRevision !== "string" || !/^[a-f0-9]{64}$/.test(parsed.expectedRevision))) return forkReply(res, 400, { ok: false, code: "INVALID_REQUEST", error: "expectedRevision must be a snapshot revision" });
     if (parsed.expectedRevision !== undefined && !conversationId) return forkReply(res, 400, { ok: false, code: "INVALID_REQUEST", error: "expectedRevision requires conversationId" });
     // Explicit ids never yield to another session's outbound witness. A
@@ -3162,13 +2839,6 @@ export async function handlePluginTool(
     let session: Session | undefined;
     let entry: ConversationEntry | undefined;
     let routedBy: "witness" | "body" | "arb" | "native" = "body";
-    // #4661: stale-binding diagnosis for statically-bound MCP shims (ZCode's
-    // BILI_CONVERSATION_ID config pin, a CLAUDE_CODE_SESSION_ID captured
-    // before a host resume). Drives the witness-conflict self-heal below and
-    // the advisory notice appended to the result. nativeCaller is skipped —
-    // host-stamped ids stay authoritative (#2024); the #4580 host call-id
-    // route is host-stamped the same way, so it never reaches this diagnosis.
-    let stale: StaleBindingDiagnosis | undefined;
     if (toolUseSession) {
         // #4580: the host's own per-call id named this lane. Note it: routing
         // by call id is new behavior and the log line is the fastest way to
@@ -3181,32 +2851,17 @@ export async function handlePluginTool(
     } else if (conversationId) {
         session = await resolveForkConversation(conversationId);
         entry = conversations.get(conversationId);
-        if (session && !nativeCaller) {
-            stale = staleBindingDiagnosis(session, conversationId, Date.now());
-            if (stale && !warnedStaleBindings.has(stale.boundConversationId)) {
-                if (warnedStaleBindings.size >= WARNED_STALE_BINDINGS_CAP) warnedStaleBindings.clear();
-                warnedStaleBindings.add(stale.boundConversationId);
-                deps.log("warn", `[plugin] STALE BINDING suspected for conversation "${stale.boundConversationId}" (no model traffic ${formatQuietMs(stale.quietMs)} in this process) while session "${stale.candidateSessionId}" is active — the MCP shim likely pins a stale session id (new host session or host restart; #4661). Verify: compare the [sess=...] markers in bili.log against the binding.`);
-            }
-        }
         if (session && witnessIds.size > 0 && !witnessIds.has(session.id)) {
             // #2601: a persona-lineage witness is not a spoof — the host stamps
             // its own raw conversation id while the live traffic (and the ref
             // space that minted this tool call) has moved to its `|sub:` fork.
-            // #8189: a VERIFIED derived child (metadata.derivedFromSessionId,
-            // the #1486 resume-inheritance shape) is the same class of lineage
-            // witness — the host keeps stamping the raw id while the live
-            // traffic (and the refs minted above the parent's frontier) have
-            // moved to the resumed child. Follow the lineage witness instead of
-            // dying on the stale parent; foreign witnesses keep the #2024 rules
-            // unchanged.
-            const lineage = nativeCaller
-                ? (personaLineageWitness(witnessIds, session.id) ?? derivedChildWitness(witnessIds, session.id))
-                : undefined;
+            // Follow the lineage witness instead of dying on the stale parent;
+            // foreign witnesses keep the #2024 rules unchanged.
+            const lineage = nativeCaller ? personaLineageWitness(witnessIds, session.id) : undefined;
             if (lineage) {
                 session = lineage;
                 routedBy = "witness";
-                deps.log("info", `[plugin] tool "${tool}": host-stamped native caller "${conversationId}" resolves to a stale parent — following live lineage witness "${lineage.id}" (#2601/#8189)`);
+                deps.log("info", `[plugin] tool "${tool}": host-stamped native caller "${conversationId}" resolves to a stale persona parent — following live lineage witness "${lineage.id}" (#2601)`);
             } else if (!nativeCaller) {
                 // #4168: a static env binding (the claude MCP shim's captured
                 // CLAUDE_CODE_SESSION_ID) goes stale when the host moves the
@@ -3218,9 +2873,7 @@ export async function handlePluginTool(
                 // re-route via the #760 per-call conversation_id channel, and
                 // hand the shim the recency facts it needs to self-rebind. The
                 // fields are additive; `code` and the error prefix stay stable
-                // for existing consumers. (#4661: the no-witness stale shape
-                // never reaches this branch — it is diagnosed on the success
-                // path below instead.)
+                // for existing consumers.
                 const witnesses = [...witnessIds];
                 let witnessLastSeen = 0;
                 for (const wid of witnesses) {
@@ -3253,19 +2906,11 @@ export async function handlePluginTool(
             // #3397: among several live forks, the args' cited refs pick the
             // fork whose ref space can hold them (recency alone chased dsh's
             // chatty sidecar persona instead of the owner conversation).
-            const cited = maxCitedRefNum(bodyArgs);
-            const live = livePersonaDescendant(session, cited);
+            const live = livePersonaDescendant(session, maxCitedRefNum(bodyArgs));
             if (live) {
                 session = live;
                 routedBy = "native";
                 deps.log("info", `[plugin] tool "${tool}": host-stamped native caller "${conversationId}" resolves to a stale persona parent — following live fork "${live.id}" (#2601)`);
-            } else {
-                const stale = stalePersonaWithRefs(session, cited);
-                if (stale) {
-                    session = stale;
-                    routedBy = "native";
-                    deps.log("info", `[plugin] tool "${tool}": host-stamped native caller "${conversationId}" — live fork not fresh, following stale fork "${stale.id}" that holds cited refs (max m${String(cited).padStart(5, "0")}) (#7075)`);
-                }
             }
         }
     } else if (witnessIds.size === 1) {
@@ -3308,12 +2953,6 @@ export async function handlePluginTool(
         session = await resolveForkConversation(conversationId);
         entry = conversations.get(conversationId);
     }
-    // A tool-use witness from a legacy shared-key turn cannot authorize access
-    // to another OMP session, even when the host recognizes that call id.
-    if (nativeCaller && conversationId && session && session.id !== conversationId
-        && (registeredIds.get(conversationId)?.agent === "omp" || session.metadata.pluginAgent === "omp")) {
-        return forkReply(res, 409, { ok: false, code: "TOOL_CONVERSATION_CONFLICT", error: "OMP tool call resolves outside its host session", conversationId });
-    }
     // #760: the verbatim-id fallback above can resolve a session with NO map
     // entry (first call), so only the session itself gates execution.
     if (!session) {
@@ -3343,32 +2982,10 @@ export async function handlePluginTool(
         res.end(JSON.stringify({
             ok: false,
             error: !entry
-                ? "unknown plugin conversation (no model request has arrived with this conversation id yet — if your messages ARE still reaching the model, its LLM transport may be bypassing this proxy's fetch interception (SDK-injected fetch / non-global dispatcher), the host's attribution may have left this traffic unclaimed by the proxy, the id may be stale after a host resume, or the host's handoff changed the session id (e.g. DS Bot rolling to part N) while the tool call still carries the old id; check bili.log for processTurn lines)"
+                ? "unknown plugin conversation (no model request has arrived with this conversation id yet — if your messages ARE still reaching the model, its LLM transport may be bypassing this proxy's fetch interception (SDK-injected fetch / non-global dispatcher), the host's attribution may have left this traffic unclaimed by the proxy, or the id may be stale after a host resume; check bili.log for processTurn lines)"
                 : "unknown plugin conversation (id registered but its session is not resident in this proxy instance — a fresh model request re-binds it)",
         }));
         return;
-    }
-    // #5300: an excluded session's pipeline never folds, so a compress call can
-    // only fail — refuse it loudly instead of letting the model believe a fold
-    // happened. decompress stays available (restoring a pre-exclusion block is
-    // still meaningful while the session record retains it).
-    if (tool === "compress" && isCompressionDisabled(session)) {
-        deps.log("info", `[${session.id}] [plugin] compress refused: compression is disabled for this session (#5300)`);
-        return forkReply(res, 409, { ok: false, code: "COMPRESSION_DISABLED", error: `compression is disabled for session "${session.id}" (#5300 per-session opt-out) — nothing was folded. Re-enable it (POST /__bili/session/${encodeURIComponent(session.id)}/compress {"enabled":true}) or continue without folding.` });
-    }
-    // #394/#5624: the session may be hot on a live peer even when it
-    //  resolved from THIS process's memory (adopted before the peer started,
-    //  or the client load-balanced its turns across instances) — executing a
-    //  proxy tool writes the session, so this is the last write-vector gate.
-    {
-        const hot = hotWritersOf(session.id);
-        if (hot.length > 0) {
-            const peers = [...new Set(hot.map(describeHotWriter))].join(", ");
-            deps.log("error", `[plugin] tool "${tool}" refused for session ${session.id}: another live instance is writing it (${peers}) — stop one instance or point this client at the writer (#394)`);
-            res.writeHead(409, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: `this conversation is currently being served by another bili instance (${peers}); stop that instance or route this client to it, then retry` }));
-            return;
-        }
     }
     // Absorb/rules enablement is per-session (last resolved config), so the
     // gate needs the session — it runs after the lookup above.
@@ -3400,16 +3017,10 @@ export async function handlePluginTool(
     // may still echo one — strip it before kernel arg parsing sees it (the
     // witness hash in tool-ring.ts strips the same key).
     delete args.conversation_id;
-    // #7478: the compress call is the on-wire carrier of its fold's summary, and
-    // the anchor is dropped only when the block's id is the id on the wire. A
-    // host whose tool channel carries no call id (the MCP shim for codex /
-    // zcode / kimi) gets that id from the proxy's own record of the call it
-    // streamed — the host resends the call under exactly that id.
-    const witnessedCallId = normalizeToolName(tool) === COMPRESS_TOOL_NAME && typeof parsed.toolCallId !== "string" ? lookupToolWitnessCallId(session.id, tool, args) : undefined;
-    if (witnessedCallId !== undefined) deps.log("info", `[plugin] tool "${tool}": carrier id taken from the outbound witness (#7478): "${witnessedCallId}"`);
-    const callId = typeof parsed.toolCallId === "string" ? parsed.toolCallId : (witnessedCallId ?? `${PLUGIN_FOLD_CALLID_PREFIX}${Date.now().toString(36)}`);
+    const callId = typeof parsed.toolCallId === "string" ? parsed.toolCallId : `${PLUGIN_FOLD_CALLID_PREFIX}${Date.now().toString(36)}`;
     acquireInFlight(session);
     let result: ProxyToolResult | undefined;
+    let retrievalExport: RetrievalExport | undefined;
     try {
         result = await withSessionLock(session, async () => {
             if (parsed.expectedRevision !== undefined) {
@@ -3428,27 +3039,7 @@ export async function handlePluginTool(
             // (rememberPluginMessages), so a racing tool call sees a consistent
             // state instead of a stale/empty window.
             const mem = session.transient?.pluginMessages;
-            let rawMessages = mem ? (mem.processed.length > 0 ? mem.processed : mem.original) : (session.pluginSnapshot ?? []);
-            let rawCompressMessages = mem && mem.original.length > 0 ? mem.original : undefined;
-            // #4975: acp_status is the surface agents use to decide what to
-            // fold — after eviction/cold-load it read an EMPTY view and
-            // reported 0 tool/0 text + max-compressible 0 while refs/blocks
-            // survived, steering agents away from folding a live session.
-            // Serve it the same stored view the compress lane recovers with
-            // (#3982), gated on acp_status + empty view so every other tool
-            // keeps its exact current path.
-            if (tool === "acp_status" && rawMessages.length === 0) {
-                const refs = Object.keys(session.state.messageRefs?.byRef ?? {}).length;
-                const hasActiveBlock = session.state.blocks.some((b) => b.active);
-                if (refs > 0 || hasActiveBlock) {
-                    const stored = peekStoredTailView(session.id);
-                    if (stored !== null && stored.length > 0) {
-                        rawMessages = stored;
-                        rawCompressMessages = stored;
-                        deps.log("info", `[${session.id}] [plugin] acp_status: live view empty after eviction/cold-load — served ${stored.length} message(s) from the unified store's raw tail rows (#4975, same net as #3982)`);
-                    }
-                }
-            }
+            const rawMessages = mem ? (mem.processed.length > 0 ? mem.processed : mem.original) : (session.pluginSnapshot ?? []);
             // #7439 follow-up (C6): egress-on sessions number their live
             // messages in the op log (the renumbered citation space — the
             // system row holds 0). Stamp
@@ -3458,7 +3049,6 @@ export async function handlePluginTool(
             // cores that carry ledgerSeq; without this, a plugin-channel fold
             // on an egress-on session lands an unattested block ([-1,-1]).
             const messages = stampEgressSeqs(getStore()?.egressOpLogStore(), session.id, rawMessages);
-            const compressMessages = rawCompressMessages ? stampEgressSeqs(getStore()?.egressOpLogStore(), session.id, rawCompressMessages) : undefined;
             const before = currentContextObservation(session);
             const creditBefore = session.stats.compressCreditTokens ?? 0;
             const compressBefore = session.lastCompress;
@@ -3476,25 +3066,12 @@ export async function handlePluginTool(
                 // permanent drift against the client's unchanged history
                 // (same split as the relay loop ctx).
                 compressMessages: mem && mem.original.length > 0 ? stampEgressSeqs(getStore()?.egressOpLogStore(), session.id, mem.original) : undefined,
-                // #6809: backfill the prepare-time nudge so postCompressTail
-                // bases "remaining ranges" on the pre-fold offer (minus the
-                // just-folded spans) instead of a post-fold recompute that would
-                // report shouldInject=false and falsely claim every offered range
-                // is folded. mem holds it from rememberPluginMessages.
-                lastNudge: mem?.nudge,
-                // The block-content ORIGINAL cache must be built from the
-                // TAGGED processed view the model saw (the fold view above is
-                // the raw client history without ACP tags — a full decompress
-                // must return originals with citable refs; session-
-                // continuity proof).
-                blockContentSource: messages,
                 session,
                 log: (m) => deps.log("info", `[${session.id}] [plugin] ${m}`),
-                lastNudge: mem?.nudge,
             }, callId, undefined, deps.signal);
-            if (nativeCaller && toolResult.outcome === "success" && tool === retrieveToolName(session) && typeof args.ref === "string") {
+            if (nativeCaller && tool === retrieveToolName(session) && typeof args.ref === "string") {
                 // Preserve the session's export before a same-ref concurrent lookup.
-                const retrieved = applyRetrieve({ store: contentStoreOf(session), ref: args.ref, exportDir: retrievalExportDir(session.id) });
+                const retrieved = applyRetrieve({ store: contentStoreOf(session), ref: args.ref, exportDir: path.join(stateDir(), "retrieve") });
                 if (retrieved.ok && retrieved.toolResultText === toolResult.text) retrievalExport = retrieved.export;
             }
             const creditDelta = (session.stats.compressCreditTokens ?? 0) - creditBefore;
@@ -3517,29 +3094,15 @@ export async function handlePluginTool(
     }
     releaseInFlight(session);
     if (result === undefined) return;
-    // #5643 附录二：the compression request IS the first scene — journal its
-    // fold coverage into the v6 render snapshot SYNCHRONOUSLY (one tx DML;
-    // the next model turn materializes/verifies as ONE forced red round,
-    // never by guesswork). No-op unless the plane is engaged AND something
-    // structural moved; fail-soft — the tool response never depends on it.
-    if (tool === "compress") {
-        try {
-            recordServerSideFold(session.id, session, getStore(), deps.log);
-        } catch (err) {
-            deps.log("warn", `[${session.id}] [plugin] render first-scene journal failed: ${String(err)}`);
-        }
-    }
     // #760b: evidence-based plugin-mode flip. A successful MCP tool execution proves
     // this session's host owns the bili compression tools, so bind it to plugin mode
     // (sticky) — the next model request stops injecting the duplicate ephemeral wire
     // tools. Guarded: only flips a session with NO existing agent binding, never
     // overriding a pi/omp/opencode plugin or a launcher-registered agent.
-    if (result.reason !== "ref-ledger-conflict") {
-        if (typeof session.metadata.pluginAgent !== "string") {
-            session.metadata.pluginAgent = "mcp";
-        }
-        markDirty(session);
+    if (typeof session.metadata.pluginAgent !== "string" && tool !== retrieveToolName(session)) {
+        session.metadata.pluginAgent = "mcp";
     }
+    markDirty(session);
     deps.log("info", `[${session.id}] [plugin] tool ${tool} executed via plugin (routed by ${routedBy}, #1685) (${result.text.length} chars, outcome=${result.outcome ?? "n/a"}${result.reason ? `, reason=${result.reason}` : ""})`);
     // Same deep link on the /acp-cache display surfaces: clients wrap this text in
     // [acp-cache]/[/acp-cache] markers and strip it from model context by marker
@@ -3550,31 +3113,14 @@ export async function handlePluginTool(
         const wu = webSessionUrl(deps.webOrigin, session.id);
         if (wu !== undefined) sentResult = `Web UI: ${wu}\n\n${result.text}`;
     }
-    // #4661: make a suspected stale binding LOUD on the result channel — the
-    // silent shape is a frozen old ledger answering every query with zeros.
-    // The witness-conflict shape never gets here (#4168's 409 names the
-    // witness instead); this covers calls with no matching outbound witness,
-    // which execute on the bound id and would otherwise answer from the
-    // frozen ledger without any diagnostic anywhere.
-    if (stale) {
-        const candidateRef = stale.candidateConversationId ?? stale.candidateSessionId;
-        sentResult = `⚠️ STALE BINDING SUSPECTED (#4661): your bound conversation "${stale.boundConversationId}" has had no model requests for ${formatQuietMs(stale.quietMs)} while session "${candidateRef}" received more recent model traffic — the results below describe the OLD (frozen) session. Rebind your MCP shim to "${candidateRef}" (update BILI_CONVERSATION_ID / CLAUDE_CODE_SESSION_ID and restart the host).\n\n${sentResult}`;
-    }
     // #1875: ok stays the transport/execution signal (200 = the tool ran); the
     // business effect rides additive fields so clients can distinguish an
     // accepted fold from a kernel refusal without parsing the receipt text.
     const body: Record<string, unknown> = { ok: true, tool, conversationId };
     if (result.outcome !== undefined) body.outcome = result.outcome;
     if (result.blocksCreated !== undefined) body.blocksCreated = result.blocksCreated;
-    if (stale) {
-        body.staleBinding = {
-            boundConversationId: stale.boundConversationId,
-            candidateSessionId: stale.candidateSessionId,
-            ...(stale.candidateConversationId ? { candidateConversationId: stale.candidateConversationId } : {}),
-            quietMs: stale.quietMs,
-        };
-    }
     body.result = sentResult;
+    if (retrievalExport !== undefined) body.retrievalExport = retrievalExport;
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify(body));
 }
@@ -3585,7 +3131,7 @@ export async function handlePluginTool(
 // that input_tokens already INCLUDES cache_read — set only on the anthropic lane.
 // contextTokens = the context an advisor reply's last executor call read (its
 // top-level usage sums several calls; see lastIterationContext).
-export type UsageSample = { inputTokens?: number; cachedTokens?: number; outputTokens?: number; creationTokens?: number; declaredInclusive?: boolean; contextTokens?: number; reasoningTokens?: number };
+export type UsageSample = { inputTokens?: number; cachedTokens?: number; outputTokens?: number; creationTokens?: number; declaredInclusive?: boolean; contextTokens?: number };
 
 function num(v: unknown): number | undefined {
     return typeof v === "number" && Number.isFinite(v) ? v : undefined;
@@ -3650,10 +3196,6 @@ export function usageFromSseEvent(obj: Record<string, unknown>): UsageSample | u
         if (output !== undefined) sample.outputTokens = output;
         const context = lastIterationContext(usage);
         if (context !== undefined) sample.contextTokens = context;
-        // Relays that split the Anthropic thinking share out of output_tokens
-        // expose it as thinking_tokens (#3102 diagnostic).
-        const thinking = num(usage["thinking_tokens"]);
-        if (thinking !== undefined) sample.reasoningTokens = thinking;
         // #4128: honour a billing_usage stamp carried on the delta frame too.
         const declared = declaredInclusiveFromUsage(usage);
         if (declared !== undefined) sample.declaredInclusive = declared;
@@ -3678,11 +3220,6 @@ export function usageFromSseEvent(obj: Record<string, unknown>): UsageSample | u
             // DeepSeek-style upstreams report KV-cache hits as top-level
             // prompt_cache_hit_tokens instead of the standard details field (#779).
             cachedTokens: num((usage["prompt_tokens_details"] as Record<string, unknown> | undefined)?.["cached_tokens"]) ?? num(usage["prompt_cache_hit_tokens"]),
-            // Reasoning gateways bill the thinking share inside completion_tokens
-            // and expose it under completion_tokens_details (top-level spelling on
-            // some relays) — the only self-classifying signal for a length-finish
-            // turn that spent its whole budget before any prose (#3102).
-            reasoningTokens: num((usage["completion_tokens_details"] as Record<string, unknown> | undefined)?.["reasoning_tokens"]) ?? num(usage["reasoning_tokens"]),
         };
     }
     return undefined;
@@ -3747,7 +3284,6 @@ export function mergeUsageSample(acc: UsageSample, sample: UsageSample): void {
     if (sample.cachedTokens !== undefined) acc.cachedTokens = sample.cachedTokens;
     if (sample.creationTokens !== undefined) acc.creationTokens = sample.creationTokens;
     if (sample.outputTokens !== undefined) acc.outputTokens = sample.outputTokens;
-    if (sample.reasoningTokens !== undefined) acc.reasoningTokens = sample.reasoningTokens;
     if (sample.declaredInclusive !== undefined) acc.declaredInclusive = sample.declaredInclusive;
     if (sample.contextTokens !== undefined) acc.contextTokens = sample.contextTokens;
 }
@@ -3803,7 +3339,7 @@ export async function pipePluginChatWithStrip(
     protocol: WireProtocol,
     session?: Session,
     log?: (msg: string) => void,
-    refetch?: ContinuationRefetch,
+    refetch?: () => Promise<ReadableStream<Uint8Array> | null>,
     upstreamOrigin?: string,
     // True when the outbound request carried the [ACP absorb] instruction:
     // the model may then answer with a tool call written as prose, and the
@@ -3819,7 +3355,6 @@ export async function pipePluginChatWithStrip(
     // swallows the original response object, hence optional.
     upstreamMeta?: UpstreamMeta,
     reply?: HandoffReply,
-    onInStreamOverflow?: (info: ContextOverflowInfo) => Promise<ReadableStream<Uint8Array> | null>,
     // #5958: how the double-degenerate terminal (#870) is shaped — threaded from
     // ProxyOptions.streamErrorShape so this lane obeys the same policy as every
     // other stream-error site. Omitted → protocol-native error frame (the global
@@ -3841,20 +3376,11 @@ export async function pipePluginChatWithStrip(
     // #870 in-band stream error. Threaded from ProxyOptions.degenerateTurn
     // (compat.degenerateTurn / BILI_DEGENERATE_TURN).
     degenerateTurn?: "error" | "passthrough",
-    // #6433: session id for witness recording only — lets the non-plugin lane
-    // ring-record outbound tool calls (so the unbound shim's witness route can
-    // match) without passing the full session (which would turn on usage
-    // accounting and clobber lastInputTokens for title-gen / side calls).
-    witnessSessionId?: string,
 ): Promise<void> {
     let reader = stream.getReader();
     let decoder = new TextDecoder("utf-8");
     let buf = "";
     const acc: UsageSample = {};
-    // #3102: wall-clock start for the degenerate-terminal diagnostic line — the
-    // elapsed time distinguishes a fast "produced nothing" turn from one that
-    // ran its whole budget before ending length.
-    const pipeStartedAt = Date.now();
     let replyPart = 0;
     let lastReplyEntry = "";
     let replyTool = 0;
@@ -3870,10 +3396,6 @@ export async function pipePluginChatWithStrip(
         reply?.tool(key, name, id, args);
     };
     let sawReplyError = false;
-    // #8075: the in-band error frame's own payload (sanitized) — the
-    // truncation diag must name the upstream's refusal, not just that no
-    // terminal arrived.
-    let replyErrorDiag: { code?: string; message?: string } | undefined;
     let sawStrippedEcho = false;
     // #2405(c): one warn line per event, session-prefixed — the former second
     // write through the request logger landed in the SAME tee file, doubling
@@ -3911,10 +3433,6 @@ export async function pipePluginChatWithStrip(
         sawStrippedEcho = true;
         loggerLog("warn", `${who}[bili-artifact] stripped model-emitted internal artifact (plugin passthrough): ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
     };
-    const onBareRefDrop = (snippet: string) => {
-        sawStrippedEcho = true;
-        loggerLog("warn", `${who}[bare-ref-head] stripped model-emitted bare ref head (#5259): ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
-    };
     // One state machine per (field, block/choice index) — interleaved choices
     // or content blocks must not share partial-tag state. Tool-call arguments
     // never flow through a stream (#1039): they are forwarded verbatim.
@@ -3924,21 +3442,6 @@ export async function pipePluginChatWithStrip(
         index: number;
     }
     const streams = new Map<string, PipeStream>();
-    // Each block/choice has exactly one visible prose field. Plain deltas
-    // only advance its artifact cursor; keep the full strip pipeline lazy.
-    const proseArtifacts = new Map<number, ReturnType<typeof createBiliArtifactFilter>>();
-    const artifactsFor = (index: number) => {
-        let artifacts = proseArtifacts.get(index);
-        if (!artifacts) {
-            artifacts = createBiliArtifactFilter(onBiliDrop);
-            proseArtifacts.set(index, artifacts);
-        }
-        return artifacts;
-    };
-    const resetStreams = () => {
-        streams.clear();
-        proseArtifacts.clear();
-    };
     const filterFor = (field: string, index: number) => {
         const key = `${field}:${index}`;
         let s = streams.get(key);
@@ -3951,7 +3454,7 @@ export async function pipePluginChatWithStrip(
             // openai reasoning fields — the thinking channel is NEVER
             // rewritten, only the visible text channel is.
             const signedThinking = field === "thinking" || (protocol === "openai" && (field === "reasoning_content" || field === "reasoning"));
-            s = { filter: signedThinking ? createIdentityStreamFilter() : composeStreamFilters(composeStreamFilters(createTagEchoFilter(onTagDrop, onResidueWarn, absorbInstructed, requestText, onTagDropVerdict), createMarkerLineFilter(onMarkerDrop)), artifactsFor(index)), field, index };
+            s = { filter: signedThinking ? createIdentityStreamFilter() : composeStreamFilters(composeStreamFilters(createTagEchoFilter(onTagDrop, onResidueWarn, absorbInstructed, requestText, onTagDropVerdict), createMarkerLineFilter(onMarkerDrop)), createBiliArtifactFilter(onBiliDrop)), field, index };
             streams.set(key, s);
         }
         return s;
@@ -4006,20 +3509,6 @@ export async function pipePluginChatWithStrip(
      *  whole-dead unit (complete refs-only echo) or a content release keeps
      *  it false and the released text stays answer. */
     let droppedTagInFrame = false;
-    /** #5175: the counters above answer "did THIS attempt deliver an answer?" —
-     *  the question the #2303/#732 retry and the #673 warn both ask. A retry
-     *  that takes over must start from a clean adjudication slate: the first
-     *  attempt's prose is already on the wire (unretractable), so judging the
-     *  retry against it reads the abandoned draft as the retry's own output and
-     *  emits "#870 degenerated again" for a turn that answered correctly.
-     *  visibleTextChars is deliberately NOT reset: it is turn-level observation
-     *  (the #673 warn and the truncation diag report what the client received). */
-    const resetAttemptAdjudication = (): void => {
-        proseAcc = "";
-        answerProse = "";
-        releasedMarkupChars = 0;
-        sawStrippedEcho = false;
-    };
     let finalFinishReason: string | undefined;
     // #2328 Q2/Q4: termination diagnostics — every truncation emit below
     // carries these on the in-band error frame (meta) and the log line.
@@ -4041,7 +3530,7 @@ export async function pipePluginChatWithStrip(
     // full argument JSON (observe-only; bytes are still forwarded verbatim per
     // #1039) so settleWitnesses can ring-record each complete tool call for
     // id-less MCP routing.
-    const seenToolCalls = new Map<string, { label: string; id: string; name: string; argsLen: number; frags: number; args: string; witnessed?: boolean }>();
+    const seenToolCalls = new Map<string, { label: string; id: string; name: string; argsLen: number; frags: number; args: string }>();
     // #2580 (#1518 stage 2): compress argument fragments are held until
     // content_block_stop so invalid JSON can be salvaged BEFORE the host's
     // strict JSON.parse aborts the turn; valid bytes are released untouched.
@@ -4049,18 +3538,14 @@ export async function pipePluginChatWithStrip(
     const compressDeltaFrame = (index: number, partialJson: string): string =>
         `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: partialJson } })}\n\n`;
     const settleWitnesses = () => {
-        const sid = witnessSessionId ?? session?.id;
-        if (!sid) return;
+        if (!session) return;
         for (const tc of seenToolCalls.values()) {
             if (tc.name.length === 0) continue;
-            if (!tc.witnessed) {
-                recordToolWitness(session.id, tc.name, tc.args, tc.id);
-                tc.witnessed = true;
-            }
+            recordToolWitness(session.id, tc.name, tc.args);
             // #4580: the same observation carries the host's tool_use id —
             // ring it so a later tools/call stamped with that id routes to
             // THIS lane even when the shared MCP shim is bound elsewhere.
-            if (tc.id.length > 0) recordToolUseId(tc.id, sid);
+            if (tc.id.length > 0) recordToolUseId(tc.id, session.id);
         }
     };
     // Degenerate-turn retry (#732/#821 for this pipe). The first attempt's
@@ -4074,13 +3559,6 @@ export async function pipePluginChatWithStrip(
     const maxDegenerateRetries = Math.max(0, Math.min(5, Math.floor(degenerateRetryMaxAttempts ?? 1)));
     let degenerateRetries = 0;
     let truncationRetried = false;
-    // #4950: in-stream context overflow (HTTP 200 + an error frame carrying a
-    // context-window marker): armed at most once per stream — the evidence must
-    // survive even when the frame passes through untouched — and the
-    // swallowed-failure re-send runs once before other retries, and blocks
-    // subsequent degenerate or truncation retries. Their existing budgets stay independent.
-    let overflowArmedHere = false;
-    let overflowRetried = false;
     let forwardedAny = false;
     let inRetry = false;
     let retryIndexOffset = 0;
@@ -4098,7 +3576,7 @@ export async function pipePluginChatWithStrip(
      *  (#2171) no longer shares this budget — each retry kind keeps its own
      *  one-shot, so a turn may spend one of each. */
     const retryEmptyTurn = async (reason: string | undefined): Promise<boolean> => {
-        if (refetch === undefined || overflowRetried || maxDegenerateRetries === 0) return false;
+        if (refetch === undefined || maxDegenerateRetries === 0) return false;
         // #2303: a terminal turn whose visible prose ends with a compression-draft
         // closing tag and no tool call is non-converged even though it has visible
         // text — the model wrote a handoff/compression draft in prose instead of
@@ -4108,15 +3586,7 @@ export async function pipePluginChatWithStrip(
         // #2612: the request's OWN instruction can make this shape the correct
         // answer — a client compaction asking for a plain-text <summary> block
         // must not be retried (its compliant reply IS a draft tail).
-        // #4764: lexical escape hatch only here (NOT the shape twin) — this
-        // requestText is the WHOLE shipped body, which carries previously
-        // injected nudges verbatim; see requestExpectsProseSummaryShape.
-        const draftTail = visibleTextChars > 0 && !sawToolUse && isDraftDump(proseAcc) && !requestExpectsProseSummary(requestText);
-        // #4764: steer the retry at the pending compress call instead of the
-        // generic "take your next concrete action" (which on OpenAI-lane
-        // compression turns read as permission to do anything else).
-        const draftTailShape = draftTail ? draftTailKind(proseAcc) ?? "complete" : undefined;
-        const draftNudge = draftTailShape === "truncated" ? DRAFT_TAIL_RETRY_NUDGE_TRUNCATED : draftTailShape === "complete" ? DRAFT_TAIL_RETRY_NUDGE_COMPLETE : undefined;
+        const draftTail = visibleTextChars > 0 && !sawToolUse && endsWithDraftClose(proseAcc) && !requestExpectsProseSummary(requestText);
         // #3905: the same non-convergence without a draft tag — the whole visible
         // output is a one-line promise of the next action ("Running verify after
         // formatting:"). Without this branch the answerChars gate below would read
@@ -4136,30 +3606,11 @@ export async function pipePluginChatWithStrip(
         // retry byte-for-byte, so a delivered answer is never duplicated.
         const answerChars = answerProse.trim().length;
         if (!stalledTail && (answerChars > 0 || sawToolUse)) return false;
-        if (refetch === undefined) {
-            // The continuation retry is not armed on this lane (degenerateRetry
-            // default-off, or a plain pass-through caller): the empty turn passes
-            // through unchanged. Leave a trace so "the model replied nothing" is
-            // diagnosable from the log instead of reading as an idle session.
-            if (reason !== undefined && CLEAN_TURN_REASONS.has(reason)) {
-                log?.("[plugin] degenerate terminal turn (no visible output); continuation retry not armed on this lane — pass through unchanged (enable with degenerateRetry: true / BILI_DEGENERATE_RETRY=1)");
-            }
-            return false;
-        }
         if (reason === undefined || !CLEAN_TURN_REASONS.has(reason)) {
-            if (!sawToolUse && !stalledTail && answerChars === 0) log?.(`[plugin] degenerate terminal turn not retried (finish ${reason ?? "none"} is not a clean stop): visibleTextChars=${visibleTextChars}, releasedMarkupChars=${releasedMarkupChars}, outputTokens=${acc.outputTokens ?? "?"}, reasoningTokens=${acc.reasoningTokens ?? "?"}, sawThinking=${sawThinking}, elapsedMs=${Date.now() - pipeStartedAt}, sessConcurrentForwards=${session ? otherForwardsInFlight(session.id) : "?"} (#2756/#3102)`);
+            if (!sawToolUse && !stalledTail && answerChars === 0) log?.(`[plugin] degenerate terminal turn not retried (finish ${reason ?? "none"} is not a clean stop): visibleTextChars=${visibleTextChars}, releasedMarkupChars=${releasedMarkupChars} (#2756)`);
             return false;
         }
         if (res.destroyed || res.writableEnded) return false;
-        // #7235: a background-event request (last user message is a pure
-        // task-notification / system-reminder) is an intentional no-op — the
-        // model's empty turn is the correct answer. Pass it through instead of
-        // nudging. Stalled-tail turns (the model produced a draft/announcement)
-        // are NOT exempt: the model is not being silent there.
-        if (!stalledTail && refetch.isBackgroundEvent?.() === true) {
-            log?.("[plugin] degenerate terminal turn on a background-event request; the empty turn is the correct answer, passing through (#7235)");
-            return false;
-        }
         // A turn the model left genuinely bare — no thought, no stripped echo,
         // no released markup — is the upstream's own empty answer, not a stall:
         // re-issuing it double-bills an empty completion (#732/#821 keep the
@@ -4180,19 +3631,6 @@ export async function pipePluginChatWithStrip(
             return false;
         }
         if (degenerateRetries >= maxDegenerateRetries) {
-            // #7235: the retry degenerated too. The old behavior (#870) emitted an
-            // in-band stream error, which the host records as an assistant message
-            // in the persisted session record — every subsequent turn re-feeds it
-            // to the model, and the model believes its previous turn crashed. For
-            // the Anthropic protocol (Claude Code) the empty end_turn is
-            // protocol-legal: the acp-loop path already passes it through, and the
-            // Responses path silently stops. Downgrade to log + pass through for
-            // Anthropic; keep the in-band error for the other protocols (OpenAI,
-            // Responses, Google) whose wires require a non-empty completion.
-            if (protocol === "anthropic") {
-                log?.(`[plugin] degenerate terminal turn again after ${degenerateRetries} continuation nudge(s); passing the empty turn through (anthropic, no in-band error) (#7235)`);
-                return false;
-            }
             // The retry budget is spent and the last attempt was NOT bare (the
             // gate above): it really did produce thinking or stripped output
             // and still ended with nothing the host can act on. Default
@@ -4228,35 +3666,16 @@ export async function pipePluginChatWithStrip(
                 undefined, streamErrorShape, { blockIndex: blocksForwarded, messageStarted: sawMessageStart });
             return true;
         }
-        // #7410: thinking-then-stop — the model thought but produced no answer
-        // or tool call. Refetching the same request + same nudge degenerates
-        // again 41% of the time (measured), so skip the refetch and hand the
-        // turn back to the host as a retryable in-band error (same frame shape
-        // as the exhausted-retry path above). The host's own retry is the right
-        // recovery path for this shape; the first attempt's thinking block is
-        // the complete visible output, so no second thinking block is appended.
-        if (sawThinking && answerChars === 0 && !sawToolUse && !stalledTail) {
-            log?.("[plugin] degenerate terminal turn (thinking-then-stop); not refetching, emitting in-band error for host retry (#7410)");
-            emitStreamError(res, protocol, "the turn degenerated (thinking-then-stop)", undefined, streamErrorShape, { blockIndex: blocksForwarded, messageStarted: sawMessageStart });
-            return true;
-        }
         degenerateRetries += 1;
-        const userCat = refetch.lastUserMessageCategory?.() ?? "unknown";
         const attemptNote = maxDegenerateRetries > 1 ? ` (attempt ${degenerateRetries}/${maxDegenerateRetries})` : " once";
         log?.(announceTail
-            ? `[plugin] terminal turn is a bare announcement (ends mid-promise, no tool call); retrying${attemptNote} with a continuation nudge (last-user-msg=${userCat}) (#3905)`
+            ? `[plugin] terminal turn is a bare announcement (ends mid-promise, no tool call); retrying${attemptNote} with a continuation nudge (#3905)`
             : draftTail
-              ? `[plugin] terminal turn ends with a compression-draft closing tag and no tool call; retrying${attemptNote} with a continuation nudge (last-user-msg=${userCat}) (#2303)`
-              : `[plugin] degenerate terminal turn (no usable output); retrying${attemptNote} with a continuation nudge (last-user-msg=${userCat}) (#732/#821)`);
-        // #7440: an empty turn whose only output was a stripped render-tag echo
-        // gets the tag-forbidding nudge — the generic continuation push never
-        // mentions the tags, so the model repeats the echo and the retry dies
-        // too (the #870 loop). A stalled-tail turn delivered visible prose, so
-        // it keeps the generic push.
-        const hint: ContinuationRetryHint | undefined = !stalledTail && sawStrippedEcho ? { sawStrippedEcho: true } : draftNudge ? { nudgeText: draftNudge } : undefined;
+              ? `[plugin] terminal turn ends with a compression-draft closing tag and no tool call; retrying${attemptNote} with a continuation nudge (#2303)`
+              : `[plugin] degenerate terminal turn (no usable output); retrying${attemptNote} with a continuation nudge (#732/#821)`);
         let next: ReadableStream<Uint8Array> | null = null;
         try {
-            next = await refetch(hint);
+            next = await refetch();
         } catch (e) {
             log?.(`[plugin] degenerate-terminal retry failed (${e instanceof Error ? e.message : String(e)}); passing the empty turn through`);
             return false;
@@ -4288,13 +3707,10 @@ export async function pipePluginChatWithStrip(
         releasedMarkupChars = 0;
         retryIndexOffset = blocksForwarded;
         inRetry = true;
-        // The first attempt's adjudication counters describe bytes the client
-        // already holds; the retry is judged on its own output (#5175).
-        resetAttemptAdjudication();
         // The first attempt's held filter state belongs to text the client never
         // saw (an emptying tag echo): the retry's content is filtered from
         // scratch, so a partial tag there cannot swallow its opening characters.
-        resetStreams();
+        streams.clear();
         // The first attempt is terminal and its body is drained; close the
         // reader we are abandoning rather than leaving the socket held.
         try {
@@ -4322,7 +3738,7 @@ export async function pipePluginChatWithStrip(
      *  error (partial content must not be regenerated). */
     const retryZeroByteCut = async (): Promise<boolean> => {
         if (refetch === undefined) return false;
-        if (truncationRetried || overflowRetried) return false;
+        if (truncationRetried) return false;
         // Zero-visible predicate: no framing opened, no content block started,
         // no prose accumulated or held by the tag filter, no unparseable frame
         // forwarded verbatim, no partial SSE event left in the buffer.
@@ -4341,7 +3757,7 @@ export async function pipePluginChatWithStrip(
         log?.("[plugin] upstream stream cut after headers with zero visible output; re-issuing the request once (#2171)");
         sawTerminal = false;
         finalFinishReason = undefined;
-        resetStreams();
+        streams.clear();
         try {
             await reader.cancel();
         } catch {
@@ -4400,7 +3816,7 @@ export async function pipePluginChatWithStrip(
         delete lastChunkMeta["finishReason"];
         retryIndexOffset = blocksForwarded;
         inRetry = true;
-        resetStreams();
+        streams.clear();
         try {
             await reader.cancel();
         } catch {
@@ -4425,13 +3841,8 @@ export async function pipePluginChatWithStrip(
         eofBufferBytes: buf.length,
         ...(buf.length > 0 ? { eofBufferHead: buf.slice(0, 80).replace(/[\r\n]+/g, "\\n") } : {}),
         ...(finalFinishReason !== undefined ? { finishReason: finalFinishReason } : {}),
-        ...(session && typeof session.stats.lastLocalTextEstimate === "number" ? { outboundEstimateTokens: session.stats.lastLocalTextEstimate } : {}),
         visibleChars: visibleTextChars,
         sawStrippedEcho,
-        // #8075: the in-band error frame the upstream sent inside the 200
-        // stream (e.g. a gateway size refusal) — the classification stays
-        // no-terminal-seen, but the log line names the actual refusal.
-        ...(replyErrorDiag !== undefined ? { replyError: replyErrorDiag } : {}),
         // #5951: the read error itself, so a cut that was not replayed names its
         // cause instead of only its classification.
         ...(cause === "read-error" && readError !== undefined ? { readError: describeReadError(readError) } : {}),
@@ -4488,10 +3899,10 @@ export async function pipePluginChatWithStrip(
             })
             .join("\n");
     };
-    const flushTails = (fieldEnded = false): string => {
+    const flushTails = (): string => {
         let out = "";
         for (const s of streams.values()) {
-            const tail = s.filter.flush(fieldEnded);
+            const tail = s.filter.flush();
             if (tail.length > 0) {
                 out += syntheticTail(s, tail);
                 const replyIndex = protocol === "anthropic" ? s.index + (inRetry ? retryIndexOffset : 0) : s.index;
@@ -4518,13 +3929,10 @@ export async function pipePluginChatWithStrip(
         const s = streams.get(`${field}:${index}`);
         return s ? s.filter.flush() : "";
     };
-    let forwardedReplyEnd = false;
-    const write = (s: string, completesReply = false) => {
+    const write = (s: string) => {
         if (res.destroyed || res.writableEnded) return;
         forwardedAny = true;
-        const writable = res.write(Buffer.from(s, "utf8"));
-        if (completesReply) forwardedReplyEnd = true;
-        if (!writable) {
+        if (!res.write(Buffer.from(s, "utf8"))) {
             return awaitDrain(res);
         }
     };
@@ -4549,13 +3957,6 @@ export async function pipePluginChatWithStrip(
     // #498: whether a terminal event ([DONE] / message_stop) was seen. A
     // stream that ends without one was cut mid-flight.
     let sawTerminal = false;
-    // #4059: whether the wire's terminal byte ACTUALLY reached the client
-    // (openai [DONE], anthropic message_stop, google finish-reason chunk).
-    // sawTerminal is set at parse time and feeds the degenerate-turn retry;
-    // this flag is set only after the awaited write succeeds, so a read error
-    // caught afterwards knows the turn was already complete for the client
-    // and must end clean instead of appending a duplicate terminator.
-    let terminalForwarded = false;
     const maybeWarnDegenerate = () => {
         if (!sawTerminal || res.destroyed || res.writableEnded) return;
         let inputChars = 0;
@@ -4619,30 +4020,7 @@ export async function pipePluginChatWithStrip(
     };
     const pushField = (field: string, index: number, text: string): [string, boolean] => {
         const s = filterFor(field, index);
-        // #5175: the state machine is tag-STRUCTURE scoped, so a drifted name
-        // (`acpt`) never enters it and its text is released verbatim. The
-        // whole-text pass catches it after the fact, but the client has already
-        // rendered the frames by then — so adjudicate the released span here
-        // too. Pure and idempotent; a pair split across two pushes degrades to
-        // the historical residual exactly like #1720's.
-        //
-        // The signed-thinking channel is excluded: `filterFor` hands it an
-        // IDENTITY filter because any rewrite desyncs its signature and bricks
-        // replay (#1960 / #2229 unified invariant — "the thinking channel is
-        // NEVER rewritten, only the visible text channel is"). Adjudicating here
-        // would reintroduce exactly that rewrite through the back door.
-        const released = s.filter.push(text);
-        const clean = isVerbatimField(field) ? released : stripDriftResidue(released);
-        // #5175 x #2303: the drift adjudication can empty an entire delta the
-        // state machine released verbatim. That is stripped-EVIDENCE, exactly
-        // like onTagDrop — without recording it the empty-turn retry gate
-        // (#732/#821) judges the turn "bare: no thinking, no stripped echo, no
-        // released markup" and passes a SILENTLY EMPTY assistant message to the
-        // client, which is worse than the verbatim leak it replaced.
-        if (clean !== released) {
-            sawStrippedEcho = true;
-            releasedMarkupChars += released.length - clean.length;
-        }
+        const clean = s.filter.push(text);
         if (clean.length > 0) proseAcc += clean;
         return [clean, clean !== text];
     };
@@ -4698,10 +4076,7 @@ export async function pipePluginChatWithStrip(
                         const firstToolFragment = !seenToolCalls.has(key);
                         const accTc = seenToolCalls.get(key) ?? { label: `idx=${tIdx}`, id: "", name: "", argsLen: 0, frags: 0, args: "" };
                         if (ci === 0 && firstToolFragment) setReplyTool(key, "", "", "", true);
-                        if (typeof t["id"] === "string" && t["id"]) {
-                            accTc.id = t["id"];
-                            if (session) recordToolUseId(accTc.id, session.id);
-                        }
+                        if (typeof t["id"] === "string" && t["id"]) accTc.id = t["id"];
                         const fn = t["function"];
                         if (fn && typeof fn === "object") {
                             const f = fn as Record<string, unknown>;
@@ -4732,12 +4107,10 @@ export async function pipePluginChatWithStrip(
                 // tool-call emission: route it to the filter so the
                 // whole-field decision runs (m00885). Degenerate-close
                 // residue (#2190) rides the same routing.
-                const index = typeof ch?.["index"] === "number" ? ch["index"] : ci;
                 if (!mayStartRenderTag(v) && !mayStartMarkerLine(v) && !mayStartBiliInternal(v) && !mayStartDegenerateRenderTag(v) && !(absorbInstructed === true && mayStartToolCallEmission(v)) && !anyPending()) {
                     if (v.length > 0) {
                         keptText = true;
-                        if (field === "content") artifactsFor(index).noteForwarded(v);
-                        appendReply(field, index, v);
+                        appendReply(field, typeof ch?.["index"] === "number" ? ch["index"] as number : ci, v);
                         proseAcc += v;
                         // #2190: residue audit — bytes that bypassed the state
                         // machine must be observable, not silent.
@@ -4749,6 +4122,7 @@ export async function pipePluginChatWithStrip(
                     }
                     continue;
                 }
+                const index = typeof ch?.["index"] === "number" ? ch["index"] : ci;
                 const [released, pushedChanged] = pushField(field, index, v);
                 let clean = released;
                 let changed = pushedChanged;
@@ -4762,7 +4136,7 @@ export async function pipePluginChatWithStrip(
                         proseAcc += tail;
                     }
                 }
-                appendReply(field, index, clean);
+                appendReply(field, typeof ch?.["index"] === "number" ? ch["index"] as number : ci, clean);
                 if (clean.length === 0) droppedText = true;
                 else {
                     keptText = true;
@@ -4844,24 +4218,11 @@ export async function pipePluginChatWithStrip(
                     frags: 1,
                     args: "",
                 });
-                // Ring tool_use id eagerly before forwarding start/stop frames: hosts
-                // dispatch each tool call upon content_block_stop while later blocks
-                // in the same turn are still streaming.
-                if (session && tcId.length > 0) recordToolUseId(tcId, session.id);
                 setReplyTool(`block:${blockIndex}`, tcName, tcId, JSON.stringify(cb?.["input"] ?? {}), true);
                 if (tcName === COMPRESS_TOOL_NAME) heldCompressBlocks.set(blockIndex, { id: tcId, frags: 0, json: "" });
             } else if (bt === "thinking" || bt === "redacted_thinking") sawThinking = true;
             const field = bt === "thinking" ? "thinking" : bt === "text" ? "text" : undefined;
-            if (field && typeof cb?.[field] === "string" && cb[field].length > 0) {
-                const index = typeof ev["index"] === "number" ? ev["index"] : 0;
-                if (field === "text") {
-                    artifactsFor(index).noteForwarded(cb[field]);
-                    visibleTextChars += cb[field].length;
-                    answerProse += cb[field];
-                    proseAcc += cb[field];
-                }
-                appendReply(field, index, cb[field]);
-            }
+            if (field && typeof cb?.[field] === "string") appendReply(field, typeof ev["index"] === "number" ? ev["index"] : 0, cb[field]);
             // #2248: raw exit — content_block_start payloads never enter the filter.
             auditRawForward(rawEvent);
             return anyPending() ? flushTails() + rawEvent + "\n\n" : rawEvent + "\n\n";
@@ -4873,21 +4234,8 @@ export async function pipePluginChatWithStrip(
                 heldCompressBlocks.delete(stopIndex);
                 const salvage = salvageCompressArgs(held.json, held.id || `block=${stopIndex}`);
                 loggerLog(salvage.action === "verbatim" ? "debug" : "warn", `[plugin] compress tool args ${salvage.action}: ${held.json.length} char(s), ${held.frags} fragment(s), ${salvage.ranges} range(s)${salvage.kind ? `, kind=${salvage.kind}` : ""} (#2580)`);
-                const accTc = seenToolCalls.get(`block:${stopIndex}`);
-                if (accTc) accTc.args = salvage.out;
-                if (session) {
-                    recordToolWitness(session.id, COMPRESS_TOOL_NAME, salvage.out, held.id);
-                    if (accTc) accTc.witnessed = true;
-                    if (held.id.length > 0) recordToolUseId(held.id, session.id);
-                }
                 setReplyTool(`block:${stopIndex}`, COMPRESS_TOOL_NAME, held.id, salvage.out);
                 return compressDeltaFrame(stopIndex, salvage.out) + rawEvent + "\n\n";
-            }
-            const stoppedTc = seenToolCalls.get(`block:${stopIndex}`);
-            if (session && stoppedTc && stoppedTc.name.length > 0) {
-                recordToolWitness(session.id, stoppedTc.name, stoppedTc.args, stoppedTc.id);
-                stoppedTc.witnessed = true;
-                if (stoppedTc.id.length > 0) recordToolUseId(stoppedTc.id, session.id);
             }
         }
         if (ev["type"] !== "content_block_delta") {
@@ -4898,13 +4246,6 @@ export async function pipePluginChatWithStrip(
                     heldCompressBlocks.delete(idx);
                     const salvage = salvageCompressArgs(held.json, held.id || `block=${idx}`);
                     loggerLog("warn", `[plugin] compress tool args flushed at terminal without content_block_stop (${salvage.action}, ${held.json.length} char(s)) (#2580)`);
-                    const accTc = seenToolCalls.get(`block:${idx}`);
-                    if (accTc) accTc.args = salvage.out;
-                    if (session) {
-                        recordToolWitness(session.id, COMPRESS_TOOL_NAME, salvage.out, held.id);
-                        if (accTc) accTc.witnessed = true;
-                        if (held.id.length > 0) recordToolUseId(held.id, session.id);
-                    }
                     setReplyTool(`block:${idx}`, COMPRESS_TOOL_NAME, held.id, salvage.out);
                     pre += compressDeltaFrame(idx, salvage.out);
                 }
@@ -4947,9 +4288,8 @@ export async function pipePluginChatWithStrip(
         // Whole-field tool-call emission on an absorb-instructed request
         // (m00885): the filter's field-start hold decides on the complete
         // field, so the fast path must not pre-empt it.
-        if (!mayStartRenderTag(raw) && !mayStartMarkerLine(raw) && !mayStartBiliInternal(raw) && !mayStartBareRefHead(raw) && !mayStartDegenerateRenderTag(raw) && !(absorbInstructed === true && mayStartToolCallEmission(raw)) && !anyPending()) {
+        if (!mayStartRenderTag(raw) && !mayStartMarkerLine(raw) && !mayStartBiliInternal(raw) && !mayStartDegenerateRenderTag(raw) && !(absorbInstructed === true && mayStartToolCallEmission(raw)) && !anyPending()) {
             if (raw.length > 0) {
-                if (field === "text") artifactsFor(index).noteForwarded(raw);
                 appendReply(field, index, raw);
                 proseAcc += raw;
                 // #2190: residue audit — see the twin above.
@@ -5036,25 +4376,16 @@ export async function pipePluginChatWithStrip(
                     // name is final here (#1501). Observe-only — bytes untouched.
                     const fcObj = p["functionCall"] && typeof p["functionCall"] === "object" ? p["functionCall"] as Record<string, unknown> : undefined;
                     const fcArgs = fcObj && fcObj["args"] !== null && typeof fcObj["args"] === "object" ? JSON.stringify(fcObj["args"]) : "";
-                    const fcName = fcObj && typeof fcObj["name"] === "string" ? fcObj["name"] : "";
-                    const fcId = typeof fcObj?.["id"] === "string" ? fcObj["id"] : "";
-                    let fcWitnessed = false;
-                    if (session && fcName.length > 0) {
-                        recordToolWitness(session.id, fcName, fcArgs, fcId);
-                        fcWitnessed = true;
-                        if (fcId.length > 0) recordToolUseId(fcId, session.id);
-                    }
                     seenToolCalls.set(`cand:${ci}/part:${pi}`, {
                         label: `candidate=${ci}/part=${pi}`,
-                        id: fcId,
-                        name: fcName,
+                        id: "",
+                        name: fcObj && typeof fcObj["name"] === "string" ? fcObj["name"] : "",
                         argsLen: fcArgs.length,
                         frags: 1,
                         args: fcArgs,
-                        witnessed: fcWitnessed,
                     });
                     if (protocol !== "google" || ci === 0) {
-                        setReplyTool(`google_${++replyTool}`, fcName, fcId, fcArgs, true);
+                        setReplyTool(`google_${++replyTool}`, fcObj && typeof fcObj["name"] === "string" ? fcObj["name"] : "", typeof fcObj?.["id"] === "string" ? fcObj["id"] : "", fcArgs, true);
                     }
                 }
                 if (p["thought"] === true) sawThinking = true;
@@ -5070,10 +4401,9 @@ export async function pipePluginChatWithStrip(
                 // Whole-field tool-call emission on an absorb-instructed
                 // request (m00885) — see processOpenai. Degenerate-close
                 // residue (#2190) rides the same routing.
-                if (signed || (!mayStartRenderTag(raw) && !mayStartMarkerLine(raw) && !mayStartBiliInternal(raw) && !mayStartBareRefHead(raw) && !mayStartDegenerateRenderTag(raw) && !(absorbInstructed === true && mayStartToolCallEmission(raw)) && !anyPending())) {
+                if (signed || (!mayStartRenderTag(raw) && !mayStartMarkerLine(raw) && !mayStartBiliInternal(raw) && !mayStartDegenerateRenderTag(raw) && !(absorbInstructed === true && mayStartToolCallEmission(raw)) && !anyPending())) {
                     if (raw.length > 0) {
                         keptText = true;
-                        if (field === "text") artifactsFor(index).noteForwarded(raw);
                         appendReply(field, index, raw);
                         proseAcc += raw;
                         // #2190: residue audit — see the twin above.
@@ -5216,9 +4546,7 @@ export async function pipePluginChatWithStrip(
                         diagEvents++;
                         diagPushType("[DONE]");
                         sawTerminal = true;
-                        const deliversTerminal = !res.destroyed && !res.writableEnded;
-                        await write(flushTails() + rawEvent + "\n\n", !sawReplyError);
-                        if (deliversTerminal) terminalForwarded = true;
+                        await write(flushTails() + rawEvent + "\n\n");
                         continue;
                     }
                     let ev: Record<string, unknown>;
@@ -5249,66 +4577,6 @@ export async function pipePluginChatWithStrip(
                     } else diagPushType("frame");
                     if (retryFraming(ev)) continue;
                     if (ev["error"] || ev["type"] === "error") sawReplyError = true;
-                    // #4950: the chat wires carry the same in-stream explicit
-                    // context overflow the Responses wire does (an HTTP-200
-                    // stream whose error frame says the input exceeded the
-                    // context window) — classify it, arm the emergency shrink
-                    // like the HTTP path, and take over with a folded re-send
-                    // only when nothing client-visible was delivered yet;
-                    // otherwise pass the frame through verbatim (the armed
-                    // evidence still breaks the #2313 probe loop next round).
-                    if (session && (ev["error"] || ev["type"] === "error")) {
-                        const info = classifyStructuredOverflow(structuredErrorFields(ev));
-                        if (info.isOverflow) {
-                            // Evidence recording is independent of refold capability:
-                            // even without a hook, the armed baseline breaks the
-                            // #2313 probe loop on the next round.
-                            if (!overflowArmedHere) {
-                                overflowArmedHere = true;
-                                armSessionOverflow(session, info, upstreamOrigin, requestText, loggerLog);
-                                log?.(`in-stream context overflow classified (${info.message.slice(0, 120)}); armed emergency shrink (#4950)`);
-                            }
-                            if (onInStreamOverflow !== undefined) {
-                                const visibleYet = sawThinking || sawToolUse || blocksForwarded > 0 || visibleTextChars > 0 ||
-                                    proseAcc.length > 0 || streams.size > 0 || buf.length > 0;
-                                if (!visibleYet && degenerateRetries === 0 && !truncationRetried && !overflowRetried &&
-                                    !res.destroyed && !res.writableEnded) {
-                                    let folded: ReadableStream<Uint8Array> | null = null;
-                                    try {
-                                        folded = await onInStreamOverflow(info);
-                                    } catch {
-                                        folded = null;
-                                    }
-                                    if (folded !== null) {
-                                        overflowRetried = true;
-                                        log?.("in-stream context overflow with nothing client-visible yet; swallowing the failure and piping the folded re-send within the same request (#4950)");
-                                        // Takeover mirrors the degenerate-turn retry's: the replacement
-                                        // feeds under the first attempt's framing (retryFraming /
-                                        // retryIndexOffset), so the client sees one turn — never a
-                                        // success appended behind a delivered failure.
-                                        sawTerminal = false;
-                                        finalFinishReason = undefined;
-                                        delete lastChunkMeta["finishReason"];
-                                        retryIndexOffset = blocksForwarded;
-                                        inRetry = true;
-                                        // The swallowed error was not a reply-level failure of the
-                                        // turn that follows: the folded answer is good output.
-                                        sawReplyError = false;
-                                        streams.clear();
-                                        try {
-                                            await reader.cancel();
-                                        } catch {
-                                            /* already closed */
-                                        }
-                                        reader = folded.getReader();
-                                        decoder = new TextDecoder("utf-8");
-                                        buf = "";
-                                        continue;
-                                    }
-                                }
-                            }
-                        }
-                    }
                     if (protocol === "anthropic" && ev["type"] === "content_block_start") blocksForwarded++;
                     // After the retryFraming gate: only the first attempt's
                     // message_start reaches here (the retry's was consumed).
@@ -5366,16 +4634,7 @@ export async function pipePluginChatWithStrip(
                     // count before the turn may be called empty. The event's output is
                     // dropped only when the retry takes the turn over.
                     if (turnTerminal !== undefined && (await retryEmptyTurn(turnTerminal))) continue;
-                    if (out.length > 0) {
-                        // #4059: anthropic's message_stop IS its terminal byte;
-                        // google's finish-reason chunk IS its terminator. The
-                        // openai terminal byte is [DONE], tracked above.
-                        const deliversTerminalByte = protocol === "anthropic" && ev["type"] === "message_stop"
-                            || protocol === "google" && turnTerminal !== undefined;
-                        const wrote = !res.destroyed && !res.writableEnded;
-                        await write(offsetRetryIndices(out), sawTerminal && !sawReplyError);
-                        if (deliversTerminalByte && wrote) terminalForwarded = true;
-                    }
+                    if (out.length > 0) await write(offsetRetryIndices(out));
                 }
             }
             if (done) break;
@@ -5392,7 +4651,7 @@ export async function pipePluginChatWithStrip(
         // it when the signal follows: an unterminated event is unparseable by
         // the client anyway (same as the pre-#721 bare end).
         if (!truncated && buf.length > 0 && !res.destroyed && !res.writableEnded) await write(offsetRetryIndices(buf));
-        const rest = flushTails(true);
+        const rest = flushTails();
         if (rest.length > 0 && !res.destroyed && !res.writableEnded) await write(offsetRetryIndices(rest));
         // Settle BEFORE res.end() in the finally below: the client can issue
         // its next request (e.g. /__bili/plugin/status, or the follow-up turn
@@ -5426,20 +4685,12 @@ export async function pipePluginChatWithStrip(
         maybeSummarizeStrips();
         settleWitnesses();
         if (res.destroyed || res.writableEnded) {
-            log?.(abortMidStreamLine(undefined, getAbortOrigin(res)));
+            log?.("client aborted mid-stream");
             // #5293: the partial output of an aborted turn never reports usage — record the pre-abort anchor so the first nudge decision after resume can absorb that debt.
             if (session) noteAbortedTurn(session);
             // A terminal already arrived before the client left: the reply is
             // complete, so it still belongs in the handoff snapshot.
             if (sawTerminal && !sawReplyError) reply?.save();
-            return;
-        }
-        // #4059: the terminal byte already reached the client — the turn is
-        // complete from the client's side. A read failure after it is
-        // transport noise, not truncation: synthesize nothing (a duplicate
-        // [DONE]/message_stop would violate strict lifecycle validation).
-        if (terminalForwarded) {
-            loggerLog("warn", `[plugin] upstream stream read failed (${protocol}): ${String(e instanceof Error ? e.message : e)} — terminal byte already forwarded, ending clean without a duplicate terminator (#4059)`);
             return;
         }
         // #721: upstream read failed while the client is still connected —
@@ -5449,7 +4700,7 @@ export async function pipePluginChatWithStrip(
         // dangling partial event left in buf is dropped (see EOF path above):
         // written raw it would fuse with the signal frame.
         try {
-            const rest = flushTails(true);
+            const rest = flushTails();
             if (rest.length > 0) await write(offsetRetryIndices(rest));
         } catch {
             /* client half-gone; the emission below is best-effort too */
@@ -5593,11 +4844,6 @@ export async function pipePluginJsonlWithStrip(
                     await flushFieldTails();
                 }
                 if (!res.write(Buffer.from(outLine + "\n", "utf8"))) await awaitDrain(res);
-                if (sawTerminal) {
-                    settleUsage();
-                    maybeWarnDegenerate();
-                    return;
-                }
             }
         }
         await flushFieldTails();
@@ -5609,7 +4855,7 @@ export async function pipePluginJsonlWithStrip(
     } catch (e) {
         settleUsage();
         if (res.destroyed || res.writableEnded) {
-            log?.(abortMidStreamLine(undefined, getAbortOrigin(res)));
+            log?.("client aborted mid-stream");
             return;
         }
         try { await flushFieldTails(); } catch { /* client half-gone; the signal below is best-effort too */ }
@@ -5617,7 +4863,6 @@ export async function pipePluginJsonlWithStrip(
         emitUpstreamTruncation(res, "commandcode", finalFinishReason !== undefined, log);
         return;
     } finally {
-        if (sawTerminal) void reader.cancel().catch(() => {});
         reader.releaseLock();
         res.end();
     }
@@ -5634,272 +4879,6 @@ function describeReadError(error: unknown): string {
     return `${name}: ${error.message}`.replace(/[\r\n]+/g, " ").slice(0, 200);
 }
 
-/** #1295: plugin-mode passthrough for the Trae SOLO SSE dialect (WC-12c). The
- *  frames are `event:<name>` + `data:<json>` with NO space after the colon, and the
- *  `done` frame — not `[DONE]` — terminates the turn. Running this wire through
- *  `pipePluginChatWithStrip` leaves `sawTerminal` false at EOF: that pipe recognizes
- *  only a quoted `finish_reason` chunk or the `[DONE]` sentinel, neither of which
- *  trae emits, so a CLEAN trae turn ends up reported as `upstream stream truncated
- *  (openai)` and the client is handed a synthesized in-band error AFTER a
- *  complete answer (observed 144× on the live seat, every one behind a forward
- *  to `/api/agent/v3/llm_utils_chat`).
- *
- *  Frames are forwarded byte-verbatim — the agent's native tool loop must see
- *  `tool_calls` fragments untouched (#1039) — while the two prose fields
- *  (`response` / `reasoning_content`) run through the tag-echo state machine
- *  (parity with the proxy-lane adapter, #206/#717/#2190) and the `token_usage`
- *  frame feeds lastInputTokens so compression keeps tracking reality. */
-export async function pipePluginTraeWithStrip(
-    stream: ReadableStream<Uint8Array>,
-    res: ServerResponse,
-    session?: Session,
-    log?: (msg: string) => void,
-    upstreamOrigin?: string,
-): Promise<void> {
-    const reader = stream.getReader();
-    const decoder = new TextDecoder("utf-8");
-    let buf = "";
-    // One filter per prose field: `response` is the visible answer,
-    // `reasoning_content` the thought. Separate instances keep a held partial-tag
-    // tail in one field from swallowing the other's bytes.
-    const onTagDrop = (snippet: string) => {
-        loggerLog("warn", `[tag-echo] stripped model-emitted render tag (trae plugin mode): ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
-        log?.(`[tag-echo] stripped model-emitted render tag: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
-    };
-    const proseFilter = composeStreamFilters(createTagEchoFilter(onTagDrop), createMarkerLineFilter());
-    const reasoningFilter = createTagEchoFilter(onTagDrop);
-    let sawTerminal = false;
-    let finalFinishReason: string | undefined;
-    let visibleTextChars = 0;
-    let sawThinking = false;
-    let sawToolCall = false;
-    let diagBytes = 0;
-    let diagEvents = 0;
-    let diagUnparseable = 0;
-    const diagLastTypes: string[] = [];
-    const diagPushType = (label: string) => {
-        diagLastTypes.push(label);
-        if (diagLastTypes.length > 5) diagLastTypes.shift();
-    };
-    const acc: UsageSample = {};
-    const settleUsage = () => {
-        if (session && (acc.inputTokens !== undefined || acc.outputTokens !== undefined || acc.cachedTokens !== undefined || acc.creationTokens !== undefined)) {
-            // trae reports OpenAI-inclusive totals (prompt_tokens already counts
-            // the cached segment), so the openai protocol label is correct.
-            applyUsageSample(session, acc, "openai", upstreamOrigin);
-            markDirty(session);
-        }
-    };
-    const write = async (s: string) => {
-        if (res.destroyed || res.writableEnded) return;
-        if (!res.write(Buffer.from(s, "utf8"))) await awaitDrain(res);
-    };
-    /** Held tails ride their own `output` frame ahead of the terminal: a tag split
-     *  across pushes must not be swallowed when the turn ends. */
-    const flushTails = (): string => {
-        const prose = proseFilter.flush();
-        const thought = reasoningFilter.flush();
-        if (prose.length === 0 && thought.length === 0) return "";
-        return traeFrameBuf("output", {
-            response: prose,
-            reasoning_content: thought.length > 0 ? thought : null,
-            tool_calls: null,
-            multimodal_contents: null,
-            phase: null,
-        });
-    };
-    const buildDiag = (cause: "eof" | "read-error"): TruncationDiag => ({
-        cause,
-        classification: /^event:done/.test(buf.slice(0, 64)) ? "terminal-bytes-unrecognized" : "no-terminal-seen",
-        protocol: "trae",
-        events: diagEvents,
-        unparseableForwarded: diagUnparseable,
-        bytes: diagBytes,
-        lastEventTypes: [...diagLastTypes],
-        eofBufferBytes: buf.length,
-        ...(buf.length > 0 ? { eofBufferHead: buf.slice(0, 80).replace(/[\r\n]+/g, " ") } : {}),
-        ...(finalFinishReason !== undefined ? { finishReason: finalFinishReason } : {}),
-        visibleChars: visibleTextChars,
-        sawStrippedEcho: proseFilter.stats().dropped || reasoningFilter.stats().dropped,
-        retryZeroByteCutSpent: false,
-        retryDegenerateSpent: false,
-    });
-    const maybeWarnDegenerate = () => {
-        if (!sawTerminal || res.destroyed || res.writableEnded) return;
-        const st = proseFilter.stats();
-        const msg = degenerateTurnWarning({
-            reason: finalFinishReason,
-            terminalReason: "stop",
-            toolCalls: sawToolCall ? 1 : 0,
-            text: { inputChars: st.inputChars, outputChars: visibleTextChars, dropped: st.dropped, dropCount: st.dropCount },
-            sawThinking,
-            wire: "plugin-passthrough-trae",
-        });
-        if (msg) {
-            loggerLog("warn", msg);
-            log?.(msg);
-        }
-    };
-
-    const consume = async (text: string): Promise<void> => {
-        buf = normalizeSseLineEndings(buf + text);
-        let idx: number;
-        while ((idx = buf.indexOf("\n\n")) !== -1) {
-            const rawEvent = buf.slice(0, idx);
-            buf = buf.slice(idx + 2);
-            // The wire's frame name lives on its own `event:` line — with no
-            // space after the colon, unlike the OpenAI SSE this pipe's sibling
-            // handles. Keep the raw block intact for the verbatim passes.
-            let eventName = "";
-            const dataLines: string[] = [];
-            for (const l of rawEvent.split("\n")) {
-                if (l.startsWith("event:")) eventName = l.slice(6).trim();
-                else if (l.startsWith("data:")) dataLines.push(l.slice(5).replace(/^ /, ""));
-            }
-            if (dataLines.length === 0) {
-                diagEvents++;
-                diagPushType(eventName.length > 0 ? eventName : "frame");
-                await write(rawEvent + "\n\n");
-                continue;
-            }
-            const jsonStr = dataLines.join("\n").trim();
-            let payload: Record<string, unknown>;
-            try {
-                payload = JSON.parse(jsonStr) as Record<string, unknown>;
-            } catch {
-                diagEvents++;
-                diagUnparseable++;
-                diagPushType("unparseable");
-                auditRawForward(rawEvent);
-                await write(rawEvent + "\n\n");
-                continue;
-            }
-            diagEvents++;
-            diagPushType(eventName.length > 0 ? eventName : "frame");
-            if (eventName === "done") {
-                // WC-12c: `done` IS this wire's terminal.
-                sawTerminal = true;
-                const fr = payload["finish_reason"];
-                if (typeof fr === "string" && fr.length > 0) finalFinishReason = fr;
-                await write(flushTails() + rawEvent + "\n\n");
-                continue;
-            }
-            if (eventName === "error") {
-                // The wire's own error frame is terminal too: a later cut must
-                // not stack a second in-band error on top of it.
-                sawTerminal = true;
-                await write(flushTails() + rawEvent + "\n\n");
-                continue;
-            }
-            if (eventName === "token_usage") {
-                mergeUsageSample(acc, traeUsageSample(payload));
-                await write(rawEvent + "\n\n");
-                continue;
-            }
-            if (eventName !== "output") {
-                await write(rawEvent + "\n\n");
-                continue;
-            }
-            const toolCalls = payload["tool_calls"];
-            if (Array.isArray(toolCalls) && toolCalls.length > 0) sawToolCall = true;
-            const prose = payload["response"];
-            const thought = payload["reasoning_content"];
-            const hasProse = typeof prose === "string" && prose.length > 0;
-            const hasThought = typeof thought === "string" && thought.length > 0;
-            if (!hasProse && !hasThought) {
-                // Tool-call argument fragments, multimodal parts and phase
-                // markers ride byte-verbatim (#1039).
-                await write(rawEvent + "\n\n");
-                continue;
-            }
-            if (hasThought) sawThinking = true;
-            const cleanProse = hasProse ? proseFilter.push(prose as string) : "";
-            const cleanThought = hasThought ? reasoningFilter.push(thought as string) : "";
-            if (hasProse) visibleTextChars += cleanProse.length;
-            const proseChanged = hasProse && cleanProse !== (prose as string);
-            const thoughtChanged = hasThought && cleanThought !== (thought as string);
-            if (!proseChanged && !thoughtChanged) {
-                await write(rawEvent + "\n\n");
-                continue;
-            }
-            const rebuilt: Record<string, unknown> = { ...payload };
-            if (hasProse) rebuilt["response"] = cleanProse;
-            if (hasThought) rebuilt["reasoning_content"] = cleanThought;
-            await write(traeFrameBuf(eventName, rebuilt));
-        }
-    };
-    try {
-        for (;;) {
-            const { done, value } = await reader.read();
-            let pendingFinal: string | null = null;
-            if (done) {
-                // #2323: a CRLF / lone CR whose final byte arrived last is held
-                // back by the streaming normalizer; resolve it and re-drive the
-                // completed event through the same path before deciding truncation.
-                const resolved = finalizeSseLineEndings(buf);
-                if (resolved === buf) break;
-                buf = "";
-                pendingFinal = resolved;
-            } else {
-                if (value && value.length > 0) diagBytes += value.byteLength;
-                pendingFinal = value && value.length > 0 ? decoder.decode(value, { stream: true }) : null;
-            }
-            if (pendingFinal !== null) await consume(pendingFinal);
-            if (res.destroyed || res.writableEnded) break;
-        }
-        // A dangling partial frame cannot be forwarded as-is (it would fuse
-        // with the client's next read); drop it, matching the chat pipe's EOF
-        // handling. Held KNOWN tails still belong to the client and go first.
-        if (!res.destroyed && !res.writableEnded) {
-            const tail = flushTails();
-            if (tail.length > 0) await write(tail);
-        }
-        settleUsage();
-        maybeWarnDegenerate();
-        if (!sawTerminal && !res.destroyed && !res.writableEnded) {
-            // #721: a clean trae turn always carries `done`; only a genuine cut
-            // reaches here, and emitUpstreamTruncation declines to synthesize the
-            // error frame once a finish reason was already delivered.
-            emitUpstreamTruncation(res, "trae", finalFinishReason !== undefined, log, buildDiag("eof"));
-            return;
-        }
-    } catch (e) {
-        settleUsage();
-        if (res.destroyed || res.writableEnded) {
-            log?.("client aborted mid-stream");
-            return;
-        }
-        loggerLog("warn", `[plugin] upstream stream read failed (trae): ${String(e instanceof Error ? e.message : e)} — emitting in-band truncation signal`);
-        emitUpstreamTruncation(res, "trae", finalFinishReason !== undefined, log, buildDiag("read-error"));
-        return;
-    } finally {
-        reader.releaseLock();
-        res.end();
-    }
-}
-
-/** The trae `token_usage` frame reports OpenAI-style totals (prompt_tokens
- *  already includes the cached segment); map onto the shared sample shape so
- *  the plugin lane keeps lastInputTokens honest. */
-function traeUsageSample(payload: Record<string, unknown>): UsageSample {
-    const sample: UsageSample = {};
-    const input = num(payload["prompt_tokens"]);
-    if (input !== undefined) sample.inputTokens = input;
-    const output = num(payload["completion_tokens"]);
-    if (output !== undefined) sample.outputTokens = output;
-    // #5713/#779: same cached-token ladder as the proxy-lane adapter —
-    // openai-vocabulary fields first, this wire's native counter last.
-    const pd = payload["prompt_tokens_details"] as Record<string, unknown> | undefined;
-    const cached = num(pd?.["cached_tokens"]) ?? num(payload["prompt_cache_hit_tokens"]) ?? num(payload["cache_read_input_tokens"]);
-    if (cached !== undefined) sample.cachedTokens = cached;
-    const creation = num(payload["cache_creation_input_tokens"]);
-    if (creation !== undefined) sample.creationTokens = creation;
-    return sample;
-}
-
-function traeFrameBuf(event: string, payload: Record<string, unknown>): string {
-    return "event:" + event + "\ndata:" + JSON.stringify(payload) + "\n\n";
-}
 /** Retain only bounded, structured cause identity; never serialize upstream text. */
 function describeReadErrorCause(error: unknown): Array<{ name: string; code?: string }> | undefined {
     if (!(error instanceof Error)) return undefined;
@@ -5913,30 +4892,6 @@ function describeReadErrorCause(error: unknown): Array<{ name: string; code?: st
         cause = cause.cause;
     }
     return chain.length > 0 ? chain : undefined;
-}
-
-/** #8075: name an in-band upstream error frame in the truncation diag. The
- *  frame is the user's own gateway's content (e.g. a size refusal), truncated
- *  and logged — the forwarding path is untouched, this only feeds the log. */
-function describeUpstreamReplyError(ev: Record<string, unknown>): { code?: string; message?: string } {
-    const e = ev["error"];
-    let code: string | undefined;
-    let message: string | undefined;
-    if (typeof e === "string") {
-        message = e;
-    } else if (e !== null && typeof e === "object") {
-        const eo = e as Record<string, unknown>;
-        if (typeof eo["code"] === "string") code = eo["code"];
-        else if (typeof eo["type"] === "string") code = eo["type"];
-        if (typeof eo["message"] === "string") message = eo["message"];
-    }
-    if (code === undefined && typeof ev["code"] === "string") code = ev["code"] as string;
-    if (message === undefined && typeof ev["message"] === "string") message = ev["message"] as string;
-    const out: { code?: string; message?: string } = {};
-    if (code !== undefined) out.code = code.slice(0, 128);
-    if (message !== undefined) out.message = message.slice(0, 256).replace(/\s+/g, " ");
-    if (out.code === undefined && out.message === undefined) out.message = "in-band error frame (no parseable code/message)";
-    return out;
 }
 
 function safeDiagnosticId(value: string | undefined): string | undefined {
@@ -6054,7 +5009,7 @@ export async function pipePluginResponsesWithStrip(
     res: ServerResponse,
     session?: Session,
     log?: (msg: string) => void,
-    refetch?: ContinuationRefetch,
+    refetch?: () => Promise<ReadableStream<Uint8Array> | null>,
     upstreamOrigin?: string,
     // See pipePluginChatWithStrip: whole-field tool-call emission drop,
     // gated on the request carrying the [ACP absorb] instruction (m00885).
@@ -6064,13 +5019,10 @@ export async function pipePluginResponsesWithStrip(
     // #2328 Q2 — see pipePluginChatWithStrip.
     upstreamMeta?: UpstreamMeta,
     reply?: HandoffReply,
-    onInStreamOverflow?: (info: ContextOverflowInfo) => Promise<ReadableStream<Uint8Array> | null>,
     hostOwnsTruncationRecovery = false,
     // #7666: degenerate-terminal retry budget (compress.degenerateRetry.
     // maxAttempts, three-level resolved by the caller). See the chat-pipe twin.
     degenerateRetryMaxAttempts?: number,
-    // #6433: session id for witness recording only — see pipePluginChatWithStrip.
-    witnessSessionId?: string,
 ): Promise<void> {
     let reader = stream.getReader();
     let decoder = new TextDecoder("utf-8");
@@ -6118,76 +5070,31 @@ export async function pipePluginResponsesWithStrip(
     const onBiliDrop = (snippet: string) => {
         loggerLog("warn", `${who}[bili-artifact] stripped model-emitted internal artifact (plugin passthrough): ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
     };
-    const onMarkerDrop = (snippet: string) => {
-        loggerLog("warn", `${who}[marker-echo] stripped model-emitted ACP confirmation marker (plugin passthrough): ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
-    };
-    interface OutputTextStream {
-        filter: TagEchoFilter;
-        noteForwarded: (text: string) => void;
-        meta: { item_id: unknown; output_index: unknown; content_index: unknown };
-        done: boolean;
-    }
-    const textStreams = new Map<string, OutputTextStream>();
-    let lastTextStream: OutputTextStream | undefined;
-    const streamFor = (ev: Record<string, unknown>) => {
-        // Consecutive deltas normally share one field. Avoid constructing a
-        // string key and probing the map for every token in that run.
-        if (lastTextStream && lastTextStream.meta.item_id === ev.item_id
-            && lastTextStream.meta.output_index === ev.output_index && lastTextStream.meta.content_index === ev.content_index) return lastTextStream;
-        const item = typeof ev.item_id === "string" ? `id:${ev.item_id}` : `index:${ev.output_index ?? 0}`;
-        const key = `${item}:${ev.content_index ?? 0}`;
-        let stream = textStreams.get(key);
-        if (!stream) {
-            const artifacts = createBiliArtifactFilter(onBiliDrop);
-            stream = {
-                filter: composeStreamFilters(composeStreamFilters(createTagEchoFilter(onTagDrop, onResidueWarn, absorbInstructed, requestText), createMarkerLineFilter(onMarkerDrop)), artifacts),
-                noteForwarded: artifacts.noteForwarded,
-                meta: { item_id: ev.item_id, output_index: ev.output_index, content_index: ev.content_index },
-                done: false,
-            };
-            textStreams.set(key, stream);
-        }
-        lastTextStream = stream;
-        return stream;
-    };
-    let previousTextStats = { inputChars: 0, outputChars: 0, dropped: false, dropCount: 0 };
-    const textStats = () => {
-        const total = { ...previousTextStats };
-        for (const { filter } of textStreams.values()) {
-            const stats = filter.stats();
-            total.inputChars += stats.inputChars;
-            total.outputChars += stats.outputChars;
-            total.dropped ||= stats.dropped;
-            total.dropCount += stats.dropCount;
-        }
-        return total;
-    };
-    const resetTextStreams = () => {
-        for (const { filter } of textStreams.values()) filter.flush();
-        previousTextStats = textStats();
-        textStreams.clear();
-        lastTextStream = undefined;
-    };
+    const tagFilter = composeStreamFilters(
+        composeStreamFilters(
+            createTagEchoFilter(onTagDrop, onResidueWarn, absorbInstructed, requestText),
+            createMarkerLineFilter((snippet) => {
+                loggerLog("warn", `${who}[marker-echo] stripped model-emitted ACP confirmation marker (plugin passthrough): ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
+            }),
+        ),
+        createBiliArtifactFilter(onBiliDrop),
+    );
     // #673: turn-level observability for degenerate terminal turns.
     let sawFunctionCall = false;
     // #1685 witness feed: function_call items carry their name at
     // output_item.added and their FULL argument string at
     // function_call_arguments.done; both are accumulate-then-record at settle.
-    const witnessedCalls = new Map<string, { name: string; args: string; named: boolean; callId: string; witnessed?: boolean }>();
+    const witnessedCalls = new Map<string, { name: string; args: string; named: boolean }>();
     const settleWitnesses = () => {
-        const sid = witnessSessionId ?? session?.id;
-        if (!sid) return;
+        if (!session) return;
         for (const [itemId, wc] of witnessedCalls) {
             if (!wc.named || wc.name.length === 0) continue;
-            if (!wc.witnessed) {
-                recordToolWitness(session.id, wc.name, wc.args, wc.callId);
-                wc.witnessed = true;
-            }
+            recordToolWitness(session.id, wc.name, wc.args);
             // #4580: the map key is the output item's id (fc_…), i.e. the
             // host's per-call id — ring it for id-stamped tools/call routing.
             // Synthetic fallback keys ("oi:<index>") are never host-stamped;
             // skip them so cross-session index keys can't shadow real ids.
-            if (itemId.length > 0 && !itemId.startsWith("oi:")) recordToolUseId(itemId, sid);
+            if (itemId.length > 0 && !itemId.startsWith("oi:")) recordToolUseId(itemId, session.id);
         }
     };
     let sawReasoning = false;
@@ -6195,10 +5102,6 @@ export async function pipePluginResponsesWithStrip(
      *  turn produced output, even when none survived to be visible. */
     let sawStrippedEcho = false;
     let responseStatus: string | undefined;
-    // #8075: the in-band `error` frame's payload (sanitized) — this lane has
-    // no #870 in-band-error handling (see below), so a bare error frame leaves
-    // the turn no-terminal-seen; the diag must still name what upstream said.
-    let replyErrorDiag: { code?: string; message?: string } | undefined;
     // Degenerate-turn retry (#732/#821 for this pipe). The first attempt's
     // done-family events are HELD until its completion event decides the turn:
     // released in place on a healthy turn, dropped whole when the retry takes
@@ -6212,13 +5115,6 @@ export async function pipePluginResponsesWithStrip(
     const maxDegenerateRetries = Math.max(0, Math.min(5, Math.floor(degenerateRetryMaxAttempts ?? 1)));
     let degenerateRetries = 0;
     let truncationRetried = false;
-    // #4950: in-stream context overflow (HTTP 200 + an SSE failed/error frame
-    // carrying a context-window marker): armed at most once per stream — the
-    // evidence must survive even when the frame passes through untouched — and
-    // the swallowed-failure re-send runs once before other retries and blocks
-    // subsequent degenerate or truncation retries.
-    let overflowArmedHere = false;
-    let overflowRetried = false;
     let forwardedAny = false;
     let inRetry = false;
     /** Text the client actually assembled from this attempt's deltas. */
@@ -6229,7 +5125,7 @@ export async function pipePluginResponsesWithStrip(
      *  byte-exact for observation. */
     let answerProse = "";
     /** #1778: clean prose forwarded via the byte-identical fast path (never
-     *  enters the strip pipeline, so stats().outputChars alone misses it). The
+     *  enters tagFilter, so stats().outputChars alone misses it). The
      *  degenerate-turn warn (#673) and the retryEmptyTurn gate (#732/#821)
      *  both consult this — missing it false-warned every plain-prose turn on
      *  the plugin responses lane and, worse, let the one-shot retry fire on
@@ -6259,13 +5155,13 @@ export async function pipePluginResponsesWithStrip(
      *  */
     const retryZeroByteCut = async (): Promise<boolean> => {
         if (refetch === undefined) return false;
-        if (truncationRetried || overflowRetried) return false;
+        if (truncationRetried) return false;
         // Zero-visible predicate: no item framing held, no status observed, no
         // prose accumulated or held by the filters, no verbatim frame
         // forwarded, no partial SSE event left in the buffer.
         if (sawFunctionCall || sawReasoning || visibleTextChars > 0 || fastPathChars > 0 ||
             proseAcc.length > 0 || heldEvents.length > 0 || heldVisibleChars > 0 ||
-            responseStatus !== undefined || forwardedAny || buf.length > 0) return false;
+            argStreams.size > 0 || responseStatus !== undefined || forwardedAny || buf.length > 0) return false;
         if (res.destroyed || res.writableEnded) return false;
         let next: ReadableStream<Uint8Array> | null = null;
         try {
@@ -6283,7 +5179,7 @@ export async function pipePluginResponsesWithStrip(
         heldItemId = undefined;
         heldOutputIndex = undefined;
         heldResponseId = undefined;
-        resetTextStreams();
+        tagFilter.flush();
         try {
             await reader.cancel();
         } catch {
@@ -6294,13 +5190,10 @@ export async function pipePluginResponsesWithStrip(
         buf = "";
         return true;
     };
-    let forwardedReplyEnd = false;
-    const write = (s: string, completesReply = false): Promise<void> => {
+    const write = (s: string): Promise<void> => {
         if (res.destroyed || res.writableEnded) return Promise.resolve();
         forwardedAny = true;
-        const writable = res.write(Buffer.from(s, "utf8"));
-        if (completesReply) forwardedReplyEnd = true;
-        if (!writable) {
+        if (!res.write(Buffer.from(s, "utf8"))) {
             return awaitDrain(res);
         }
         return Promise.resolve();
@@ -6322,24 +5215,16 @@ export async function pipePluginResponsesWithStrip(
     // #498: whether a terminal event (done-family / [DONE]) was seen. A
     // stream that ends without one was cut mid-flight.
     let sawTerminal = false;
-    // #4059: whether a completion-family frame (or [DONE]) ACTUALLY reached
-    // the client. Set only after the awaited write succeeds — sawTerminal is
-    // set at parse time and feeds retryEmptyTurn, which can drop the frame —
-    // so only this flag answers "is the turn complete for the client?". A
-    // read failure caught after it must end clean, never append the
-    // contradictory upstream_stream_truncated error.
-    let terminalForwarded = false;
     const maybeWarnDegenerate = () => {
         if (!sawTerminal || res.destroyed || res.writableEnded) return;
-        const st = textStats();
-        st.outputChars += fastPathChars;
+        const st = tagFilter.stats();
         const msg = degenerateTurnWarning({
             reason: responseStatus,
             terminalReason: "completed",
             toolCalls: sawFunctionCall ? 1 : 0,
             // #1778: fast-path prose bypasses the filter, so surface it here —
             // otherwise every clean-prose turn looks like an empty one.
-            text: st,
+            text: fastPathChars > 0 ? { inputChars: st.inputChars, outputChars: st.outputChars + fastPathChars, dropped: st.dropped, dropCount: st.dropCount } : st,
             sawThinking: sawReasoning,
             wire: "plugin-passthrough-responses",
         });
@@ -6351,7 +5236,7 @@ export async function pipePluginResponsesWithStrip(
     const maybeSummarizeStrips = () => {
         if (stripSummarized) return;
         stripSummarized = true;
-        const total = textStats().dropCount;
+        const total = tagFilter.stats().dropCount;
         if (total > 1) loggerLog("warn", `${who}[tag-echo] stripped ${total} occurrence(s) total in this response`);
     };
     // #1368: once-per-request #361 detector for the Responses pipe — see the
@@ -6366,19 +5251,17 @@ export async function pipePluginResponsesWithStrip(
         if (proseAcc.length === 0 || !session) return;
         scanModelOutputForPhantomAttachments(session.id, proseAcc);
     };
-    const flushTail = (after: string, doneOnly = false) => {
-        let frames = "";
-        for (const stream of textStreams.values()) {
-            if (doneOnly && !stream.done) continue;
-            const tail = stream.filter.flush();
-            if (!tail.length) continue;
+    let lastDeltaMeta: { item_id?: unknown; output_index?: unknown; content_index?: unknown } | null = null;
+    const flushTail = (after: string) => {
+        const tail = tagFilter.flush();
+        if (tail.length > 0) {
             visibleTextChars += tail.length;
             answerProse += tail;
-            const meta = inRetry && heldItemId !== undefined ? { ...stream.meta, item_id: heldItemId, output_index: heldOutputIndex } : stream.meta;
+            const meta = inRetry && heldItemId !== undefined ? { ...lastDeltaMeta, item_id: heldItemId, output_index: heldOutputIndex } : (lastDeltaMeta ?? {});
             appendReplyDelta(meta, tail);
-            frames += `data: ${JSON.stringify({ type: "response.output_text.delta", ...meta, delta: tail })}\n\n`;
+            return `data: ${JSON.stringify({ type: "response.output_text.delta", ...meta, delta: tail })}\n\n` + after;
         }
-        return frames + after;
+        return after;
     };
     /** Payload types whose text is reasoning surface, not an answer: upstreams
      *  that inline thinking into item.content[] (vLLM/llama.cpp reasoning_text)
@@ -6451,12 +5334,8 @@ export async function pipePluginResponsesWithStrip(
         eofBufferBytes: buf.length,
         ...(buf.length > 0 ? { eofBufferHead: buf.slice(0, 80).replace(/[\r\n]+/g, "\\n") } : {}),
         ...(responseStatus !== undefined ? { responseStatus } : {}),
-        ...(session && typeof session.stats.lastLocalTextEstimate === "number" ? { outboundEstimateTokens: session.stats.lastLocalTextEstimate } : {}),
         visibleChars: visibleTextChars,
         sawStrippedEcho,
-        // #8075: see the chat-pipe twin — a bare in-band error frame leaves the
-        // turn no-terminal-seen; the log line names the actual refusal.
-        ...(replyErrorDiag !== undefined ? { replyError: replyErrorDiag } : {}),
         // #5951: the read error itself, so a cut that was not replayed names its
         // cause instead of only its classification.
         ...(cause === "read-error" && readError !== undefined ? { readError: describeReadError(readError) } : {}),
@@ -6515,18 +5394,13 @@ export async function pipePluginResponsesWithStrip(
         // #7666: budget is the configured degenerate count, NOT a shared
         // stream-level one-shot — the truncation re-issues keep their own
         // budget (see the chat-pipe twin).
-        if (refetch === undefined || overflowRetried || maxDegenerateRetries === 0) return false;
+        if (refetch === undefined || maxDegenerateRetries === 0) return false;
         if (degenerateRetries >= maxDegenerateRetries) return false;
         // #2303: same shape as the chat-pipe twin — visible prose ending in a
         // compression-draft closing tag with no function call is non-converged.
         // #2612: except when the request itself demands that shape (client
         // compaction summary instruction) — see the chat-pipe twin.
-        // #4764: lexical escape hatch only here (NOT the shape twin) — see the
-        // chat-pipe twin above.
-        const draftTail = (visibleTextChars > 0 || heldVisibleChars > 0) && !sawFunctionCall && isDraftDump(proseAcc) && !requestExpectsProseSummary(requestText);
-        // #4764: same steer as the chat-pipe twin.
-        const draftTailShape = draftTail ? draftTailKind(proseAcc) ?? "complete" : undefined;
-        const draftNudge = draftTailShape === "truncated" ? DRAFT_TAIL_RETRY_NUDGE_TRUNCATED : draftTailShape === "complete" ? DRAFT_TAIL_RETRY_NUDGE_COMPLETE : undefined;
+        const draftTail = (visibleTextChars > 0 || heldVisibleChars > 0) && !sawFunctionCall && endsWithDraftClose(proseAcc) && !requestExpectsProseSummary(requestText);
         // #3905: bare-announcement twin — see the chat-pipe twin above
         // (including why the detector reads answerProse, not proseAcc).
         const announceTail = !draftTail && (visibleTextChars > 0 || heldVisibleChars > 0) && !sawFunctionCall && endsWithAnnouncement(answerProse) && !requestExpectsProseSummary(requestText);
@@ -6539,27 +5413,11 @@ export async function pipePluginResponsesWithStrip(
         // Real answer text still refuses the retry byte-for-byte.
         const answerChars = answerProse.trim().length;
         if (!stalledTail && (answerChars > 0 || sawFunctionCall)) return false;
-        if (refetch === undefined) {
-            // Same as the chat-pipe twin: retry not armed on this lane — leave
-            // a trace, then pass the empty turn through unchanged.
-            if (status === "completed") {
-                log?.("[plugin] degenerate terminal turn (no visible output); continuation retry not armed on this lane — pass through unchanged (enable with degenerateRetry: true / BILI_DEGENERATE_RETRY=1)");
-            }
-            return false;
-        }
         if (status !== "completed") {
             if (!sawFunctionCall && !stalledTail && answerChars === 0) log?.(`[plugin] degenerate terminal turn not retried (status ${status ?? "none"} is not completed): visibleTextChars=${visibleTextChars}, heldVisibleChars=${heldVisibleChars} (#2756)`);
             return false;
         }
         if (res.destroyed || res.writableEnded) return false;
-        // #7235: background-event exemption — see the chat-pipe twin. A pure
-        // background-event request (last input item is a task-notification /
-        // system-reminder) is an intentional no-op; the empty turn is the
-        // correct answer. Stalled-tail turns are NOT exempt.
-        if (!stalledTail && refetch.isBackgroundEvent?.() === true) {
-            log?.("[plugin] degenerate terminal turn on a background-event request (responses); the empty turn is the correct answer, passing through (#7235)");
-            return false;
-        }
         // A turn the model left genuinely bare — no reasoning, no stripped
         // echo — is the upstream's own empty answer, not a stall: re-issuing it
         // double-bills an empty completion (#732/#821 keep the same boundary in
@@ -6570,20 +5428,15 @@ export async function pipePluginResponsesWithStrip(
             return false;
         }
         degenerateRetries += 1;
-        const userCat = refetch.lastUserMessageCategory?.() ?? "unknown";
         const attemptNote = maxDegenerateRetries > 1 ? ` (attempt ${degenerateRetries}/${maxDegenerateRetries})` : " once";
         log?.(announceTail
-            ? `[plugin] terminal turn is a bare announcement (ends mid-promise, no function call); retrying${attemptNote} with a continuation nudge (last-user-msg=${userCat}) (#3905)`
+            ? `[plugin] terminal turn is a bare announcement (ends mid-promise, no function call); retrying${attemptNote} with a continuation nudge (#3905)`
             : draftTail
-              ? `[plugin] terminal turn ends with a compression-draft closing tag and no function call); retrying${attemptNote} with a continuation nudge (last-user-msg=${userCat}) (#2303)`
-              : `[plugin] degenerate terminal turn (no visible output); retrying${attemptNote} with a continuation nudge (last-user-msg=${userCat}) (#732/#821)`);
-        // #7440: same as the chat-pipe twin — an empty turn whose only output
-        // was a stripped render-tag echo gets the tag-forbidding nudge; a
-        // stalled-tail turn delivered visible prose and keeps the generic push.
-        const hint: ContinuationRetryHint | undefined = !stalledTail && sawStrippedEcho ? { sawStrippedEcho: true } : draftNudge ? { nudgeText: draftNudge } : undefined;
+              ? `[plugin] terminal turn ends with a compression-draft closing tag and no function call; retrying${attemptNote} with a continuation nudge (#2303)`
+              : `[plugin] degenerate terminal turn (no visible output); retrying${attemptNote} with a continuation nudge (#732/#821)`);
         let next: ReadableStream<Uint8Array> | null = null;
         try {
-            next = await refetch(hint);
+            next = await refetch();
         } catch (e) {
             log?.(`[plugin] degenerate-terminal retry failed (${e instanceof Error ? e.message : String(e)}); passing the empty turn through`);
             return false;
@@ -6596,16 +5449,10 @@ export async function pipePluginResponsesWithStrip(
         heldEvents = [];
         heldVisibleChars = 0;
         inRetry = true;
-        // The first attempt's adjudication counters describe frames the client
-        // already holds; the retry is judged on its own output (#5175).
-        proseAcc = "";
-        answerProse = "";
-        fastPathChars = 0;
-        sawStrippedEcho = false;
         // The first attempt's held filter state belongs to text the client never
         // saw (an emptying tag echo): the retry's content is filtered from
         // scratch, so a partial tag there cannot swallow its opening characters.
-        resetTextStreams();
+        tagFilter.flush();
         // The first attempt is terminal and its body is drained; close the
         // reader we are abandoning rather than leaving the socket held.
         try {
@@ -6617,6 +5464,39 @@ export async function pipePluginResponsesWithStrip(
         decoder = new TextDecoder("utf-8");
         buf = "";
         return true;
+    };
+    interface RespArgStream {
+        filter: TagEchoFilter;
+        type: string;
+        field: string;
+        meta: Record<string, unknown>;
+    }
+    const argStreams = new Map<string, RespArgStream>();
+    const argStreamFor = (type: string, field: string, ev: Record<string, unknown>) => {
+        const id = typeof ev["item_id"] === "string" ? ev["item_id"] : String(ev["output_index"] ?? 0);
+        const key = `${type}:${id}`;
+        let s = argStreams.get(key);
+        if (!s) {
+            const meta: Record<string, unknown> = {};
+            for (const k of ["item_id", "output_index", "summary_index"]) {
+                if (ev[k] !== undefined) meta[k] = ev[k];
+            }
+            s = { filter: composeStreamFilters(createTagEchoFilter(onTagDrop, onResidueWarn, absorbInstructed, requestText), createBiliArtifactFilter(onBiliDrop)), type, field, meta };
+            argStreams.set(key, s);
+        }
+        return s;
+    };
+    const argAnyPending = () => {
+        for (const s of argStreams.values()) if (s.filter.pending()) return true;
+        return false;
+    };
+    const flushArgTails = () => {
+        let out = "";
+        for (const s of argStreams.values()) {
+            const tail = s.filter.flush();
+            if (tail.length > 0) out += `data: ${JSON.stringify({ type: s.type, ...s.meta, [s.field]: tail })}\n\n`;
+        }
+        return out;
     };
     try {
         let pendingFinal: string | null = null;
@@ -6647,15 +5527,12 @@ export async function pipePluginResponsesWithStrip(
                     if (dataLines.length === 0) continue;
                     const jsonStr = dataLines.map((l) => l.slice(5).replace(/^ /, "")).join("\n").trim();
                     if (!jsonStr || jsonStr === "[DONE]") {
-                        const isDone = jsonStr === "[DONE]";
-                        if (isDone) {
+                        if (jsonStr === "[DONE]") {
                             diagEvents++;
                             diagPushType("[DONE]");
                             sawTerminal = true;
                         }
-                        const deliversTerminal = isDone && !res.destroyed && !res.writableEnded;
                         await write(rawEvent + "\n\n");
-                        if (deliversTerminal) terminalForwarded = true;
                         continue;
                     }
                     let ev: Record<string, unknown>;
@@ -6676,10 +5553,6 @@ export async function pipePluginResponsesWithStrip(
                     if (sample) mergeUsageSample(acc, sample);
                     const type = ev["type"];
                     if (typeof type === "string") {
-                        // #8075: a bare in-band error frame (no completion-family
-                        // status) never sets responseStatus — remember its
-                        // payload for the truncation diag.
-                        if (type === "error" && replyErrorDiag === undefined) replyErrorDiag = describeUpstreamReplyError(ev);
                         if (type.startsWith("response.reasoning")) sawReasoning = true;
                         if (type === "response.output_item.added" || type === "response.output_item.done") {
                             const item = ev["item"] as Record<string, unknown> | undefined;
@@ -6687,23 +5560,13 @@ export async function pipePluginResponsesWithStrip(
                             if (it === "function_call" || it === "custom_tool_call") sawFunctionCall = true;
                             if (it === "function_call") {
                                 const key = typeof item?.["id"] === "string" && item["id"] ? item["id"] as string : `oi:${typeof ev["output_index"] === "number" ? ev["output_index"] as number : 0}`;
-                                const wc = witnessedCalls.get(key) ?? { name: "", args: "", named: false, callId: "" };
+                                const wc = witnessedCalls.get(key) ?? { name: "", args: "", named: false };
                                 if (typeof item?.["name"] === "string" && item["name"].length > 0) {
                                     wc.name = item["name"];
                                     wc.named = true;
                                 }
-                                // The host resends the call under call_id (never the fc_ item id).
-                                if (typeof item?.["call_id"] === "string" && item["call_id"].length > 0) wc.callId = item["call_id"];
                                 if (typeof item?.["arguments"] === "string" && item["arguments"].length > 0) wc.args = item["arguments"];
                                 witnessedCalls.set(key, wc);
-                                if (session) {
-                                    if (typeof item?.["id"] === "string" && item["id"].length > 0) recordToolUseId(item["id"], session.id);
-                                    if (typeof item?.["call_id"] === "string" && item["call_id"].length > 0) recordToolUseId(item["call_id"], session.id);
-                                    if (type === "response.output_item.done" && !wc.witnessed && wc.named && wc.name.length > 0) {
-                                        recordToolWitness(session.id, wc.name, wc.args, wc.callId);
-                                        wc.witnessed = true;
-                                    }
-                                }
                             }
                         }
                         const resp = ev["response"] as Record<string, unknown> | undefined;
@@ -6724,10 +5587,10 @@ export async function pipePluginResponsesWithStrip(
                     // visible text: forwarded verbatim (#1039).
                     if (type === "response.function_call_arguments.done") {
                         const itemId = typeof ev["item_id"] === "string" && ev["item_id"] ? ev["item_id"] : `oi:${typeof ev["output_index"] === "number" ? ev["output_index"] as number : 0}`;
-                        const wc = witnessedCalls.get(itemId) ?? { name: "", args: "", named: false, callId: "" };
+                        const wc = witnessedCalls.get(itemId) ?? { name: "", args: "", named: false };
                         if (typeof ev["arguments"] === "string") wc.args = ev["arguments"];
                         witnessedCalls.set(itemId, wc);
-                        await write(rawEvent + "\n\n");
+                        await write(flushArgTails() + rawEvent + "\n\n");
                         continue;
                     }
                     // #933: done-family events also carry full text payloads — strip those too.
@@ -6739,15 +5602,10 @@ export async function pipePluginResponsesWithStrip(
                         // text still feeds proseAcc so degenerate-turn
                         // accounting sees it.
                         proseAcc += responsesEventText(ev);
-                        await write(rawEvent + "\n\n");
+                        await write(flushArgTails() + flushTail(rawEvent + "\n\n"));
                         continue;
                     }
                     if (type === "response.output_text.done" || type === "response.content_part.done" || type === "response.output_item.done") {
-                        const itemId = ev["item_id"] ?? (ev["item"] as { id?: unknown } | undefined)?.id;
-                        for (const stream of textStreams.values()) {
-                            const sameItem = itemId !== undefined ? itemId === stream.meta.item_id : (ev["output_index"] ?? 0) === (stream.meta.output_index ?? 0);
-                            if (sameItem && (type === "response.output_item.done" || (ev["content_index"] ?? 0) === (stream.meta.content_index ?? 0))) stream.done = true;
-                        }
                         // HELD until the completion event decides the turn (see
                         // retryEmptyTurn): releasing it earlier would hand the
                         // client the echo's own text exactly when the retry is
@@ -6756,7 +5614,7 @@ export async function pipePluginResponsesWithStrip(
                         // Whole-field tool-call emission (m00885) — an absorb-instructed
                         // turn may answer as prose; drop the span, not just the tags.
                         const dropEmission = absorbInstructed === true && containsToolCallEmissionText(jsonStr);
-                        const hadEchoText = containsRenderTagText(jsonStr) || containsDsmlCloseText(jsonStr) || containsMarkerLineText(jsonStr) || containsBiliInternalText(jsonStr) || containsEchoResidue(jsonStr) || dropEmission;
+                        const hadEchoText = containsRenderTagText(jsonStr) || containsMarkerLineText(jsonStr) || containsBiliInternalText(jsonStr) || containsEchoResidue(jsonStr) || dropEmission;
                         if (hadEchoText) sawStrippedEcho = true;
                         let evOut = ev;
                         let rebuild = hadEchoText || retryRewritePending();
@@ -6771,85 +5629,30 @@ export async function pipePluginResponsesWithStrip(
                         continue;
                     }
                     if (type === "response.output_item.added") {
-                        // Strict clients need done(itemN) before added(itemN+1)
-                        // (#1061). Drain the closed fields ahead of their held
-                        // done events. Interleaved open fields keep their state.
-                        let out = flushTail("", true);
+                        // Everything still held belongs to items upstream opened
+                        // before this frame, and strict clients require
+                        // done(itemN) before added(itemN+1) — opencode v2 hard-
+                        // errors on a new reasoning item while the previous one
+                        // is still open (#1061). Flush tails first: a pending
+                        // tag/arg tail belongs to the previous item's text and
+                        // must precede that item's held done. heldVisibleChars
+                        // is kept — flushed text still counts against the
+                        // empty-turn gate.
+                        let out = flushArgTails() + flushTail("");
                         for (const held of heldEvents) out += held;
                         heldEvents = [];
                         await write(out + rawEvent + "\n\n");
                         continue;
                     }
-                    // #4950: an HTTP-200 stream can carry an EXPLICIT context overflow
-                    // inside it (a response.failed or error frame with a context-window
-                    // marker) that inspectContextOverflow's status gate never sees —
-                    // left unhandled, the #2313 estimate-only probe re-forwards the same
-                    // oversized body forever, because the failed forward records no
-                    // evidence. Classify the structured error, arm the emergency shrink
-                    // exactly like the HTTP path, and when nothing client-visible was
-                    // delivered yet take over with a folded re-send within this same
-                    // request (the #1195 rescue, in-stream form). Otherwise pass the
-                    // failure through verbatim — the armed evidence still breaks the
-                    // probe loop on the next round.
-                    if ((type === "response.failed" || type === "error") && session) {
-                        const info = classifyStructuredOverflow(structuredErrorFields(ev));
-                        if (info.isOverflow) {
-                            // Evidence recording is independent of refold capability:
-                            // even without a hook, the armed baseline breaks the
-                            // #2313 probe loop on the next round.
-                            if (!overflowArmedHere) {
-                                overflowArmedHere = true;
-                                armSessionOverflow(session, info, upstreamOrigin, requestText, loggerLog);
-                                log?.(`in-stream context overflow classified (${info.message.slice(0, 120)}); armed emergency shrink (#4950)`);
-                            }
-                            if (onInStreamOverflow !== undefined) {
-                                const visibleYet = sawFunctionCall || sawReasoning || visibleTextChars > 0 ||
-                                    fastPathChars > 0 || proseAcc.length > 0 || heldEvents.length > 0 ||
-                                    heldVisibleChars > 0 || argStreams.size > 0 || buf.length > 0;
-                                if (!visibleYet && degenerateRetries === 0 && !truncationRetried && !overflowRetried &&
-                                    !res.destroyed && !res.writableEnded) {
-                                    let folded: ReadableStream<Uint8Array> | null = null;
-                                    try {
-                                        folded = await onInStreamOverflow(info);
-                                    } catch {
-                                        folded = null;
-                                    }
-                                    if (folded !== null) {
-                                        overflowRetried = true;
-                                        log?.("in-stream context overflow with nothing client-visible yet; swallowing the failed frame and piping the folded re-send within the same request (#4950)");
-                                        // Takeover mirrors the degenerate-turn retry's: the replacement
-                                        // feeds under the first attempt's framing (inRetry /
-                                        // rewriteRetryIds), so the client sees one response — never a
-                                        // success appended behind a delivered failure.
-                                        sawTerminal = false;
-                                        responseStatus = undefined;
-                                        heldEvents = [];
-                                        heldVisibleChars = 0;
-                                        inRetry = true;
-                                        tagFilter.flush();
-                                        try {
-                                            await reader.cancel();
-                                        } catch {
-                                            /* already closed */
-                                        }
-                                        reader = folded.getReader();
-                                        decoder = new TextDecoder("utf-8");
-                                        buf = "";
-                                        continue;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    // Not safe to take over (visible output already delivered, budget
-                    // spent, client gone) or no fold available: fall through —
-                    // response.failed reaches the terminal branch below, error frames the
-                    // raw exit; both reach the client verbatim.
                     if (type === "response.completed" || type === "response.failed" || type === "response.incomplete") {
                         sawTerminal = true;
                         if (await retryEmptyTurn(type === "response.completed" ? "completed" : undefined)) {
                             // The retry took over: this attempt's held family and
-                            // its own completion frame are dropped together.
+                            // its own completion frame are dropped together. Arg
+                            // streams are empty here by construction — a function
+                            // call would have blocked the retry via sawFunctionCall.
+                            for (const s of argStreams.values()) s.filter.flush();
+                            argStreams.clear();
                             heldEvents = [];
                             heldVisibleChars = 0;
                             replyItems.clear();
@@ -6857,6 +5660,8 @@ export async function pipePluginResponsesWithStrip(
                         }
                         const tailFrame = flushTail("");
                         if (tailFrame.length > 0) await write(tailFrame);
+                        const argTail = flushArgTails();
+                        if (argTail.length > 0) await write(argTail);
                         for (const held of heldEvents) await write(held);
                         heldEvents = [];
                         heldVisibleChars = 0;
@@ -6866,7 +5671,7 @@ export async function pipePluginResponsesWithStrip(
                         // Whole-field tool-call emission (m00885) — an absorb-instructed
                         // turn may answer as prose; drop the span, not just the tags.
                         const dropEmission = absorbInstructed === true && containsToolCallEmissionText(jsonStr);
-                        const hadEchoText = containsRenderTagText(jsonStr) || containsDsmlCloseText(jsonStr) || containsMarkerLineText(jsonStr) || containsBiliInternalText(jsonStr) || containsEchoResidue(jsonStr) || dropEmission;
+                        const hadEchoText = containsRenderTagText(jsonStr) || containsMarkerLineText(jsonStr) || containsBiliInternalText(jsonStr) || containsEchoResidue(jsonStr) || dropEmission;
                         if (hadEchoText) sawStrippedEcho = true;
                         let evOut = ev;
                         let rebuild = hadEchoText || retryRewritePending();
@@ -6884,15 +5689,7 @@ export async function pipePluginResponsesWithStrip(
                             recordContextObservation(session, Math.max(0, acc.inputTokens - credit), credit > 0 ? "estimate" : "usage");
                             markDirty(session);
                         }
-                        // #4059: the completion-family frame IS the turn's
-                        // terminal for the client (completed stays completed,
-                        // failed/incomplete keep their own status — nothing is
-                        // re-voiced here). Track delivery so a read failure
-                        // caught afterwards ends clean instead of appending
-                        // a contradictory truncation error.
-                        const deliversTerminal = !res.destroyed && !res.writableEnded;
-                        await write(rebuild ? rebuildEvent(rawEvent, evOut) : rawEvent + "\n\n", type === "response.completed");
-                        if (deliversTerminal) terminalForwarded = true;
+                        await write(rebuild ? rebuildEvent(rawEvent, evOut) : rawEvent + "\n\n");
                         continue;
                     }
                     if (type === "response.output_text.delta" && typeof ev["delta"] === "string") {
@@ -6904,9 +5701,7 @@ export async function pipePluginResponsesWithStrip(
                         // Whole-field emission head (m00885): the filter's
                         // field-start hold must see the first bytes. Degenerate
                         // close (#2190) rides the same routing.
-                        const stream = streamFor(ev);
-                        if (!retryRewritePending() && !mayStartRenderTag(delta) && !mayStartMarkerLine(delta) && !mayStartBiliInternal(delta) && !mayStartDegenerateRenderTag(delta) && !(absorbInstructed === true && mayStartToolCallEmission(delta)) && !stream.filter.pending()) {
-                            stream.noteForwarded(delta);
+                        if (!retryRewritePending() && !mayStartRenderTag(delta) && !mayStartMarkerLine(delta) && !mayStartBiliInternal(delta) && !mayStartDegenerateRenderTag(delta) && !(absorbInstructed === true && mayStartToolCallEmission(delta)) && !tagFilter.pending()) {
                             proseAcc += delta;
                             visibleTextChars += delta.length;
                             fastPathChars += delta.length;
@@ -6917,7 +5712,8 @@ export async function pipePluginResponsesWithStrip(
                             await write(rawEvent + "\n\n");
                             continue;
                         }
-                        const clean = stream.filter.push(delta);
+                        const clean = tagFilter.push(delta);
+                        lastDeltaMeta = { item_id: ev["item_id"], output_index: ev["output_index"], content_index: ev["content_index"] };
                         if (!inRetry && heldItemId === undefined && ev["item_id"] !== undefined) {
                             heldItemId = ev["item_id"];
                             heldOutputIndex = ev["output_index"];
@@ -6964,7 +5760,7 @@ export async function pipePluginResponsesWithStrip(
         // Stream cut without a done-family event: flush whatever the tag
         // filter still holds so prose is never silently lost.
         if (!res.destroyed && !res.writableEnded) {
-            const rest = flushTail("");
+            const rest = flushArgTails() + flushTail("");
             if (rest.length > 0) await write(rest);
         }
         maybeWarnDegenerate();
@@ -6988,22 +5784,11 @@ export async function pipePluginResponsesWithStrip(
         maybeSummarizeStrips();
         settleWitnesses();
         if (res.destroyed || res.writableEnded) {
-            log?.(abortMidStreamLine(undefined, getAbortOrigin(res)));
+            log?.("client aborted mid-stream");
             // #5293: same as the chat lane — record the pre-abort anchor for the post-resume re-anchor.
             if (session) noteAbortedTurn(session);
             // Completed turn, dead socket: keep the reply for the handoff render.
             if (replyCompleted) reply?.save();
-            return;
-        }
-        // #4059: the completion-family frame already reached the client — the
-        // turn is complete from the client's side. A read failure after it is
-        // transport noise, not truncation: retain the forwarded terminal
-        // result and end clean instead of appending the contradictory
-        // upstream_stream_truncated error. Held tails are empty by
-        // construction here (the terminal branch flushed them first), so
-        // nothing is dropped by skipping the flush below.
-        if (terminalForwarded) {
-            loggerLog("warn", `[plugin] upstream stream read failed (responses): ${String(e instanceof Error ? e.message : e)} — terminal already forwarded, ending clean without a truncation signal (#4059)`);
             return;
         }
         // #721: upstream read failed while the client is still connected —
@@ -7011,7 +5796,7 @@ export async function pipePluginResponsesWithStrip(
         // the top-level handler, which would close the stream bare. Flush
         // held tag tails first so partial prose is never silently lost.
         try {
-            const rest = flushTail("");
+            const rest = flushArgTails() + flushTail("");
             if (rest.length > 0) await write(rest);
         } catch {
             /* client half-gone; the emission below is best-effort too */
@@ -7046,10 +5831,10 @@ function rebuildEvent(rawEvent: string, ev: Record<string, unknown>): string {
 }
 
 // Plugin-passthrough parity for the Gemini wire: strip the model prose that
-// lives in `candidates[*].content.parts[*].text` — plain text parts only;
-// `thought:true` reasoning parts share the field but stay byte-for-byte
-// (#1960/KDD#10). Mirrors stripOpenaiChatText / stripAnthropicText; mutates
-// in place (the returned reference is the input's).
+// lives in `candidates[*].content.parts[*].text` — both plain text parts and
+// `thought:true` reasoning parts share that one field. Mirrors
+// stripOpenaiChatText / stripAnthropicText; mutates in place (the returned
+// reference is the input's).
 function stripGoogleChunk<T>(obj: T, drop: boolean = false, requestText?: string): T {
     if (!obj || typeof obj !== "object") return obj;
     const o = obj as Record<string, unknown>;
@@ -7073,7 +5858,7 @@ function stripGoogleChunk<T>(obj: T, drop: boolean = false, requestText?: string
                     return part["thought"] !== true
                         && !(typeof part["thoughtSignature"] === "string" && part["thoughtSignature"].length > 0)
                         && typeof part["text"] === "string"
-                        ? { ...part, text: stripAssistantProse(part["text"], drop, requestText) }
+                        ? { ...part, text: stripAcpTags(part["text"], drop, requestText) }
                         : p;
                 }),
             },
@@ -7107,10 +5892,6 @@ export async function pipePluginJson(
     // m00885: echoed (user-requested verbatim) emission spans survive.
     requestText?: string,
     reply?: HandoffReply,
-    // #6433: session id for witness recording only — lets the non-plugin JSON
-    // lane ring-record outbound tool calls (mirroring the SSE pipes) without
-    // passing the full session (which would turn on usage accounting).
-    witnessSessionId?: string,
 ): Promise<void> {
     // Also serves proxy-mode JSON responses that skipped compress injection
     // (#460 residual) — pass no session there so usage accounting stays off.
@@ -7179,18 +5960,14 @@ export async function pipePluginJson(
         // #1685: a non-streaming plugin response still carries the model's
         // complete tool calls — same witness feed as the SSE pipes, from the
         // one full-body parse this path already does. Observe-only (#1039).
-        // #6433: the non-plugin JSON lane passes no session (usage accounting
-        // stays off) but still ring-records via witnessSessionId, mirroring
-        // the SSE pipes, so the unbound shim's witness route can match.
-        const witnessSid = witnessSessionId ?? session?.id;
-        if (witnessSid) recordJsonToolWitnesses(witnessSid, json, protocol);
+        if (session) recordJsonToolWitnesses(session.id, json, protocol);
     } catch { /* non-JSON body — forward verbatim */ }
         // #2190: degenerate-close residue never trips RENDER_TAG_DETECT — check its shape too.
         // m00885: an absorb-instructed turn may answer with a whole-field
         // tool-call emission written as prose — the raw-body probe is
         // escape-tolerant so it fires on the serialized JSON too.
         const dropEmission = absorbInstructed === true && containsToolCallEmissionText(text);
-        if (json && (dropEmission || containsRenderTagText(text) || containsDsmlCloseText(text) || containsMarkerLineText(text) || containsBiliInternalText(text) || containsEchoResidue(text))) {
+        if (json && (dropEmission || containsRenderTagText(text) || containsMarkerLineText(text) || containsBiliInternalText(text) || containsEchoResidue(text))) {
         // #206 parity for the non-streaming plugin path: the compress loop's
         // JSON branch strips render tags from every round; a verbatim plugin
         // JSON response would re-feed the model's tag echoes. Strips mutate in
@@ -7226,7 +6003,7 @@ function recordJsonToolWitnesses(sessionId: string, json: Record<string, unknown
                 const b = block as Record<string, unknown>;
                 if (b["type"] !== "tool_use") continue;
                 if (typeof b["name"] !== "string" || b["name"].length === 0) continue;
-                recordToolWitness(sessionId, b["name"], b["input"] !== null && b["input"] !== undefined ? b["input"] as Record<string, unknown> : "", typeof b["id"] === "string" ? b["id"] : undefined);
+                recordToolWitness(sessionId, b["name"], b["input"] !== null && b["input"] !== undefined ? b["input"] as Record<string, unknown> : "");
                 // #4580: anthropic tool_use ids are the ids Claude Code stamps
                 // on its MCP tools/call — ring them for routing.
                 if (typeof b["id"] === "string" && b["id"].length > 0) recordToolUseId(b["id"], sessionId);
@@ -7241,7 +6018,7 @@ function recordJsonToolWitnesses(sessionId: string, json: Record<string, unknown
                 const o = item as Record<string, unknown>;
                 if (o["type"] !== "function_call") continue;
                 if (typeof o["name"] !== "string" || o["name"].length === 0) continue;
-                recordToolWitness(sessionId, o["name"], typeof o["arguments"] === "string" ? o["arguments"] : "", typeof o["call_id"] === "string" ? o["call_id"] : undefined);
+                recordToolWitness(sessionId, o["name"], typeof o["arguments"] === "string" ? o["arguments"] : "");
                 // #4580: responses function_call ids double as per-call ids.
                 const rcId = o["call_id"] ?? o["id"];
                 if (typeof rcId === "string" && rcId.length > 0) recordToolUseId(rcId, sessionId);
@@ -7282,9 +6059,9 @@ function recordJsonToolWitnesses(sessionId: string, json: Record<string, unknown
                 if (!fn || typeof fn !== "object") continue;
                 const f = fn as Record<string, unknown>;
                 if (typeof f["name"] !== "string" || f["name"].length === 0) continue;
-                const tcId = (tc as Record<string, unknown>)["id"];
-                recordToolWitness(sessionId, f["name"], typeof f["arguments"] === "string" ? f["arguments"] : "", typeof tcId === "string" ? tcId : undefined);
+                recordToolWitness(sessionId, f["name"], typeof f["arguments"] === "string" ? f["arguments"] : "");
                 // #4580: chat-completions tool_calls ids double as per-call ids.
+                const tcId = (tc as Record<string, unknown>)["id"];
                 if (typeof tcId === "string" && tcId.length > 0) recordToolUseId(tcId, sessionId);
             }
         }
@@ -7301,14 +6078,9 @@ export function _resetPluginStateForTest(): void {
     pluginRuntimeTable.clear();
     pluginRuntimeByConversation.clear();
     warnedNoModelRequests.clear();
-    warnedStaleBindings.clear();
 }
 
 export function _rememberedForTest(): ReadonlyMap<string, NonNullable<NonNullable<Session["transient"]>["pluginMessages"]>> {
     return new Map(listSessions().flatMap((session) => session.transient?.pluginMessages
         ? [[session.id, session.transient.pluginMessages] as const] : []));
-}
-
-export function _stalePersonaWithRefsForTest(parent: Session, maxCited: number): Session | undefined {
-    return stalePersonaWithRefs(parent, maxCited);
 }

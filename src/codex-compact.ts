@@ -1,6 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { baseIdOf, summaryMessageId, type CompressionBlock } from "acp-kernel";
-import type { ResponseInputItem, ResponsesProjection } from "acp-kernel/wire";
+import { syncBlocks, type CoreMessage, type CompressionBlock } from "acp-kernel";
 import { evidenceInputBaseline, type Session } from "./session.js";
 import { codexCompactMode as knobCodexCompactMode } from "./knobs.js";
 
@@ -62,7 +61,7 @@ export function isCodexClient(headers: Record<string, string | string[] | undefi
  *  the requesting host authoritatively: a native host that ships a
  *  codex-shaped UA for relay compatibility (pi over a strict codex relay) is
  *  still THAT host, and must not inherit codex-only compaction policy (the 0.9
- *  health bar, forge/reconcile lanes, image disarm, compact-trigger
+ *  health bar, forge/reconcile lanes, CCR/image disarm, compact-trigger
  *  dispatch, codex-table window alignment, instructions-fingerprint keying).
  *  No marker → fall back to the UA guess exactly as before, so headerless
  *  clients keep their detection unchanged. Wire-shape decisions (the
@@ -165,54 +164,18 @@ export function isBiliCompactionItem(item: unknown): boolean {
 /** Native opaque checkpoints are explicit epoch boundaries; never decode them.
  *  The last checkpoint identifies the current epoch across echoes and restarts. */
 export function nativeCompactionKey(input: unknown): string | undefined {
-    return findNativeCodexCheckpoint(input) ?? undefined;
+    if (!Array.isArray(input)) return undefined;
+    for (let i = input.length - 1; i >= 0; i--) {
+        const item = input[i] as { type?: unknown; encrypted_content?: unknown } | null;
+        if (!item || item.type !== "compaction" || isBiliCompactionItem(item)) continue;
+        if (typeof item.encrypted_content !== "string" || item.encrypted_content.length === 0) continue;
+        return createHash("sha256").update(item.encrypted_content).digest("hex");
+    }
+    return undefined;
 }
 
 export function stripBiliCompactionItems<T>(input: T[]): T[] {
     return input.filter((item) => !isBiliCompactionItem(item));
-}
-
-// #4929: newer codex builds land their LOCAL auto-compaction as a NATIVE
-// Responses compaction item carrying an OPAQUE provider blob (encrypted_content)
-// instead of the legacy text summary message (#2372). The kernel projection
-// drops such items into the preamble (no core id ever exists for them), so the
-// text detector above can never see them and the fold coverage of the replaced
-// head simply vanishes from the resent history.
-export const CODEX_NATIVE_CHECKPOINT_TYPE = "compaction";
-
-/** #4929: shape of a NATIVE provider-issued compaction checkpoint. The
- *  structural marker (type + opaque encrypted_content) is marker-DECISIVE in
- *  the #2193 sense: only a client that adopted a real OpenAI compaction
- *  response carries an item of this wire shape, and user text cannot forge one.
- *  bili-generated items (fc_bili_ id / bili:acp: sentinel) are excluded — they
- *  are bili's own forged blobs, already handled by the echo-replace path above.
- *  Malformed shapes (missing / non-string / empty encrypted_content) never
- *  match; they are ignored, never fatal. */
-function isNativeCodexCheckpointItem(item: unknown): boolean {
-    const it = item as { type?: unknown; encrypted_content?: unknown } | null;
-    if (!it || typeof it !== "object" || it.type !== CODEX_NATIVE_CHECKPOINT_TYPE) return false;
-    if (isBiliCompactionItem(it)) return false;
-    return typeof it.encrypted_content === "string" && it.encrypted_content.length > 0;
-}
-
-/** #4929: identity of a native checkpoint WITHOUT decoding the opaque blob —
- *  sha256 hex over the raw encrypted_content bytes. Persisted per session so
- *  repeated echoes and cold loads recognize the SAME checkpoint and preserve
- *  later folds instead of re-basing onto it again. */
-export function nativeCodexCheckpointFingerprint(item: unknown): string | null {
-    if (!isNativeCodexCheckpointItem(item)) return null;
-    const blob = (item as { encrypted_content: string }).encrypted_content;
-    return createHash("sha256").update(blob, "utf8").digest("hex");
-}
-
-/** Fingerprint of the newest native provider checkpoint, or null when absent. */
-export function findNativeCodexCheckpoint(input: unknown): string | null {
-    if (!Array.isArray(input)) return null;
-    for (let i = input.length - 1; i >= 0; i--) {
-        const fp = nativeCodexCheckpointFingerprint(input[i]);
-        if (fp !== null) return fp;
-    }
-    return null;
 }
 
 // The summary text a forged blob carries (sentinel-prefixed plaintext).
@@ -235,231 +198,28 @@ function extractBiliSummary(item: unknown): string | undefined {
 // output-side stripper keys off this constant (single source of truth).
 export const CODEX_FORGED_HANDOFF_HEADER = "[bili] context summary after compaction:";
 
-// #4035: forged blobs minted since this build carry the UNCOVERED tail
-// alongside the block summaries in a v2 JSON envelope. Pre-v2 blobs stay
-// sentinel-prefixed PLAINTEXT (older builds minted them) — expansion below
-// keeps reading them byte-for-byte, so a mid-session upgrade never loses an
-// already-echoed marker.
-const CODEX_COMPACT_BLOB_V2_PREFIX = `${CODEX_COMPACT_SENTINEL}v2:`;
-
-interface CodexForgePayload {
-    v: 2;
-    summaries: string[];
-    tail: ResponseInputItem[];
-}
-
-function forgeBlob(payload: CodexForgePayload): string {
-    return `${CODEX_COMPACT_BLOB_V2_PREFIX}${JSON.stringify(payload)}`;
-}
-
-function parseForgeV2Blob(blob: string): CodexForgePayload | undefined {
-    try {
-        const parsed = JSON.parse(blob.slice(CODEX_COMPACT_BLOB_V2_PREFIX.length)) as Partial<CodexForgePayload>;
-        if (parsed.v !== 2 || !Array.isArray(parsed.summaries) || !parsed.summaries.every((s) => typeof s === "string") || !Array.isArray(parsed.tail)) return undefined;
-        return { v: 2, summaries: parsed.summaries, tail: parsed.tail };
-    } catch {
-        return undefined;
-    }
-}
-
-interface BiliForgeHandoff {
-    summaryText: string;
-    tail: ResponseInputItem[];
-}
-
-// The full handoff an echoed fc_bili_ blob carries: the fold summaries plus
-// (#4035) the uncovered recent tail captured at forge time. Legacy plain-text
-// blobs expand to summaries only; marker items with no extractable blob yield
-// undefined (drop path).
-function extractBiliForge(item: unknown): BiliForgeHandoff | undefined {
-    const it = item as { encrypted_content?: unknown } | null;
-    if (!it || typeof it.encrypted_content !== "string") return undefined;
-    const blob = it.encrypted_content;
-    if (!blob.startsWith(CODEX_COMPACT_SENTINEL)) return undefined;
-    if (blob.startsWith(CODEX_COMPACT_BLOB_V2_PREFIX)) {
-        const payload = parseForgeV2Blob(blob);
-        if (!payload) return undefined;
-        return { summaryText: payload.summaries.join("\n\n"), tail: payload.tail };
-    }
-    const text = blob.slice(CODEX_COMPACT_SENTINEL.length);
-    return text.length > 0 ? { summaryText: text, tail: [] } : undefined;
-}
-
-// Key-order-insensitive fingerprint for the echo-time dedup below: the tail
-// items were serialized by bili at forge time, the retained copies were
-// (re)serialized by codex — same logical object, possibly different key
-// order, so a naive stringify comparison would miss the overlap.
-function stableFingerprint(value: unknown): string | undefined {
-    try {
-        const walk = (v: unknown): unknown =>
-            Array.isArray(v) ? v.map(walk)
-                : v !== null && typeof v === "object"
-                    ? Object.fromEntries(Object.entries(v as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([k, val]) => [k, walk(val)]))
-                    : v;
-        return JSON.stringify(walk(value));
-    } catch {
-        return undefined;
-    }
-}
-
-// An echoed fc_bili_ compaction item is REPLACED (in place) by a plain user
-// message carrying the extracted summary — a history-borne handoff the kernel
-// can fold again and codex's retention keeps — followed (#4035) by the
-// uncovered tail items that ride behind it verbatim. Tail items codex ITSELF
-// still carries verbatim in the same input (its retention keeps recent user
-// messages) are skipped — carrying them too would double the newest turns
-// until the next fold; only what codex dropped (assistant progress, tool
-// drafts/results) is the gap this fills. Rare bounded duplication (a block
-// whose anchors survived the truncation also renders) is accepted over data
-// loss. Marker items without an extractable blob (id-prefix-only, e.g. minted
-// by an older build) are still dropped; real OpenAI blobs pass through
-// untouched.
-export function replaceBiliCompactionItems<T>(input: T[]): { items: T[]; replaced: number; dropped: number; tailItems: number } {
-    const present = new Set<string>();
-    for (const item of input) {
-        if (isBiliCompactionItem(item)) continue;
-        const fp = stableFingerprint(item);
-        if (fp !== undefined) present.add(fp);
-    }
+export function replaceBiliCompactionItems<T>(input: T[]): { items: T[]; replaced: number; dropped: number } {
     const items: T[] = [];
     let replaced = 0;
     let dropped = 0;
-    let tailItems = 0;
     for (const item of input) {
         if (!isBiliCompactionItem(item)) {
             items.push(item);
             continue;
         }
-        const handoff = extractBiliForge(item);
-        if (handoff === undefined) {
+        const summary = extractBiliSummary(item);
+        if (summary === undefined) {
             dropped++;
             continue;
         }
         items.push({
             type: "message",
             role: "user",
-            content: [{ type: "input_text", text: `${CODEX_FORGED_HANDOFF_HEADER}\n${handoff.summaryText}` }],
+            content: [{ type: "input_text", text: `${CODEX_FORGED_HANDOFF_HEADER}\n${summary}` }],
         } as T);
-        for (const t of handoff.tail) {
-            const fp = stableFingerprint(t);
-            if (fp !== undefined && present.has(fp)) continue;
-            items.push(t as T);
-            tailItems += 1;
-        }
         replaced++;
     }
-    return { items, replaced, dropped, tailItems };
-}
-
-// #4035: the resent-history items NO active fold covers — the recent work
-// between the last fold and compaction time (assistant progress, tool drafts
-// and results, reasoning). Codex's own retention keeps only USER messages
-// (remote v2 form) or adopts a prose summary (inline prompt form), so without
-// this carry the unfolded tail vanishes from the model's view after a local
-// forge compaction — exactly the loss a real upstream compaction never makes
-// (it summarizes the WHOLE input). Collection walks the projection LAYOUT
-// (one slot per input item, in order):
-//   - slots without a core id (preamble scaffolding, sys/dev, the trailing
-//     compaction_trigger) are wire furniture, not conversation content;
-//   - fully covered slots are already summarized by an active block —
-//     carrying them would duplicate folded bytes;
-//   - PARTIALLY covered multi-core slots (split user items #3642, demoted-
-//     thinking splits) are skipped honestly: carrying the whole item would
-//     resurrect bytes the kernel folded out of it;
-//   - everything else rides byte-exact (slot.original), thinking-family bytes
-//     included verbatim per the signature rule (KDD #10: move, never rewrite).
-export function collectUncoveredTailItems(
-    projection: Pick<ResponsesProjection, "layout">,
-    blocks: readonly CompressionBlock[],
-    opts?: { excludePromptTemplate?: boolean },
-): ResponseInputItem[] {
-    const covered = new Set<string>();
-    for (const b of blocks) {
-        if (!b.active) continue;
-        for (const id of b.effectiveMessageIds) covered.add(baseIdOf(id));
-    }
-    const slots = Array.isArray(projection.layout) ? projection.layout : [];
-    // Prompt form: the LAST user message IS codex's SUMMARIZATION_PROMPT
-    // template (hasCompactionPrompt anchors on it) — it is the instruction,
-    // not conversation content, and must not ride into future turns.
-    let lastUserSlot = -1;
-    for (let i = 0; i < slots.length; i++) {
-        const original = slots[i].original as ResponseInputItem | null;
-        if (original && original.type === "message" && original.role === "user") lastUserSlot = i;
-    }
-    const tail: ResponseInputItem[] = [];
-    for (let i = 0; i < slots.length; i++) {
-        const slot = slots[i];
-        if (opts?.excludePromptTemplate && i === lastUserSlot) continue;
-        const ids = Array.isArray(slot.coreIds) && slot.coreIds.length > 0 ? slot.coreIds : slot.coreId !== undefined ? [slot.coreId] : [];
-        if (ids.length === 0) continue;
-        let anyCovered = false;
-        for (const id of ids) {
-            if (covered.has(baseIdOf(id))) {
-                anyCovered = true;
-                break;
-            }
-        }
-        if (anyCovered) continue;
-        tail.push(slot.original);
-    }
-    return tail;
-}
-
-// Prompt-form channel is prose: the forged assistant message is adopted as
-// codex's summary TEXT, so the uncovered tail renders here as labeled lines
-// instead of structured items (the trigger form carries the raw items). No
-// truncation — the recent draft IS the content this fixes the loss of.
-export const FORGED_TAIL_HEADER = "[Recent work since the last fold (not yet summarized)]";
-
-function contentPartText(content: unknown): string {
-    if (typeof content === "string") return content;
-    if (!Array.isArray(content)) return "";
-    const parts: string[] = [];
-    for (const p of content) {
-        const part = p as { type?: unknown; text?: unknown } | null;
-        if (!part || typeof part !== "object") continue;
-        if (typeof part.text === "string" && (part.type === "input_text" || part.type === "output_text" || part.type === "text" || part.type === undefined)) parts.push(part.text);
-        else if (part.type === "input_image" || part.type === "output_image") parts.push("[image]");
-    }
-    return parts.join("");
-}
-
-export function renderUncoveredTailText(tail: readonly ResponseInputItem[]): string {
-    const lines: string[] = [];
-    for (const item of tail) {
-        const it = item as { type?: unknown; role?: unknown; name?: unknown; call_id?: unknown; arguments?: unknown; output?: unknown; input?: unknown; summary?: unknown; content?: unknown };
-        switch (it.type) {
-            case "reasoning": {
-                const s = it.summary;
-                const text = Array.isArray(s)
-                    ? s.map((p) => (p as { text?: unknown } | null)?.text).filter((t): t is string => typeof t === "string").join("")
-                    : "";
-                if (text.trim().length > 0) lines.push(`[thinking]\n${text}`);
-                break;
-            }
-            case "message": {
-                const text = contentPartText(it.content ?? "");
-                if (text.trim().length > 0) lines.push(`[${it.role === "assistant" ? "assistant" : "user"}]\n${text}`);
-                break;
-            }
-            case "function_call":
-                lines.push(`[tool call ${String(it.call_id)}] ${String(it.name)}(${typeof it.arguments === "string" ? it.arguments : JSON.stringify(it.arguments ?? "")})`);
-                break;
-            case "function_call_output":
-                lines.push(`[tool result ${String(it.call_id)}]\n${contentPartText(it.output)}`);
-                break;
-            case "custom_tool_call":
-                lines.push(`[custom tool call ${String(it.call_id)}] ${JSON.stringify(it.input ?? "")}`);
-                break;
-            case "custom_tool_call_output":
-                lines.push(`[custom tool result ${String(it.call_id)}]\n${contentPartText(it.output)}`);
-                break;
-            default:
-                break;
-        }
-    }
-    return lines.filter((l) => l.trim().length > 0).join("\n\n");
+    return { items, replaced, dropped };
 }
 
 // Safety valve preconditions (#332): evaluable BEFORE the kernel transform so
@@ -470,12 +230,30 @@ export function renderUncoveredTailText(tail: readonly ResponseInputItem[]): str
 // line, not a model of codex's internal threshold.
 export const CODEX_COMPACT_HEALTH_RATIO = 0.9;
 
-export function codexCompactGatePre(session: Session, effectiveLimit: number): boolean {
+// #4036: `viewMessages` — when the caller passes the CURRENT request's core
+// view, block activity is judged under THAT view via a pure syncBlocks probe
+// instead of the stored active flags. The flags reflect the LAST synced view:
+// a preceding short/side request legitimately deactivates every block whose
+// carriers left its tiny view, and a compaction request arriving before any
+// full-history recovery turn would read that stale deactivation and forward
+// verbatim. The compact request itself carries the full history — its input
+// is the authoritative evidence of whether the folds are still in play.
+// syncBlocks deep-clones and never mutates its input, so the probe keeps the
+// non-intercept path state-free (#335). Absent view → legacy stored-flag
+// judgment.
+export function codexCompactGatePre(
+    session: Session,
+    effectiveLimit: number,
+    viewMessages?: CoreMessage[],
+): boolean {
     if (effectiveLimit <= 0) return false;
     // Evidence-grade baseline only (#3008/#1492/#1839). Status can substitute
     // a local estimate after a send without usage. That estimate can cross the
     // threshold in either direction while the last measured usage is unchanged.
     if (evidenceInputBaseline(session.stats) >= effectiveLimit * CODEX_COMPACT_HEALTH_RATIO) return false;
+    if (viewMessages !== undefined) {
+        return syncBlocks(viewMessages, session.state).state.blocks.some((b) => b.active);
+    }
     return session.state.blocks.some((b) => b.active);
 }
 
@@ -493,18 +271,11 @@ export function buildTriggerForgeBody(
     summaryText: string,
     usage: { inputTokens: number; outputTokens: number; totalTokens: number },
     stream: boolean,
-    // #4035: uncovered recent tail to hand off. Non-empty switches the blob to
-    // the v2 JSON envelope; empty keeps the legacy plain-sentinel byte shape
-    // stable across builds (no-tail sessions see no wire change).
-    tail?: readonly ResponseInputItem[],
 ): { body: string; contentType: string } {
-    const encryptedContent = Array.isArray(tail) && tail.length > 0
-        ? forgeBlob({ v: 2, summaries: summaryText.length > 0 ? [summaryText] : [], tail: [...tail] })
-        : `${CODEX_COMPACT_SENTINEL}${summaryText}`;
     const compactionItem = {
         type: "compaction",
         id: `${CODEX_COMPACT_ID_PREFIX}${randomUUID()}`,
-        encrypted_content: encryptedContent,
+        encrypted_content: `${CODEX_COMPACT_SENTINEL}${summaryText}`,
     };
     const usageJson = {
         input_tokens: usage.inputTokens,
@@ -581,135 +352,19 @@ export function renderForgedSummary(block: Pick<CompressionBlock, "summary" | "t
     return body.length === 0 ? topicLine : `${topicLine}\n${body}`;
 }
 
-// #4600: one handoff-ledger entry. `blockId` carries provenance so superseded
-// entries can be pruned; legacy persisted states hold plain strings (entries
-// without provenance) that stay conservative forever.
-interface ForgedSummaryEntry {
-    text: string;
-    blockId?: string;
-}
-
-// Accepts every shape the ledger has ever persisted (undefined, legacy
-// string[], object entries, mixed garbage) into normalized entries, keeping
-// the append-only exact-text dedup invariant.
-export function normalizeForgedEntries(raw: unknown): ForgedSummaryEntry[] {
-    if (!Array.isArray(raw)) return [];
-    const out: ForgedSummaryEntry[] = [];
-    const seen = new Set<string>();
-    for (const item of raw) {
-        let text: string | undefined;
-        let blockId: string | undefined;
-        if (typeof item === "string") {
-            text = item;
-        } else if (item !== null && typeof item === "object") {
-            const rec = item as { text?: unknown; blockId?: unknown };
-            if (typeof rec.text === "string") {
-                text = rec.text;
-                if (typeof rec.blockId === "string" && rec.blockId.length > 0) blockId = rec.blockId;
-            }
-        }
-        if (text === undefined || seen.has(text)) continue;
-        seen.add(text);
-        out.push(blockId !== undefined ? { text, blockId } : { text });
-    }
-    return out;
-}
-
 // The forged compaction item is opaque to the model and codex truncates its
 // history to [compaction_item, tail…], so the kernel deactivates the blocks
 // covering the truncated prefix on the next replay and their summaries would
 // vanish from the model's view. Capture them (kernel render format) at forge
-// time; the server re-injects them into the developer message whenever the
-// echo is absent (#1064). Exact-text dedup: re-capture of an already-listed
-// block adds nothing; each NEW active block appends one entry per forge.
-export function mergeForgedSummaries(existing: unknown, blocks: readonly CompressionBlock[]): ForgedSummaryEntry[] {
-    const merged = normalizeForgedEntries(existing);
-    const byText = new Set(merged.map((e) => e.text));
+// time; the server re-injects them into the developer message every turn
+// (endpoint-form semantics). Append-only + exact-text dedup: a second forge
+// accumulates, re-capture of deactivated blocks adds nothing.
+export function mergeForgedSummaries(existing: string[] | undefined, blocks: readonly CompressionBlock[]): string[] {
+    const merged = existing ? [...existing] : [];
     for (const block of blocks) {
         if (!block.active) continue;
         const rendered = renderForgedSummary(block);
-        if (byText.has(rendered)) continue;
-        byText.add(rendered);
-        merged.push({ text: rendered, blockId: block.blockId });
+        if (!merged.includes(rendered)) merged.push(rendered);
     }
     return merged;
 }
-
-// #4600: drop ledger entries that are provably redundant. An entry is
-// redundant once a newer-generation block folded the message carrying its
-// summary (summaryMessageId ∈ consumer.effectiveMessageIds) AND that consumer
-// is itself represented — still active (its summary renders live in the
-// conversation) or holding its own ledger entry. Entries whose block was
-// merely deactivated by the post-forge truncation have no consumer: they are
-// the load-bearing fallback debt and stay. Unknown-provenance entries (legacy
-// strings), blocks absent from state, and still-active blocks are kept —
-// pruning is strictly shrinking and never speculative. Returns the same array
-// reference when nothing changed.
-export function pruneForgedEntries(entries: ForgedSummaryEntry[], blocks: readonly CompressionBlock[]): ForgedSummaryEntry[] {
-    if (entries.length === 0) return entries;
-    const byBlockId = new Map(blocks.map((b) => [b.blockId, b]));
-    const represented = new Set(entries.filter((e) => e.blockId !== undefined).map((e) => e.blockId as string));
-    // Only summary ids the ledger actually references need coverage lookups.
-    const consumers = new Map<string, CompressionBlock[]>();
-    for (const e of entries) {
-        if (e.blockId === undefined) continue;
-        const self = byBlockId.get(e.blockId);
-        if (!self || self.active) continue;
-        consumers.set(summaryMessageId(e.blockId), []);
-    }
-    if (consumers.size > 0) {
-        for (const b of blocks) {
-            for (const id of b.effectiveMessageIds ?? []) {
-                const list = consumers.get(baseIdOf(id));
-                if (list) list.push(b);
-            }
-        }
-    }
-    let changed = false;
-    const kept: ForgedSummaryEntry[] = [];
-    for (const e of entries) {
-        if (e.blockId === undefined) { kept.push(e); continue; }
-        const self = byBlockId.get(e.blockId);
-        if (!self || self.active) { kept.push(e); continue; }
-        const superseded = (consumers.get(summaryMessageId(e.blockId)) ?? []).some((c) => c.active || represented.has(c.blockId));
-        if (superseded) { changed = true; continue; }
-        kept.push(e);
-    }
-    return changed ? kept : entries;
-}
-
-// #4600: evidence that a request replays an actual conversation (completed
-// turns) rather than context-only auxiliary traffic (prewarms, sidecars,
-// probes — the #4594 shape). The fallback re-injection exists to protect
-// replayed history from losing its pre-compaction handoff; a request that
-// replays no conversation has nothing to protect and must not pay the
-// accumulated-ledger tax — which used to fail such requests outright with a
-// 413 once the ledger grew past the window.
-const CONVERSATION_ITEM_TYPES = new Set([
-    "function_call",
-    "function_call_output",
-    "custom_tool_call",
-    "custom_tool_call_output",
-    "computer_call",
-    "mcp_call",
-    "reasoning",
-]);
-
-export function carriesConversationTurns(input: unknown): boolean {
-    if (!Array.isArray(input)) return false;
-    for (const item of input) {
-        if (!item || typeof item !== "object") continue;
-        const it = item as { type?: unknown; role?: unknown };
-        // Type-less assistant roles count too (OpenAI easy-input shorthand):
-        // a false positive only wastes tokens, a false negative loses the
-        // handoff — the predicate errs toward injecting.
-        if ((it.type === "message" || it.type === undefined) && it.role === "assistant") return true;
-        if (typeof it.type === "string" && CONVERSATION_ITEM_TYPES.has(it.type)) return true;
-    }
-    return false;
-}
-
-// #4600: observability threshold — warn when the fallback re-injection eats a
-// significant slice of the window (the field case hit ~1.2M tokens against a
-// 375K window before failing preflight). 10% keeps ordinary sessions quiet.
-export const FORGED_SUMMARY_INJECT_WARN_PCT = 0.1;

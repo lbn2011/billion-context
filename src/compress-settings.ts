@@ -1,15 +1,50 @@
-import { DEFAULT_ABSORB_CONFIG, defaultPrompts, resolvePrompts, createPackResolver, builtinSource, createDirPackSource, isValidPackName, type AbsorbConfig, type Config, type CoreMessage, type Pack, type PackSurface, type Prompts } from "acp-kernel";
+import { DEFAULT_ABSORB_CONFIG, DEFAULT_CCR_CONFIG, defaultPrompts, resolvePrompts, createPackResolver, builtinSource, createDirPackSource, isValidPackName, type AbsorbConfig, type Config, type CoreMessage, type CcrConfig, type Pack, type PackSurface, type Prompts } from "acp-kernel";
 import * as path from "node:path";
 import { findRoute, resolveModelEntryOnRoute, type CompressSettings, type NamedProviderRecipe, type ProviderRoutes } from "./config.js";
-import { ADAPTIVE_DEFAULT_BASE, ADAPTIVE_DEFAULT_MAX, ADAPTIVE_DEFAULT_MIN, computeAdaptiveStep } from "./nudge-adaptive.js";
 import { configDir } from "./paths.js";
 import { log as loggerLog } from "./logger.js";
 import { expandExternalSummaryChainTolerant, type ExternalSummarySettings } from "./external-summary-settings.js";
 import { shippedPacksSource } from "./chat-pack.js";
-import { resolveContextLimitValue } from "./util.js"; // #5937: shared with the dsh-native gate; re-exported below for existing importers
 
 export type { CompressSettings } from "./config.js";
-export { resolveContextLimitValue };
+
+/** #1701: visibility-marker delivery mode. `stream` = dual delivery (marker
+ *  line streamed to the client AND marker messages re-injected model-side —
+ *  the historical behavior); `model-only` = model-side injection on, client
+ *  stream silent (a terminal compression failure still surfaces to the client
+ *  as one visible ❌ line); `off` = both sides suppressed (#862). */
+export type VisibilityMode = "stream" | "model-only" | "off";
+
+/** Normalize the raw `compress.visibilityMarkers` value (legacy booleans plus
+ *  the #1701 tri-state strings) into a mode. Unset and `true` map to `stream`
+ *  (the historical default); `false` maps to `off`. */
+export function resolveVisibilityMode(value: boolean | string | undefined): VisibilityMode {
+    if (value === false || value === "off") return "off";
+    if (value === "model-only") return "model-only";
+    return "stream";
+}
+
+/** Resolve a raw `contextLimit` value to an absolute token count.
+ *  - `number` → used as-is (absolute window).
+ *  - `string` ending in `%` (e.g. `"70%"`) → that fraction of `nativeLimit`.
+ *  - any other `string` → parsed as a number (absolute window).
+ *  - `undefined` → `nativeLimit` (the model's full window).
+ *
+ *  `contextLimit` is the **window size** the kernel uses as the denominator for
+ *  its usage ratio (`usage = tokens / contextLimit`) — it is NOT a truncation
+ *  cap. All ratio-based thresholds (`emergencyThreshold`, truncate) scale off
+ *  it, so shrinking it pulls every threshold down proportionally. To leave
+ *  headroom, raise/lower `emergencyThreshold` instead. Always returns int ≥ 1. */
+export function resolveContextLimitValue(raw: number | string | undefined, nativeLimit: number): number {
+    if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) return Math.max(1, Math.floor(raw));
+    if (typeof raw === "string") {
+        const pct = /^(\d+(?:\.\d+)?)\s*%$/.exec(raw.trim());
+        if (pct) return Math.max(1, Math.floor((nativeLimit * Number(pct[1])) / 100));
+        const n = Number(raw);
+        if (Number.isFinite(n) && n > 0) return Math.floor(n);
+    }
+    return Math.max(1, Math.floor(nativeLimit));
+}
 
 /** Per-field deepest-wins merge of the three compression config levels. An
  *  `undefined` field at a deeper level does NOT clear a value set at a shallower
@@ -28,19 +63,18 @@ export function mergeCompress(
     // provider-level compressPhilosophy. The kernel's resolvePrompts then
     // fills any still-missing sub-fields from defaultPrompts.
     const promptLevels = [global?.prompts, provider?.prompts, model?.prompts].filter(Boolean) as Partial<Prompts>[];
-    // minCompressRange is the canonical name (unit: tokens);
-    // minCompressRangeChars is a deprecated alias. Resolve the alias per LEVEL
-    // first (same level: canonical name wins), then deepest defined level
-    // wins — so a model-level old-name value still beats a global-level
-    // canonical value. The merged output always carries the canonical name
-    // only.
-    const rangeOf = (s?: CompressSettings): number | undefined => s?.minCompressRange ?? s?.minCompressRangeChars;
+    // minCompressRangeChars is the canonical name; minCompressRange is a
+    // deprecated alias. Resolve the alias per LEVEL first (same level: new
+    // name wins), then deepest defined level wins — so a model-level old-name
+    // value still beats a global-level new-name value. The merged output
+    // always carries the canonical name only.
+    const rangeOf = (s?: CompressSettings): number | undefined => s?.minCompressRangeChars ?? s?.minCompressRange;
     // `absorb` is a second nested-object field, merged sub-field-wise exactly
     // like `prompts`: a model-level minToolTokens must not discard a
     // provider-level excludeTools.
     const absorbLevels = [global?.absorb, provider?.absorb, model?.absorb].filter(Boolean) as NonNullable<CompressSettings["absorb"]>[];
     const blockOpsLevels = [global?.blockOps, provider?.blockOps, model?.blockOps].filter(Boolean) as NonNullable<CompressSettings["blockOps"]>[];
-    const anchorSidecarLevels = [global?.anchorSidecar, provider?.anchorSidecar, model?.anchorSidecar].filter(Boolean) as NonNullable<CompressSettings["anchorSidecar"]>[];
+    const ccrLevels = [global?.ccr, provider?.ccr, model?.ccr].filter(Boolean) as NonNullable<CompressSettings["ccr"]>[];
     const searchLevels = [global?.search, provider?.search, model?.search].filter(Boolean) as NonNullable<CompressSettings["search"]>[];
     const reasoningLevels = [global?.reasoning, provider?.reasoning, model?.reasoning].filter(Boolean) as NonNullable<CompressSettings["reasoning"]>[];
     const reasoningGuardLevels = [global?.reasoningGuard, provider?.reasoningGuard, model?.reasoningGuard].filter(Boolean) as NonNullable<CompressSettings["reasoningGuard"]>[];
@@ -56,11 +90,9 @@ export function mergeCompress(
         modelContextLimit: pick("modelContextLimit"),
         outputHeadroomMaxPct: pick("outputHeadroomMaxPct"),
         maxContextLimit: pick("maxContextLimit"),
-        nudgeEscalationPct: pick("nudgeEscalationPct"),
         emergencyThresholdPercent: pick("emergencyThresholdPercent"),
         nudgeGrowthTokens: pick("nudgeGrowthTokens"),
         minPressureBenefitTokens: pick("minPressureBenefitTokens"),
-        minFoldBenefitTokens: pick("minFoldBenefitTokens"),
         requireUsageSampleForPressure: pick("requireUsageSampleForPressure"),
         maxEstimateHoldRounds: pick("maxEstimateHoldRounds"),
         tierNudgeTokens: tierNudgeLevels.length > 0 ? Object.assign({}, ...tierNudgeLevels) : undefined,
@@ -69,19 +101,12 @@ export function mergeCompress(
         requireNudge: pick("requireNudge"),
         requireRecommendation: pick("requireRecommendation"),
         postComPressTail: pick("postComPressTail"),
-        nudgeAdaptive: pick("nudgeAdaptive"),
-        nudgeGrowthMin: pick("nudgeGrowthMin"),
-        nudgeGrowthMax: pick("nudgeGrowthMax"),
-        nudgeDecisionTimeoutMs: pick("nudgeDecisionTimeoutMs"),
-        nudgeDecisionReasoning: pick("nudgeDecisionReasoning"),
         preserveRecentMessages: pick("preserveRecentMessages"),
         preserveRecentTokens: pick("preserveRecentTokens"),
-        minCompressRange: rangeOf(model) ?? rangeOf(provider) ?? rangeOf(global),
+        minCompressRangeChars: rangeOf(model) ?? rangeOf(provider) ?? rangeOf(global),
         maxSummaryLength: pick("maxSummaryLength"),
         minSummaryLength: pick("minSummaryLength"),
         tiers: pick("tiers"),
-        tier2Trigger: pick("tier2Trigger"),
-        tier3Trigger: pick("tier3Trigger"),
         protectedLatestTools: pick("protectedLatestTools"),
         protectedTools: pick("protectedTools"),
         protectedUserPatterns: pick("protectedUserPatterns"),
@@ -91,13 +116,11 @@ export function mergeCompress(
         acknowledgePromptsRisk: pick("acknowledgePromptsRisk"),
         absorb: absorbLevels.length > 0 ? Object.assign({}, ...absorbLevels) : undefined,
         blockOps: blockOpsLevels.length > 0 ? Object.assign({}, ...blockOpsLevels) : undefined,
-        anchorSidecar: anchorSidecarLevels.length > 0 ? Object.assign({}, ...anchorSidecarLevels) : undefined,
+        ccr: ccrLevels.length > 0 ? Object.assign({}, ...ccrLevels) : undefined,
         search: searchLevels.length > 0 ? Object.assign({}, ...searchLevels) : undefined,
         rules: pick("rules"),
 
         visibilityMarkers: pick("visibilityMarkers"),
-        memoryToc: pick("memoryToc"),
-        memoryTocWindow: pick("memoryTocWindow"),
         // #4313 (PR #5236): display gate — global level only; provider/model
         // values are merged here but the consumer (resolveMessageTimestamps)
         // reads the GLOBAL setting, mirroring the single shared core.
@@ -174,15 +197,13 @@ interface SurfaceResolution {
 
 function packResolver(
     dirs?: { projectDir?: string; userDirs?: readonly string[] },
-    includeProject?: boolean,
 ): ReturnType<typeof createPackResolver> {
     // #5319: host-shipped packs sit between the user dirs and the kernel
     // builtin registry — same-name user/project files still win, and the
     // kernel registry itself stays untouched (Kernel Boundary: adding a pack
     // must not require a kernel/** change).
     return createPackResolver([
-        // #2529: an untrusted pi project cannot shadow trusted pack sources.
-        ...(includeProject === false ? [] : [createDirPackSource("project", dirs?.projectDir ?? path.join(process.cwd(), ".billion-context", "packs"))]),
+        createDirPackSource("project", dirs?.projectDir ?? path.join(process.cwd(), ".billion-context", "packs")),
         ...(dirs?.userDirs ?? [path.join(configDir(), "packs")]).map((dir) => createDirPackSource("user", dir)),
         shippedPacksSource,
         builtinSource,
@@ -199,16 +220,15 @@ function packResolver(
 export function resolveCompressSurfaceDetailed(
     s: CompressSettings,
     dirs?: { projectDir?: string; userDirs?: readonly string[] },
-    includeProject?: boolean,
 ): SurfaceResolution {
     const name = s.promptPack;
     if (typeof name !== "string" || name === "default" || !isValidPackName(name)) return { surface: {}, packName: "default" };
-    const resolver = packResolver(dirs, includeProject);
+    const resolver = packResolver(dirs);
     const pack = resolver.resolve(name);
     if (!pack) {
         if (!warnedUnknownPack.has(name)) {
             warnedUnknownPack.add(name);
-            loggerLog("warn", `[compress] promptPack "${name}" not found (${includeProject === false ? "user/shipped/builtin" : "project/user/shipped/builtin"}); using default surface`);
+            loggerLog("warn", `[compress] promptPack "${name}" not found (project/user/builtin); using default surface`);
         }
         return { surface: {}, packName: "default" };
     }
@@ -226,19 +246,8 @@ export function listResolvedPacks(
 export function resolveCompressSurface(
     s: CompressSettings,
     dirs?: { projectDir?: string; userDirs?: readonly string[] },
-    includeProject?: boolean,
 ): PackSurface {
-    return resolveCompressSurfaceDetailed(s, dirs, includeProject).surface;
-}
-
-// #2529: gate the PROJECT pack source per request. Only the plugin-mode pi lane
-// is gated — it stamps x-bili-project-trusted from ctx.isProjectTrusted(), so a
-// non-"1" value fails closed (project packs skipped). Other lanes, and pi in
-// wire/launcher mode where no such header exists, keep today's behavior; those
-// modes lack a trust channel to gate on (residual, see #2529).
-export function piProjectPacksAllowed(agent: string | undefined, trustedHeader: string | undefined): boolean {
-    if (agent !== "pi") return true;
-    return trustedHeader === "1";
+    return resolveCompressSurfaceDetailed(s, dirs).surface;
 }
 
 /** True when a CompressSettings carries at least one configured field (i.e. it
@@ -264,8 +273,8 @@ export function hasCompressSettings(s: CompressSettings): boolean {
   *    partially-set object still resolves fully. Absent leaves
   *    `base.nudge.tierGrowthTokens` untouched.
  *  - `preserveRecentMessages` / `preserveRecentTokens` → top-level Config.
-  *  - `minCompressRange` (deprecated alias: `minCompressRangeChars`) →
-  *    `compress.minCompressRange`. The unit is tokens.
+  *  - `minCompressRangeChars` (deprecated alias: `minCompressRange`) →
+  *    `compress.minCompressRange`. The unit is characters.
   *  - `tiers` → `tiers.enabled`.
   *  - `protectedLatestTools` → top-level Config (kernel hard-excludes the
   *    latest instance + paired result of matching tools from every compress
@@ -296,6 +305,14 @@ export function hasCompressSettings(s: CompressSettings): boolean {
   *    Absent `s.blockOps` leaves `base.blockOps` untouched — off by default.
   *  - `rules` → `rules = { enabled }` (kernel RuleFeatureConfig; limits stay
   *    at kernel defaults). Absent `s.rules` leaves `base.rules` untouched.
+  *  - `ccr` → `ccr` (kernel CcrConfig, acp-kernel >= 0.0.84; the kernel runs
+  *    the ccr-store node inside processTurn between prune and absorb).
+  *    Unset fields inherit DEFAULT_CCR_CONFIG. CCR is opt-in on every lane
+  *    (#1207 owner decision): absent `s.ccr` leaves `base.ccr` untouched —
+  *    the feature stays off until some level sets `enabled: true` and it has
+  *    been verified locally. Host arming (server.ts) further gates it behind
+  *    the retrieve tool channel, so plugin mode / no-channel wires stay
+  *    inert regardless.
  */
 // Config as resolved for the kernel, plus preserveRecentTools — the knob
 // lands in acp-kernel 0.0.93 (acp-kernel#428) but the resolved object is
@@ -305,7 +322,7 @@ export function hasCompressSettings(s: CompressSettings): boolean {
 // clone-safe DATA half of the isMessageProtected predicate: the stamp
 // (storeEffectiveConfig) strips function fields, and effectiveConfig rebuilds
 // the predicate from this list on the session-stamp read path.
-export type ResolvedKernelConfig = Config & { compress: Config["compress"] & Pick<CompressSettings, "memoryToc" | "memoryTocWindow">; preserveRecentTools?: string[]; externalSummary?: ExternalSummarySettings; protectedUserPatterns?: string[]; minFoldBenefitTokens?: number; nudgeEscalationPct?: number };
+export type ResolvedKernelConfig = Config & { preserveRecentTools?: string[]; externalSummary?: ExternalSummarySettings; protectedUserPatterns?: string[] };
 
 /** User-text half of the host predicate: literal substring match on
  *  user-role text messages only. Both the resolve-time builder
@@ -385,9 +402,24 @@ export function applyCompressSettings(base: Config, limit: number, s: CompressSe
     }
     const tiers = { ...base.tiers };
     if (s.tiers !== undefined) tiers.enabled = s.tiers;
-    if (s.tier2Trigger !== undefined) tiers.tier2Trigger = s.tier2Trigger;
-    if (s.tier3Trigger !== undefined) tiers.tier3Trigger = s.tier3Trigger;
     const absorb = resolveAbsorbSettings(s.absorb);
+    // #1207 owner decision: CCR is opt-in on every lane — no default-on
+    // else-branch; an unset `s.ccr` leaves `base.ccr` untouched (off).
+    let ccr: CcrConfig | undefined;
+    if (s.ccr !== undefined) {
+        const d = DEFAULT_CCR_CONFIG;
+        // Spread the kernel defaults first so new kernel-side keys (e.g.
+        // retrieveInlineTokens, GHSA jc6g v2) carry through without a bili-side
+        // edit every time the kernel grows one.
+        ccr = {
+            ...d,
+            enabled: s.ccr.enabled === true,
+            toolName: s.ccr.toolName ?? d.toolName,
+            minToolTokens: s.ccr.minToolTokens ?? d.minToolTokens,
+            excludeTools: s.ccr.excludeTools ?? [...d.excludeTools],
+            maxHeadChars: s.ccr.maxHeadChars ?? d.maxHeadChars,
+        };
+    }
     // Host-marked current-task prompts: the kernel already hard-excludes any
     // message for which Config.isMessageProtected returns true. Map the literal
     // substrings here so a long-lived session can keep its live task prompt out
@@ -406,25 +438,13 @@ export function applyCompressSettings(base: Config, limit: number, s: CompressSe
         tiers,
         preserveRecentMessages: s.preserveRecentMessages ?? base.preserveRecentMessages,
         preserveRecentTokens: s.preserveRecentTokens ?? base.preserveRecentTokens,
-        // #4593: `??` (not `||`) — an explicit 0 / false at a deeper level is
-        // meaningful (off) and must override an enabled shallower level.
-        preserveRecentTurns: s.preserveRecentTurns ?? base.preserveRecentTurns,
-        protectUserMessages: s.protectUserMessages ?? base.protectUserMessages,
-        ...(s.preserveFirstUser !== undefined
-            ? { preserveFirstUser: s.preserveFirstUser }
-            : (base as ResolvedKernelConfig).preserveFirstUser !== undefined
-              ? { preserveFirstUser: (base as ResolvedKernelConfig).preserveFirstUser }
-              : {}),
         compress: {
             ...base.compress,
-            minCompressRange: s.minCompressRange ?? s.minCompressRangeChars ?? base.compress.minCompressRange,
+            minCompressRange: s.minCompressRangeChars ?? s.minCompressRange ?? base.compress.minCompressRange,
             // #3635: previously unmapped, so a configured cap never reached the
             // resolved kernel config (panel PUT and file edits were both inert).
             maxSummaryLength: s.maxSummaryLength ?? base.compress.maxSummaryLength,
             minSummaryLength: s.minSummaryLength ?? base.compress.minSummaryLength,
-            // Host-only memory index knobs follow the same per-request cascade.
-            memoryToc: s.memoryToc ?? (base as ResolvedKernelConfig).compress.memoryToc,
-            memoryTocWindow: s.memoryTocWindow ?? (base as ResolvedKernelConfig).compress.memoryTocWindow,
         },
         protectedLatestTools: s.protectedLatestTools ?? base.protectedLatestTools,
         protectedTools: s.protectedTools ?? base.protectedTools,
@@ -442,53 +462,14 @@ export function applyCompressSettings(base: Config, limit: number, s: CompressSe
         // HERE, at resolve time — the executor still receives a fully
         // expanded ExternalSummarySettings and never sees references.
         externalSummary: s.externalSummary !== undefined ? expandExternalSummaryChainTolerant(s.externalSummary, recipes) : (base as ResolvedKernelConfig).externalSummary,
-        // #7333: host-only min-benefit floor for the model-initiated compress
-        // commit gate (applyRanges) — never on the raw kernel Config, carried
-        // like externalSummary. Absent (undefined) = the gate's default
-        // (AUTO_FOLD_MIN_BENEFIT_TOKENS) applies.
-        minFoldBenefitTokens: s.minFoldBenefitTokens ?? (base as ResolvedKernelConfig).minFoldBenefitTokens,
-        // Host-only escalation-nudge line (#5230): never passed to the kernel.
-        // Deepest-wins via mergeCompress; unset inherits base unchanged so a
-        // re-resolve without the field keeps its prior value; unset everywhere
-        // leaves it absent → budget.ts falls back to the 0.7 default.
-        nudgeEscalationPct: s.nudgeEscalationPct !== undefined ? parsePercent(s.nudgeEscalationPct) : (base as ResolvedKernelConfig).nudgeEscalationPct,
         ...(absorb !== undefined ? { absorb } : {}),
         // #5765: one-switch opt-in — absent `s.blockOps` leaves base untouched
         // (off); a present block normalizes enabled (absent/false = off).
         ...(s.blockOps !== undefined ? { blockOps: { enabled: s.blockOps.enabled === true } } : {}),
-        ...(s.anchorSidecar !== undefined
-            ? {
-                  anchorSidecar: {
-                      enabled: s.anchorSidecar.enabled === true,
-                      ...(s.anchorSidecar.maxAnchors !== undefined ? { maxAnchors: s.anchorSidecar.maxAnchors } : {}),
-                      ...(s.anchorSidecar.maxSectionChars !== undefined ? { maxSectionChars: s.anchorSidecar.maxSectionChars } : {}),
-                  },
-              }
-            : {}),
+        ...(ccr !== undefined ? { ccr } : {}),
         ...(s.rules !== undefined ? { rules: { enabled: s.rules === true } } : {}),
     };
     return resolved;
-}
-
-/** #1997: overlay the throughput-adaptive nudge band onto an ALREADY-resolved
- *  per-request config. Returns the input unchanged when adaptive is disabled
- *  (callers may invoke it unconditionally at zero cost); otherwise recomputes
- *  the effective step from the session's recent per-call input history and pins
- *  it onto `nudge.growthFloor`/`growthCap`. Applied to the fully-resolved config
- *  (post window-capping) so it never reverts an earlier window decision — only
- *  the nudge band changes. */
-export function applyAdaptiveNudgeStep(
-    cfg: ResolvedKernelConfig,
-    history: readonly number[],
-    s: CompressSettings,
-): ResolvedKernelConfig {
-    if (s.nudgeAdaptive !== true) return cfg;
-    const step = computeAdaptiveStep(history, {
-        base: s.nudgeGrowthTokens ?? ADAPTIVE_DEFAULT_BASE,
-        min: s.nudgeGrowthMin ?? ADAPTIVE_DEFAULT_MIN,
-        max: s.nudgeGrowthMax ?? ADAPTIVE_DEFAULT_MAX,
-    });
-    return { ...cfg, nudge: { ...cfg.nudge, growthFloor: step, growthCap: step } };
 }
 
 function parsePercent(v: number | string): number {
@@ -504,7 +485,7 @@ function parsePercent(v: number | string): number {
  *  context window (the caller handles the async registry lookup), this merges
  *  global → provider → model compress settings and applies them onto `base`,
  *  returning the tuned Config (or `base` unchanged when nothing is configured
- *  and the limit is unchanged — the store is opt-in, so an unset store key never forces
+ *  and the limit is unchanged — CCR is opt-in, so an unset `ccr` never forces
  *  a fresh config). This is the exact function the proxy calls for every
  *  request, extracted so the three-level cascade is testable end-to-end
  *  without spinning up the HTTP server. */
