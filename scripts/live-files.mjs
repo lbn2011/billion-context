@@ -196,6 +196,11 @@ export const LIVE_FILES = [
     // I/O, so no zone band is needed — the entry is for the tripwire alone,
     // like #3890/#5114/#5940
     "tests/issue6987-quickcheck-shutdown.test.ts",
+    // #4125: children, HTTP probes and the clock are injected; no real process
+    // or socket is created. The fixed 47891 port is only a temp log-file key,
+    // with cleanup between cases. Registration is for the SPAWN_RE comment hit;
+    // concurrency reviewed (#1248), and appending preserves existing zone slots.
+    "tests/issue4125-spawn-log-segment.test.ts",
 ];
 
 /** Band width per live file: the zone ladder drifts +1 per EADDRINUSE retry;
