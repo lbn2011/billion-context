@@ -48,6 +48,7 @@ import { sha256Hex, type CheckpointRow, type MessageRefContentRow, type MessageI
 import { contentStoreOf } from "./store.js";
 import { CALIBRATION_PROVENANCE_TEXT_ONLY, type WireProtocol } from "./util.js";
 import { currentContextObservation, canonicalJson, cacheLedgerIsEmpty, CALIBRATION_CLAMP_MAX, CALIBRATION_CLAMP_MIN, CALIBRATION_SAMPLE_MAX, CALIBRATION_SAMPLE_MIN, CALIBRATION_SAMPLE_WINDOW, rebuildCacheLedgerFromUsageEvents } from "./cache-ledger.js";
+import { runOnlineBackup, type OnlineBackupResult } from "./storage/online-backup.js";
 
 /**
  * On-disk persistence for proxy sessions.

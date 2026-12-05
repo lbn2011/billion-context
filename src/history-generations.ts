@@ -15,10 +15,10 @@ type ArchivedContentStore = {
  *  slice) live in a separate sidecar envelope so the session record stays
  *  small and the archive survives a restart without being re-materialized
  *  into live state. */
-export const HISTORY_GENERATIONS_KEY = "historyGenerations";
-export const HISTORY_GENERATIONS_VERSION = 1;
+const HISTORY_GENERATIONS_KEY = "historyGenerations";
+const HISTORY_GENERATIONS_VERSION = 1;
 
-export type HistoryGenerationMeta = {
+type HistoryGenerationMeta = {
     generation: number;
     id: string;
     at: number;
@@ -42,7 +42,7 @@ export type HistoryGeneration = HistoryGenerationMeta & {
     contentStore?: ArchivedContentStore;
 };
 
-export type HistoryArchive = {
+type HistoryArchive = {
     version: typeof HISTORY_GENERATIONS_VERSION;
     sessionId: string;
     generations: HistoryGeneration[];
@@ -78,7 +78,7 @@ function blockIdNumber(blockId: string): number {
     return m ? Number(m[1]) : 0;
 }
 
-export function maxBlockIdNumber(blocks: readonly CompressionBlock[]): number {
+function maxBlockIdNumber(blocks: readonly CompressionBlock[]): number {
     let max = 0;
     for (const b of blocks) max = Math.max(max, blockIdNumber(b.blockId));
     return max;
@@ -118,7 +118,7 @@ function indexToRef(index: number): string {
     return `m${String(index).padStart(5, "0")}`;
 }
 
-export function buildHistoryGeneration(
+function buildHistoryGeneration(
     session: Session,
     input: HistoryCloseInput,
 ): HistoryGeneration | null {

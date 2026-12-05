@@ -31,6 +31,7 @@ import { logHostEvent } from "./host-log.js";
 import { plainHttpTrusted } from "../private-host.js";
 import { allowPrivateHttpProviders, debugEnabled, guardrailBashTimeout, guardrailMaxOutputBytes, guardrailRepetition } from "../knobs.js";
 import { hostProfileFor } from "../host-profiles.js";
+import { bodyContentEncodingOf, encodeBodyBytes, restoredBodyText } from "./body-encoding.js";
 
 export type Ctx = {
     sessionManager?: { getSessionId?: () => string; getHeader?: () => unknown; getBranch?: () => unknown } | undefined;

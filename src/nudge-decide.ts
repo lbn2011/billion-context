@@ -36,7 +36,7 @@ export const DEFAULT_DECIDE_MAX_TOKENS = 1024;
  *  three-level cascade can raise it for providers whose full-context side
  *  calls routinely prefill >15 s — measured 25–60 s at 200–450k cached
  *  tokens); this constant is the default and the fallback. */
-export const DEFAULT_DECIDE_TIMEOUT_MS = 15_000;
+const DEFAULT_DECIDE_TIMEOUT_MS = 15_000;
 /** Consecutive hard failures before the next arm falls back to the advisory
  *  nudge once and resets the counter. */
 export const DECIDE_FALLBACK_THRESHOLD = 3;

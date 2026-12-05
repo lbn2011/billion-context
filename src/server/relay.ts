@@ -81,6 +81,10 @@ import { rejectionDiagnosticSuffix } from "./rejection-diagnostics.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
 import { awaitDrain, bufferStreamIfFits, bufferToStream, dumpStreamToFile, pipeThrough, readStreamToBuffer } from "./stream-io.js";
 import { buildForwardTarget, measuredBreakdownClause, measuredOutbound, outboundPayloadBreakdown, registerRequestAbort, beginStreamKeepalive, effectiveTokenCount, googlePathKind, imageBillingFor, imageTokenCapFor, inboundResignCredential, outboundContextEstimates, resolveUpstream, stripKernelSummaries, usageGradeInputBaseline, DOOMED_PROBE_ABSOLUTE_BYTES, DOOMED_PROBE_BYTES_PER_TOKEN, type Prepared } from "../server.js";
+import { observeCodexCompactionItems } from "../codex-checkpoint.js";
+import { compressLoopGoogleJson } from "../compress-loop-google.js";
+import { compressLoopOpenaiJson } from "../compress-loop-openai.js";
+import { createTraeAdapter } from "../loop/adapter-trae.js";
 
 /** Retry the same input when the provider proved only its output reservation overflows. */
 function capOverflowOutput(body: string | Buffer, info: ContextOverflowInfo): { body: string; cap: number } | null {
@@ -249,7 +253,7 @@ export function _setFirstByteWarnMsForTest(ms?: number): void {
 // Claimed at FIRE time (not arm time) so a fast request never suppresses a
 // later genuine stall on the same origin.
 const firstByteWarnedOrigins = new Set<string>();
-export function _resetFirstByteWarnedOriginsForTest(): void {
+function _resetFirstByteWarnedOriginsForTest(): void {
     firstByteWarnedOrigins.clear();
 }
 /**

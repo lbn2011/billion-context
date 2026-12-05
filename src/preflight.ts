@@ -769,7 +769,7 @@ export function promptMassForProtocol(parsed: unknown, protocol: WireProtocol): 
 // byte size, so the egress fuse can NAME the offending field instead of just
 // "other". topN caps the log line; the full per-key map is returned when
 // topN <= 0.
-export interface RawBodyTopKey {
+interface RawBodyTopKey {
     key: string;
     tokens: number;
     bytes: number;

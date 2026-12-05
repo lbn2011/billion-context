@@ -53,7 +53,7 @@ export function revealCommand(filePath: string, platform: NodeJS.Platform = proc
 }
 
 /** Best-effort: a headless/permission failure must not turn a saved file into an error. */
-export function revealInFileManager(filePath: string, platform: NodeJS.Platform = process.platform): Promise<boolean> {
+function revealInFileManager(filePath: string, platform: NodeJS.Platform = process.platform): Promise<boolean> {
     return new Promise((resolve) => {
         try {
             const { command, args } = revealCommand(filePath, platform);

@@ -477,7 +477,7 @@ export function applyNudgeEffortClamp(body: string, protocol: WireProtocol | nul
     return { body: changed ? JSON.stringify(obj) : body, changed };
 }
 
-export function applyNudgeEffortClampJson(body: Record<string, unknown>, protocol: WireProtocol | null): boolean {
+function applyNudgeEffortClampJson(body: Record<string, unknown>, protocol: WireProtocol | null): boolean {
     return protocol !== null && lowerEffort(body, protocol);
 }
 

@@ -333,7 +333,7 @@ export function dshCompactionRefusal(protocol: string): Refusal {
 export const DSH_REFUSAL_STORM_LOG_EVERY = 100;
 
 export const DSH_COMPACTION_ORIGIN_HEADER = "x-bili-plugin-compaction-origin";
-export type DshCompactionOrigin = "auto" | "manual";
+type DshCompactionOrigin = "auto" | "manual";
 
 /** Versions before the host origin header guessed both buckets from the
  *  instruction. Their total survives, but their split cannot be recovered. */
@@ -351,4 +351,4 @@ export function dshCompactionCounts(metadata: Record<string, unknown>) {
  * main-lane request — a session that sends no compaction calls at all
  * (the anthropic direct-lane case) still leaves a periodic log trail
  * instead of a blank log. Constant, not config (#2155 precedent). */
-export const DSH_COMPACTION_OBS_LOG_EVERY = 50;
+const DSH_COMPACTION_OBS_LOG_EVERY = 50;

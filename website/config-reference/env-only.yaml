@@ -777,3 +777,13 @@ entries:
     desc_en: "Kill-switch for the in-process pi runtime: 0/false/off/no falls back to the server-based native implementation; read once at extension load."
     desc_zh: "pi in-process 运行时的 kill-switch：0/false/off/no 回退到基于 server 的 native 实现；扩展加载时读取一次。"
     desc_ja: "pi の in-process ランタイム用 kill-switch: 0/false/off/no でサーバーベースの native 実装にフォールバックします。拡張のロード時に一度だけ読み取られます。"
+
+  - key: BILI_SESSION_CONTENT_STORE_PIN
+    type: string
+    default: "auto"
+    kind: env-only
+    audience: user
+    group: envonly
+    desc_en: "Pin the session content-store backend when more than one is available: sqlite (session column) or sidecar; unset/auto lets the proxy pick. Read at store creation."
+    desc_zh: "当多个会话内容库后端可用时固定其一：sqlite（会话列）或 sidecar；未设置/auto 由代理自动选择。存储创建时读取。"
+    desc_ja: "複数のセッションコンテンツストアバックエンドが利用可能な場合に固定します: sqlite（セッション列）または sidecar。未設定/auto はプロキシが自動選択します。ストア作成時に読み取られます。"

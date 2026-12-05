@@ -59,6 +59,8 @@ import { yieldToEventLoop } from "../yield-loop.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, recordAuthorityTurn, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 import { buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
+import { applyFoldTaintToTurn } from "../fold-taint.js";
+import { carriesClaudeNativeCompactionSummary } from "./claude-compaction-guard.js";
 
 export async function prepareAnthropic(
     parsed: AnthropicRequestBody,

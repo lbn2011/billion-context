@@ -24,7 +24,7 @@ type NativeLaneEventHandler = (level: "info" | "error", message: string) => void
  *  dsh's extras (older-resident rotation #3544, register bookkeeping) arrive
  *  as additional optional hooks when that lane migrates — never silently
  *  unified. */
-export interface NativeLaneSpec {
+interface NativeLaneSpec {
     /** Lane tag for defaults and diagnostics; see `tag` for the exact log
      *  prefix. */
     lane: string;

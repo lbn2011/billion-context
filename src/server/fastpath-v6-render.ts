@@ -127,7 +127,7 @@ interface RenderMeta {
     blocksSig?: string;
 }
 
-export interface RenderWorld {
+interface RenderWorld {
     sid: string;
     /** Canonical post-kernel-rewrite generic core-form JSON per rendered
      *  ordinal (contiguous 0..n-1 over surviving elements). NEVER mapped
@@ -410,7 +410,7 @@ interface RenderGateArgs {
     log?: LogFn;
 }
 
-export type RenderGateDecision =
+type RenderGateDecision =
     | { ok: false; reason: string }
     | { ok: true; rw: RenderWorld; F: number };
 
@@ -529,7 +529,7 @@ export function spliceOutboundRows<T>(rw: RenderWorld, F: number, tail: T[]): T[
 // Capture commits (station 2) — invoked at finalize on EVERY engaged turn
 // ---------------------------------------------------------------------------
 
-export interface CaptureSums {
+interface CaptureSums {
     estCum: number;
     textCum: number;
     imgCum: number;

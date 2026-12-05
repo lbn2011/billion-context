@@ -254,7 +254,7 @@ export type MessageRefContentRow = { refNum: number; role: string; kind: string;
  *  restampRefsToLedger renumbering, so it is the correct join key for the web
  *  hydration lane once the live ref space has diverged from the stored numbers. */
 export type MessageIdContentRow = { msgId: string; role: string; kind: string; content: string };
-export type MessageIdReadMode = "live" | "fold-original";
+type MessageIdReadMode = "live" | "fold-original";
 
 export interface BlockRow {
     blockId: string;
@@ -346,7 +346,7 @@ export interface CheckpointRow {
  }
 
 /** Boot aliases need identity fields only, without web-list aggregates. */
-export type SessionAliasRow = Pick<SessionSummaryRow, "sessionId" | "label" | "protocol" | "origin" | "updatedAt">;
+type SessionAliasRow = Pick<SessionSummaryRow, "sessionId" | "label" | "protocol" | "origin" | "updatedAt">;
 
 /** Row backing the web list: only summary-consumed stats/metadata and block
  * aggregates. SQLite returns a normalized preview in firstSummary (at most

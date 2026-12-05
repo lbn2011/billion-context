@@ -8,7 +8,7 @@ const retries = new WeakMap<StampStore, Map<string, Stamps>>();
 /** Process-local authority: an external header cannot impersonate this marker. */
 export function markFirstSeenRequest(request: object): void { requests.add(request); }
 export function isFirstSeenRequest(request: object): boolean { return requests.has(request); }
-export function commitFirstSeenRequest(request: object): void { committed.add(request); }
+function commitFirstSeenRequest(request: object): void { committed.add(request); }
 export function isFirstSeenCommitted(request: object): boolean { return committed.has(request); }
 export interface StampStore {
     getSessionExt(sessionId: string, key: string): unknown;

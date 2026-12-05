@@ -88,7 +88,7 @@ export type MessageProvenanceEntries = readonly (readonly [string, string | null
  *  only {role, content}, so the structured source.kind is dropped before the
  *  proxy ever sees the request. Mirrored by name in src/agent/dsh-native.ts —
  *  the host-side helper must not import server modules. */
-export const MSG_PROVENANCE_HEADER = "x-bili-msg-provenance";
+const MSG_PROVENANCE_HEADER = "x-bili-msg-provenance";
 
 /** Projects a plain-text message to a canonical `durable/<name>` virtual tool
  *  path (or undefined when the message is no durable carrier). The optional

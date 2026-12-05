@@ -1,9 +1,9 @@
 // Private DSH event times for the most recent session-surface messages (#6070).
 export const DSH_MESSAGE_TIMES_HEADER = "x-bili-dsh-message-times";
-export const DSH_EVENT_TAIL = 16;
+const DSH_EVENT_TAIL = 16;
 const MAX_HEADER = 2048;
 
-export interface DshTimedSession {
+interface DshTimedSession {
     id?: unknown;
     surface?: { nodes?: readonly number[] };
     eventAt?: (seq: number) => { time?: unknown } | undefined;
@@ -16,7 +16,7 @@ function isEventTime(value: unknown): value is number {
 
 /** Both sides of the join are from this dispatch's session. A sequence is a
  *  position on the surface, never a message id or an inferred timestamp. */
-export function dshEventTimeHeader(session: DshTimedSession | undefined, sid: string, messages: unknown, ids: readonly string[]): string | undefined {
+function dshEventTimeHeader(session: DshTimedSession | undefined, sid: string, messages: unknown, ids: readonly string[]): string | undefined {
     if (session?.id !== sid || typeof session.eventAt !== "function" || typeof session.deriveEventMessage !== "function"
         || !Array.isArray(messages) || messages.length !== ids.length) return;
     const nodes = session.surface?.nodes;
@@ -39,7 +39,7 @@ export function dshEventTimeHeader(session: DshTimedSession | undefined, sid: st
     return encoded.length <= MAX_HEADER ? encoded : undefined;
 }
 
-export function readDshEventTimes(raw: string): Map<string, number> | undefined {
+function readDshEventTimes(raw: string): Map<string, number> | undefined {
     if (raw.length === 0 || raw.length > MAX_HEADER) return;
     try {
         const pairs: unknown = JSON.parse(decodeURIComponent(raw));

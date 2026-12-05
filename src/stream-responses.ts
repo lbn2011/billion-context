@@ -21,7 +21,7 @@ export async function rewriteResponsesJsonResponseAsync(body: unknown, ctx: Rewr
     return runJsonRewriteAsync(rewriteResponsesJsonSteps(body, ctx), async (call) => await applyConfiguredCompression(call.args, ctx, call.id, signal));
 }
 
-export function stripResponsesJsonEcho(b: Record<string, unknown>, ctx: RewriteCtx): void {
+function stripResponsesJsonEcho(b: Record<string, unknown>, ctx: RewriteCtx): void {
     if (!Array.isArray(b.output)) return;
     const probe = JSON.stringify(b.output);
     // #460 residual: the other two wires' JSON rewriters strip model-emitted

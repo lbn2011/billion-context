@@ -658,7 +658,7 @@ export function gcSettings(): GcSettings {
 /** BILI_AUDIT_OFFLINE_ENABLED > audit.offline.enabled > false. Switch A of
  *  the #2504 audit lane: metrics-only offline re-review of persisted session
  *  files (boot scan + loopback admin readout). No alerts, no model calls. */
-export function auditOfflineEnabled(): boolean {
+function auditOfflineEnabled(): boolean {
     const envRaw = process.env.BILI_AUDIT_OFFLINE_ENABLED;
     if (envRaw !== undefined) return envRaw === "1" || envRaw === "true";
     return loadConfigFile().audit?.offline?.enabled === true;
@@ -824,7 +824,7 @@ export function dshContextTabLabel(): string | undefined {
  *  spawn channel / host posture). Resolved by the host half at page-load
  *  time and shipped to the browser half via the __BILI__ snapshot /
  *  /bili/origin route. */
-export function dshSettingsTabEnabled(): boolean {
+function dshSettingsTabEnabled(): boolean {
     return loadConfigFile().dsh?.settingsTab !== false;
 }
 
@@ -1064,7 +1064,7 @@ export function dumpGcMaxAgeMs(): number | null {
 const routeRender = new AsyncLocalStorage<{ renderNone: boolean }>();
 
 /** Run `fn` with the route's renderNone in scope; undefined = no route override. */
-export function withRouteRenderNone<T>(value: boolean | undefined, fn: () => T): T {
+function withRouteRenderNone<T>(value: boolean | undefined, fn: () => T): T {
     return value === undefined ? fn() : routeRender.run({ renderNone: value }, fn);
 }
 

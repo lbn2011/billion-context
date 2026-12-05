@@ -53,6 +53,7 @@ import { attributionStatusWire } from "./attribution-status.js";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { readLogFileLines, readLogLines } from "../log-file-lines.js";
+import { revealInFileManager, writeHandoffExport } from "../handoff-export.js";
 
 interface AdminCtx {
     opts: ProxyOptions;

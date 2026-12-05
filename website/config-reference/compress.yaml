@@ -490,6 +490,17 @@ entries:
     desc_ja: "ツール結果を短い要約に即時蒸留するオプトイン機能；元データはコンテンツストアに保存される。デフォルトでは画像を含む結果のみが対象となる。"
     site_en: "<code>absorb</code> — opt-in instant distillation of tool results into short abstracts; originals go to the content store; by default only image-bearing results qualify (<span class='mech'>enabled, minToolTokens (default 1000), contextThresholdPct, excludeTools, mediaOnly (default true), toolName \"absorb\"</span>)."
     site_zh: "<code>absorb</code> —— 可选即时蒸馏：把工具结果蒸馏成短摘要，原文进内容库；默认仅图片类结果参与（<span class='mech'>enabled, minToolTokens(默认 1000), contextThresholdPct, excludeTools, mediaOnly(默认 true), toolName \"absorb\"</span>）。"
+  - key: compress.ccr
+    type: object
+    default: "enabled"
+    group: compress
+    id: co.ccr
+    render: obj-item
+    desc_en: "Content-cached retrieval (CCR): tool results above minToolTokens are stored in the session content store and replaced by a deterministic placeholder; the model retrieves the original with the retrieve tool. Lossless, prefix-cache safe, auditable."
+    desc_zh: "内容缓存取回（CCR）：超过 minToolTokens 的工具结果存入会话内容库，上下文中替换为确定性占位符；模型用 retrieve 工具取回原文。无损、前缀缓存安全、可审计。"
+    desc_ja: "コンテンツキャッシュ検索（CCR）：minToolTokens を超えるツール結果をセッションのコンテンツストアに保存し、決定論的なプレースホルダーに置き換える。モデルは retrieve ツールで原文を取得する。可逆・プレフィックスキャッシュ安全・監査可能。"
+    site_en: "<code>ccr</code> — content-cached retrieval: store tool results above minToolTokens and replace them with a deterministic placeholder the model can retrieve (enabled, toolName \"acp_retrieve\", minToolTokens, excludeTools, headChars, fullFormThresholdBytes, retrievalTtlMs)."
+    site_zh: "<code>ccr</code> —— 内容缓存取回：超过 minToolTokens 的工具结果入库并替换为可被模型取回的确定性占位符（enabled、toolName \"acp_retrieve\"、minToolTokens、excludeTools、headChars、fullFormThresholdBytes、retrievalTtlMs）。"
   - key: compress.degenerateRetry
     type: object
     default: "1 attempt (built-in nudge)"
@@ -962,3 +973,15 @@ entries:
     desc_ja: "ユーザー作成のメッセージを折りたたまない。指示はすべて原文で残るが、テールが大きくなる。"
     site_en: "Never fold user messages (default off)."
     site_zh: "永不折叠用户消息（默认关）。"
+
+  - key: ccrRetrievalTtlMs
+    type: number
+    default: 600000
+    group: compress
+    id: ct.ccrTtl
+    render: compress-row
+    desc_en: "How long (ms) a retrieved CCR ref stays available before the full text expires; retrieval of an expired ref returns a notice instead of the body."
+    desc_zh: "CCR 取回引用的保留时长（毫秒）；过期后取回返回提示而非全文。"
+    desc_ja: "CCR 参照の保持時間（ミリ秒）。期限切れの参照は本文ではなく通知を返す。"
+    site_en: "Retrieved CCR refs stay available for this many milliseconds (default 600000); an expired ref returns a notice."
+    site_zh: "CCR 取回引用保留这么多毫秒（默认 600000）；过期后返回提示。"

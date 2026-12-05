@@ -16,7 +16,7 @@ const CODEX_CHECKPOINT_STATE_HEADER = "x-bili-codex-checkpoint-state";
 const CODEX_CHECKPOINT_COVERED_HEADER = "x-bili-codex-checkpoint-covered";
 const CODEX_CHECKPOINT_DIGEST_HEADER = "x-bili-codex-checkpoint-digest";
 
-export const CODEX_CHECKPOINT_METADATA_KEY = "codexCloudCheckpoint";
+const CODEX_CHECKPOINT_METADATA_KEY = "codexCloudCheckpoint";
 
 type CodexCheckpointState = "fresh" | "reuse";
 
@@ -49,7 +49,7 @@ function headerValue(headers: Record<string, unknown>, name: string): string {
  *  where the envelope lane is `dsh` (not `codex`). A well-formed checkpoint
  *  header is the authoritative marker of the codex-cloud lane, so accept it
  *  from either declared plugin lane. */
-export function codexCheckpointLane(headers: Record<string, string | string[] | undefined> | undefined): boolean {
+function codexCheckpointLane(headers: Record<string, string | string[] | undefined> | undefined): boolean {
     const raw = headers?.["x-bili-plugin"];
     const value = Array.isArray(raw) ? raw[0] : raw;
     if (typeof value !== "string") return false;
@@ -86,7 +86,7 @@ export function isNewCodexBoundary(record: CodexCheckpointRecord | null, signal:
     return signal.seq > record.seq;
 }
 
-export function readCodexCheckpoint(session: { metadata: Record<string, unknown> }): CodexCheckpointRecord | null {
+function readCodexCheckpoint(session: { metadata: Record<string, unknown> }): CodexCheckpointRecord | null {
     const raw = session.metadata[CODEX_CHECKPOINT_METADATA_KEY];
     if (!raw || typeof raw !== "object") return null;
     const value = raw as Record<string, unknown>;
@@ -109,7 +109,7 @@ export function codexCheckpointRecord(signal: CodexCheckpointSignal, at: number)
  *  generation ordinal that both sides can recompute: the plugin from the
  *  history it sends, the proxy from the wire. Bili's own forged carrier is
  *  excluded — it is a summary handoff, not a remote checkpoint. */
-export function codexCompactionItems(input: unknown): { count: number; ids: string[] } {
+function codexCompactionItems(input: unknown): { count: number; ids: string[] } {
     if (!Array.isArray(input)) return { count: 0, ids: [] };
     const ids: string[] = [];
     for (const raw of input) {
@@ -129,7 +129,7 @@ export function codexCompactionItems(input: unknown): { count: number; ids: stri
  *  compaction item in the response, that is an explicit opt-in to server-side
  *  compaction — the condition under which the response item may be treated as
  *  a history boundary instead of waiting for the next request to announce it. */
-export function codexCompactionRequested(body: unknown): boolean {
+function codexCompactionRequested(body: unknown): boolean {
     if (!body || typeof body !== "object") return false;
     const management = (body as Record<string, unknown>).context_management;
     if (!Array.isArray(management)) return false;
@@ -144,7 +144,7 @@ const OBSERVE_MAX_BYTES = 2 * 1024 * 1024;
  *  stream emits an in-progress item and then the final one. Resolves on the
  *  terminal frame, EOF, or error — never rejects, because it runs beside the
  *  client-facing pipe. */
-export async function observeCodexCompactionItems(stream: ReadableStream<Uint8Array>): Promise<string[]> {
+async function observeCodexCompactionItems(stream: ReadableStream<Uint8Array>): Promise<string[]> {
     const ids: string[] = [];
     let buffer = "";
     let bytes = 0;

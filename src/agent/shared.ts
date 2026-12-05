@@ -110,14 +110,14 @@ export function nonHttpProvidersFromEnv(env: NodeJS.ProcessEnv = process.env): S
 /** pi-claude-code's provider id. Its models carry baseUrl `process://claude-code`:
  *  each turn runs Claude Code, whose loopback turn relay forwards the Messages
  *  request upstream with node:https — outside the fetch intercept. */
-export const PI_CLAUDE_CODE_PROVIDER = "claude-code";
+const PI_CLAUDE_CODE_PROVIDER = "claude-code";
 
 /** True iff pi-claude-code's turn relay is pointed at THIS proxy: its upstream
  *  override (PI_CLAUDE_CODE_UPSTREAM_URL) is a /bili/ lane on `proxyBase`'s
  *  origin. Then the bridge's traffic provably reaches bili, so the provider is
  *  opted in without BILI_NON_HTTP_PROVIDERS. Like that opt-in, this only widens
  *  the candidate set: carriage evidence still decides compaction ownership. */
-export function piClaudeCodeRoutedTo(proxyBase: string, env: NodeJS.ProcessEnv = process.env): boolean {
+function piClaudeCodeRoutedTo(proxyBase: string, env: NodeJS.ProcessEnv = process.env): boolean {
     const upstream = proxyBaseFromUrl(env.PI_CLAUDE_CODE_UPSTREAM_URL?.trim());
     if (upstream === undefined) return false;
     try {
@@ -260,7 +260,7 @@ const PRE_COMPACT_FOLD_TIMEOUT_MS = 300_000;
  *  auto-compaction is cancelled (pi session_before_compact). Resolves the
  *  proxy's answer when it said ok, undefined otherwise; throws on timeout,
  *  abort or a network error. Callers fail open: the cancel goes ahead. */
-export async function requestPreCompactFold(proxyBase: string, conversationId: string, signal?: AbortSignal): Promise<{ folded?: boolean; skipped?: string } | undefined> {
+async function requestPreCompactFold(proxyBase: string, conversationId: string, signal?: AbortSignal): Promise<{ folded?: boolean; skipped?: string } | undefined> {
     const { ok, json } = await fetchJson(`${proxyBase}/__bili/plugin/compress`, {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -425,7 +425,7 @@ type UnroutedEndpointsReport = { agent: string; paths: string[] };
  *  gate sent DIRECT (never reaching the proxy), so the server-side stat stays
  *  blind to them. Fire-and-forget on first sighting of each distinct endpoint;
  *  a missed report delays visibility, never touches the request path. */
-export async function reportUnroutedEndpoints(proxyBase: string, report: UnroutedEndpointsReport): Promise<void> {
+async function reportUnroutedEndpoints(proxyBase: string, report: UnroutedEndpointsReport): Promise<void> {
     const { ok, status } = await fetchJson(`${proxyBase}/__bili/plugin/unrouted`, {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -439,7 +439,7 @@ export async function reportUnroutedEndpoints(proxyBase: string, report: Unroute
  *  DIRECT (uncompressed), so the proxy never saw it. Fire-and-forget: a missed
  *  report delays visibility, never touches the request path. The host reports
  *  each distinct endpoint once per process (bounded at the call site). */
-export async function reportUnroutedModelEndpoint(proxyBase: string, url: string): Promise<void> {
+async function reportUnroutedModelEndpoint(proxyBase: string, url: string): Promise<void> {
     const { ok, status } = await fetchJson(`${proxyBase}/__bili/plugin/bypass`, {
         method: "POST",
         headers: { "content-type": "application/json" },

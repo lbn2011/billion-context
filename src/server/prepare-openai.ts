@@ -70,6 +70,9 @@ import { EgressConcurrentWriteError } from "../storage/egress-state.js";
 import { DeltaReanchorError, PF_TAIL_IDS_HEADER, evaluateDeltaResend, evaluateWatermarkFastpath, finalizeWatermarkTurn, parseTailIdsForPin, type FastpathHit, type FastpathOutcome } from "./fastpath.js";
 import { collectRequestIds, probeRequestMembership } from "../request-membership.js";
 import { noteLocalTextEstimate } from "../cache-ledger.js";
+import { looksLikeNativeCompactionRequest } from "./native-compact-shape.js";
+import { buildOpenaiCompactForgeBody } from "./openai-compact-forge.js";
+import { stripTraeCodeNativeCompactInstruction } from "./traecode-compact.js";
 
 /** #7398: put the conversation array back into a body whose parse handle.ts
  *  deferred. Everything else is kept EXACTLY as it stands on `parsed`.

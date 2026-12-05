@@ -3,7 +3,7 @@
 import { createHash } from "node:crypto";
 
 export type ResponsesItem = Record<string, unknown>;
-export interface ResponsesSnapshot {
+interface ResponsesSnapshot {
     route: string;
     hashes: string[];
 }
@@ -12,7 +12,7 @@ interface ResponsesTurn {
     snapshot: ResponsesSnapshot;
 }
 
-export function responsesItems(value: unknown): value is ResponsesItem[] {
+function responsesItems(value: unknown): value is ResponsesItem[] {
     return Array.isArray(value) && value.every(item => item !== null && typeof item === "object"
         && !Array.isArray(item) && (typeof item.type === "string" || typeof item.role === "string"));
 }

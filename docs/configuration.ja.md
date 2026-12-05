@@ -358,6 +358,7 @@
 | `compress.timeoutSeconds` | number \| null | unset (advertised tool budget with a 60 s floor) | — | エージェント側の compress ツール呼び出しのハードタイムアウト（#2524）：正数 = N 秒後に中止；0/null = 上限を無効化；未設定 = プロキシが通知するツール予算（最低 60 秒）を使用。グローバル階層のみ有効。 |
 | `compress.reasoning` | { drop?, threshold?, tail? } | drop true · threshold 2048 · tail false | — | 2048文字を超える完了ラウンドの推論実行を破棄する（デフォルトで drop: true）；厳格な推論を要求するアップストリームでは drop: false が必要。 |
 | `compress.absorb` | object | opt-in (disabled) | — | ツール結果を短い要約に即時蒸留するオプトイン機能；元データはコンテンツストアに保存される。デフォルトでは画像を含む結果のみが対象となる。 |
+| `compress.ccr` | object | enabled | — | コンテンツキャッシュ検索（CCR）：minToolTokens を超えるツール結果をセッションのコンテンツストアに保存し、決定論的なプレースホルダーに置き換える。モデルは retrieve ツールで原文を取得する。可逆・プレフィックスキャッシュ安全・監査可能。 |
 | `compress.degenerateRetry` | object | 1 attempt (built-in nudge) | — | クライアントに見える出力がゼロで終わるターンのリトライ予算と nudge 文の設定。継続 nudge はリトライ本文にのみ付加され、永続化も次のリクエストでの再生もされない。 |
 | `compress.blockOps` | object | off | — | 圧縮ブロック管理用のブロックライフサイクルツール（acp_retire / acp_restore / acp_rewrite）のオプトイン；デフォルト無効により、#5765 以前のワイヤーとバイト単位で同一を維持する。 |
 | `compress.anchorSidecar` | object | off | — | オプトインの決定論的アンカーサイドカー：折りたたみ要約にファイルパス・エラー署名・永続 ID の有界な字面インデックスを機械的に付加し、T2/T3 蒸留でも引き継ぐ。 |
@@ -414,6 +415,7 @@
 | `compress.nudgeGrowthMax` | number | derived (2 × nudgeGrowthTokens) | — | 適応型成長ゲートの上限。未設定の場合は nudgeGrowthTokens の 2 倍。 |
 | `compress.preserveRecentTurns` | number | 0 | — | 直近 N 往復（ユーザー + アシスタントの組）を折りたたみからソフト保護する。0 で無効。 |
 | `compress.protectUserMessages` | boolean | false | — | ユーザー作成のメッセージを折りたたまない。指示はすべて原文で残るが、テールが大きくなる。 |
+| `ccrRetrievalTtlMs` | number | 600000 | — | CCR 参照の保持時間（ミリ秒）。期限切れの参照は本文ではなく通知を返す。 |
 
 **プロバイダールートフィールド**
 
@@ -535,6 +537,7 @@
 | `BILI_CCR_RETRIEVAL_TTL_MS` | number | 600000 | — | CCR 検索キャッシュエントリの TTL (ミリ秒)。環境変数は ccrRetrievalTtlMs より優先され、不正な値は 10 分にフォールバックします。 |
 | `BILI_HANDOFF` | string | on | — | セッションハンドオフの kill-switch (リクエストごとに読み取り): BILI_HANDOFF=pass でハンドオフを無効化。その他の値または未設定では有効のままです。 |
 | `BILI_PI_INPROC` | boolean | true | — | pi の in-process ランタイム用 kill-switch: 0/false/off/no でサーバーベースの native 実装にフォールバックします。拡張のロード時に一度だけ読み取られます。 |
+| `BILI_SESSION_CONTENT_STORE_PIN` | string | auto | — | 複数のセッションコンテンツストアバックエンドが利用可能な場合に固定します: sqlite（セッション列）または sidecar。未設定/auto はプロキシが自動選択します。ストア作成時に読み取られます。 |
 
 <!-- /bili:gen -->
 

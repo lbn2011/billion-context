@@ -15,7 +15,7 @@
 
 import * as zlib from "node:zlib";
 
-export type BodyContentEncoding = "gzip" | "deflate" | "br" | "zstd";
+type BodyContentEncoding = "gzip" | "deflate" | "br" | "zstd";
 
 /** Decoded-size cap (zip-bomb guard). A body that decodes beyond this is far
  *  beyond any model window (512 MiB ≈ 128M tokens), so the guard can refuse on

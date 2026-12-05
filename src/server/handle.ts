@@ -97,6 +97,10 @@ import { normalizeVertexModelId } from "../vertex.js";
 import { CREDENTIAL_HEADER_NAMES } from "../cache-ledger.js";
 import { requestModelFromBody } from "../upstream-throttle.js";
 import { tryAnswerEarlyHold } from "./relay.js";
+import { generationScope, visitGeneration } from "../dsh-generation-reuse.js";
+import { ADAPTIVE_WINDOW } from "../nudge-adaptive.js";
+import { FastpathV6IdentityFault } from "./fastpath-v6.js";
+import { observeNativeIdentity } from "./native-identity-obs.js";
 
 // #5795: the credential subset of the inbound headers — exactly the names
 // credentialFingerprint reads (CREDENTIAL_HEADER_NAMES), or the fast path's

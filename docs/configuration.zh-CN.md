@@ -370,6 +370,7 @@ helper 只在启动时把配置文件读入进程内存一次，之后不会自�
 | `compress.timeoutSeconds` | number \| null | unset (advertised tool budget with a 60 s floor) | — | compress 工具调用的客户端侧硬超时（#2524）：正数 = N 秒后中止；0/null = 关闭上限；未设置 = 沿用代理公布的工具预算（至少 60 秒）（仅全局层级生效）。 |
 | `compress.reasoning` | { drop?, threshold?, tail? } | drop true · threshold 2048 · tail false | — | 丢弃超过 2048 字符的已结束轮次推理块（drop 默认 true）；严格推理上游需设 drop:false。 |
 | `compress.absorb` | object | opt-in (disabled) | — | 可选即时蒸馏：把工具结果蒸馏成短摘要，原文进内容库。默认仅图片类结果参与。 |
+| `compress.ccr` | object | enabled | — | 内容缓存取回（CCR）：超过 minToolTokens 的工具结果存入会话内容库，上下文中替换为确定性占位符；模型用 retrieve 工具取回原文。无损、前缀缓存安全、可审计。 |
 | `compress.degenerateRetry` | object | 1 attempt (built-in nudge) | — | 零可见输出回合（退化终端回合）的重试预算与 nudge 句配置。续接 nudge 只附在重试请求体上——不写入会话状态，客户端下一轮不重放。 |
 | `compress.blockOps` | object | off | — | 可选的压缩块生命周期工具（acp_retire / acp_restore / acp_rewrite）；默认关闭，关闭时线上字节与 #5765 之前完全一致。 |
 | `compress.anchorSidecar` | object | off | — | 可选的确定性锚点 Sidecar：折叠时机械提取并附带受控字面索引（文件路径、错误签名、持久 ID），并在 T2/T3 蒸馏与重折时自动沿袭。 |
@@ -426,6 +427,7 @@ helper 只在启动时把配置文件读入进程内存一次，之后不会自�
 | `compress.nudgeGrowthMax` | number | derived (2 × nudgeGrowthTokens) | — | 自适应增长门槛的上限；未设置时为 nudgeGrowthTokens 的 2 倍。 |
 | `compress.preserveRecentTurns` | number | 0 | — | 按对话轮次（用户+助手成对）软保护最近 N 轮不被折叠；0 关闭按轮次保护。 |
 | `compress.protectUserMessages` | boolean | false | — | 永不折叠用户消息；模型保留全部指令原文，代价是尾部更大。 |
+| `ccrRetrievalTtlMs` | number | 600000 | — | CCR 取回引用的保留时长（毫秒）；过期后取回返回提示而非全文。 |
 
 **路由表字段**
 
@@ -547,6 +549,7 @@ helper 只在启动时把配置文件读入进程内存一次，之后不会自�
 | `BILI_CCR_RETRIEVAL_TTL_MS` | number | 600000 | — | CCR 检索缓存条目的 TTL（毫秒）；env 优先于 ccrRetrievalTtlMs，非法值回退到 10 分钟。 |
 | `BILI_HANDOFF` | string | on | — | 会话交接的 kill-switch，按请求读取：BILI_HANDOFF=pass 关闭交接；其他值或缺省则保持开启。 |
 | `BILI_PI_INPROC` | boolean | true | — | pi in-process 运行时的 kill-switch：0/false/off/no 回退到基于 server 的 native 实现；扩展加载时读取一次。 |
+| `BILI_SESSION_CONTENT_STORE_PIN` | string | auto | — | 当多个会话内容库后端可用时固定其一：sqlite（会话列）或 sidecar；未设置/auto 由代理自动选择。存储创建时读取。 |
 
 <!-- /bili:gen -->
 

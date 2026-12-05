@@ -13,7 +13,7 @@
 // rejected (undefined) and the caller relays the original bytes verbatim —
 // never a partial conversion. See WIRE-CONTRACTS.md (WC-12*).
 
-export interface TraeEnvelopeMeta {
+interface TraeEnvelopeMeta {
     /** The original request body, verbatim. Every envelope key the flat body
      *  cannot carry (\`function\`, \`config_name\`, \`mode_type\`, planner limits,
      *  auto-selection blocks) is replayed from here on rewrap. */

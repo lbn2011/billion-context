@@ -152,7 +152,7 @@ export function messageImages(m: CoreMessage): ImageRef[] {
  *  restore index, `decompress({ imageRef })` works) from a URL-only
  *  attachment — messageImages keeps its URL in MEDIA REFS but never captured
  *  the bytes, so the fold must not promise pixel restoration for it. */
-export interface ImagePlaceholderNote {
+interface ImagePlaceholderNote {
     /** Rendered placeholder, `[image: png 1024x768]` or `[media: …]`. */
     note: string;
     /** True only when an inline b64 payload backs the placeholder. */

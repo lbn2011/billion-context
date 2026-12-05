@@ -173,6 +173,9 @@ import { SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "./server/snap
 import { FoundationRejectError } from "./snapshot/plane.js";
 import { ENV_FAULT_HEADER, EnvelopeRejectError } from "./server/envelope.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError } from "./storage/egress-record.js";
+import { hotAdoptionProbe, setHotAdoptionProbe } from "./adoption-guard.js";
+import { runAuditOfflineScan } from "./audit-offline.js";
+import type { TraeEnvelopeMeta } from "./trae-wire.js";
 export { forward } from "./server/relay.js";
 
 // #1086/#1218: the per-session chain-verdict memory moved to plugin.ts

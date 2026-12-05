@@ -82,6 +82,11 @@ import { awaitDrain } from "./server/stream-io.js";
 import { incomingCoreMessages, seedTimestampsFromParent } from "./fork-adoption.js";
 import { BUILD_COMMIT } from "./version.js";
 import { isExternalSummaryBlock } from "./external-summary-marker.js";
+import { otherForwardsInFlight } from "./concurrent-forwards.js";
+import { armSessionOverflow } from "./overflow-arm.js";
+import { recordServerSideFold } from "./server/fastpath-v6-render.js";
+import { recordUnroutedReport, unroutedPathsUnion } from "./server/unrouted-status.js";
+import { deleteSessionArtifacts, personaForkIds } from "./session-delete.js";
 
 // The proxy's own version, read from package.json at runtime (works in both dev
 // via tsx and bundled via tsup). Shown in the /acp panel header, aligned with

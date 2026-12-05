@@ -402,7 +402,7 @@ function armIdleBody(body: ReadableStream<Uint8Array>, rearm: () => void): Reada
 
 const REPLAY_ERROR_BODY_BYTES = 1 << 20;
 
-export async function readReplayErrorBody(response: Response): Promise<string> {
+async function readReplayErrorBody(response: Response): Promise<string> {
     const reader = response.body?.getReader();
     if (!reader) return "";
     const decoder = new TextDecoder();

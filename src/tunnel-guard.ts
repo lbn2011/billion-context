@@ -341,7 +341,7 @@ const defaultAdmissionResolver = createAdmissionResolver(
 );
 
 /** Counters surfaced on /__bili/health as `dnsResolve` (#4973). */
-export function getDnsResolveStats(): DnsResolveStats {
+function getDnsResolveStats(): DnsResolveStats {
     return { ...defaultAdmissionResolver.stats(), unicast: unicastAnswers.n };
 }
 

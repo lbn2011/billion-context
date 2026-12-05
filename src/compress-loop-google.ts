@@ -18,7 +18,7 @@ interface GoogleJsonOptions extends RequestOptions {
 
 // #4019: preserve the prepared wire prefix and replay the model's exact signed
 // parts. Only the newly created user turn needs encoding by the Google codec.
-export async function compressLoopGoogleJson(
+async function compressLoopGoogleJson(
     current: Record<string, unknown>, ctx: RewriteCtx, preparedBody: string | Buffer, opts: GoogleJsonOptions,
 ): Promise<Record<string, unknown>> {
     let request: Record<string, unknown> | undefined;

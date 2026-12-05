@@ -35,7 +35,7 @@ const ORPHAN_THRESHOLD = 3;
  *  session.state, and when the session is dropped or evicted. */
 const orphanStreaks = new Map<string, Map<string, number>>();
 
-export function forgetOrphanStreaks(sessionId: string): void {
+function forgetOrphanStreaks(sessionId: string): void {
     orphanStreaks.delete(sessionId);
 }
 

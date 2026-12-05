@@ -232,12 +232,14 @@ qwen / mcode / aider / copilot / amp / goose      (full list: bili --help)</code
             <tr><td class="mono">nudgeGrowthMax</td><td class="mech">number</td><td data-i18n="cw.ngx">Upper clamp for the adaptive growth gate (default 2 × nudgeGrowthTokens).</td></tr>
             <tr><td class="mono">preserveRecentTurns</td><td class="mech">number</td><td data-i18n="cw.prt2">Soft-protect the most recent N turns from folds (default 0 = off).</td></tr>
             <tr><td class="mono">protectUserMessages</td><td class="mech">boolean</td><td data-i18n="cw.pum">Never fold user messages (default off).</td></tr>
+            <tr><td class="mono">ccrRetrievalTtlMs</td><td class="mech">number</td><td data-i18n="ct.ccrTtl">Retrieved CCR refs stay available for this many milliseconds (default 600000); an expired ref returns a notice.</td></tr>
 <!-- /bili:gen -->
           </tbody>
         </table>
         <ul class="obj-list">
 <!-- bili:gen compress-objlist -->
           <li data-i18n-html="co.absorb"><code>absorb</code> — opt-in instant distillation of tool results into short abstracts; originals go to the content store; by default only image-bearing results qualify (<span class='mech'>enabled, minToolTokens (default 1000), contextThresholdPct, excludeTools, mediaOnly (default true), toolName "absorb"</span>).</li>
+          <li data-i18n-html="co.ccr"><code>ccr</code> — content-cached retrieval: store tool results above minToolTokens and replace them with a deterministic placeholder the model can retrieve (enabled, toolName "acp_retrieve", minToolTokens, excludeTools, headChars, fullFormThresholdBytes, retrievalTtlMs).</li>
           <li data-i18n-html="co.degenerateRetry"><code>degenerateRetry</code> — retry budget for zero-visible-output turns; the continuation nudge rides the retry body only, never persisted (<span class='mech'>maxAttempts (default 1, 0 = off, max 5), nudges (1–8 custom sentences)</span>).</li>
           <li data-i18n-html="co.blockops"><code>blockOps</code> — opt-in compressed-block lifecycle tools (acp_retire / acp_restore / acp_rewrite); off by default so the wire surface stays byte-identical to pre-#5765 (<span class='mech'>enabled</span>).</li>
           <li data-i18n-html="co.anchorSidecar"><code>anchorSidecar</code> — opt-in deterministic anchor sidecar: mechanically appends bounded file paths, error signatures, and durable IDs to folded summaries and preserves them across T2/T3 distillation (<span class='mech'>enabled, maxAnchors (16), maxSectionChars (1200)</span>).</li>

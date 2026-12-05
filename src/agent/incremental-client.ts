@@ -287,7 +287,7 @@ function claimableDeltaMsgIds(conversationId: string, ids: string[]): string[] |
 const PROBE_TTL_MS = 30_000;
 const probeCache = new Map<string, { ok: boolean; cacheControlRetouch: boolean; responsesInput: boolean; compactRetouch: boolean; at: number }>();
 
-export function incrementalResponsesInputEnabled(proxyBase: string): boolean {
+function incrementalResponsesInputEnabled(proxyBase: string): boolean {
     const cached = probeCache.get(proxyBase);
     return cached !== undefined && cached.ok && cached.responsesInput && Date.now() - cached.at < PROBE_TTL_MS;
 }
@@ -303,7 +303,7 @@ export function incrementalCacheRetouchEnabled(proxyBase: string): boolean {
 /** #6776: the server advertised compact retouch ({index, hash, marks} instead
  * of {index, message}). Older servers do not advertise it, so the client
  * keeps the full-message retouch. */
-export function incrementalCompactRetouchEnabled(proxyBase: string): boolean {
+function incrementalCompactRetouchEnabled(proxyBase: string): boolean {
     const cached = probeCache.get(proxyBase);
     return cached !== undefined && cached.ok && cached.compactRetouch && Date.now() - cached.at < PROBE_TTL_MS;
 }

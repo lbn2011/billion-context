@@ -39,7 +39,7 @@ import { isBunRuntime } from "./driver.js";
 import { recordBackupOutcome } from "./runtime-status.js";
 import { createIntegrityWorkerStderrFilter } from "./integrity-check.js";
 
-export interface OnlineBackupResult {
+interface OnlineBackupResult {
     ok: boolean;
     path?: string;
     bytes?: number;

@@ -370,6 +370,7 @@ This index is generated from `website/config-reference/*.yaml` — edit the seed
 | `compress.timeoutSeconds` | number \| null | unset (advertised tool budget with a 60 s floor) | — | Hard timeout for the agent-side compress tool call (#2524): positive = abort after N seconds; 0/null = disable the cap; unset = advertised tool budget with a 60 s floor (global level only). |
 | `compress.reasoning` | { drop?, threshold?, tail? } | drop true · threshold 2048 · tail false | — | Drop finished-round reasoning runs longer than 2048 chars (drop: true by default); strict-reasoning upstreams need drop:false. |
 | `compress.absorb` | object | opt-in (disabled) | — | Opt-in instant distillation of tool results into short abstracts; originals go to the content store. By default only image-bearing results qualify. |
+| `compress.ccr` | object | enabled | — | Content-cached retrieval (CCR): tool results above minToolTokens are stored in the session content store and replaced by a deterministic placeholder; the model retrieves the original with the retrieve tool. Lossless, prefix-cache safe, auditable. |
 | `compress.degenerateRetry` | object | 1 attempt (built-in nudge) | — | Retry budget and nudge sentences for turns that end with zero client-visible output (degenerate terminal turns). The continuation nudge rides the retry body only — it is never persisted into session state and never replayed on the client's next request. |
 | `compress.blockOps` | object | off | — | Opt-in block-lifecycle tools (acp_retire / acp_restore / acp_rewrite) for compressed-block management; default-off keeps the wire byte-identical to pre-#5765. |
 | `compress.anchorSidecar` | object | off | — | Opt-in deterministic anchor sidecar: mechanically appends a bounded verbatim index of file paths, error signatures, and durable IDs to folded summaries and carries them forward across T2/T3 distillation. |
@@ -426,6 +427,7 @@ This index is generated from `website/config-reference/*.yaml` — edit the seed
 | `compress.nudgeGrowthMax` | number | derived (2 × nudgeGrowthTokens) | — | Upper clamp for the adaptive growth gate; unset = 2 × nudgeGrowthTokens. |
 | `compress.preserveRecentTurns` | number | 0 | — | Soft-protect the most recent N conversational turns (user + assistant pairs) from folds; 0 disables turn-based protection. |
 | `compress.protectUserMessages` | boolean | false | — | Never fold user-authored messages; the model keeps every instruction verbatim at the cost of a larger tail. |
+| `ccrRetrievalTtlMs` | number | 600000 | — | How long (ms) a retrieved CCR ref stays available before the full text expires; retrieval of an expired ref returns a notice instead of the body. |
 
 **Provider route fields**
 
@@ -547,6 +549,7 @@ This index is generated from `website/config-reference/*.yaml` — edit the seed
 | `BILI_CCR_RETRIEVAL_TTL_MS` | number | 600000 | — | TTL in milliseconds for CCR retrieval cache entries; env wins over ccrRetrievalTtlMs, invalid values fall back to 10 minutes. |
 | `BILI_HANDOFF` | string | on | — | Handoff kill-switch read per request: BILI_HANDOFF=pass disables session handoff; any other value (or unset) keeps it enabled. |
 | `BILI_PI_INPROC` | boolean | true | — | Kill-switch for the in-process pi runtime: 0/false/off/no falls back to the server-based native implementation; read once at extension load. |
+| `BILI_SESSION_CONTENT_STORE_PIN` | string | auto | — | Pin the session content-store backend when more than one is available: sqlite (session column) or sidecar; unset/auto lets the proxy pick. Read at store creation. |
 
 <!-- /bili:gen -->
 

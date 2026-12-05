@@ -891,7 +891,7 @@ function blockText(v: unknown): string | undefined {
 /** #6832: a terminal content rejection surfaced by the provider (400 with a
  *  content-blocked code) — preserved verbatim so the client sees the reason
  *  and the request id instead of a generic overflow retry. */
-export interface ContentRejection {
+interface ContentRejection {
     code?: string;
     type?: string;
     message: string;

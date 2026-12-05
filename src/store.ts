@@ -21,6 +21,7 @@ import type { CompressSettings } from "./config.js";
 import { ccrRetrievalTtlMs as knobCcrRetrievalTtlMs } from "./knobs.js";
 import type { PendingRetrieval, Session } from "./session.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
+import { findArchivedRef } from "./history-generations.js";
 
 export type CcrSettings = NonNullable<CompressSettings["ccr"]>;
 
@@ -425,7 +426,7 @@ export function drainPendingRetrievals(session: Session): CoreMessage[] {
 // distinct ref across a long session. Map insertion order gives FIFO trim.
 const RETRIEVE_COUNT_CAP = 512;
 
-export function recordRetrieveHit(session: Session, ref: string): void {
+function recordRetrieveHit(session: Session, ref: string): void {
     const counts = session.retrieveCountsByRef ?? new Map<string, number>();
     counts.set(ref, (counts.get(ref) ?? 0) + 1);
     while (counts.size > RETRIEVE_COUNT_CAP) {

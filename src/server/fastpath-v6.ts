@@ -273,7 +273,7 @@ interface PendingCommit {
 }
 const pendingCommits = new Map<string, PendingCommit>();
 
-export interface V6Hit {
+interface V6Hit {
     /** Frozen prefix cores (ledger order) + this turn's NEW cores. Empty
      *  array is LEGAL and meaningful: no-progress turns hydrate the frozen
      *  prefix HERE (see evaluate) — callers render from `view`. */

@@ -134,7 +134,7 @@ interface ContinuationRetryOpts {
  *  empty-turn retry checks BEFORE nudging. The probe is a property of the
  *  closure (not inside the refetch body) so the zero-byte-cut and
  *  reasoning-only-cut retries that share the refetch keep working unchanged. */
-export interface ContinuationRefetch {
+interface ContinuationRefetch {
     (hint?: ContinuationRetryHint): Promise<ReadableStream<Uint8Array> | null>;
     /** True when the forwarded request's last user message is a pure
      *  background event — the empty turn is the correct answer and must not be
