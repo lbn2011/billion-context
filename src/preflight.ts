@@ -220,28 +220,8 @@ export type PreflightProtocol = "anthropic" | "openai" | "responses" | "google";
 // of index-0-only survives a host relocating the block.
 export const BILLING_ATTRIBUTION_PREFIX = "x-anthropic-billing-header:";
 
-export function isBillingAttributionText(text: string): boolean {
+function isBillingAttributionText(text: string): boolean {
     return text.trimStart().startsWith(BILLING_ATTRIBUTION_PREFIX);
-}
-
-export function stripBillingAttributionBlocks(system: unknown): unknown {
-    if (!Array.isArray(system)) {
-        return typeof system === "string" && isBillingAttributionText(system) ? "" : system;
-    }
-    let filtered: unknown[] | undefined;
-    for (let i = 0; i < system.length; i++) {
-        const block = system[i];
-        const isBilling = block !== null && typeof block === "object"
-            && (block as { type?: unknown }).type === "text"
-            && typeof (block as { text?: unknown }).text === "string"
-            && isBillingAttributionText((block as { text: string }).text);
-        if (isBilling) {
-            if (filtered === undefined) filtered = system.slice(0, i);
-        } else if (filtered !== undefined) {
-            filtered.push(block);
-        }
-    }
-    return filtered ?? system;
 }
 
 export function extractBillingAttributionBlock(
@@ -256,6 +236,25 @@ export function extractBillingAttributionBlock(
         }
     }
     return undefined;
+}
+
+// #7726: the billing-attribution block rotates per turn (cch / cc_prev_msg
+// inside it change), so it must never enter a system-IDENTITY derivation —
+// hashing it flips systemFp (#1930) and the #5095 lane-token subagent key on
+// every turn even when the real persona prompt is byte-identical. Returns the
+// system with billing blocks removed; non-array systems (string / absent) pass
+// through unchanged because only the anthropic block-array wire carries the
+// block. This is an identity view ONLY: parsed.system (forwarding) and the
+// #2189 extraction above are untouched.
+export function systemExcludingBilling(
+    system: string | Array<Record<string, unknown>> | undefined,
+): string | Array<Record<string, unknown>> | undefined {
+    if (!Array.isArray(system)) return system;
+    return system.filter((block) => {
+        if (!block || typeof block !== "object" || block.type !== "text") return true;
+        const text = block.text;
+        return !(typeof text === "string" && text.trimStart().startsWith(BILLING_ATTRIBUTION_PREFIX));
+    });
 }
 
 // #2189: 429 + error.type "rate_limit_error" + the BARE message "Error" is
