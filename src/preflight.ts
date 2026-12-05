@@ -31,6 +31,7 @@ import { deadSkipKeys, filterDeadRanges, parseStructuralEmptyVerdict, recordDead
 import { peekRegistryOutputLimit } from "./registry.js";
 import { safePrefix } from "./text-safe.js";
 import { applyEstimateCalibration, currentCalibrationFactor, type WireProtocol } from "./util.js";
+import { formatBytes } from "./server/request-cost.js";
 import { configuredSummaryPlan, type ConfiguredSummaryPlan } from "./external-summary-runtime.js";
 import { preflightEmergencyDigestEnabled } from "./knobs.js";
 import { messageTimestampSections } from "./external-summary-surface.js";
@@ -758,6 +759,43 @@ export function estimateRawBodyTopKeys(parsed: unknown, topN = 8): RawBodyTopKey
         .map(([key, { tokens, bytes }]) => ({ key, tokens, bytes }))
         .sort((a, b) => b.tokens - a.tokens || b.bytes - a.bytes);
     return topN > 0 ? all.slice(0, topN) : all;
+}
+
+// #7589: top-level fields the MODEL reads as its prompt/context, per wire
+// protocol. The forward field-size log marks every other top-level field
+// "(non-prompt)" so a bloated body can be attributed to telemetry the model
+// never reads (DSH's dsh_session_log) vs real model context. A field absent
+// from its protocol's set is reported non-prompt; the sets are intentionally
+// conservative — an unlisted prompt-carrying field is mislabeled non-prompt
+// (a cosmetic diagnostic inaccuracy), never the reverse.
+export const PROMPT_BODY_KEYS: Record<WireProtocol, ReadonlySet<string>> = {
+    openai: new Set(["messages", "tools"]),
+    anthropic: new Set(["messages", "system", "tools"]),
+    responses: new Set(["input", "instructions", "tools"]),
+    google: new Set(["contents", "systemInstruction", "tools"]),
+};
+
+/** #7589: one-line per-top-level-field byte sizes for the forward log, marking
+ *  non-prompt fields (not in PROMPT_BODY_KEYS[protocol]) so a bloated body is
+ *  attributable to telemetry vs real context. Each field's size is the wire
+ *  caliber — Buffer.byteLength(JSON.stringify(value)) (UTF-8 bytes, the same
+ *  measure formatBytes' callers use). Returns null for a non-object body
+ *  (nothing to break down). Pure — safe to unit-test. */
+export function formatForwardFieldSizes(parsed: unknown, protocol?: WireProtocol): string | undefined {
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const promptKeys = protocol === undefined ? undefined : PROMPT_BODY_KEYS[protocol];
+    const parts: string[] = [];
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+        let bytes: number;
+        try {
+            bytes = Buffer.byteLength(JSON.stringify(value) ?? "null", "utf8");
+        } catch {
+            bytes = -1; // defensive — JSON.parse output cannot be cyclic, but never throw from a log line
+        }
+        const marker = promptKeys?.has(key) === true ? "" : " (non-prompt)";
+        parts.push(`${key}=${bytes < 0 ? "n/a" : formatBytes(bytes)}${marker}`);
+    }
+    return parts.length > 0 ? parts.join(", ") : null;
 }
 
 // #553: upper-bound variant of estimateCoreMessages — every character counts
