@@ -2203,39 +2203,23 @@ async function readStatusPanel(base: string, sid: string | undefined, wireNote: 
             text: `${wireNote}billion-context@${version} — proxy connected via ${base}, compression armed. No model request seen yet; send one, then run /acp again.`,
         };
     }
+    // #7757: statusOutcome can land here during the ~1.4 s respawn window
+    // (old listener gone, replacement not yet listening). When tools were
+    // registered this is a transient outage with recovery already running —
+    // say so instead of the bare "not reachable" dead-end.
     return {
         kind: "error",
-        text: `bili: proxy not reachable at ${base} — is the bili proxy still running?`,
+        text: register.toolsReady
+            ? "bili: proxy temporarily unreachable — it was serving this session before and recovery is running in the background; compression resumes automatically when it answers."
+            : `bili: proxy not reachable at ${base} — is the bili proxy still running?`,
     };
 }
 
-async function statusOutcome(ctx: PluginContext, invocation?: CommandInvocation): Promise<CommandOutcome> {
-    if (compactionGenerationIsolation() && nativeAgent(invocation?.agent ?? ctx.agents.currentInitiator?.())) return { kind: "success", text: "This model uses DSH native compaction. bili compression is inactive for this session's current model." };
-    const base = register.base;
-    if (!base) return missingProxyOutcome();
-    maybeRetry(ctx);
-    // #3380 P3: wire-mode exposure — the proxy answers but the local tools are
-    // down, so every model request rides bili WITHOUT identity headers
-    // (anonymous zero-fold sessions, no compression). Say so in the panel the
-    // user already looks at instead of letting it stay silent.
-    const wireNote = !register.toolsReady && !register.dead
-        ? `⚠️ bili tools NOT registered — model requests ride bili WITHOUT identity headers (wire mode: no compression, anonymous sessions). Last error: ${register.lastRegistrationError ?? "unknown"}. Restart dsh to restore; retries continue in the background.\n\n`
-        : "";
-    const sourceSid = invocationSidOf(invocation) ?? sessionIdOf(ctx);
-    const sid = sourceSid === undefined || !compactionGenerationIsolation() ? sourceSid : compactionConversationId(invocation?.agent ?? ctx.agents.get?.(sourceSid) ?? ctx.agents.currentInitiator?.(), sourceSid);
-    // #7758: a fast proxy respawn opens a ~1.4s window where the port is momentarily dead —
-    // retry the read briefly, then show the friendly "temporarily unreachable" notice instead
-    // of a bare `fetch failed`.
-    try {
-        return await withConnectionRetry(() => readStatusPanel(base, sid, wireNote));
-    } catch (err) {
-        if (isTransientConnectionError(err)) {
-            // #7758: the "was serving, now recovering" notice is only accurate when the proxy
-            // WAS serving (toolsReady). Otherwise fall back to the plain "not reachable".
-            return { kind: "error", text: register.toolsReady ? DSH_TRANSIENT_UNREACHABLE_TEXT : `bili: proxy not reachable at ${base} — is the bili proxy still running?` };
-        }
-        throw err;
-    }
+/** #7757: a transport-level failure (proxy respawn window) must read as a
+ *  transient outage, not as undici's raw "fetch failed" text. */
+function isTransientProxyError(err: unknown): boolean {
+    const msg = err instanceof Error ? err.message : String(err);
+    return /fetch failed|ECONNREFUSED|ECONNRESET|EPIPE|socket hang up|timeout after \d+ms/i.test(msg);
 }
 
 /** One `/acp-cache` invocation (#1146): same report as the acp_cache tool.
@@ -2287,6 +2271,12 @@ async function readCacheReport(base: string, sid: string | undefined): Promise<C
         const msg = err instanceof Error ? err.message : String(err);
         if (msg.includes("no model request has arrived")) {
             return { kind: "success", text: "bili: no ACP session yet for this conversation (send a model request first, then run /acp-cache)" };
+        }
+        if (isTransientProxyError(err)) {
+            return {
+                kind: "error",
+                text: "bili: cache report temporarily unreachable — the proxy is being respawned and recovery is running in the background; retry in a second.",
+            };
         }
         return { kind: "error", text: `bili: cache report failed: ${msg}` };
     }

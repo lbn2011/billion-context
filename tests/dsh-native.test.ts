@@ -13,12 +13,7 @@ import { dshCompactionKeepCommandCompact, isDshCompactionActive, _resetDshCompac
 import { once } from "node:events";
 import { startServer } from "../src/server.ts";
 import { defaultConfig } from "acp-kernel";
-import { loadOptions } from "../src/config.ts";
-import { _resetStoreForTest } from "../src/persist.ts";
-import { _resetForTest as resetRegistryForTest, _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { _resetSessionsForTest } from "../src/session.ts";
-import type { OpenAIMessage, OpenAIRequestBody } from "acp-kernel/wire";
-import { startFakeUpstream } from "./wire-contract-fakes.ts";
+import { fetchStatus, fetchStatusLatest, fetchProxyVersion } from "../src/agent/shared.ts";
 
 // #3370: the incremental-turn conversion must stamp the marker header on the
 // SAME init as the body swap (atomic, omp pattern) — the old arms-a-flag /
@@ -1408,6 +1403,43 @@ test("apply() /acp-cache (#1146): unreachable proxy reports an error", async () 
                 assert.equal(out.kind, "error");
                 assert.match(out.text, /temporarily unreachable/);
                 assert.doesNotMatch(out.text, /fetch failed/);
+            } finally {
+                _resetRegisterForTest(undefined);
+            }
+        });
+    } finally {
+        rmrf(home);
+        _resetRegisterForTest(undefined);
+    }
+});
+
+// #7757: the proxy can be recycled and respawned onto the same port (owner-gone
+// drop -> new pid listening ~1.4 s later). A /acp landing in that window used to
+// surface undici's raw "fetch failed"; the status/manifest probes are documented
+// soft-fail, so the command must report a transient outage instead.
+test("apply() /acp (#7757): a respawn window reports a transient outage, not a bare fetch failed", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-respawn-"));
+    try {
+        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: undefined }, async () => {
+            const proxy = await startMockProxy([]);
+            try {
+                _resetRegisterForTest(proxy.origin);
+                process.env.BILLION_CONTEXT_PROXY = proxy.origin;
+                const ctx = mockCtx();
+                apply(ctx);
+                await waitFor(() => ctx.registeredTools.length === 1, "tool registration");
+                const acpCmd = ctx.registeredCommands.find((c) => c.name === "acp");
+                assert.ok(acpCmd, "acp registered");
+                // Old listener gone, replacement not yet listening.
+                proxy.close();
+                const out = await acpCmd.handler();
+                assert.equal(out.kind, "error");
+                assert.doesNotMatch(out.text, /fetch failed/);
+                assert.match(out.text, /proxy not reachable|temporarily unreachable/);
+                // The probes themselves honor their soft-fail contract (#7757).
+                assert.equal(await fetchStatus(proxy.origin, "sess-1"), undefined);
+                assert.equal(await fetchStatusLatest(proxy.origin), undefined);
+                assert.equal(await fetchProxyVersion(proxy.origin), undefined);
             } finally {
                 _resetRegisterForTest(undefined);
             }

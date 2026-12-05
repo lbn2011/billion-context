@@ -528,14 +528,25 @@ export async function forwardTool(proxyBase: string, conversationId: string, too
     return out;
 }
 
+/** #7757: fetchJson throws on a transport error (ECONNREFUSED, a reset
+ *  mid-flight, the status timeout). Callers of the status/manifest probes
+ *  document a soft-fail contract ("undefined means no data"), and a proxy
+ *  respawn window of ~1.4 s made those raw undici errors surface in /acp.
+ *  Swallow transport failures HERE so the contract holds for every lane. */
+async function softFetchJson(url: string, init: RequestInit | undefined, timeoutMs: number): Promise<{ ok: boolean; status: number; json: unknown } | undefined> {
+    try {
+        return await fetchJson(url, init, timeoutMs);
+    } catch {
+        return undefined;
+    }
+}
+
 /** Soft-fail by design: the status read is best-effort UI data; undefined
- *  means "no data" whether the proxy is down or the session is unknown.
- *  `init` lets a caller tighten the fetch (e.g. redirect: "manual" so a
- *  sensitive id is never carried into a redirect target, #7582). */
-export async function fetchStatus(proxyBase: string, conversationId: string, init?: RequestInit): Promise<Record<string, unknown> | undefined> {
-    const { ok, json } = await fetchJson(`${proxyBase}/__bili/plugin/status?conversationId=${encodeURIComponent(conversationId)}`, init, STATUS_TIMEOUT_MS);
-    if (!ok || !json || typeof json !== "object") return undefined;
-    return json as Record<string, unknown>;
+ *  means "no data" whether the proxy is down or the session is unknown. */
+export async function fetchStatus(proxyBase: string, conversationId: string): Promise<Record<string, unknown> | undefined> {
+    const res = await softFetchJson(`${proxyBase}/__bili/plugin/status?conversationId=${encodeURIComponent(conversationId)}`, undefined, STATUS_TIMEOUT_MS);
+    if (!res || !res.ok || !res.json || typeof res.json !== "object") return undefined;
+    return res.json as Record<string, unknown>;
 }
 
 /** Wire-mode status read (dsh): those clients carry no per-conversation id
@@ -545,9 +556,9 @@ export async function fetchStatusLatest(proxyBase: string): Promise<Record<strin
     // conversationId must be non-empty (server rejects the empty string), but
     // any unknown id is fine: fallback=latest then resolves the most recently
     // active session.
-    const { ok, json } = await fetchJson(`${proxyBase}/__bili/plugin/status?conversationId=dsh&fallback=latest`, undefined, STATUS_TIMEOUT_MS);
-    if (!ok || !json || typeof json !== "object") return undefined;
-    return json as Record<string, unknown>;
+    const res = await softFetchJson(`${proxyBase}/__bili/plugin/status?conversationId=dsh&fallback=latest`, undefined, STATUS_TIMEOUT_MS);
+    if (!res || !res.ok || !res.json || typeof res.json !== "object") return undefined;
+    return res.json as Record<string, unknown>;
 }
 
 /** Manifest version probe: the raw `{ version, commit }` behind
@@ -557,9 +568,9 @@ export async function fetchStatusLatest(proxyBase: string): Promise<Record<strin
  *  on the display string. Same soft-fail contract as fetchProxyVersion:
  *  undefined when the manifest is unreachable or carries no version. */
 export async function fetchProxyManifestVersion(proxyBase: string, init?: RequestInit): Promise<{ version: string; commit?: string } | undefined> {
-    const { ok, json } = await fetchJson(`${proxyBase}/__bili/plugin/manifest`, init, STATUS_TIMEOUT_MS);
-    if (!ok || !json || typeof json !== "object") return undefined;
-    const m = json as { version?: unknown; commit?: unknown };
+    const res = await softFetchJson(`${proxyBase}/__bili/plugin/manifest`, init, STATUS_TIMEOUT_MS);
+    if (!res || !res.ok || !res.json || typeof res.json !== "object") return undefined;
+    const m = res.json as { version?: unknown; commit?: unknown };
     const version = m.version;
     if (typeof version !== "string" || version.length === 0) return undefined;
     const commit = m.commit;
