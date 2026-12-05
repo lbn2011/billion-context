@@ -56,13 +56,22 @@ test("recoverEgressBase: an unreplayable tail walks back to the newest healthy p
     try {
         let view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", "alpha")], systemText: "sys", nowMs: 1 });
         view = recordEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: [M("m1", "alpha"), M("m2", "beta")], systemText: "sys", nowMs: 2 });
-        // damage the newest point so the serving read notices AND the
-        // full-history replay fails: the newest flow row (op_seq 3 = m2's
-        // I op — op_seq is the dense op page; the message number is the rid
-        // column) gets a payload that does not parse, and a stray
-        // state row without an I twin forces the read onto the rebuild path
-        H.db.prepare(`UPDATE egress_flow SET payload = ? WHERE session_id = ? AND op_seq = 3`).run('{"x":1}', S);
-        H.db.prepare(`INSERT INTO egress_state (session_id, rid, msgid, pos, tokens, type, role, ts, sys_in, bytes, created_at) VALUES (?, 99, 'ghost', 99, 0, 'text', 'user', 0, 0, 'x', 9)`).run(S);
+        // Damage m2's newest flow operation and add a state row without an
+        // I twin so the serving read falls back to full-history replay.
+        const tail = H.db.prepare(
+            `SELECT op_seq, rid FROM egress_flow WHERE session_id = ? AND msgid = ? AND row_type = 'I'`,
+        ).get(S, "m2") as { op_seq: number; rid: number } | undefined;
+        assert.ok(tail, "m2 has an insert record");
+        assert.equal(tail.op_seq, H.store.egressStateMaxSeq(S), "m2 is the newest operation");
+        assert.equal(tail.rid, 2, "the system row does not consume a message number");
+        const flowUpdate = H.db.prepare(
+            `UPDATE egress_flow SET payload = ? WHERE session_id = ? AND op_seq = ?`,
+        ).run('{"x":1}', S, tail.op_seq);
+        const stateInsert = H.db.prepare(
+            `INSERT INTO egress_state (session_id, rid, msgid, pos, tokens, type, role, ts, sys_in, bytes, created_at) VALUES (?, 99, 'ghost', 99, 0, 'text', 'user', 0, 0, 'x', 9)`,
+        ).run(S);
+        assert.equal(Number(flowUpdate.changes), 1, "corrupt exactly one flow row");
+        assert.equal(Number(stateInsert.changes), 1, "insert exactly one state row without an I twin");
         const got = recoverEgressBase(H.store, S);
         assert.ok(got !== null);
         assert.equal(got.degraded, true);
