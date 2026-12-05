@@ -21,9 +21,10 @@ import type {
 } from "./types.js";
 import type { CompressionState } from "./types.js";
 import { isToolMessage } from "./message-kind.js";
-import { coveredMessageIds, isLiveCheckpointCarrier } from "./state.js";
+import { blockById, coveredMessageIds, isLiveCheckpointCarrier } from "./state.js";
 import { SUMMARY_HEADER } from "./prune.js";
 import {
+  collectAgedCompressCallIds,
   collectFailedCompressCallIds,
   collectLatestProtected,
   collectProtectedToolCallIds,
@@ -373,6 +374,20 @@ export function buildCompressibleRanges(
   // Pairing: a tool-result may carry only toolCallId (no toolName). Collect the
   // callIds of protected tool-calls first, then protect matching results too.
   const protectedCallIds = collectProtectedToolCallIds(messages, config);
+  // #8084: aged compress exchanges (older than the newest
+  // COMPRESS_EXCHANGE_KEEP_RECENT) are foldable like ordinary tool exchanges —
+  // matching the projection side's isExemptFold (buildProjectionShared /
+  // filterProtectedToolMessages). Without this exemption the BLOCKED compress
+  // call of a parallel turn (compress + work tool in the same assistant turn)
+  // is in callIds but not in remaining/covered, so computeIntegrityWithdrawals
+  // strands the turn's reasoning + sibling work tool output permanently. The
+  // lift overrides host protection patterns for recognized compress dialects
+  // too — required, since the MCP lane's hard-protection hook would otherwise
+  // pin mcp__bili__compress forever; host patterns for all other tools are
+  // unaffected.
+  const agedCompressCallIds = collectAgedCompressCallIds(messages, config);
+  const isExemptFold = (msg: CoreMessage): boolean =>
+    !!msg.toolCallId && agedCompressCallIds.has(msg.toolCallId);
   // #4289: failed compress exchanges (zero ranges applied) must be advertised
   // as compressible like ordinary messages — without this set their call half
   // stays "protected" here while assignRefs already gave it a foldable ref.
@@ -464,12 +479,12 @@ export function buildCompressibleRanges(
     }
 
     if (
-      isMessageProtectedWithPairing(
+      (isMessageProtectedWithPairing(
         msg,
         config,
         protectedCallIds,
         failedCompressCallIds,
-      ) ||
+      ) && !isExemptFold(msg)) ||
       isMessageLatestProtected(msg, latest)
     ) {
       protectedMsgs.push({
@@ -715,31 +730,32 @@ function mergeBatch(batch: CompressibleRange[]): CompressibleRange {
   return merged;
 }
 
-/** Effective size of a range in characters — the unit the apply-side
- *  minCompressRange gate uses. Falls back to the historical tokens*4
- *  estimate only for hand-built ranges that predate the `chars` field. */
+/** Character size of a range, used only to populate the informational
+ *  `chars` field on merged ranges. The minCompressRange gate itself reads
+ *  `tokens` (#511). Falls back to the historical tokens*4 estimate only for
+ *  hand-built ranges that predate the `chars` field. */
 function rangeChars(r: CompressibleRange): number {
   return r.chars ?? r.tokens * 4;
 }
 
-/** Merge adjacent ranges into batches that clear `minChars` of REAL text —
- *  the same accounting `applyCompression` uses — so a recommended range is
- *  never below the threshold the kernel would atomically reject. Batching by
- *  token estimates (tokens*4) instead broke whenever the host injected a
- *  tokenizer where tokens != chars/4 (CJK-aware estimators are ~1:1, so
- *  tokens*4 overestimated size ~4x and nudge recommended ranges the apply
- *  side then refused). Invariant: EVERY returned batch alone clears
- *  `minChars`. A sub-threshold tail is folded into the preceding batch
- *  (overshoot allowed); if no batch precedes it, nothing is emitted — the
- *  whole remainder is below the gate, so no selection of it can pass and
- *  offering it only yields guaranteed-rejected calls (billion-context #847).
+/** Merge adjacent ranges into batches that clear `minTokens` of real content
+ *  — the same token accounting `applyCompression` uses — so a recommended
+ *  range is never below the threshold the kernel would atomically reject.
+ *  Counting tokens (not chars) keeps the gate language-neutral: a CJK-aware
+ *  estimator yields ~1 token/char while Latin is ~4 chars/token, so a char
+ *  threshold applied ~4 different effective floors per language (#511).
+ *  Invariant: EVERY returned batch alone clears `minTokens`. A sub-threshold
+ *  tail is folded into the preceding batch (overshoot allowed); if no batch
+ *  precedes it, nothing is emitted — the whole remainder is below the gate,
+ *  so no selection of it can pass and offering it only yields
+ *  guaranteed-rejected calls (billion-context #847).
  *
  *  Exception — span-safe gap bridging (production 2026-11-09 mega-turn):
  *  batches accumulate ACROSS a gap the apply side tolerates inside a spanning
  *  fold (`bridgeableGapBefore`: gaps made exclusively of protected-tool
  *  exchanges — carved at apply, filterProtectedToolMessages "Bug 39" — and/or
  *  integrity-withdrawn members — withdrawn again at apply, they stay visible)
- *  instead of closing at it. The per-CALL #847 gate sums chars over every
+ *  instead of closing at it. The per-CALL #847 gate sums tokens over every
  *  range in the request, so a bridged span clears the gate that each island
  *  individually missed. Hard gaps (blocks, carriers, media, dead-ref holes,
  *  unrefed messages, soft zone — whose interior hits truncate the fold at the
@@ -750,12 +766,12 @@ function rangeChars(r: CompressibleRange): number {
  *  guaranteed-rejected call #847 exists to prevent. */
 export function mergeRangesToThreshold(
   ranges: CompressibleRange[],
-  minChars: number,
+  minTokens: number,
 ): CompressibleRange[] {
-  if (minChars <= 0 || ranges.length === 0) return ranges;
+  if (minTokens <= 0 || ranges.length === 0) return ranges;
   const result: CompressibleRange[] = [];
   let batch: CompressibleRange[] = [];
-  let batchChars = 0;
+  let batchTokens = 0;
   // Close the running batch at a boundary: emit it only when it alone clears
   // the gate. A sub-threshold segment bounded by a hard gap cannot be offered
   // (it fails the apply-side #847 gate) and must not be stretched across the
@@ -764,9 +780,9 @@ export function mergeRangesToThreshold(
   // bridges it and apply carves/withdraws the interior (see the header doc).
   const closeBatch = () => {
     if (batch.length > 0) {
-      if (batchChars >= minChars) result.push(mergeBatch(batch));
+      if (batchTokens >= minTokens) result.push(mergeBatch(batch));
       batch = [];
-      batchChars = 0;
+      batchTokens = 0;
     }
   };
   for (const r of ranges) {
@@ -792,8 +808,8 @@ export function mergeRangesToThreshold(
       closeBatch();
     }
     batch.push(r);
-    batchChars += rangeChars(r);
-    if (batchChars >= minChars) closeBatch();
+    batchTokens += r.tokens;
+    if (batchTokens >= minTokens) closeBatch();
   }
   if (batch.length > 0 && result.length > 0) {
     const prev = result[result.length - 1]!;
@@ -805,7 +821,7 @@ export function mergeRangesToThreshold(
         batch[0]!.bridgeableGapBefore === true);
     if (contiguous) {
       result[result.length - 1] = mergeBatch([prev, ...batch]);
-    } else if (batchChars >= minChars) {
+    } else if (batchTokens >= minTokens) {
       result.push(mergeBatch(batch));
     }
   }
@@ -886,6 +902,24 @@ export function screenRecommendedUnits(
           `dropped unit ${unit.startRef}..${unit.endRef}: ${projection.fatal.error.message}`,
         );
       }
+      return false;
+    }
+    // #8014: the apply lane refuses any range that would consume a RETIRED
+    // block (compress.ts "would consume retired block(s)" guard — its summary
+    // is out of the resident view by an explicit user decision). That guard
+    // runs BEFORE apply's refold route (applySingleRange), so even a
+    // restored-inline refold that spans a retired block is rejected there —
+    // screen the SAME judgment here, with NO refold exception, so an
+    // advertised unit is never a guaranteed apply-time throw (#3236
+    // discipline: one shape, one judgment).
+    const retiredConsumed = projection.consumedBlockIds.filter(
+      (id) => blockById(state, id)?.retired === true,
+    );
+    if (retiredConsumed.length > 0) {
+      warnScreenDrop(
+        warn,
+        `dropped unit ${unit.startRef}..${unit.endRef}: would consume retired block(s) ${retiredConsumed.join(", ")}`,
+      );
       return false;
     }
     if (

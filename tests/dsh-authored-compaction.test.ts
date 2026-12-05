@@ -330,7 +330,7 @@ test("e2e: authored compaction answers locally — zero egress, tagged checkpoin
         assert.equal(h.bodies.length, before, "upstream never contacted (zero egress)");
         const s = h.sessionOf("s-auth")!;
         assert.equal(s.metadata["dshAuthoredCompactions"], 1, "authored counter");
-        assert.equal(s.metadata["dshCompactionRefusedBytes"], undefined, "#5596: the landed checkpoint resets dsh's raw ledger — the stale high-water must not keep planning the floor");
+        assert.equal(s.metadata["dshCompactionRefusedBytes"], Buffer.byteLength(r.body), "#5289: floor follows the snapshot we sent, not the ~600K pre-answer envelope peak");
         assert.equal(s.metadata["dshCompactionRefusals"], undefined, "not counted as a refusal");
     });
 });

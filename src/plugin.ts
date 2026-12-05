@@ -11,8 +11,10 @@ import { createHash } from "node:crypto";
 import { CORRUPT_SIBLING_CAP, getStore, kvStore, peekStoredTailView, pruneCorruptSiblings, storageStatusLabel } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
 import { stampEgressSeqs } from "./server/egress-lane-io.js";
-import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, hasRefLedgerConflict, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, withSessionLock, type Session } from "./session.js";
-import { clientConversationHeader, stripSessPrefix } from "./session-id.js";
+import { cloneStoreForRefs } from "./store.js";
+import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, isCompressionDisabled, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, withSessionLock, type Session } from "./session.js";
+import { clientConversationHeader } from "./session-id.js";
+import { otherForwardsInFlight } from "./concurrent-forwards.js";
 import { buildContextView } from "./context-view.js";
 import { ABSORB_TOOL_NAME, BILI_ACP_TOOLS_ANTHROPIC_NO_RANGE, BILI_ACP_TOOLS_OPENAI_NO_RANGE, BILI_ACP_TOOLS_RESPONSES_NO_RANGE, PROXY_TOOL_NAMES, READ_ORIGINAL_IMAGE_TOOL, READ_ORIGINAL_IMAGE_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_OPENAI, READ_ORIGINAL_IMAGE_TOOL_RESPONSES, RULE_TOOL, RULE_TOOL_NAME, RULE_TOOL_OPENAI, RULE_TOOL_RESPONSES, SEARCH_CONTEXT_TOOL_NAME, absorbToolsFor, blockOpsTools, withAcpNotes, withAcpNotesOpenAI } from "./compress-tool.js";
 import { blockOpsEnabled, effectiveBlockOpsConfig } from "./acp-block-ops.js";
@@ -24,9 +26,12 @@ import { effectiveRulesEnabled, rulesEnabled } from "./rules-feature.js";
 import { executeProxyToolAsync } from "./loop/core.js";
 import type { ProxyToolResult } from "./proxy-tool-result.js";
 import { normalizeSseLineEndings, finalizeSseLineEndings } from "./sse-util.js";
-import { composeStreamFilters, containsBiliInternalText, stripDriftResidue, containsEchoResidue, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, containsToolCallXmlFragment, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter, isOrphanMarkupText, mayStartBiliInternal, mayStartDegenerateRenderTag, mayStartMarkerLine, mayStartRenderTag, mayStartToolCallEmission, stripAcpTags, stripAnthropicText, stripOpenaiChatText, stripResponsesText, type TagEchoFilter } from "./loop/tag-echo-filter.js";
-import { log as loggerLog } from "./logger.js";
+import { composeStreamFilters, containsBareRefHeadWire, containsBiliInternalText, containsEchoResidue, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, containsToolCallXmlFragment, createBareRefHeadFilter, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter, isOrphanMarkupText, mayStartBareRefHead, mayStartBiliInternal, mayStartDegenerateRenderTag, mayStartMarkerLine, mayStartRenderTag, mayStartToolCallEmission, stripAssistantProse, stripAnthropicText, stripOpenaiChatText, stripResponsesText, type TagEchoFilter } from "./loop/tag-echo-filter.js";
+import { log as loggerLog, getAbortOrigin, abortMidStreamLine } from "./logger.js";
+import { hotWritersOf, describeHotWriter } from "./adoption-guard.js";
 import { scanModelOutputForPhantomAttachments } from "./phantom-attachment.js";
+import { deleteSessionArtifacts, personaForkIds } from "./session-delete.js";
+import { ccrEnabled, ccrLoopConfig, contentStoreOf, retrieveToolName } from "./store.js";
 import { formatProtectedMass, uncoveredAudit, type ProtectedMassLedger } from "./uncovered.js";
 import { emitStreamError, emitUpstreamTruncation } from "./stream-error.js";
 import type { TruncationDiag } from "./stream-error.js";
@@ -81,7 +86,8 @@ import { describeUpdateReady, getUpdateVisibility } from "./update-notes.js";
 import { warnCacheCollapse } from "./cache-warn.js";
 import { currentContextObservation, recordContextObservation, settleUsageReport } from "./cache-ledger.js";
 import { billOutputUsage } from "./billing.js";
-import { promptInputTotal, declaredInclusiveFromUsage, lastIterationContext, type WireProtocol } from "./util.js";
+import { classifyStructuredOverflow, structuredErrorFields, type ContextOverflowInfo, promptInputTotal, declaredInclusiveFromUsage, lastIterationContext, type WireProtocol } from "./util.js";
+import { armSessionOverflow } from "./overflow-arm.js";
 import { stateDir } from "./paths.js";
 import { lookupToolUseIdSession, lookupToolWitness, lookupToolWitnessCallId, normalizeToolName, recordToolUseId, recordToolWitness } from "./tool-ring.js";
 import { awaitDrain } from "./server/stream-io.js";
@@ -1387,6 +1393,63 @@ export function handlePluginSessionName(payload: string, res: import("node:http"
     res.end(JSON.stringify({ ok: true, conversationId }));
 }
 
+// #2935: host-side conversation deletion (dsh / other agents) co-deletes this
+// conversation's compression artifacts. Loopback-gated like every /__bili/
+// route (src/server/admin.ts). Fires only for THIS conversation's own sessions
+// plus its persona forks (<id>|sub:*); independent child conversations keep
+// their own ids and are left alone. Fire-and-forget friendly: always 200 with
+// what was actually removed, even when nothing was resident (idempotent no-op),
+// because the caller is a periodic reconcile that must not treat "nothing here"
+// as an error.
+export function handlePluginDelete(payload: string, res: import("node:http").ServerResponse): void {
+    let parsed: { conversationId?: unknown };
+    try {
+        parsed = JSON.parse(payload) as { conversationId?: unknown };
+    } catch {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "invalid JSON body" }));
+        return;
+    }
+    const conversationId = typeof parsed.conversationId === "string" ? parsed.conversationId.trim() : "";
+    if (!conversationId) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "conversationId is required" }));
+        return;
+    }
+    void (async () => {
+        const resident = listSessions();
+        const targets = new Set<string>();
+        for (const s of resident) if (s.id === conversationId) targets.add(s.id);
+        for (const id of personaForkIds(conversationId, resident)) targets.add(id);
+        // The map may bind this conversation to a session whose id differs from
+        // the verbatim id (canonical/pck alias) — sweep that too.
+        const entry = conversations.get(conversationId);
+        if (entry) {
+            const bound = peekSession(entry.sessionId) ?? findSessionByCanonicalId(entry.sessionId);
+            if (bound) targets.add(bound.id);
+        }
+        const canonical = findSessionByCanonicalId(conversationId);
+        if (canonical) targets.add(canonical.id);
+        const deleted: string[] = [];
+        const deferred: string[] = [];
+        for (const id of [...targets]) {
+            const outcome = await deleteSessionArtifacts(id);
+            if (outcome.deleted) deleted.push(id);
+            else deferred.push(id);
+        }
+        for (const key of [...conversations.keys()]) {
+            if (key === conversationId || key.startsWith(`${conversationId}|sub:`)) conversations.delete(key);
+        }
+        flushConversations();
+        loggerLog("info", `[plugin-delete] conversation ${conversationId}: deleted=[${deleted.join(", ")}] deferred=[${deferred.join(", ")}]`);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, conversationId, deleted, deferred }));
+    })().catch((err: unknown) => {
+        res.writeHead(500, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+    });
+}
+
 // #1685: the conversation_id tool parameter is GONE from the manifest — the
 // model must never see or echo a conversation id (zero-injection identity:
 // the proxy routes by outbound tool_use witness / body id / single-active
@@ -1942,12 +2005,29 @@ function forkSnapshot(session: Session, source?: CoreMessage[] | null) {
 // every later getSessionAsync of the id for the process lifetime.
 async function resolveForkConversation(id: string): Promise<Session | undefined> {
     if (peekSession(id)) return peekSession(id);
-    if (await getStore().loadAsync(id)) return getSessionAsync(id);
-    if (registeredIds.get(id)?.agent === "omp") return undefined;
+    // #394/#5624: adopting a session a LIVE peer instance is actively
+    //  writing is the split-brain state (two writers, one envelope — drift,
+    //  frozen rows). Management calls WRITE (withSessionLock + scheduleSave),
+    //  so refuse the disk adoption and let callers answer their honest
+    //  404/fail-closed; the error line names the peer. After the peer exits
+    //  its marker stops contesting and the id resolves again (handoff safe).
+    if (await getStore().loadAsync(id)) {
+        const hot = hotWritersOf(id);
+        if (hot.length > 0) {
+            loggerLog("error", `[plugin] conversation ${id} exists but another live instance is writing it (${hot.map(describeHotWriter).join(", ")}) — refusing to adopt it here; compress/status calls for it fail until that instance exits (#394)`);
+            return undefined;
+        }
+        return getSessionAsync(id);
+    }
     const { session, entry } = resolveConversation(id);
     if (session) return session;
     const persistedId = entry?.sessionId ?? id;
     if (!(await getStore().loadAsync(persistedId))) return undefined;
+    const persistedHot = hotWritersOf(persistedId);
+    if (persistedHot.length > 0) {
+        loggerLog("error", `[plugin] conversation ${id} (alias of ${persistedId}) exists but another live instance is writing it (${persistedHot.map(describeHotWriter).join(", ")}) — refusing to adopt it here; compress/status calls for it fail until that instance exits (#394)`);
+        return undefined;
+    }
     return getSessionAsync(persistedId);
 }
 
@@ -2397,15 +2477,26 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
     };
     try { if (await replay()) return; }
     catch (err) { return forkReply(res, 503, { ok: false, status: "unavailable", code: "FORK_FAILED", error: String(err) }); }
-    // #3025: registration may win the race against adoption. Only an
-    // unforked, zero-block candidate bypasses the registration gate; the full
-    // prefix/ref identity is checked again under parent -> child locks below.
-    const lateCandidate = async (): Promise<boolean> => {
-        const candidate = await resolveForkConversation(request.childConversationId);
-        return !!candidate && candidate.metadata.publicForkReceipt === undefined && candidate.metadata.parentConversationId === undefined && candidate.state.blocks.length === 0;
-    };
-    const registrationConflict = (): boolean => conversations.has(request.childConversationId) || pendingRegisters.some((r) => r.conversationId === request.childConversationId) || (registeredIds.has(request.childConversationId) && !forkChildHeldBySameParent(request.childConversationId, request.parentConversationId));
-    if (!(await lateCandidate()) && registrationConflict()) return forkReply(res, 409, { ok: false, code: "CHILD_CONFLICT", error: "child conversation already registered" });
+    // #394/#5624: a fork POST landing while a LIVE peer instance is writing
+    //  either side of the pair fails closed BEFORE the create branch. The
+    //  idempotent-retry shape (first attempt succeeded on the peer) would
+    //  otherwise re-create the child here — replay() finds no adopted
+    //  session now that hot disk adoption is refused — and
+    //  recordPluginSession + flushSync(parent) would clobber the peer's rows:
+    //  the exact last-writer-wins damage this guard exists to stop (#3923).
+    //  Sits AFTER replay(): replay is read-only-safe (early-returns on the
+    //  child's committed envelope, else rewrites only the child's own record
+    //  — never the parent), so retries keep succeeding while the parent is
+    //  hot; only the create path needs the refusal.
+    {
+        const held = [...hotWritersOf(request.parentConversationId), ...hotWritersOf(request.childConversationId)];
+        if (held.length > 0) {
+            const peers = [...new Set(held.map(describeHotWriter))].join(", ");
+            loggerLog("error", `[plugin] fork ${request.parentConversationId} → ${request.childConversationId} refused: another live instance is writing it (${peers}) — stop that instance or route this client to it, then retry (#394)`);
+            return forkReply(res, 409, { ok: false, status: "unavailable", code: "HELD_BY_PEER_INSTANCE", error: `this conversation is currently being served by another bili instance (${peers}); stop that instance or route this client to it, then retry` });
+        }
+    }
+    if (conversations.has(request.childConversationId) || pendingRegisters.some((r) => r.conversationId === request.childConversationId) || (registeredIds.has(request.childConversationId) && !forkChildHeldBySameParent(request.childConversationId, request.parentConversationId))) return forkReply(res, 409, { ok: false, code: "CHILD_CONFLICT", error: "child conversation already registered" });
     const parent = await resolveForkConversation(request.parentConversationId);
     if (!parent) return forkReply(res, 404, { ok: false, code: "PARENT_NOT_FOUND", error: "parent conversation not found" });
     acquireInFlight(parent);
@@ -2686,6 +2777,20 @@ export async function handlePluginStatus(conversationId: string, res: import("no
         return h;
     };
     let session = await resolveForkConversation(conversationId);
+    // #394/#5716: a refused hot adoption must NOT fall through to the
+    //  fallback-latest branch below — that would answer with a DIFFERENT
+    //  session's state under the requested id (wrong-session misroute).
+    //  Name the holder instead; liveness-scoped like every other refusal.
+    if (!session) {
+        const held = hotWritersOf(conversationId);
+        if (held.length > 0) {
+            const peers = [...new Set(held.map(describeHotWriter))].join(", ");
+            loggerLog("error", `[plugin] status ${conversationId} refused: another live instance is writing it (${peers}) (#394)`);
+            res.writeHead(409, jsonHeaders());
+            res.end(JSON.stringify({ ok: false, code: "HELD_BY_PEER_INSTANCE", error: `this conversation is currently being served by another bili instance (${peers}); stop that instance or route this client to it, then retry` }));
+            return;
+        }
+    }
     const entry = conversations.get(conversationId);
     let viaFallback = false;
     let followedLiveFork = false;
@@ -3245,6 +3350,28 @@ export async function handlePluginTool(
         }));
         return;
     }
+    // #5300: an excluded session's pipeline never folds, so a compress call can
+    // only fail — refuse it loudly instead of letting the model believe a fold
+    // happened. decompress stays available (restoring a pre-exclusion block is
+    // still meaningful while the session record retains it).
+    if (tool === "compress" && isCompressionDisabled(session)) {
+        deps.log("info", `[${session.id}] [plugin] compress refused: compression is disabled for this session (#5300)`);
+        return forkReply(res, 409, { ok: false, code: "COMPRESSION_DISABLED", error: `compression is disabled for session "${session.id}" (#5300 per-session opt-out) — nothing was folded. Re-enable it (POST /__bili/session/${encodeURIComponent(session.id)}/compress {"enabled":true}) or continue without folding.` });
+    }
+    // #394/#5624: the session may be hot on a live peer even when it
+    //  resolved from THIS process's memory (adopted before the peer started,
+    //  or the client load-balanced its turns across instances) — executing a
+    //  proxy tool writes the session, so this is the last write-vector gate.
+    {
+        const hot = hotWritersOf(session.id);
+        if (hot.length > 0) {
+            const peers = [...new Set(hot.map(describeHotWriter))].join(", ");
+            deps.log("error", `[plugin] tool "${tool}" refused for session ${session.id}: another live instance is writing it (${peers}) — stop one instance or point this client at the writer (#394)`);
+            res.writeHead(409, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: false, error: `this conversation is currently being served by another bili instance (${peers}); stop that instance or route this client to it, then retry` }));
+            return;
+        }
+    }
     // Absorb/rules enablement is per-session (last resolved config), so the
     // gate needs the session — it runs after the lookup above.
     if (!isProxyToolFor(tool, session, deps.config)) {
@@ -3350,7 +3477,19 @@ export async function handlePluginTool(
                 // registered into new blocks' coverage and read back as
                 // permanent drift against the client's unchanged history
                 // (same split as the relay loop ctx).
-                compressMessages,
+                compressMessages: mem && mem.original.length > 0 ? stampEgressSeqs(getStore()?.egressOpLogStore(), session.id, mem.original) : undefined,
+                // #6809: backfill the prepare-time nudge so postCompressTail
+                // bases "remaining ranges" on the pre-fold offer (minus the
+                // just-folded spans) instead of a post-fold recompute that would
+                // report shouldInject=false and falsely claim every offered range
+                // is folded. mem holds it from rememberPluginMessages.
+                lastNudge: mem?.nudge,
+                // The block-content ORIGINAL cache must be built from the
+                // TAGGED processed view the model saw (the fold view above is
+                // the raw client history without ACP tags — a full decompress
+                // must return originals with citable refs; session-
+                // continuity proof).
+                blockContentSource: messages,
                 session,
                 log: (m) => deps.log("info", `[${session.id}] [plugin] ${m}`),
             }, callId, undefined, deps.signal);
@@ -3447,7 +3586,7 @@ export async function handlePluginTool(
 // that input_tokens already INCLUDES cache_read — set only on the anthropic lane.
 // contextTokens = the context an advisor reply's last executor call read (its
 // top-level usage sums several calls; see lastIterationContext).
-export type UsageSample = { inputTokens?: number; cachedTokens?: number; outputTokens?: number; creationTokens?: number; declaredInclusive?: boolean; contextTokens?: number };
+export type UsageSample = { inputTokens?: number; cachedTokens?: number; outputTokens?: number; creationTokens?: number; declaredInclusive?: boolean; contextTokens?: number; reasoningTokens?: number };
 
 function num(v: unknown): number | undefined {
     return typeof v === "number" && Number.isFinite(v) ? v : undefined;
@@ -3512,6 +3651,10 @@ export function usageFromSseEvent(obj: Record<string, unknown>): UsageSample | u
         if (output !== undefined) sample.outputTokens = output;
         const context = lastIterationContext(usage);
         if (context !== undefined) sample.contextTokens = context;
+        // Relays that split the Anthropic thinking share out of output_tokens
+        // expose it as thinking_tokens (#3102 diagnostic).
+        const thinking = num(usage["thinking_tokens"]);
+        if (thinking !== undefined) sample.reasoningTokens = thinking;
         // #4128: honour a billing_usage stamp carried on the delta frame too.
         const declared = declaredInclusiveFromUsage(usage);
         if (declared !== undefined) sample.declaredInclusive = declared;
@@ -3536,6 +3679,11 @@ export function usageFromSseEvent(obj: Record<string, unknown>): UsageSample | u
             // DeepSeek-style upstreams report KV-cache hits as top-level
             // prompt_cache_hit_tokens instead of the standard details field (#779).
             cachedTokens: num((usage["prompt_tokens_details"] as Record<string, unknown> | undefined)?.["cached_tokens"]) ?? num(usage["prompt_cache_hit_tokens"]),
+            // Reasoning gateways bill the thinking share inside completion_tokens
+            // and expose it under completion_tokens_details (top-level spelling on
+            // some relays) — the only self-classifying signal for a length-finish
+            // turn that spent its whole budget before any prose (#3102).
+            reasoningTokens: num((usage["completion_tokens_details"] as Record<string, unknown> | undefined)?.["reasoning_tokens"]) ?? num(usage["reasoning_tokens"]),
         };
     }
     return undefined;
@@ -3600,6 +3748,7 @@ export function mergeUsageSample(acc: UsageSample, sample: UsageSample): void {
     if (sample.cachedTokens !== undefined) acc.cachedTokens = sample.cachedTokens;
     if (sample.creationTokens !== undefined) acc.creationTokens = sample.creationTokens;
     if (sample.outputTokens !== undefined) acc.outputTokens = sample.outputTokens;
+    if (sample.reasoningTokens !== undefined) acc.reasoningTokens = sample.reasoningTokens;
     if (sample.declaredInclusive !== undefined) acc.declaredInclusive = sample.declaredInclusive;
     if (sample.contextTokens !== undefined) acc.contextTokens = sample.contextTokens;
 }
@@ -3671,6 +3820,7 @@ export async function pipePluginChatWithStrip(
     // swallows the original response object, hence optional.
     upstreamMeta?: UpstreamMeta,
     reply?: HandoffReply,
+    onInStreamOverflow?: (info: ContextOverflowInfo) => Promise<ReadableStream<Uint8Array> | null>,
     // #5958: how the double-degenerate terminal (#870) is shaped — threaded from
     // ProxyOptions.streamErrorShape so this lane obeys the same policy as every
     // other stream-error site. Omitted → protocol-native error frame (the global
@@ -3702,6 +3852,10 @@ export async function pipePluginChatWithStrip(
     let decoder = new TextDecoder("utf-8");
     let buf = "";
     const acc: UsageSample = {};
+    // #3102: wall-clock start for the degenerate-terminal diagnostic line — the
+    // elapsed time distinguishes a fast "produced nothing" turn from one that
+    // ran its whole budget before ending length.
+    const pipeStartedAt = Date.now();
     let replyPart = 0;
     let lastReplyEntry = "";
     let replyTool = 0;
@@ -3758,6 +3912,10 @@ export async function pipePluginChatWithStrip(
         sawStrippedEcho = true;
         loggerLog("warn", `${who}[bili-artifact] stripped model-emitted internal artifact (plugin passthrough): ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
     };
+    const onBareRefDrop = (snippet: string) => {
+        sawStrippedEcho = true;
+        loggerLog("warn", `${who}[bare-ref-head] stripped model-emitted bare ref head (#5259): ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
+    };
     // One state machine per (field, block/choice index) — interleaved choices
     // or content blocks must not share partial-tag state. Tool-call arguments
     // never flow through a stream (#1039): they are forwarded verbatim.
@@ -3785,7 +3943,9 @@ export async function pipePluginChatWithStrip(
             // openai reasoning fields — the thinking channel is NEVER
             // rewritten, only the visible text channel is.
             const signedThinking = field === "thinking" || (protocol === "openai" && (field === "reasoning_content" || field === "reasoning"));
-            s = { filter: signedThinking ? createIdentityStreamFilter() : composeStreamFilters(composeStreamFilters(createTagEchoFilter(onTagDrop, onResidueWarn, absorbInstructed, requestText, onTagDropVerdict), createMarkerLineFilter(onMarkerDrop)), createBiliArtifactFilter(onBiliDrop)), field, index };
+            // #5259: outermost = acts on final outgoing bytes; a bare-ref head
+            // is decided once per (field,index) stream and then disarmed.
+            s = { filter: signedThinking ? createIdentityStreamFilter() : composeStreamFilters(composeStreamFilters(composeStreamFilters(createTagEchoFilter(onTagDrop, onResidueWarn, absorbInstructed, requestText, onTagDropVerdict), createMarkerLineFilter(onMarkerDrop)), createBiliArtifactFilter(onBiliDrop)), createBareRefHeadFilter(onBareRefDrop)), field, index };
             streams.set(key, s);
         }
         return s;
@@ -3908,6 +4068,13 @@ export async function pipePluginChatWithStrip(
     const maxDegenerateRetries = Math.max(0, Math.min(5, Math.floor(degenerateRetryMaxAttempts ?? 1)));
     let degenerateRetries = 0;
     let truncationRetried = false;
+    // #4950: in-stream context overflow (HTTP 200 + an error frame carrying a
+    // context-window marker): armed at most once per stream — the evidence must
+    // survive even when the frame passes through untouched — and the
+    // swallowed-failure re-send runs once before other retries, and blocks
+    // subsequent degenerate or truncation retries. Their existing budgets stay independent.
+    let overflowArmedHere = false;
+    let overflowRetried = false;
     let forwardedAny = false;
     let inRetry = false;
     let retryIndexOffset = 0;
@@ -3925,7 +4092,7 @@ export async function pipePluginChatWithStrip(
      *  (#2171) no longer shares this budget — each retry kind keeps its own
      *  one-shot, so a turn may spend one of each. */
     const retryEmptyTurn = async (reason: string | undefined): Promise<boolean> => {
-        if (refetch === undefined || maxDegenerateRetries === 0) return false;
+        if (refetch === undefined || overflowRetried || maxDegenerateRetries === 0) return false;
         // #2303: a terminal turn whose visible prose ends with a compression-draft
         // closing tag and no tool call is non-converged even though it has visible
         // text — the model wrote a handoff/compression draft in prose instead of
@@ -3974,7 +4141,7 @@ export async function pipePluginChatWithStrip(
             return false;
         }
         if (reason === undefined || !CLEAN_TURN_REASONS.has(reason)) {
-            if (!sawToolUse && !stalledTail && answerChars === 0) log?.(`[plugin] degenerate terminal turn not retried (finish ${reason ?? "none"} is not a clean stop): visibleTextChars=${visibleTextChars}, releasedMarkupChars=${releasedMarkupChars} (#2756)`);
+            if (!sawToolUse && !stalledTail && answerChars === 0) log?.(`[plugin] degenerate terminal turn not retried (finish ${reason ?? "none"} is not a clean stop): visibleTextChars=${visibleTextChars}, releasedMarkupChars=${releasedMarkupChars}, outputTokens=${acc.outputTokens ?? "?"}, reasoningTokens=${acc.reasoningTokens ?? "?"}, sawThinking=${sawThinking}, elapsedMs=${Date.now() - pipeStartedAt}, sessConcurrentForwards=${session ? otherForwardsInFlight(session.id) : "?"} (#2756/#3102)`);
             return false;
         }
         if (res.destroyed || res.writableEnded) return false;
@@ -4149,7 +4316,7 @@ export async function pipePluginChatWithStrip(
      *  error (partial content must not be regenerated). */
     const retryZeroByteCut = async (): Promise<boolean> => {
         if (refetch === undefined) return false;
-        if (truncationRetried) return false;
+        if (truncationRetried || overflowRetried) return false;
         // Zero-visible predicate: no framing opened, no content block started,
         // no prose accumulated or held by the tag filter, no unparseable frame
         // forwarded verbatim, no partial SSE event left in the buffer.
@@ -4559,7 +4726,7 @@ export async function pipePluginChatWithStrip(
                 // tool-call emission: route it to the filter so the
                 // whole-field decision runs (m00885). Degenerate-close
                 // residue (#2190) rides the same routing.
-                if (!mayStartRenderTag(v) && !mayStartMarkerLine(v) && !mayStartBiliInternal(v) && !mayStartDegenerateRenderTag(v) && !(absorbInstructed === true && mayStartToolCallEmission(v)) && !anyPending()) {
+                if (!mayStartRenderTag(v) && !mayStartMarkerLine(v) && !mayStartBiliInternal(v) && !mayStartBareRefHead(v) && !mayStartDegenerateRenderTag(v) && !(absorbInstructed === true && mayStartToolCallEmission(v)) && !anyPending()) {
                     if (v.length > 0) {
                         keptText = true;
                         appendReply(field, typeof ch?.["index"] === "number" ? ch["index"] as number : ci, v);
@@ -4764,7 +4931,7 @@ export async function pipePluginChatWithStrip(
         // Whole-field tool-call emission on an absorb-instructed request
         // (m00885): the filter's field-start hold decides on the complete
         // field, so the fast path must not pre-empt it.
-        if (!mayStartRenderTag(raw) && !mayStartMarkerLine(raw) && !mayStartBiliInternal(raw) && !mayStartDegenerateRenderTag(raw) && !(absorbInstructed === true && mayStartToolCallEmission(raw)) && !anyPending()) {
+        if (!mayStartRenderTag(raw) && !mayStartMarkerLine(raw) && !mayStartBiliInternal(raw) && !mayStartBareRefHead(raw) && !mayStartDegenerateRenderTag(raw) && !(absorbInstructed === true && mayStartToolCallEmission(raw)) && !anyPending()) {
             if (raw.length > 0) {
                 appendReply(field, index, raw);
                 proseAcc += raw;
@@ -4886,7 +5053,7 @@ export async function pipePluginChatWithStrip(
                 // Whole-field tool-call emission on an absorb-instructed
                 // request (m00885) — see processOpenai. Degenerate-close
                 // residue (#2190) rides the same routing.
-                if (signed || (!mayStartRenderTag(raw) && !mayStartMarkerLine(raw) && !mayStartBiliInternal(raw) && !mayStartDegenerateRenderTag(raw) && !(absorbInstructed === true && mayStartToolCallEmission(raw)) && !anyPending())) {
+                if (signed || (!mayStartRenderTag(raw) && !mayStartMarkerLine(raw) && !mayStartBiliInternal(raw) && !mayStartBareRefHead(raw) && !mayStartDegenerateRenderTag(raw) && !(absorbInstructed === true && mayStartToolCallEmission(raw)) && !anyPending())) {
                     if (raw.length > 0) {
                         keptText = true;
                         appendReply(field, index, raw);
@@ -5063,9 +5230,66 @@ export async function pipePluginChatWithStrip(
                         diagPushType(typeof fr === "string" ? `chunk:finish=${fr}` : "chunk");
                     } else diagPushType("frame");
                     if (retryFraming(ev)) continue;
-                    if (ev["error"] || ev["type"] === "error") {
-                        sawReplyError = true;
-                        if (replyErrorDiag === undefined) replyErrorDiag = describeUpstreamReplyError(ev);
+                    if (ev["error"] || ev["type"] === "error") sawReplyError = true;
+                    // #4950: the chat wires carry the same in-stream explicit
+                    // context overflow the Responses wire does (an HTTP-200
+                    // stream whose error frame says the input exceeded the
+                    // context window) — classify it, arm the emergency shrink
+                    // like the HTTP path, and take over with a folded re-send
+                    // only when nothing client-visible was delivered yet;
+                    // otherwise pass the frame through verbatim (the armed
+                    // evidence still breaks the #2313 probe loop next round).
+                    if (session && (ev["error"] || ev["type"] === "error")) {
+                        const info = classifyStructuredOverflow(structuredErrorFields(ev));
+                        if (info.isOverflow) {
+                            // Evidence recording is independent of refold capability:
+                            // even without a hook, the armed baseline breaks the
+                            // #2313 probe loop on the next round.
+                            if (!overflowArmedHere) {
+                                overflowArmedHere = true;
+                                armSessionOverflow(session, info, upstreamOrigin, requestText, loggerLog);
+                                log?.(`in-stream context overflow classified (${info.message.slice(0, 120)}); armed emergency shrink (#4950)`);
+                            }
+                            if (onInStreamOverflow !== undefined) {
+                                const visibleYet = sawThinking || sawToolUse || blocksForwarded > 0 || visibleTextChars > 0 ||
+                                    proseAcc.length > 0 || streams.size > 0 || buf.length > 0;
+                                if (!visibleYet && degenerateRetries === 0 && !truncationRetried && !overflowRetried &&
+                                    !res.destroyed && !res.writableEnded) {
+                                    let folded: ReadableStream<Uint8Array> | null = null;
+                                    try {
+                                        folded = await onInStreamOverflow(info);
+                                    } catch {
+                                        folded = null;
+                                    }
+                                    if (folded !== null) {
+                                        overflowRetried = true;
+                                        log?.("in-stream context overflow with nothing client-visible yet; swallowing the failure and piping the folded re-send within the same request (#4950)");
+                                        // Takeover mirrors the degenerate-turn retry's: the replacement
+                                        // feeds under the first attempt's framing (retryFraming /
+                                        // retryIndexOffset), so the client sees one turn — never a
+                                        // success appended behind a delivered failure.
+                                        sawTerminal = false;
+                                        finalFinishReason = undefined;
+                                        delete lastChunkMeta["finishReason"];
+                                        retryIndexOffset = blocksForwarded;
+                                        inRetry = true;
+                                        // The swallowed error was not a reply-level failure of the
+                                        // turn that follows: the folded answer is good output.
+                                        sawReplyError = false;
+                                        streams.clear();
+                                        try {
+                                            await reader.cancel();
+                                        } catch {
+                                            /* already closed */
+                                        }
+                                        reader = folded.getReader();
+                                        decoder = new TextDecoder("utf-8");
+                                        buf = "";
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
                     }
                     if (protocol === "anthropic" && ev["type"] === "content_block_start") blocksForwarded++;
                     // After the retryFraming gate: only the first attempt's
@@ -5184,12 +5408,9 @@ export async function pipePluginChatWithStrip(
         maybeSummarizeStrips();
         settleWitnesses();
         if (res.destroyed || res.writableEnded) {
-            // Hosts can close immediately after the terminal frame. Only a
-            // partial reply can add unreported growth on resume (#5293).
-            if (!forwardedReplyEnd) {
-                log?.("client aborted mid-stream");
-                if (session) noteAbortedTurn(session);
-            }
+            log?.(abortMidStreamLine(undefined, getAbortOrigin(res)));
+            // #5293: the partial output of an aborted turn never reports usage — record the pre-abort anchor so the first nudge decision after resume can absorb that debt.
+            if (session) noteAbortedTurn(session);
             // A terminal already arrived before the client left: the reply is
             // complete, so it still belongs in the handoff snapshot.
             if (sawTerminal && !sawReplyError) reply?.save();
@@ -5365,7 +5586,7 @@ export async function pipePluginJsonlWithStrip(
     } catch (e) {
         settleUsage();
         if (res.destroyed || res.writableEnded) {
-            log?.("client aborted mid-stream");
+            log?.(abortMidStreamLine(undefined, getAbortOrigin(res)));
             return;
         }
         try { await flushFieldTails(); } catch { /* client half-gone; the signal below is best-effort too */ }
@@ -5819,6 +6040,7 @@ export async function pipePluginResponsesWithStrip(
     // #2328 Q2 — see pipePluginChatWithStrip.
     upstreamMeta?: UpstreamMeta,
     reply?: HandoffReply,
+    onInStreamOverflow?: (info: ContextOverflowInfo) => Promise<ReadableStream<Uint8Array> | null>,
     hostOwnsTruncationRecovery = false,
     // #7666: degenerate-terminal retry budget (compress.degenerateRetry.
     // maxAttempts, three-level resolved by the caller). See the chat-pipe twin.
@@ -5872,6 +6094,10 @@ export async function pipePluginResponsesWithStrip(
     const onBiliDrop = (snippet: string) => {
         loggerLog("warn", `${who}[bili-artifact] stripped model-emitted internal artifact (plugin passthrough): ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
     };
+    const onBareRefDrop = (snippet: string) => {
+        loggerLog("warn", `${who}[bare-ref-head] stripped model-emitted bare ref head (#5259): ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
+    };
+    // #5259: outermost — the bare-ref head guard acts on final outgoing bytes.
     const tagFilter = composeStreamFilters(
         composeStreamFilters(
             createTagEchoFilter(onTagDrop, onResidueWarn, absorbInstructed, requestText),
@@ -5879,7 +6105,7 @@ export async function pipePluginResponsesWithStrip(
                 loggerLog("warn", `${who}[marker-echo] stripped model-emitted ACP confirmation marker (plugin passthrough): ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
             }),
         ),
-        createBiliArtifactFilter(onBiliDrop),
+        composeStreamFilters(createBiliArtifactFilter(onBiliDrop), createBareRefHeadFilter(onBareRefDrop)),
     );
     // #673: turn-level observability for degenerate terminal turns.
     let sawFunctionCall = false;
@@ -5925,6 +6151,13 @@ export async function pipePluginResponsesWithStrip(
     const maxDegenerateRetries = Math.max(0, Math.min(5, Math.floor(degenerateRetryMaxAttempts ?? 1)));
     let degenerateRetries = 0;
     let truncationRetried = false;
+    // #4950: in-stream context overflow (HTTP 200 + an SSE failed/error frame
+    // carrying a context-window marker): armed at most once per stream — the
+    // evidence must survive even when the frame passes through untouched — and
+    // the swallowed-failure re-send runs once before other retries and blocks
+    // subsequent degenerate or truncation retries.
+    let overflowArmedHere = false;
+    let overflowRetried = false;
     let forwardedAny = false;
     let inRetry = false;
     /** Text the client actually assembled from this attempt's deltas. */
@@ -5965,7 +6198,7 @@ export async function pipePluginResponsesWithStrip(
      *  */
     const retryZeroByteCut = async (): Promise<boolean> => {
         if (refetch === undefined) return false;
-        if (truncationRetried) return false;
+        if (truncationRetried || overflowRetried) return false;
         // Zero-visible predicate: no item framing held, no status observed, no
         // prose accumulated or held by the filters, no verbatim frame
         // forwarded, no partial SSE event left in the buffer.
@@ -6218,7 +6451,8 @@ export async function pipePluginResponsesWithStrip(
         // #7666: budget is the configured degenerate count, NOT a shared
         // stream-level one-shot — the truncation re-issues keep their own
         // budget (see the chat-pipe twin).
-        if (refetch === undefined || maxDegenerateRetries === 0 || degenerateRetries >= maxDegenerateRetries) return false;
+        if (refetch === undefined || overflowRetried || maxDegenerateRetries === 0) return false;
+        if (degenerateRetries >= maxDegenerateRetries) return false;
         // #2303: same shape as the chat-pipe twin — visible prose ending in a
         // compression-draft closing tag with no function call is non-converged.
         // #2612: except when the request itself demands that shape (client
@@ -6493,7 +6727,7 @@ export async function pipePluginResponsesWithStrip(
                         // Whole-field tool-call emission (m00885) — an absorb-instructed
                         // turn may answer as prose; drop the span, not just the tags.
                         const dropEmission = absorbInstructed === true && containsToolCallEmissionText(jsonStr);
-                        const hadEchoText = containsRenderTagText(jsonStr) || containsMarkerLineText(jsonStr) || containsBiliInternalText(jsonStr) || containsEchoResidue(jsonStr) || dropEmission;
+                        const hadEchoText = containsRenderTagText(jsonStr) || containsMarkerLineText(jsonStr) || containsBiliInternalText(jsonStr) || containsBareRefHeadWire(jsonStr) || containsEchoResidue(jsonStr) || dropEmission;
                         if (hadEchoText) sawStrippedEcho = true;
                         let evOut = ev;
                         let rebuild = hadEchoText || retryRewritePending();
@@ -6523,6 +6757,71 @@ export async function pipePluginResponsesWithStrip(
                         await write(out + rawEvent + "\n\n");
                         continue;
                     }
+                    // #4950: an HTTP-200 stream can carry an EXPLICIT context overflow
+                    // inside it (a response.failed or error frame with a context-window
+                    // marker) that inspectContextOverflow's status gate never sees —
+                    // left unhandled, the #2313 estimate-only probe re-forwards the same
+                    // oversized body forever, because the failed forward records no
+                    // evidence. Classify the structured error, arm the emergency shrink
+                    // exactly like the HTTP path, and when nothing client-visible was
+                    // delivered yet take over with a folded re-send within this same
+                    // request (the #1195 rescue, in-stream form). Otherwise pass the
+                    // failure through verbatim — the armed evidence still breaks the
+                    // probe loop on the next round.
+                    if ((type === "response.failed" || type === "error") && session) {
+                        const info = classifyStructuredOverflow(structuredErrorFields(ev));
+                        if (info.isOverflow) {
+                            // Evidence recording is independent of refold capability:
+                            // even without a hook, the armed baseline breaks the
+                            // #2313 probe loop on the next round.
+                            if (!overflowArmedHere) {
+                                overflowArmedHere = true;
+                                armSessionOverflow(session, info, upstreamOrigin, requestText, loggerLog);
+                                log?.(`in-stream context overflow classified (${info.message.slice(0, 120)}); armed emergency shrink (#4950)`);
+                            }
+                            if (onInStreamOverflow !== undefined) {
+                                const visibleYet = sawFunctionCall || sawReasoning || visibleTextChars > 0 ||
+                                    fastPathChars > 0 || proseAcc.length > 0 || heldEvents.length > 0 ||
+                                    heldVisibleChars > 0 || argStreams.size > 0 || buf.length > 0;
+                                if (!visibleYet && degenerateRetries === 0 && !truncationRetried && !overflowRetried &&
+                                    !res.destroyed && !res.writableEnded) {
+                                    let folded: ReadableStream<Uint8Array> | null = null;
+                                    try {
+                                        folded = await onInStreamOverflow(info);
+                                    } catch {
+                                        folded = null;
+                                    }
+                                    if (folded !== null) {
+                                        overflowRetried = true;
+                                        log?.("in-stream context overflow with nothing client-visible yet; swallowing the failed frame and piping the folded re-send within the same request (#4950)");
+                                        // Takeover mirrors the degenerate-turn retry's: the replacement
+                                        // feeds under the first attempt's framing (inRetry /
+                                        // rewriteRetryIds), so the client sees one response — never a
+                                        // success appended behind a delivered failure.
+                                        sawTerminal = false;
+                                        responseStatus = undefined;
+                                        heldEvents = [];
+                                        heldVisibleChars = 0;
+                                        inRetry = true;
+                                        tagFilter.flush();
+                                        try {
+                                            await reader.cancel();
+                                        } catch {
+                                            /* already closed */
+                                        }
+                                        reader = folded.getReader();
+                                        decoder = new TextDecoder("utf-8");
+                                        buf = "";
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Not safe to take over (visible output already delivered, budget
+                    // spent, client gone) or no fold available: fall through —
+                    // response.failed reaches the terminal branch below, error frames the
+                    // raw exit; both reach the client verbatim.
                     if (type === "response.completed" || type === "response.failed" || type === "response.incomplete") {
                         sawTerminal = true;
                         if (await retryEmptyTurn(type === "response.completed" ? "completed" : undefined)) {
@@ -6550,7 +6849,7 @@ export async function pipePluginResponsesWithStrip(
                         // Whole-field tool-call emission (m00885) — an absorb-instructed
                         // turn may answer as prose; drop the span, not just the tags.
                         const dropEmission = absorbInstructed === true && containsToolCallEmissionText(jsonStr);
-                        const hadEchoText = containsRenderTagText(jsonStr) || containsMarkerLineText(jsonStr) || containsBiliInternalText(jsonStr) || containsEchoResidue(jsonStr) || dropEmission;
+                        const hadEchoText = containsRenderTagText(jsonStr) || containsMarkerLineText(jsonStr) || containsBiliInternalText(jsonStr) || containsBareRefHeadWire(jsonStr) || containsEchoResidue(jsonStr) || dropEmission;
                         if (hadEchoText) sawStrippedEcho = true;
                         let evOut = ev;
                         let rebuild = hadEchoText || retryRewritePending();
@@ -6588,7 +6887,7 @@ export async function pipePluginResponsesWithStrip(
                         // Whole-field emission head (m00885): the filter's
                         // field-start hold must see the first bytes. Degenerate
                         // close (#2190) rides the same routing.
-                        if (!retryRewritePending() && !mayStartRenderTag(delta) && !mayStartMarkerLine(delta) && !mayStartBiliInternal(delta) && !mayStartDegenerateRenderTag(delta) && !(absorbInstructed === true && mayStartToolCallEmission(delta)) && !tagFilter.pending()) {
+                        if (!retryRewritePending() && !mayStartRenderTag(delta) && !mayStartMarkerLine(delta) && !mayStartBiliInternal(delta) && !mayStartBareRefHead(delta) && !mayStartDegenerateRenderTag(delta) && !(absorbInstructed === true && mayStartToolCallEmission(delta)) && !tagFilter.pending()) {
                             proseAcc += delta;
                             visibleTextChars += delta.length;
                             fastPathChars += delta.length;
@@ -6690,10 +6989,9 @@ export async function pipePluginResponsesWithStrip(
         maybeSummarizeStrips();
         settleWitnesses();
         if (res.destroyed || res.writableEnded) {
-            if (!forwardedReplyEnd) {
-                log?.("client aborted mid-stream");
-                if (session) noteAbortedTurn(session);
-            }
+            log?.(abortMidStreamLine(undefined, getAbortOrigin(res)));
+            // #5293: same as the chat lane — record the pre-abort anchor for the post-resume re-anchor.
+            if (session) noteAbortedTurn(session);
             // Completed turn, dead socket: keep the reply for the handoff render.
             if (replyCompleted) reply?.save();
             return;
@@ -6749,10 +7047,10 @@ function rebuildEvent(rawEvent: string, ev: Record<string, unknown>): string {
 }
 
 // Plugin-passthrough parity for the Gemini wire: strip the model prose that
-// lives in `candidates[*].content.parts[*].text` — both plain text parts and
-// `thought:true` reasoning parts share that one field. Mirrors
-// stripOpenaiChatText / stripAnthropicText; mutates in place (the returned
-// reference is the input's).
+// lives in `candidates[*].content.parts[*].text` — plain text parts only;
+// `thought:true` reasoning parts share the field but stay byte-for-byte
+// (#1960/KDD#10). Mirrors stripOpenaiChatText / stripAnthropicText; mutates
+// in place (the returned reference is the input's).
 function stripGoogleChunk<T>(obj: T, drop: boolean = false, requestText?: string): T {
     if (!obj || typeof obj !== "object") return obj;
     const o = obj as Record<string, unknown>;
@@ -6776,7 +7074,7 @@ function stripGoogleChunk<T>(obj: T, drop: boolean = false, requestText?: string
                     return part["thought"] !== true
                         && !(typeof part["thoughtSignature"] === "string" && part["thoughtSignature"].length > 0)
                         && typeof part["text"] === "string"
-                        ? { ...part, text: stripAcpTags(part["text"], drop, requestText) }
+                        ? { ...part, text: stripAssistantProse(part["text"], drop, requestText) }
                         : p;
                 }),
             },
@@ -6893,7 +7191,7 @@ export async function pipePluginJson(
         // tool-call emission written as prose — the raw-body probe is
         // escape-tolerant so it fires on the serialized JSON too.
         const dropEmission = absorbInstructed === true && containsToolCallEmissionText(text);
-        if (json && (dropEmission || containsRenderTagText(text) || containsMarkerLineText(text) || containsBiliInternalText(text) || containsEchoResidue(text))) {
+        if (json && (dropEmission || containsRenderTagText(text) || containsMarkerLineText(text) || containsBiliInternalText(text) || containsBareRefHeadWire(text) || containsEchoResidue(text))) {
         // #206 parity for the non-streaming plugin path: the compress loop's
         // JSON branch strips render tags from every round; a verbatim plugin
         // JSON response would re-feed the model's tag echoes. Strips mutate in

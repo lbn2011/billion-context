@@ -31,7 +31,7 @@
 
 **ゲートとリカバリ。** `preflight.ts` (ホールドグレース、デッドエンドクールダウン)、`reasoning-guard` (署名済みペイロードは決してフォールド入力にならない)、`request-body-budget` (受信/デコード/送信バイト上限、パフォーマンスより可用性 #3128)、`content-encoding` (デコンプレッションボムガード、413)。エラー形状: `stream-error` (最小限の SSE エラー + 終了)、`fake-completion` (オプトインのリトライヒント)、`degenerate-turn` / `degenerate-retry`、および `exit-matrix` (ワイヤー終了 × 懸念事項、#588)。
 
-**常駐ルールと nudge。** ホストが同一の完全なルールを常駐プロンプトに挿入した場合だけ、nudge の重複を除く。ルールが欠ける場合は完全な fallback を保ち、ユーザーの引用を挿入の証拠にしない。作成されたブロックを特定する成功レシートから作業を継続できる。結果が欠ける場合や曖昧な場合、新しい範囲の選択時には状態を確認する。短い末尾は削除の根拠にせず、引用と区別できない再送も保持する。
+**明示的なコンテンツ拒否。** HTTP 400 の code が `content-blocked`、または type が `agent_router_content_blocked` なら、一般的な再送、キャッシュキー探査、thinking 削除、overflow 回復を停止する。回復ループは元の試行の usage を記録してから拒否を返す。Anthropic の EOF は既知の部分 usage を保持するが、完了とは扱わない。ネイティブエラーは本文・`x-request-id` / `request-id` ヘッダーの診断 ID を保持する。Responses は `error.code`、Google は 400 / `INVALID_ARGUMENT` を使う。明示的な `streamErrorShape="completion"` の互換動作は維持する。未知の 400 や実際の schema／キャッシュ／context エラー、一時的障害は従来の回復経路を使う。`WC-026` の fake は観測された判決のみを再現する。
 
 ## 主要エントリ
 

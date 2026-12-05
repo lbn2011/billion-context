@@ -17,12 +17,14 @@ import { scrubLoneSurrogates } from "./truncate.js";
 import { hideConsumedCompressCalls, refNum } from "./hide-consumed.js";
 import { appendAbsorbPrompts, hideAbsorbedMessages } from "./absorb.js";
 import { preTransformSnapshotNode, viewLatchNode } from "./view-latch.js";
+import type { ApplyRetrieveResult, CcrEffect, RetrieveOptions } from "./ccr.js";
 import type { EmergencyTruncateLatchEntry } from "./types.js";
 import { applyMessageFilters, listMessageFilters } from "./filter/index.js";
 import { activeBlockSpans } from "./block-map.js";
 import { createRenderRefsNode } from "./render-refs.js";
 import type { RenderStrategy } from "./render-refs.js";
 import {
+  collectAgedCompressCallIds,
   collectFailedCompressCallIds,
   collectProtectedToolCallIds,
   hasUnrecoverableMediaPayload,
@@ -71,6 +73,7 @@ import type {
   ProcessTurnResult,
   Recommendation,
   StatusReport,
+  ViewLatchEntry,
 } from "./types.js";
 
 export interface Ports {
@@ -98,6 +101,13 @@ export interface Ports {
 
 export interface CompressionCore {
   processTurn(input: ProcessTurnInput): ProcessTurnResult;
+  /** Kernel primitive behind acp_retrieve: resolve a ref to its stored
+   *  original plus the wire-safe injection pair (see ccr.ts). */
+  retrieve(
+    store: MessageContentStore,
+    ref: string,
+    opts?: RetrieveOptions,
+  ): ApplyRetrieveResult;
   applyCompression(input: ApplyCompressionInput): ApplyCompressionResult;
   defaultNodes(): PipelineNode[];
   decompress(
@@ -530,20 +540,31 @@ export function createCore(ports: Ports = {}): CompressionCore {
     // retry (the self-amplifying failure loop). Tombstone-with-clear: refs
     // are never removed from byRef (Kernel Contract), and a tombstone lifts
     // once its message reappears in the view.
+    // #3137: an EMPTY view is not evidence of disappearance — it means this
+    // call carried no messages at all (proxy resident-pool eviction between
+    // model requests, process restarts, any consumer calling with []). Under
+    // [] every requested ref trivially "backs no visible message", so marking
+    // them DEAD would poison the intact refs table until the next model
+    // request restores the view, lying in every receipt in between ("can
+    // NEVER compress"). An empty view therefore creates NO new tombstones;
+    // existing ones are merely not lifted either ([] proves nothing in that
+    // direction) and clear on reappearance as usual.
     const visibleIdsForDead = new Set(input.messages.map((m) => m.id));
     let deadRefs: string[] = (state.deadRefs ?? []).filter((ref) => {
       const rawId = state.messageRefs.byRef[ref];
       return !(rawId !== undefined && visibleIdsForDead.has(rawId));
     });
     const danglingBySpec = new Map<(typeof input.ranges)[number], string[]>();
-    for (const spec of input.ranges) {
-      const resolution = classifications.get(spec);
-      if (resolution === undefined || resolution.status !== "consumed") continue;
-      const dangling = danglingMessageRefs(state, input.messages, spec);
-      if (dangling.length === 0) continue;
-      danglingBySpec.set(spec, dangling);
-      for (const ref of dangling) {
-        if (!deadRefs.includes(ref)) deadRefs.push(ref);
+    if (input.messages.length > 0) {
+      for (const spec of input.ranges) {
+        const resolution = classifications.get(spec);
+        if (resolution === undefined || resolution.status !== "consumed") continue;
+        const dangling = danglingMessageRefs(state, input.messages, spec);
+        if (dangling.length === 0) continue;
+        danglingBySpec.set(spec, dangling);
+        for (const ref of dangling) {
+          if (!deadRefs.includes(ref)) deadRefs.push(ref);
+        }
       }
     }
     if (deadRefs.length > 0) {
@@ -654,7 +675,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
     }
 
     if (input.config.compress.minCompressRange > 0 && input.ranges.length > 0) {
-      let totalRangeChars = 0;
+      let totalRangeTokens = 0;
       let hasBlockBoundaryRange = false;
       let countedRanges = 0;
       for (const [, resolution] of classifications) {
@@ -666,13 +687,13 @@ export function createCore(ports: Ports = {}): CompressionCore {
         countedRanges++;
         for (const id of resolution.resolved.messageIds) {
           const msg = input.messages.find((m) => m.id === id);
-          totalRangeChars += msg?.text?.length ?? 0;
+          totalRangeTokens += msg ? countMessageTokens(msg, countTokens) : 0;
         }
       }
       if (
         !allRefold &&
         !hasBlockBoundaryRange &&
-        totalRangeChars < input.config.compress.minCompressRange
+        totalRangeTokens < input.config.compress.minCompressRange
       ) {
         const diagnostics = refGateDiagnostics(
           state,
@@ -739,7 +760,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
                 ? `Requested range(s) cannot be anchored (e.g. ${firstConsumed!.startRef}..${firstConsumed!.endRef}): refs ${danglingRefs.join(", ")} are known to this session but no longer back any visible or folded message — the client rewrote or dropped those messages (an edit reissues a new ref; host-native compaction or a bulk history rewrite drops them outright), and no active block covers them. These refs are now recorded as DEAD: no range that includes them can compress now or later, whatever the neighbors. Do not retry this range in any form — run acp_status and target only the live refs it reports. ${diagnostics}`
                 : `Requested range(s) already compressed (e.g. ${firstConsumed!.startRef}..${firstConsumed!.endRef}) — ${coverDetail}${refoldDetail}. Nothing new to compress in that window. ${diagnostics} Continue the task, or run acp_status and target one of the CURRENT compressible ranges it reports.${tierActionHint(input.config, state)}`
               : countedRanges > 0
-                ? `Total compressible content too small (${totalRangeChars} chars across ${countedRanges} range(s), min ${input.config.compress.minCompressRange}). Combine more messages into your range(s) to meet the threshold.${refoldSuffix(okBlockedReasons)}`
+                ? `Total compressible content too small (${totalRangeTokens} tokens across ${countedRanges} range(s), min ${input.config.compress.minCompressRange}). Combine more messages into your range(s) to meet the threshold.${refoldSuffix(okBlockedReasons)}`
                 : null;
         if (gateMessage === null) {
           // No range was counted (every spec failed classification, e.g.
@@ -1084,24 +1105,27 @@ export function createCore(ports: Ports = {}): CompressionCore {
       // tracked — a fresh cadence starts from a clean slate.
       state.nudge.absorbedDebt = 0;
       state.nudge.absorbCount = 0;
-      // #5698: T1 harvest-stall accounting (consume-once). The tier-1 fire
-      // banked its offered pending; this fold answers it. A distill (any new
-      // block above tier 1) proves the distillation channel delivers — clear
-      // the stall. A message-shaped fold harvesting < STALL_HARVEST_RATIO of
-      // the offered pending is partial compliance: the T1 channel is not
-      // draining while the block pile keeps growing (#5671 treadmill) — set
-      // the stall so arbitration can route to mass-qualified distillation.
-      const distilled = state.blocks
-        .filter((b) => !preFoldBlockIds.has(b.blockId))
-        .some((b) => (b.tier ?? 1) > 1);
-      const firePending = state.nudge.lastT1FirePending;
-      if (distilled) {
-        state.nudge.t1HarvestStall = false;
-        state.nudge.lastT1FirePending = undefined;
-      } else if (firePending !== undefined && firePending > 0) {
-        state.nudge.t1HarvestStall =
-          tokensCompressed < STALL_HARVEST_RATIO * firePending;
-        state.nudge.lastT1FirePending = undefined;
+      // T1 harvest-stall measurement (#5698): compare what this fold actually
+      // reclaimed against the raw mass the last T1 nudge offered. A
+      // distillation fold (new tier >= 2 block) clears the flag regardless of
+      // ratio — progress on the higher tiers by definition; otherwise a
+      // harvest below STALL_HARVEST_RATIO latches the flag so decideNudge stops
+      // spending slots re-firing the unresponsive channel. Consume-once
+      // either way; no-op calls (blocksCreated === 0) leave the armed value in
+      // place, so only real folds count as evidence.
+      const producedDistillation = state.blocks.some(
+        (b) => !preFoldBlockIds.has(b.blockId) && b.tier >= 2,
+      );
+      const armedT1Pending = state.nudge.lastT1FirePending;
+      state.nudge.lastT1FirePending = undefined;
+      // Absent-only storage (#5698): "no stall" is the ABSENCE of the key, never a stored
+      // false — a stored false would serialize into every measured session's snapshot
+      // and drift the persistence goldens for zero information.
+      if (!producedDistillation && armedT1Pending !== undefined && armedT1Pending > 0) {
+        if (tokensCompressed / armedT1Pending < STALL_HARVEST_RATIO) state.nudge.t1HarvestStall = true;
+        else delete state.nudge.t1HarvestStall;
+      } else if (producedDistillation) {
+        delete state.nudge.t1HarvestStall;
       }
       // A successful compression is by definition viable progress — restart
       // the terminal-floor streak so the escape signal can only fire again
@@ -1194,6 +1218,14 @@ export function createCore(ports: Ports = {}): CompressionCore {
       terminalEscape: result.effects.terminalEscape,
       truncationSkipped: result.effects.truncationSkipped,
     };
+  }
+
+  function retrieve(
+    store: MessageContentStore,
+    ref: string,
+    opts?: RetrieveOptions,
+  ): ApplyRetrieveResult {
+    return applyRetrieve({ store, ref, ...opts });
   }
 
   function decompress(blockId: string, state: CompressionState) {
@@ -1417,9 +1449,34 @@ const assignRefsNode: PipelineNode = {
       hasStaticProtection && hasPathPatterns
         ? collectProtectedToolCallIds(io.messages, ctx.config)
         : undefined;
-    const blockedFn = (m: CoreMessage) =>
-      hasUnrecoverableMediaPayload(m) ||
-      (hasStaticProtection
+    // Unrecoverable media (no stored bytes AND no re-access handle) rides
+    // outside msg.text; folding one destroys it permanently with no restore
+    // behind it (#1188/#2609), so those messages get a BLOCKED ref — never
+    // advertised, never folded. #5620: ref-based media (remote URL / file id)
+    // is NOT blocked — its handle rides the stored summary (media-refs.ts)
+    // and decompress restores the original. Archivable inline images fold
+    // like text and stay citable by their numeric ref for
+    // decompress({ imageRef }) (#2607).
+    // #8084: aged compress exchanges (older than the newest
+    // COMPRESS_EXCHANGE_KEEP_RECENT) graduate from BLOCKED to numeric refs,
+    // matching the projection side's isExemptFold (buildProjectionShared /
+    // filterProtectedToolMessages). Without this, the discovery side (which
+    // checks ref === "BLOCKED") and the integrity gate (which sees the BLOCKED
+    // compress call in callIds but not in remaining/covered) strand the turn's
+    // reasoning + sibling work tool output permanently. The lift overrides host
+    // protection patterns for recognized compress dialects too — required,
+    // since the MCP lane's hard-protection hook would otherwise pin
+    // mcp__bili__compress forever; host patterns for all other tools are
+    // unaffected.
+    const agedCompressCallIds = collectAgedCompressCallIds(
+      io.messages,
+      ctx.config,
+    );
+    const isExemptFold = (m: CoreMessage): boolean =>
+      !!m.toolCallId && agedCompressCallIds.has(m.toolCallId);
+    const protectedFn = (m: CoreMessage) =>
+      (hasUnrecoverableMediaPayload(m) ||
+      (hasProtection
         ? (pathProtectedCallIds
             ? isMessageProtectedWithPairing(
                 m,
@@ -1427,8 +1484,9 @@ const assignRefsNode: PipelineNode = {
                 pathProtectedCallIds,
                 failedCompressCallIds,
               )
-            : isMessageProtected(m, ctx.config, failedCompressCallIds))
-        : false);
+            : isMessageProtected(m, ctx.config, failedCompressCallIds)) ||
+          (latest ? isMessageLatestProtected(m, latest) : false)
+        : false)) && !isExemptFold(m);
     const refResult = assignRefs(io.messages, {
       existing: io.state.messageRefs,
       nextIndex: highestUsedIndex(io.state.messageRefs) + 1,
@@ -1706,6 +1764,9 @@ const nudgeNode: PipelineNode = {
           ...stamped.lastShownByTier,
           [nudge.tier]: ctx.tokenCount,
         };
+        // Rotation memory (#509): survives the compression-success reset so a
+        // compliant model draining raw ranges cannot restart every T1/T2 tie.
+        stamped.lastInjectedTier = nudge.tier;
       }
       // #5698: bank the offered tier-1 mass as the compliance denominator —
       // the first applyCompression after this fire compares its harvest
@@ -2454,12 +2515,11 @@ function resolveMinPressureBenefit(
 }
 
 /** Compressible amount for each tier. T1 = EFFECTIVE merged-range tokens —
- *  only ranges whose real char count >= minCompressRange count (avoids
- *  inflation from fragmentation; matches the apply-side gate, which counts
- *  raw `msg.text.length`, so a nudge never offers a range the kernel would
- *  atomically reject — see CompressibleRange.chars); T2 = total summary
- *  tokens of all active tier-1 blocks; T3 = total summary tokens of all
- *  active tier-2 blocks. */
+ *  only ranges whose token count >= minCompressRange count (avoids inflation
+ *  from fragmentation; matches the apply-side gate, which counts tokens via
+ *  countMessageTokens, so a nudge never offers a range the kernel would
+ *  atomically reject); T2 = total summary tokens of all active tier-1 blocks;
+ *  T3 = total summary tokens of all active tier-2 blocks. */
 function pendingByTier(
   state: CompressionState,
   recommendation: Recommendation | undefined,
@@ -2473,7 +2533,7 @@ function pendingByTier(
   const merged = recommendation?.recommendedRanges ?? [];
   const effective =
     minCompressRange > 0
-      ? merged.filter((r) => (r.chars ?? r.tokens * 4) >= minCompressRange)
+      ? merged.filter((r) => r.tokens >= minCompressRange)
       : merged;
   out[1] = {
     pending: effective.reduce((s, r) => s + r.tokens, 0),
@@ -2595,6 +2655,13 @@ function decideNudge(input: NudgeInput): NudgeDecision {
   // nudge.tierGrowthTokens.{t1,t2,t3} may pin each mass trigger independently;
   // each unset tier keeps its derived default (T1 = growth step, T2/T3 = the
   // shared multiplier threshold), so absent config decides byte-identically.
+  // On the growth path a count-ready tier is NEVER short-circuited behind a
+  // ready T1 (#509): slots alternate — T1 keeps first pick until it has gone
+  // (nudge.lastInjectedTier), then the count-ready tier with the oldest
+  // cadence stamp wins (never-shown = oldest; tie -> lower tier) — so an
+  // explicitly lowered trigger is heard in sessions whose raw pending stays
+  // high, and neither side starves even if the model keeps ignoring or
+  // complying with one of them.
   const tier2Threshold = Math.round(
     nudgeGrowthTokens * (config.nudge.tier2GrowthMultiplier ?? 1.5),
   );
@@ -2702,7 +2769,7 @@ function decideNudge(input: NudgeInput): NudgeDecision {
   if (pressure) {
     // High pressure: pick the tier with the MAX pending so pressure can route
     // to distillation when that reclaims the most tokens. Gated on effective
-    // pending (real chars >= minCompressRange for T1) so we never offer ranges
+    // pending (real tokens >= minCompressRange for T1) so we never offer ranges
     // the kernel would atomically reject. emergency vs over-limit only
     // changes the reason label/voice; truncate.threshold remains the
     // independent last resort when there is genuinely nothing to compress.
@@ -2742,6 +2809,29 @@ function decideNudge(input: NudgeInput): NudgeDecision {
           : `${label} T${best} distill: max pending ${bestPending} (T1 effective ${t1Eff}, T2 ${t2Pen}, T3 ${t3Pen}), usage ${Math.round(usage * 100)}%`;
     }
   } else if (growthReady) {
+    // Explicit count-triggered candidates (#509): reachable on the growth path
+    // REGARDLESS of t1Eff. The old T1-first short-circuit made an explicitly
+    // lowered tier2Trigger/tier3Trigger dead in any session whose raw
+    // compressible mass stayed >= nudgeGrowthTokens (billion-context-pi#628:
+    // 22 T1 blocks, t1Eff 100K-400K, zero T2 nudges across the session).
+    // Token-mass paths keep the legacy cascade below (implicit-vs-implicit,
+    // #379); with the default triggers (1000/2000) this pool stays empty ->
+    // byte-identical default behavior.
+    const countCandidates: CompressionTier[] = [];
+    if (config.tiers.enabled) {
+      if (t2CountReady) {
+        const lastShown = state.nudge.lastShownByTier[2] ?? 0;
+        if (lastShown === 0 || tokenCount - lastShown >= growthFloor) {
+          countCandidates.push(2);
+        }
+      }
+      if (t3CountReady) {
+        const lastShown = state.nudge.lastShownByTier[3] ?? 0;
+        if (lastShown === 0 || tokenCount - lastShown >= growthFloor) {
+          countCandidates.push(3);
+        }
+      }
+    }
     // #5698 stall escalation: while the T1 channel is proven non-draining,
     // a distill tier whose own mass qualifies may fire ahead of T1 — without
     // the normal `> t1Eff` dominance requirement (the treadmill state has
@@ -2770,6 +2860,37 @@ function decideNudge(input: NudgeInput): NudgeDecision {
         stallEscalated = true;
         injectedReason = `T2 distill ready: ${tiers[2]!.targetBlocks.length} tier-1 blocks (${t2Pen} tokens) >= ${tierThresholds[2]}${config.nudge.tierGrowthTokens?.t2 === undefined ? " (1.5x)" : ""}, usage ${Math.round(usage * 100)}%`;
       }
+    }
+    if (injectedTier === null && countCandidates.length > 0) {
+      // Slot rotation (#509): T1 keeps first pick until it has gone
+      // (lastInjectedTier !== 1 — fresh state, or the previous slot was a
+      // distill); then the slot hands to a count-ready tier, oldest cadence
+      // stamp first (never-shown = oldest, tie -> lower tier), and back to T1
+      // the next cycle. lastInjectedTier survives the compression-success
+      // reset, so a model that keeps draining raw ranges cannot restart every
+      // tie at T1 (the billion-context-pi#628 shape).
+      const t1Ready = t1Eff >= tierThresholds[1];
+      let chosen: CompressionTier;
+      if (t1Ready && (state.nudge.lastInjectedTier ?? null) !== 1) {
+        chosen = 1;
+      } else {
+        chosen = countCandidates[0]!;
+        let chosenStamp = state.nudge.lastShownByTier[chosen] ?? 0;
+        for (let i = 1; i < countCandidates.length; i++) {
+          const stamp = state.nudge.lastShownByTier[countCandidates[i]!] ?? 0;
+          if (stamp < chosenStamp) {
+            chosenStamp = stamp;
+            chosen = countCandidates[i]!;
+          }
+        }
+      }
+      injectedTier = chosen;
+      injectedReason =
+        chosen === 1
+          ? `T1 effective ${t1Eff} >= ${tierThresholds[1]}, growth ${growthSinceReference}, usage ${Math.round(usage * 100)}%`
+          : chosen === 2
+            ? `T2 distill ready: ${t2Count} tier-1 blocks >= tier2Trigger ${config.tiers.tier2Trigger} (${t2Pen} tokens), usage ${Math.round(usage * 100)}%`
+            : `T3 condense ready: ${t3Count} tier-2 blocks >= tier3Trigger ${config.tiers.tier3Trigger} (${t3Pen} tokens), usage ${Math.round(usage * 100)}%`;
     }
     if (injectedTier === null && t1Eff >= tierThresholds[1]) {
       injectedTier = 1;
@@ -2987,7 +3108,22 @@ function computeContextBreakdown(
   return { system, tool, summaries, code, text, total, growth };
 }
 
-function cloneState(state: CompressionState): CompressionState {
+// Deep-copies the view-latch map (same copy contract as the sync clone in
+// kernel/src/sync.ts). A for-of over Object.entries instead of
+// Object.fromEntries: compress.ts is in the verif guarded set
+// (verif/guarded-files.ts) and fromEntries is outside the verifiable subset.
+function cloneViewLatches(
+  viewLatches: Record<string, ViewLatchEntry> | undefined,
+): Record<string, ViewLatchEntry> | undefined {
+  if (viewLatches === undefined) return undefined;
+  const out: Record<string, ViewLatchEntry> = {};
+  for (const [ref, entry] of Object.entries(viewLatches)) {
+    out[ref] = { ...entry };
+  }
+  return out;
+}
+
+export function cloneState(state: CompressionState): CompressionState {
   return {
     blocks: state.blocks.map((block) => ({
       ...block,
@@ -3025,6 +3161,23 @@ function cloneState(state: CompressionState): CompressionState {
     // too — same contract as the sync clone (kernel/src/sync.ts); dropping it
     // re-arms the restamp on every applyCompression.
     refLedgerAligned: state.refLedgerAligned,
+    // #3939 ③②⑤/#3691/#3805: these latches must survive the fold clone — the
+    // post-fold reset below retires them ONLY when a fold actually lands
+    // (blocksCreated > 0). An all-no-op or rejected batch must return the
+    // input latches intact (the rollback contract: the returned state differs
+    // from input.state only in the #2362 dead-ref tombstones). Dropping them
+    // here would lose the latches on every non-folding applyCompression call:
+    // the truncation watermark re-evaluates (#3691 oscillation), migration
+    // tags re-stamp mid-history (#3805), transform output re-derives on
+    // still-cached carriers (#3939 ⑤).
+    emergencyTruncateLatch: state.emergencyTruncateLatch
+      ? state.emergencyTruncateLatch.map((e) => ({ ref: e.ref, text: e.text }))
+      : undefined,
+    renderDeferredRefs: state.renderDeferredRefs
+      ? [...state.renderDeferredRefs]
+      : undefined,
+    viewLatches: cloneViewLatches(state.viewLatches),
+    viewLatchConfigDigest: state.viewLatchConfigDigest,
     // #5608-C/#5608-B: the visibility mark and the honest-NULL arm ride the
     // fold clone with the same contract — losing either re-opens its window.
     // Conditional spread: legacy states carry neither key and must stay

@@ -38,11 +38,24 @@ export const WIRE_RULES: readonly WireRule[] = [
         provenance: "#8003: Codex Responses rejected Bili-truncated shell_completion notifications with invalid_request_error / code=empty_string at input[103].call_id. The client supplied no call_id; patchOriginalItem manufactured an empty string only after rewriting output. Codex's protocol test named_unpaired_function_call_output_round_trips_without_call_id preserves named outputs as external context. This rule rejects an explicit empty ID without inventing a requirement for an intentionally absent one.",
     },
     {
+        id: "WC-027",
+        wire: "google",
+        summary: "functionResponse.parts contains inlineData or fileData, never text; exact JSON $ref objects resolve to a unique displayName in the same response",
+        provenance: "Google FunctionResponsePart schema (https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/rest/Shared.Types/Content#FunctionResponsePart) and multimodal function responses (https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/tools/function-calling): media lives inside the function response; its structured response can reference a unique named part. Rescale annotations must stay outside FunctionResponsePart, preserving the structured response and its named media references.",
+    },
+    {
         id: "WC-026",
         wire: "responses",
         lane: "responses-sse",
         summary: "Responses text/content-part SSE events carry a non-negative integer content_index identifying the part inside the indexed output item",
         provenance: "OpenAI openai-node v6.26.0 requires content_index in ResponseTextDeltaEvent/ResponseTextDoneEvent/ResponseContentPartAddedEvent/ResponseContentPartDoneEvent (https://github.com/openai/openai-node/blob/v6.26.0/src/resources/responses/responses.ts); ResponseStream indexes output.content[event.content_index] (https://github.com/openai/openai-node/blob/v6.26.0/src/lib/responses/ResponseStream.ts). Reproduced against that official SDK: bili's synthesized messages, legacy stream-error completions and filtered text tails omitted indices, so finalResponse() rejected with 'missing content at index undefined'. Gates exercise the actual SDK in proxy/plugin paths and the emitted error frames; the fake validates its outgoing SSE frames with the same constraint.",
+    },
+    {
+        id: "WC-027",
+        wire: "responses",
+        lane: "agentrouter-content-rejected",
+        summary: "An explicit HTTP 400 content-blocked / agent_router_content_blocked verdict is terminal for the current request: preserve its diagnostic and request ID even when received by a compatibility retry; do not rewrite roles, probe the cache key, strip thinking or infer context overflow.",
+        provenance: "https://github.com/ranxianglei/billion-context/issues/6832: Codex Desktop / GPT-6 through bili 0.1.213 received the explicit verdict after committed compression, then a key-less probe failed again. The issue records the sanitized envelope; the matched content and upstream rule are unknown. This fake scripts the observed verdict, not a content-detection policy.",
     },
     {
         id: "WC-017",
@@ -94,6 +107,15 @@ export const WIRE_RULES: readonly WireRule[] = [
             'tool_addition / tool_removal content blocks are only valid inside a role:"system" message in messages[] — the same blocks under role:"user" are a 400; a mid-conversation system message must therefore round-trip with its role intact, never be re-emitted as user or merged into an adjacent user turn',
         provenance:
             'live probe 2026-10-20 (pi 1.3.0 + pi-subagents 0.79.2, api.anthropic.com, claude-haiku-5-5) through a master b156c02f proxy: pi declares tools activated mid-session as tool_addition blocks inside a mid-conversation role:"system" message; #3410\'s unknown-block passthrough kept the blocks but coreToAnthropic re-emitted the message as role:"user" → upstream 400 "messages.2.content: \'tool_addition\'/\'tool_removal\' blocks are only permitted within `role: "system"` messages". On v0.1.202 the blocks were silently dropped instead (tools never reached the model). Repair: kernel/src/wire/anthropic.ts keeps each wire system message whole on the rawAnthropicMessage sidecar and re-emits it verbatim.',
+    },
+    {
+        id: "WC-023",
+        wire: "openai-chat",
+        lane: "mistral",
+        summary:
+            "Mistral's /v1/chat/completions message schema forbids unknown fields — a strict-echo blank reasoning_content on an assistant tool-call message 422s with extra_forbidden; such gateways must never receive the injected field, and their own rejection of it is bili's veto evidence",
+        provenance:
+            "bili #5260 production 422 (pi 1.4.0 plugin-native through api.mistral.ai, model deepseek-v4-1-flash-1017, bili 0.1.209): the static /deepseek/i detection (#1027) made normalizeStrictEchoReasoning inject reasoning_content:'' on every assistant tool-call message; Mistral rejected the whole body with {\"type\":\"extra_forbidden\",\"loc\":[\"body\",\"messages\",5,\"assistant\",\"reasoning_content\"],\"msg\":\"Extra inputs are not permitted\"} on every tool-call turn, while the same session succeeded immediately after switching to mistral-large-4 (no name match). Repair: learn-on-failure veto in src/strict-echo.ts (isReasoningEchoForbiddenReject + session.metadata.strictReasoningEchoVeto), mirroring the #684/#762 positive learning.",
     },
     {
         id: "WC-016",
@@ -775,10 +797,42 @@ export function validateCodexResponsesWsCreate(body: unknown): string[] {
     return out;
 }
 
-/** WC-006, WC-018 on a Gemini generateContent/streamGenerateContent body. */
+/** WC-006, WC-018, WC-027 on a Gemini generateContent/streamGenerateContent body. */
 function validateGoogleBody(body: unknown, model?: string): string[] {
     const out: string[] = [];
     if (!isPlainObject(body)) return out;
+    if (Array.isArray(body.contents)) {
+        body.contents.forEach((content, i) => {
+            if (!isPlainObject(content) || !Array.isArray(content.parts)) return;
+            content.parts.forEach((part, j) => {
+                if (!isPlainObject(part) || !isPlainObject(part.functionResponse)) return;
+                const response = part.functionResponse;
+                const names = new Map<string, number>();
+                if (Array.isArray(response.parts)) {
+                    response.parts.forEach((media, k) => {
+                        const inline = isPlainObject(media) && isPlainObject(media.inlineData);
+                        const file = isPlainObject(media) && isPlainObject(media.fileData);
+                        if (!isPlainObject(media) || inline === file || "text" in media) {
+                            out.push(`WC-027 contents[${i}].parts[${j}].functionResponse.parts[${k}]: expected one inlineData or fileData media part, without text`);
+                            return;
+                        }
+                        const blob = (inline ? media.inlineData : media.fileData) as Record<string, unknown>;
+                        if (typeof blob.displayName === "string") names.set(blob.displayName, (names.get(blob.displayName) ?? 0) + 1);
+                    });
+                }
+                const pending = [response.response];
+                while (pending.length > 0) {
+                    const value = pending.pop();
+                    if (Array.isArray(value)) for (const item of value) pending.push(item);
+                    else if (isPlainObject(value)) {
+                        if (Object.keys(value).length === 1 && typeof value.$ref === "string") {
+                            if (names.get(value.$ref) !== 1) out.push(`WC-027 contents[${i}].parts[${j}]: image reference ${value.$ref} has no unique displayName in this function response`);
+                        } else for (const item of Object.values(value)) pending.push(item);
+                    }
+                }
+            });
+        });
+    }
     // WC-018: Vertex rejects a request whose user content carries plain
     // (unsigned, non-thought) text AFTER a functionResponse part — 400
     // "Requests ending with a model turn are not supported" (#3159). Runs
@@ -831,7 +885,7 @@ function validateGoogleBody(body: unknown, model?: string): string[] {
     return out;
 }
 
-export const VALIDATORS: Record<Wire, (body: unknown) => string[]> = {
+export const VALIDATORS: Record<Wire, (body: unknown, model?: string) => string[]> = {
     anthropic: validateAnthropicBody,
     "openai-chat": validateOpenAiChatBody,
     responses: validateResponsesBody,
@@ -847,7 +901,7 @@ export interface CapturedRequest {
 
 /** Lane-scoped fakes: a constraint that holds only on one client's or endpoint's lane lives in that lane's own
  *  fake, not in the wire's shared VALIDATOR (WC-017's rule-scoping precedent). */
-type FakeLane = "vertex-anthropic";
+type FakeLane = "vertex-anthropic" | "mistral" | "agentrouter-content-rejected";
 
 interface FakeUpstream {
     wire: Wire;
@@ -1031,12 +1085,41 @@ export function vertexErrorEnvelope(streaming: boolean, message: string): { stat
     return { status: 400, body: streaming ? JSON.stringify([err]) : JSON.stringify(err) };
 }
 
+/** WC-023, lane-scoped: Mistral's message schema has no reasoning_content field — bili's strict-echo blank
+ *  injection on assistant tool-call messages 422s with extra_forbidden (#5260). The shared openai-chat
+ *  VALIDATOR must not carry this clause: OpenAI itself accepts the field on thinking models. */
+export function validateMistralChatBody(body: unknown): string[] {
+    const out: string[] = [];
+    if (!isPlainObject(body)) return out;
+    const messages = body.messages;
+    if (!Array.isArray(messages)) return out;
+    messages.forEach((m, i) => {
+        if (isPlainObject(m) && "reasoning_content" in m)
+            out.push(`WC-023 messages[${i}]: reasoning_content is not a field of Mistral's message schema — 422 extra_forbidden "Extra inputs are not permitted" (#5260)`);
+    });
+    return out;
+}
+
+/** WC-023 lane: Mistral answers FastAPI-style 422 with a detail array — the exact envelope shape of the #5260
+ *  rejection (loc generalized to ["body"]; the field name rides in msg so the relay's veto predicate can read it). */
+function mistralErrorEnvelope(message: string): { status: number; body: string } {
+    return { status: 422, body: JSON.stringify({ detail: [{ type: "extra_forbidden", loc: ["body"], msg: message, input: "" }] }) };
+}
+
 const PATH_MATCHERS: Record<Wire, (url: string) => boolean> = {
     anthropic: (u) => u.startsWith("/v1/messages"),
     "openai-chat": (u) => u.startsWith("/v1/chat/completions"),
     responses: (u) => u.startsWith("/v1/responses"),
     google: (u) => /\/v1beta\/models\/[^/:]+:(streamGenerateContent|generateContent)/.test(u),
 };
+
+/** WC-026: a scripted upstream verdict; no inferred trigger words or content policy. */
+export function contentRejectionEnvelope(): { status: number; body: string } {
+    return { status: 400, body: JSON.stringify({ error: {
+        code: "content-blocked", type: "agent_router_content_blocked",
+        message: "Synthetic content rejection (request id: wc-content-01)",
+    } }) };
+}
 
 /** Start a deterministic fake upstream for one wire protocol on a random loopback port. */
 export async function startFakeUpstream(wire: Wire, opts?: {
@@ -1048,7 +1131,7 @@ export async function startFakeUpstream(wire: Wire, opts?: {
     const lane = opts?.lane;
     const requests: CapturedRequest[] = [];
     const violations: string[] = [];
-    const validate = lane === "vertex-anthropic" ? validateVertexAnthropicBody : VALIDATORS[wire];
+    const validate = lane === "vertex-anthropic" ? validateVertexAnthropicBody : lane === "mistral" ? validateMistralChatBody : VALIDATORS[wire];
     const pathOk = lane === "vertex-anthropic" ? (u: string) => vertexAnthropicPathInfo(u) !== null : PATH_MATCHERS[wire];
 
     const server = http.createServer((req, res) => {
@@ -1079,9 +1162,17 @@ export async function startFakeUpstream(wire: Wire, opts?: {
                 const env =
                     lane === "vertex-anthropic"
                         ? vertexErrorEnvelope(streaming === true, `wire-contract violation(s): ${found.join("; ")}`)
-                        : errorEnvelope(wire, `wire-contract violation(s): ${found.join("; ")}`);
+                        : lane === "mistral"
+                            ? mistralErrorEnvelope(`wire-contract violation(s): ${found.join("; ")}`)
+                            : errorEnvelope(wire, `wire-contract violation(s): ${found.join("; ")}`);
                 res.writeHead(env.status, { "content-type": "application/json" });
                 res.end(env.body);
+                return;
+            }
+            if (lane === "agentrouter-content-rejected") {
+                const rejection = contentRejectionEnvelope();
+                res.writeHead(rejection.status, { "content-type": "application/json" });
+                res.end(rejection.body);
                 return;
             }
             const p = isPlainObject(parsed) ? parsed : {};

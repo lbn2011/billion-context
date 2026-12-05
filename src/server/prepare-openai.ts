@@ -5,8 +5,8 @@ import { recordNudgeInject } from "../cache-ledger.js";
 import { coreToOpenai, injectOpenaiSystem, openaiToCore, type BiliMessage, type OpenAIMessage, type OpenAIRequestBody, type OpenAITool } from "acp-kernel/wire";
 import type { CompressReasoningConfig } from "../reasoning-drop.js";
 import type { ProxyOptions } from "../config.js";
-import { effectivePromptCacheRouting, resolveStrictReasoningEcho } from "../config.js";
-import { currentCalibrationFactor, hardenOpenaiAssistantContent, systemToUser } from "../util.js";
+import { effectivePromptCacheRouting } from "../config.js";
+import { effectiveCalibration, hardenOpenaiAssistantContent, hardenOpenaiToolCallArguments, systemToUser } from "../util.js";
 import { conversationHeaderSource, resolveRelayAffinityPck } from "../session-id.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER, applyMsgSeqStamps, incomingSeqsOf, validateMsgSeqs, wirePinGroups } from "../msgid-pin.js";
 import { applyDshEventTimes, pluginAgentHeader, reconcilePluginFoldCallIds } from "../plugin.js";
@@ -21,9 +21,9 @@ import { applyFoldTaintToTurn } from "../fold-taint.js";
 import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode, type FoldReconcileResult } from "../fold-reconcile.js";
 import { maybeSnapshotView, probeTranscriptAlignment } from "./snapshot-render.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
-import { nudgeSuppressed } from "../session-self-heal.js";
-import { breakerRescueGrant, compressBreakerArmed, gateRefusalDamperArmed, withBreakerRescueSuffix } from "../stream.js";
-import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, coveredRealHistoryIds, detectUnannouncedHistoryRewrite, foldCoverage, markCompactionBoundary, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type Session } from "../session.js";
+import { nudgeInjectionBlocked } from "../net-progress-guard.js";
+import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../stream.js";
+import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, coveredRealHistoryIds, detectUnannouncedHistoryRewrite, foldCoverage, markCompactionBoundary, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type PendingRetrieval, type Session } from "../session.js";
 import { getStore } from "../persist.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
 import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
@@ -51,7 +51,11 @@ import { buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, Env
 import { applyImageRescalePass } from "../image-rescale.js";
 import { clampOutgoingOutput, countSystemAndToolsTokens, emergencyNudgeArmed, emergencyNudgeForConfig } from "./budget.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
-import { injectOpenaiTool, injectTool, renderSessionMemoryToc } from "./inject.js";
+import { stripTraeCodeNativeCompactInstruction } from "./traecode-compact.js";
+import { looksLikeNativeCompactionRequest } from "./native-compact-shape.js";
+import { buildOpenaiCompactForgeBody } from "./openai-compact-forge.js";
+import { codexCompactGate, mergeForgedSummaries } from "../codex-compact.js";
+import { injectOpenaiTool, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
 import { featureEnabled } from "../rollout.js";
 import { recordEgressTurn, EgressAuthorityRejectError, EgressIdentityFaultError, EgressInvariantFaultError } from "../storage/egress-record.js";
@@ -258,7 +262,20 @@ export async function prepareOpenai(
     // acp loop is structurally unreachable (same reasoning as DSH #3177) — the
     // model-side compress surface (tools + standing prompt + nudge) is off.
     const zedLane = req.headers["x-bili-zed-lane"] !== undefined;
-    const shouldInject = opts.compress.injectTool && !isTitleGen && !zedLane;
+    // #2411 Class A: a host-native compaction request (the host's summarization
+    // template as last user message) IS a compression act — bili stands down its
+    // whole compression surface for that turn. Live evidence: on 11/17 captured
+    // compactions the outbound system was sys_char 11417 = 69 host chars +
+    // 11346 of bili's own compress doctrine, directly contradicting the host's
+    // "output only a summary" instruction, plus 6890 chars of compress tool
+    // schema the call must not use. Detection fails open — anchors + evidence in
+    // src/server/native-compact-shape.ts.
+    const nativeCompact = looksLikeNativeCompactionRequest(parsed);
+    if (nativeCompact && session.metadata.nativeCompactSuppressed !== true) {
+        session.metadata.nativeCompactSuppressed = true;
+        log("info", `[${sessionId}] host-native compaction request detected (summarization template as last user message) — ACP compression surface stood down for this turn (#2411)`);
+    }
+    const shouldInject = opts.compress.injectTool && !isTitleGen && !zedLane && !nativeCompact;
     const injectTools = shouldInject && !pluginMode;
     // #3177: DSH registers bili's ACP tools host-scope (invisible to the preset
     // agent — 0/3939 request headers carry them), so model-driven compression is
@@ -351,6 +368,25 @@ export async function prepareOpenai(
     // the window's logical view, so report zero wall time for THIS turn (#6018).
     const markerCounts = wpHit !== undefined ? { ...wpHit.markerCounts, strippedMs: 0 } : stripRawStage(parsed, "openai");
     logRawStripCounts(markerCounts, log, sessionId);
+    // #2411 Phase 1: TRAE Code's native auto-compact instruction ("the system
+    // will automatically compress prior messages…") reaches the model in the
+    // SAME request as bili's injected compress philosophy — two mutually
+    // exclusive "who compresses" stories. Neutralize it exactly when bili
+    // presents its own compression surface (injectTools), so the model sees one
+    // philosophy; runs BEFORE openaiToCore so kernel state and every rebuilt
+    // view carry the clean system. Evidence-permitlist match on the tracked
+    // sentence (src/server/traecode-compact.ts). No opt-out knob for now —
+    // behavior first, escape hatch only if users ask (dsh-guard rollout order).
+    if (injectTools) {
+        const trae = stripTraeCodeNativeCompactInstruction(parsed.messages);
+        if (trae.neutralized > 0 && session.metadata.traeCompactNeutralized !== true) {
+            session.metadata.traeCompactNeutralized = true;
+            log("info", `[${sessionId}] traecode native auto-compact instruction neutralized (${trae.neutralized} system message line(s)) — single compression philosophy now (#2411)`);
+        } else if (trae.shapeDrift && session.metadata.traeCompactShapeDrift !== true) {
+            session.metadata.traeCompactShapeDrift = true;
+            log("warn", `[${sessionId}] traecode tracked compact sentence present but line shape drifted — NOT neutralized; refresh TRAE_NATIVE_COMPACT_SENTENCE from a fresh dump (#2411)`);
+        }
+    }
 
     // #5874 P2-final: in-request snapshot flush verdict (set after processTurn,
     // read at end-of-prepare to decide whether the debounce still needs a shot).
@@ -361,6 +397,7 @@ export async function prepareOpenai(
     // Envelope identity for the eg_debug ids plane (discussions/7978) — hoisted
     // the same way; `env` itself is scoped to the try.
     let envDebug: { cmd: "create" | "append"; anchorId?: string; entries: number } | undefined;
+    let openaiTransformOk = true;
     try {
         // Plugin envelope (discussions/7978, v5) — MINIMAL BODY (owner
         // ruling 2026-11-30): an envelope session's body carries ONLY
@@ -791,13 +828,11 @@ export async function prepareOpenai(
         // placement and conditions as the Responses lane (#3587).
         if (pluginMode && !isTitleGen) reconcilePluginFoldCallIds(session, msgs);
         const foldMode = resolveFoldReconcileMode(process.env, opts.compress.reconcile);
-        // #5664: the render lane skips the stored-row walk itself — its fold
-        // coverage rides the audit/full path; the one consumer below is gated
-        // on the same non-null.
-        const reconcileOutcome: FoldReconcileResult | null = renderFast === null
-            ? reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount, storedMessages: foldMode === "off" ? undefined : storedMessagesFor(session, sessionId, msgs), storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId) })
-            : null;
-        if (!isTitleGen) noteSystemPromptFingerprint(session, systemText, { sessionId, log });
+        const reconcileOutcome = reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount, storedMessages: foldMode === "off" ? undefined : storedMessagesFor(session, sessionId, msgs), storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId) });
+        // Native compaction requests carry the host's summarization system —
+        // a one-off side shape that must not perturb the conversation's
+        // fingerprint record (same rationale as the title-gen skip).
+        if (!isTitleGen && !nativeCompact) noteSystemPromptFingerprint(session, systemText, { sessionId, log });
         // #1195: pre-turn snapshot of the fold's covered ids — syncBlocks inside
         // processTurn may deactivate fully-drifted blocks, erasing them.
         const foldCoveredBefore = session.stats.pendingFoldUsage === true
@@ -948,7 +983,7 @@ export async function prepareOpenai(
         // counter on the same round, so at most ONE legacy advisory punches
         // through per DECIDE_FALLBACK_THRESHOLD consecutive decision failures.
         const decideFallbackOverride = decideTier1Arm && ladderMode(session.metadata) === "fallback";
-        const nudgeEligible = opts.compress.injectNudge && !!turn.nudge && laneDecisions.compressSurfaceOn && (!nudgeSuppressed(session) || decideFallbackOverride) && !compressBreakerArmed(session) && !(autoFoldEngaged(loopConfig, session) && growthFoldingArmed(loopConfig, undefined, autoFoldFloor(session)));
+        const nudgeEligible = opts.compress.injectNudge && !!turn.nudge && laneDecisions.compressSurfaceOn && (!nudgeInjectionBlocked(session) || decideFallbackOverride) && !compressBreakerArmed(session) && !(autoFoldEngaged(loopConfig, session) && growthFoldingArmed(loopConfig, undefined, autoFoldFloor(session)));
         // #3461: pressure admitted by every standing gate but held by the backoff
         // is still an active nudge round — self-heal credit (#2155/#3004) must
         // not starve because we chose not to re-inject this round.
@@ -977,7 +1012,7 @@ export async function prepareOpenai(
             hasNudgePlan: !!turn.nudge,
             compressSurfaceOn: laneDecisions.compressSurfaceOn,
             compactionTrigger: false,
-            suppressionBypassed: !nudgeSuppressed(session) || decideFallbackOverride,
+            suppressionBypassed: !nudgeInjectionBlocked(session) || decideFallbackOverride,
             breakerArmed: compressBreakerArmed(session),
             breakerRescue: breakerRescueGrant(session, modelWantsIt),
             autoFoldEngaged: autoFoldEngaged(loopConfig, session),
@@ -1106,12 +1141,9 @@ export async function prepareOpenai(
         if (openaiSystemText) sysParts.push(openaiSystemText);
         let acpStandingText = "";
         let acpStandingPushed = false;
-        if (laneDecisions.compressSurfaceOn) {
-            acpStandingText = withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(buildCompressSystemPrompt(prompts, messageTimestampSections(conversationPromptSections(surface?.promptSections, externalSummaryEnabled(config)))), externalSummaryEnabled(config)), visibilityMarkers), laneDecisions.mcpDialect, blockOpsActive));
-            sysParts.push(acpStandingText);
-            acpStandingPushed = true;
-        }
-        else if (!isTitleGen && !knobRenderNone()) {
+        if (laneDecisions.compressSurfaceOn) { sysParts.push(withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(buildCompressSystemPrompt(prompts, messageTimestampSections(conversationPromptSections(surface?.promptSections, externalSummaryEnabled(config)))), externalSummaryEnabled(config)), visibilityMarkers), laneDecisions.mcpDialect, blockOpsActive))); acpStandingPushed = true; }
+        // #2411: native compaction turns must carry only the host system text.
+        else if (!isTitleGen && !nativeCompact && !knobRenderNone()) {
             // #1881: the NEVER-echo prohibition follows the rendered tags, not the tool switch.
             const tagsOnly = buildAcpTagsOnlyPrompt("function", prompts, messageTimestampSections(surface?.promptSections));
             if (tagsOnly) { sysParts.push(tagsOnly); acpStandingPushed = true; }
@@ -1218,8 +1250,12 @@ export async function prepareOpenai(
                 const ranges = turn.nudge.compressibleRanges ?? [];
                 // Mirror the post-try strict-echo repair on the stable prefix so
                 // the side call's bytes match the main request's cache line.
-                const stable = normalizeStrictEchoReasoning([...rebuiltMessages], isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed), strictEchoConfigured), log, sessionId);
-                const sideBody: Record<string, unknown> = { ...parsed, messages: [...stable, { role: "developer", content: buildDecisionPrompt(ranges) }], tools: toolsOut as OpenAITool[] | undefined, stream: false };
+                const stablePrefix = normalizeStrictEchoReasoning([...rebuiltMessages], isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed)), log, sessionId);
+                // #5534: the main-body args guard below runs AFTER this branch —
+                // repair the side call's prefix here too, or a poisoned prefix
+                // 500s every decide round-trip on strict-JSON upstreams.
+                const stable = hardenOpenaiToolCallArguments(stablePrefix, log, sessionId);
+                const sideBody: Record<string, unknown> = { ...parsed, messages: [...stable, { role: "user", content: buildDecisionPrompt(ranges) }], tools: toolsOut as OpenAITool[] | undefined, stream: false };
                 sideBody[typeof (parsed as Record<string, unknown>).max_completion_tokens === "number" ? "max_completion_tokens" : "max_tokens"] = decide.maxTokens;
                 delete sideBody.prompt_cache_retention;
                 applyDecisionReasoningPolicy("openai", sideBody, decide.reasoning ?? "strip");
@@ -1283,25 +1319,25 @@ export async function prepareOpenai(
         // #8098: a server-side egress invariant fault is a loud 500 — the
         // generic forward below would serve the client's bytes on a regression.
         if (err instanceof EgressInvariantFaultError) throw err;
-        if (err instanceof EgressInvariantError) throw err; // H+UD write-time invariant: loud 5xx, the stamped history survives intact (#8098)
+        openaiTransformOk = false;
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
         processedMessages = [];
     }
 
     // #762: repair the strict-echo rejection class BEFORE the sentinel sees
     // the array — a normalized body must not fire its own canary.
-    rebuiltMessages = normalizeStrictEchoReasoning(rebuiltMessages, isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed), strictEchoConfigured), log, sessionId);
+    rebuiltMessages = normalizeStrictEchoReasoning(rebuiltMessages, isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed)), log, sessionId);
+    // #5534: last line of defense for strict-JSON upstreams — a latch replay
+    // can land clipped prose into a tool-call core's text (= arguments JSON).
+    // Covers BOTH paths: kernel-processed and the catch fallback above (which
+    // forwards parsed.messages verbatim, poison included).
+    rebuiltMessages = hardenOpenaiToolCallArguments(rebuiltMessages, log, sessionId);
     const rebuilt: OpenAIRequestBody = { ...parsed, messages: rebuiltMessages, tools: toolsOut as OpenAITool[] | undefined };
     warnReasoningPairs(rebuiltMessages, log, sessionId);
-    // #5664 review (round 2): the rw.*Cum cumulants already cover the last F
-    // frozen rows, which the per-turn estimate terms re-price from
-    // processedMessages — feed only the NEW tail past F into those terms (and
-    // subtract the frozen window from the clamp base), or every green round
-    // double-counts a whole window.
-    const rf = renderFast;
-    const rfTail = rf !== null ? processedMessages.slice(Math.min(rf.F, processedMessages.length)) : processedMessages;
-    const rfFrozenEst = rf !== null ? estimateCoreMessages(rf.rw.rowsParsed.slice(Math.max(0, rf.rw.rows.length - rf.F)) as CoreMessage[]) : 0;
-    clampOutgoingOutput(rebuilt as Record<string, unknown>, typeof (parsed as Record<string, unknown>).max_completion_tokens === "number" ? "max_completion_tokens" : "max_tokens", { systemText: openaiSystemText, tools: toolsOut, processedMessages: rfTail, inputEstBaseTokens: rf !== null ? Math.max(0, rf.rw.textCum - rfFrozenEst) : undefined, lastInputTokens: session.stats.lastInputTokens, lastInputTokensSource: session.stats.lastInputTokensSource, nativeWindow, headroomWindow: config.modelContextLimit, imageTokens: renderFast !== null ? renderFast.rw.imgCum + renderedImageDelta : imageReserveFor(session, "openai", rebuilt, opts, billingUpstream ?? upstreamOrigin), kFactor: currentCalibrationFactor(session.stats, session.metadata?.lastModel), kOrigin: session.stats.calibratedEstimateOrigin, origin: billingUpstream ?? upstreamOrigin, knownOutputCeiling: resolveKnownOutputCeiling(req.headers, parsed as Record<string, unknown>, opts.routes, billingUpstream ?? upstreamOrigin, opts.sessionHeader, modelIdOf(parsed)) }, sessionId, log, (c) => { session.stats.lastOutputClamp = { ...c, at: Date.now() }; });
+    // #5370: ring k̂ first, provisional overflow-stated bias when the ring has
+    // nothing applicable to this route.
+    const calibration = effectiveCalibration(session.stats, session.metadata?.lastModel, billingUpstream ?? upstreamOrigin);
+    clampOutgoingOutput(rebuilt as Record<string, unknown>, typeof (parsed as Record<string, unknown>).max_completion_tokens === "number" ? "max_completion_tokens" : "max_tokens", { systemText: openaiSystemText, tools: toolsOut, processedMessages, lastInputTokens: session.stats.lastInputTokens, lastInputTokensSource: session.stats.lastInputTokensSource, nativeWindow, headroomWindow: config.modelContextLimit, imageTokens: imageReserveFor(session, "openai", rebuilt, opts, billingUpstream ?? upstreamOrigin), kFactor: calibration.k, kOrigin: calibration.origin, origin: billingUpstream ?? upstreamOrigin, ledgerFloorTokens: dshLedgerFloorTokens(session.metadata), knownOutputCeiling: resolveKnownOutputCeiling(req.headers, parsed as Record<string, unknown>, opts.routes, billingUpstream ?? upstreamOrigin, opts.sessionHeader, modelIdOf(parsed)) }, sessionId, log, (c) => { session.stats.lastOutputClamp = { ...c, at: Date.now() }; });
     // prompt_cache_retention is an OpenAI-host-only cache directive; the dsh
     // launcher forces PI_CACHE_RETENTION=long (for the session-id
     // prompt_cache_key) which makes the client also emit it. Third-party
@@ -1339,15 +1375,20 @@ export async function prepareOpenai(
         (rebuilt as Record<string, unknown>).stream_options = { include_usage: true };
     }
     // #532: title-gen side requests carry their own tiny system and would
-    // clobber the conversation's measured overhead — skip them.
-    if (!isTitleGen && openaiOutboundSystem !== undefined) {
+    // clobber the conversation's measured overhead — skip them. #2411 Class A:
+    // native compaction requests are the same class (69-char host system, zero
+    // tools) — measuring them would record near-zero overhead against a full
+    // conversation.
+    if (!isTitleGen && !nativeCompact && openaiOutboundSystem !== undefined) {
         session.metadata.systemPromptTokens = countSystemAndToolsTokens(openaiOutboundSystem, toolsOut);
     }
     // #728: record this turn's outbound payload upper bound as the fallback
     // token source for upstreams that never report usage (see effectiveTokenCount).
     // Title-gen side requests are skipped like the overhead row above — their
-    // tiny payload would clobber the conversation's measurement.
-    if (!isTitleGen) {
+    // tiny payload would clobber the conversation's measurement. #2411 Class A:
+    // native compaction payloads are one-off outliers (full history + template)
+    // and would feed the k̂ learning pair a non-steady-state sample.
+    if (!isTitleGen && !nativeCompact) {
         // One tree walk shared by both calibers (see the anthropic lane).
         // #5664: render-lane rounds bound every walk to the new tail — the
         // frozen prefix basis rides the persistent per-plane cumulants (cast
@@ -1554,7 +1595,25 @@ export async function prepareOpenai(
         const ack = buildAck(sessionId);
         if (ack !== undefined) wpResponseHeaders = { ...(wpResponseHeaders ?? {}), [ENV_ACK_HEADER]: ack };
     }
-    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, processedMessages, originalMessages, judgeBaseline, protocol: "openai", stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, openaiSystemText, systemNotes: sysNotes, renderTags: renderStrategy, responseExtraHeaders: wpResponseHeaders, envDebug, dropReasoning: (msgs: BiliMessage[]) => applyReasoningDrop(msgs, reasoningPlan, log, sessionId) } as Prepared;
+    // #2411 Stage B: a host-native compaction request with healthy ACP state
+    // gets bili's own fold summaries served AS the completion — upstream never
+    // contacted (zero-egress contract, codexForge class). E2 capture proved the
+    // backend answer to this request shape is an ordinary chat completion, so
+    // the forge is a standard SSE/JSON pair (src/server/openai-compact-forge.ts).
+    // No active block yet → gate fails → honest passthrough (nothing folded to
+    // hand off). Captured summaries are append-only deduped per session so a
+    // second compaction in the same session hands off everything folded so far.
+    let nativeCompactForge: Prepared["nativeCompactForge"];
+    if (nativeCompact && openaiTransformOk && codexCompactGate(session, config.modelContextLimit, true)) {
+        const prevForged = session.metadata.nativeCompactForgedSummaries as string[] | undefined;
+        const captured = mergeForgedSummaries(prevForged, session.state.blocks);
+        if (captured.length !== (prevForged?.length ?? 0)) session.metadata.nativeCompactForgedSummaries = captured;
+        const est = estimateCoreMessagesUpper(originalMessages) + countSystemAndToolsTokens(openaiSystemText || "", []);
+        const total = Math.max(session.stats.lastInputTokens, est, 1);
+        nativeCompactForge = buildOpenaiCompactForgeBody(captured.join("\n\n"), typeof parsed.model === "string" ? parsed.model : "gpt", { inputTokens: total, outputTokens: 0, totalTokens: total }, stream);
+        log("info", `[${sessionId}] host-native compaction intercepted; forged ${stream ? "SSE" : "JSON"} completion with ${captured.length} block summary(s), upstream not contacted (#2411)`);
+    }
+    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, attachedRetrievals, attachedRetrievalNoteIds, processedMessages, originalMessages, judgeBaseline, protocol: "openai", stream, compressInjected: injectTools, nativeCompact, nativeCompactForge, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, openaiSystemText, systemNotes: sysNotes, renderTags: renderStrategy, responseExtraHeaders: wpResponseHeaders, envDebug, dropReasoning: (msgs: BiliMessage[]) => applyReasoningDrop(msgs, reasoningPlan, log, sessionId) } as Prepared;
 }
 
 /** Append the ephemeral nudge to a Gemini `contents` array. Gemini is

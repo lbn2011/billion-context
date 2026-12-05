@@ -104,12 +104,13 @@ import { reapOrphanBlocks } from "./orphan-gc.js";
 import { conflictScanEnabled, isDesignBenign, scanClientPlugins, sniffScanClient } from "./thirdparty-scan.js";
 import { clearConflictEvents, recordConflict, summarizeConflicts } from "./conflict-watch.js";
 import { getStore, setGlobalSessionCommitListener } from "./persist.js";
-import { log as loggerLog, configureLogger, getLogPath, closeLogger, isStreamWriteError, isBenignSocketRaceError, enterSessionContext, muteStderrLeg, onFileLegLive, shouldMuteStderrLegAfterFileLive, logTimestamp } from "./logger.js";
+import { log as loggerLog, configureLogger, getLogPath, closeLogger, isStreamWriteError, isBenignSocketRaceError, isUpstreamTerminated, describeUpstreamTerminated, enterSessionContext, muteStderrLeg, onFileLegLive, shouldMuteStderrLegAfterFileLive, logTimestamp, setAbortOrigin, getAbortOrigin, abortMidStreamLine } from "./logger.js";
 import { kernelWarnSink } from "./kernel-warn-channel.js";
 import { configureLogRetention } from "./log-retention.js";
 import { configFile, defaultLogFile, sessionsDir, stateDir } from "./paths.js";
 import { atomicWriteInstanceFile, clearProxyInstanceFile, classifySameLanePeer, entryShape, findPresentUnverifiedSameLaneTwin, findSameLanePredecessor, findVerifiedSameLaneTwin, isPidAlive, listInstances, markPortReleased, probePid, readProxyInstanceFile, registerInstanceAndWarn, resolveOwnFingerprint, sameInstanceShape, SPAWN_FINGERPRINT_ENV, unregisterInstance, warnOnNewPeers, writeSpawnPortLog, type InstanceShape, type PidProbe, type ProxyInstanceFile, type RegistryEntry, type SameLanePeer } from "./instance.js";
 import { createServedMarkerWriter, peerStillContests, processStartMs, reapStaleWriterMarkers, writerMarkerDir, type ServedMarkerWriter } from "./served-markers.js";
+import { hotAdoptionProbe, setHotAdoptionProbe } from "./adoption-guard.js";
 import { recordSplitBrainContest, registerSplitBrainEvidenceCheck } from "./storage/runtime-status.js";
 import { unrefIntegrityWorkers } from "./storage/integrity-check.js";
 import { holderProbeOrigin, mayClobberPointer, probeHolderForHint, probeOwnerInfo, resolvePortClaim, verifyEntryOwnsPort } from "./port-owner.js";
@@ -135,7 +136,7 @@ import { consumePluginRegisterFor, flushConversations, handlePluginCompact, hand
 import { setupMitm, readMitmUpstream, getBlindTunnelStats, liveBlindTunnels, MITM_RAW_SOCKET_KEY } from "./mitm.js";
 import { evaluateChain, extractChainCarriers, stripEmbeddedChainCarriers } from "./chain-checkpoint.js";
 import type { BiliMessage } from "acp-kernel/wire";
-import { appendSystemText, applyEstimateCalibration, currentCalibrationFactor, BILI_PASSTHROUGH_HEADER, BILI_PLUGIN_BYPASS_HEADER, hardenOpenaiAssistantContent, isLoopbackAddress, MIN_ASSUMED_WINDOW_TOKENS, normalizeUpstreamOrigin, reserveOutputHeadroom, resolveOutputHeadroomCap, shouldReserveOutputHeadroom, systemToUser, strippedResponseIdWarning, type WireProtocol } from "./util.js";
+import { appendSystemText, applyEstimateCalibration, effectiveCalibration, BILI_PASSTHROUGH_HEADER, BILI_PLUGIN_BYPASS_HEADER, hardenOpenaiAssistantContent, isLoopbackAddress, MIN_ASSUMED_WINDOW_TOKENS, normalizeUpstreamOrigin, reserveOutputHeadroom, resolveOutputHeadroomCap, shouldReserveOutputHeadroom, systemToUser, strippedResponseIdWarning, type WireProtocol } from "./util.js";
 
 import { BILI_TUNNEL_HEADER, checkTunnelDestination, classifyIp, isLoopbackHostHeader, localMachineIps, normalizeIpLiteral, parseIpLiteral, tunnelAllowlistFromEnv } from "./tunnel-guard.js";
 
@@ -172,7 +173,7 @@ import { installWebSocketBridge } from "./ws-bridge.js";
 import { codexResponsesCodec, responsesCodec } from "./responses-ws.js";
 import { demoteGate, hasLeakedBiliToolsOnly, isSideRequest, outputBudgetField, resolveSideLane, restoreOutputBudget, SIDE_REQUEST_MAX_TOKENS, sideRequestGuard, stripLeakedBiliTools } from "./server/side-request.js";
 import { DSH_COMPACTION_SHAPE_MSGS, dshCompactionRefusal, isDshCompactionCall } from "./server/dsh-compaction-guard.js";
-import { clampOutgoingOutput, countSystemAndToolsTokens, emergencyNudge, estimateInputTokens, estimateWireOverhead, projectThinkingMass, readOutputBudget } from "./server/budget.js";
+import { clampOutgoingOutput, countSystemAndToolsTokens, emergencyNudge, estimateInputTokens, estimateWireOverhead, estimateWireOverheadBytes, projectThinkingMass, readOutputBudget } from "./server/budget.js";
 import { pipeThrough } from "./server/stream-io.js";
 import { artifactSeedHit, detectAcpArtifacts } from "./server/chain-artifacts.js";
 import { droppedOpenaiParts } from "./wire-drop-warn.js";
@@ -190,6 +191,12 @@ export { forward } from "./server/relay.js";
 // semantics preserved: recordChainVerdict returns true on the first verdict
 // for a session. Re-exported under the old names for tests.
 export { WARNED_CHAIN_SESSION_CAP, _resetChainVerdictsForTest as _resetChainWarningsForTest, _chainVerdictMapForTest as _chainWarnSetForTest } from "./plugin.js";
+
+// #5716 test seam: harnesses that model restart handover without sending
+//  SIGTERM dispose the most recent in-process writer so its marker records
+//  a graceful stop — the handover evidence the hot-adoption guard consumes.
+let latestServedWriter: ServedMarkerWriter | undefined;
+export function _disposeServedWriterForTest(): void { latestServedWriter?.dispose(); }
 
 // #1205: sessions already warned about codec-dropped content parts (e.g.
 // DeepSeek Files API file refs) — one warn per session per distinct type-set;
@@ -342,6 +349,34 @@ export function resolveUpstream(_opts: ProxyOptions, reqUrl: string, req?: http.
     return undefined;
 }
 
+// #5211: origin-form request shape gate. When resolveUpstream returns undefined
+// (bare path — no /bili/ tunnel, no absolute form, no MITM socket), the client
+// pointed its base URL at the proxy port itself, and forwardUpstreamUrl splices
+// the path onto opts.upstream. Splicing an UNRELATED local API path (a host's
+// private endpoint mistargeted at the proxy port, e.g. dsh-im's
+// /api/dsh-im/delivery/messages) would ship that caller's private payload to a
+// third-party upstream it never chose — a privacy leak (#5211). Only paths that
+// ARE model traffic may ride the splice: the protocol table's shapes anchored
+// at the root of the base URL (a provider API mounted on the proxy origin is
+// root-relative by construction), the Google/Vertex model-in-path shapes, and
+// the model-discovery endpoints. Anything else is refused locally with a 404.
+// Deliberately stricter than the client-side isModelApiUrl (which matches any
+// trailing /messages segment): this predicate guards what LEAVES the machine.
+// Prefixed bases (/x/v1/messages) and exotic endpoints keep working through
+// the existing escape hatches unchanged: /bili/<full-url>, providers.*
+// declarations for the destination, or passthrough marks.
+const ORIGIN_FORM_MODEL_PATH = /^\/(?:v\d+\/)?(?:messages|chat\/completions|llm_raw_chat|responses)(?:\/compact)?\/?$/;
+export function isModelTrafficOriginFormPath(path: string): boolean {
+    const p = path.split("?", 2)[0];
+    if (ORIGIN_FORM_MODEL_PATH.test(p)) return true;
+    // Anthropic /v1/messages/count_tokens: first-class model traffic per
+    // isCountTokensRequest; NOT covered by ORIGIN_FORM_MODEL_PATH above.
+    if (/^\/(?:v\d+\/)?messages\/count_tokens\/?$/.test(p)) return true;
+    if (/^\/(?:v\d+\/)?models\/?$/.test(p)) return true;
+    if (googlePathKind(p) !== null) return true;
+    return vertexAnthropicModelFromPath(p) !== undefined;
+}
+
 // #806: request-scoped IDLE watchdog. A wedged request (accepted, logged
 // "forward", then never dispatched/answered) had NO deadline of its own —
 // undici timeouts don't apply across CONNECT tunnels and bili's fetch timer
@@ -400,12 +435,12 @@ function armRequestWatchdog(req: http.IncomingMessage, res: http.ServerResponse,
     const fire = (): void => {
         timer = undefined;
         if (res.writableEnded || res.destroyed || !res.socket || res.socket.destroyed) return;
-        const idleSecs = Math.round((Date.now() - lastWriteAt) / 1000);
-        const ageSecs = Math.round((Date.now() - startedAt) / 1000);
-        const ct = res.getHeader("content-type");
-        const ctStr = ct ? String(ct).split(";")[0].trim() : "none";
-        const bytes = res.socket ? res.socket.bytesWritten : 0;
-        log("error", `[watchdog] ${req.method ?? "?"} ${maskUrlForLog(req.url ?? "")} stall-abort idle=${idleSecs}s age=${ageSecs}s budget=${Math.round(budgetMs / 1000)}s upstreamCt=${ctStr} bytes=${bytes} — closing the request so the client can fail fast instead of hanging forever`);
+        const secs = Math.round((Date.now() - startedAt) / 1000);
+        log("error", `[watchdog] ${req.method ?? "?"} ${maskUrlForLog(req.url ?? "")} produced no output for ${secs}s (idle budget ${Math.round(budgetMs / 1000)}s) — closing the request so the client can fail fast instead of hanging forever`);
+        // #7661: this aborts the CLIENT's controller (requestAborts), so the
+        // dispatch catch mislabels it "client aborted mid-stream" without the tag.
+        // Bili-initiated (idle watchdog), not a client hangup.
+        setAbortOrigin(res, "bili-internal");
         requestAborts.get(res)?.abort();
         try {
             if (!res.headersSent) {
@@ -959,7 +994,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             // With the client already gone it is logged as info instead of
             // feeding the context-free [error] AbortError storm.
             const clientAbort = (e?.name === "AbortError" || /abort/i.test(String(e?.message ?? ""))) && (res.destroyed || res.writableEnded);
-            if (clientAbort) log("info", `client aborted mid-stream: ${msg}`);
+            if (clientAbort) log("info", abortMidStreamLine(msg, getAbortOrigin(res)));
             // #2465/#5663: classified transport deaths are already fully described on
             // one line (kind/code/errno/syscall/address/hint) — stack frames were pure
             // noise in field EHOSTUNREACH storms (305 failures × 7).
@@ -967,6 +1002,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             // #4254: a deliberate circuit-breaker fail-fast logs nothing here — the
             // throttled [warn] at the throw site is the canonical record, so one dead
             // upstream stops re-emitting a per-request [error]+stack on every round.
+            else if (isUpstreamTerminated(err)) log("error", `${msg} — ${describeUpstreamTerminated(err)}`);
             else if (!isExpectedFailFast(err)) {
                 // #806: cap-include the stack on hard failures — the bare message
                 // gave no clue where the handler died (wedged-request forensics).
@@ -1008,7 +1044,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
     // Generic WebSocket bridge: protocol codecs claim upgrades here (#1467
     // phase-2 shell); the Responses codec is the first (and currently only)
     // entry. Unclaimed upgrades still fall through to the 426 contract below.
-    const wsUpgrade = installWebSocketBridge(server, dispatch, log, [responsesCodec, codexResponsesCodec], (url) => resolveProxyDecision(opts.routes, opts.proxy, url, opts.proxyFallback).proxy !== undefined, instanceId);
+    const wsUpgrade = installWebSocketBridge(server, dispatch, log, [responsesCodec, codexResponsesCodec], (url) => resolveProxyDecision(opts.routes, opts.proxy, url, opts.proxyFallback).proxy, instanceId);
     // Unclaimed upgrades retain the immediate HTTP fallback contract.
     // An explicit 'upgrade' listener is
     // required: without one Node's behavior is version-dependent (some
@@ -1587,6 +1623,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                     onContest: recordSplitBrainContest,
                 },
             );
+            latestServedWriter = servedWriter;
             reapStaleWriterMarkers(markerDir, Date.now());
             // #4626: a surfaced verdict re-evaluates against CURRENT marker
             // evidence at every status read — the accused peer's own marker,
@@ -1596,6 +1633,11 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             registerSplitBrainEvidenceCheck((contest) =>
                 peerStillContests(markerDir, instanceId, contest.peer.instanceId, contest.sessionId, Date.now()));
             setGlobalSessionCommitListener((id) => servedWriter?.noteServed(id));
+            // #394/#5624: turn the same writer markers into hot-adoption
+            //  refusals — a session this instance never owned but a live peer
+            //  committed within the contest window must not be adopted or
+            //  written here (split-brain double-write). See src/adoption-guard.ts.
+            setHotAdoptionProbe(hotAdoptionProbe(markerDir, instanceId));
         }
         const nOverrides = Object.keys(opts.routes).length;
         // #2864: stamp pid + instance id into the banner — 24 identical
@@ -2483,6 +2525,18 @@ export type Prepared = {
      *  forces the NDJSON response to raw byte-passthrough and disables #371
      *  fake-completion retry (no in-stream loop on this lane). */
     zed?: { meta: ZedEnvelopeMeta };
+    /** #2411 Class A: set by prepareOpenai when the request IS a host-native
+     *  compaction act (summarization template as last user message — see
+     *  src/server/native-compact-shape.ts). The compression surface was stood
+     *  down for this turn; preflight must skip it too — folding the same
+     *  history the host is asking to summarize would put two compressors on
+     *  one turn (#2432/#2373 pathology). */
+    nativeCompact?: boolean;
+    /** #2411 Stage B: set with nativeCompact when bili's own fold summaries are
+     *  served AS the completion for the host-native compaction request — same
+     *  zero-egress contract as codexForge; forward() serves `body` without
+     *  contacting upstream. */
+    nativeCompactForge?: { body: string; contentType: string };
     /** #2740: set when a Claude Code auto-mode classifier one-shot was answered
      *  locally (BILI_AUTO_MODE_FORGE, default on). forward() serves `body`
      *  without contacting upstream — zero egress, zero billing for the lane. */
@@ -3173,23 +3227,7 @@ export function warnResponsesReasoningPairs(
  *  block with recorded refs needs exact matching) and each call's args are
  *  parsed at most ONCE, whereas the old per-block scan reparsed them for
  *  every block. */
-// Mirrored from src/plugin.ts (#7497) / kernel parseLineEntry: matches
-// line-format compress headers ("m00150–m00220 topic") inside plain-string content.
-const CARRIER_LINE_REF_PAIR = /^([mb]\d{1,7})\s*(?:[-–—…~−－]|\.{2,3}|to)\s*([mb]\d{1,7})\b/gim;
-
-function normalizeCarrierRef(raw: string): string {
-    const trimmed = raw.trim();
-    const m = /^([mb])(\d+)$/i.exec(trimmed);
-    if (!m) return trimmed;
-    const digits = String(parseInt(m[2]!, 10));
-    return m[1]!.toLowerCase() === "b" ? `b${digits}` : `m${digits.padStart(5, "0")}`;
-}
-
-function carrierRangeKey(startRef: string, endRef: string): string {
-    return `${normalizeCarrierRef(startRef)}\0${normalizeCarrierRef(endRef)}`;
-}
-
-function buildCarrierIndex(messages: BiliMessage[]): { callIds: Set<string>; compressCalls: BiliMessage[]; ensureUniqueRangeKeys: () => Set<string> } {
+function buildCarrierIndex(messages: BiliMessage[]): { callIds: Set<string>; compressCalls: BiliMessage[]; ensureRangePairs: () => Map<string, Set<string>>; ensureRangeSummaries: () => Map<string, Map<string, Set<string>>> } {
     const callIds = new Set<string>();
     const compressCalls: BiliMessage[] = [];
     for (const m of messages) {
@@ -3197,56 +3235,61 @@ function buildCarrierIndex(messages: BiliMessage[]): { callIds: Set<string>; com
         if (m.toolCallId) callIds.add(m.toolCallId);
         if (typeof m.toolName === "string" && isMcpBiliCompress(m.toolName)) compressCalls.push(m);
     }
-    let uniqueRangeKeys: Set<string> | null = null;
-    const ensureUniqueRangeKeys = (): Set<string> => {
-        if (!uniqueRangeKeys) {
-            const counts = new Map<string, number>();
-            for (const c of compressCalls) {
-                let parsed: unknown;
-                try {
-                    parsed = JSON.parse(c.text ?? "");
-                } catch {
-                    continue;
-                }
-                const obj = parsed as { startId?: unknown; endId?: unknown; content?: unknown } | null;
-                if (!obj || typeof obj !== "object") continue;
-                const seenInCall = new Set<string>();
-                if (Array.isArray(obj.content)) {
-                    for (const item of obj.content) {
-                        const r = item as { startId?: unknown; endId?: unknown } | null;
-                        if (typeof r?.startId === "string" && r.startId && typeof r?.endId === "string" && r.endId) {
-                            seenInCall.add(carrierRangeKey(r.startId, r.endId));
-                        }
-                    }
-                } else if (typeof obj.content === "string") {
-                    for (const match of obj.content.matchAll(CARRIER_LINE_REF_PAIR)) {
-                        seenInCall.add(carrierRangeKey(match[1]!, match[2]!));
-                    }
-                } else if (typeof obj.startId === "string" && obj.startId && typeof obj.endId === "string" && obj.endId) {
-                    seenInCall.add(carrierRangeKey(obj.startId, obj.endId));
-                }
-                for (const key of seenInCall) {
-                    counts.set(key, (counts.get(key) ?? 0) + 1);
-                }
+    let rangePairs: Map<string, Set<string>> | null = null;
+    let rangeSummaries: Map<string, Map<string, Set<string>>> | null = null;
+    const ensureRangeData = (): void => {
+        if (rangePairs && rangeSummaries) return;
+        rangePairs = new Map<string, Set<string>>();
+        rangeSummaries = new Map<string, Map<string, Set<string>>>();
+        for (const c of compressCalls) {
+            let parsed: unknown;
+            try {
+                parsed = JSON.parse(c.text ?? "");
+            } catch {
+                continue;
+            }
+            const obj = parsed as { startId?: string; endId?: string; summary?: unknown; content?: unknown };
+            const ranges: Array<{ startId?: string; endId?: string; summary?: unknown }> = Array.isArray(obj?.content) ? (obj.content as Array<{ startId?: string; endId?: string; summary?: unknown }>) : [obj];
+            for (const r of ranges) {
+                if (typeof r?.startId !== "string" || !r.startId || typeof r?.endId !== "string" || !r.endId) continue;
+                let ends = rangePairs.get(r.startId);
+                if (!ends) { ends = new Set<string>(); rangePairs.set(r.startId, ends); }
+                ends.add(r.endId);
+                const summary = typeof r.summary === "string" ? r.summary : "";
+                let sumEnds = rangeSummaries.get(r.startId);
+                if (!sumEnds) { sumEnds = new Map<string, Set<string>>(); rangeSummaries.set(r.startId, sumEnds); }
+                let summaries = sumEnds.get(r.endId);
+                if (!summaries) { summaries = new Set<string>(); sumEnds.set(r.endId, summaries); }
+                summaries.add(summary);
             }
             uniqueRangeKeys = new Set<string>();
             for (const [key, count] of counts) {
                 if (count === 1) uniqueRangeKeys.add(key);
             }
         }
-        return uniqueRangeKeys;
     };
-    return { callIds, compressCalls, ensureUniqueRangeKeys };
+    const ensureRangePairs = (): Map<string, Set<string>> => {
+        ensureRangeData();
+        return rangePairs!;
+    };
+    const ensureRangeSummaries = (): Map<string, Map<string, Set<string>>> => {
+        ensureRangeData();
+        return rangeSummaries!;
+    };
+    return { callIds, compressCalls, ensureRangePairs, ensureRangeSummaries };
+}
+
+// #5866: extract the body (everything after the first topic line) of a kernel
+// summary anchor. The kernel renders anchors as `<topic-line>\n<body>` (or just
+// the topic line when the body is empty); a simplified anchor with no newline
+// yields its whole text as the body.
+function extractAnchorBody(text: string): string {
+    const idx = text.indexOf("\n");
+    return idx === -1 ? text : text.slice(idx + 1);
 }
 
 export function stripKernelSummaries(messages: BiliMessage[], state: CompressionState): BiliMessage[] {
-    const { callIds, compressCalls, ensureUniqueRangeKeys } = buildCarrierIndex(messages);
-    const activeBlockRangeCounts = new Map<string, number>();
-    for (const b of state.blocks) {
-        if (!b.active || !b.startRef || !b.endRef) continue;
-        const key = carrierRangeKey(b.startRef, b.endRef);
-        activeBlockRangeCounts.set(key, (activeBlockRangeCounts.get(key) ?? 0) + 1);
-    }
+    const { callIds, compressCalls, ensureRangePairs, ensureRangeSummaries } = buildCarrierIndex(messages);
     const carried = new Set<string>();
     for (const b of state.blocks) {
         if (!b.active || !b.compressCallId) continue;
@@ -3259,20 +3302,29 @@ export function stripKernelSummaries(messages: BiliMessage[], state: Compression
         // (zero carriers).
         // Preflight blocks (no compressCallId) keep skipping above: no tool
         // call exists for them, so their anchor is the only carrier.
-        let present: boolean;
-        if (isPluginFoldCallId(b.compressCallId)) {
-            if (!b.startRef || !b.endRef) {
-                present = compressCalls.length > 0;
-            } else {
-                const key = carrierRangeKey(b.startRef, b.endRef);
-                present = activeBlockRangeCounts.get(key) === 1 && ensureUniqueRangeKeys().has(key);
+        const present = isPluginFoldCallId(b.compressCallId)
+            ? (!b.startRef || !b.endRef ? compressCalls.length > 0 : ensureRangePairs().get(b.startRef)?.has(b.endRef) ?? false)
+            : callIds.has(b.compressCallId);
+        if (!present) continue;
+        // #5866 option A: integrity-aware anchor stripping for plugin folds.
+        // The re-sent compress call is only a full carrier while it still
+        // carries the FULL summary verbatim. After the first post-fold turn,
+        // hideConsumedCompressCalls stubs the call's summary to a 200-char
+        // prefix, so the call no longer carries the full text — the in-place
+        // anchor must then be the sole full carrier and MUST be kept. Strip
+        // only when some matching call's summary is verbatim-equal to the
+        // anchor's body; otherwise keep the anchor.
+        if (isPluginFoldCallId(b.compressCallId) && b.startRef && b.endRef) {
+            const anchorId = `acp_summary_${b.blockId}`;
+            const anchor = messages.find((m) => m.id === anchorId);
+            if (anchor) {
+                const anchorBody = extractAnchorBody(anchor.text ?? "");
+                const callSummaries = ensureRangeSummaries().get(b.startRef)?.get(b.endRef);
+                const fullCarrier = callSummaries ? Array.from(callSummaries).some((s) => s.trim() === anchorBody) : false;
+                if (!fullCarrier) continue;
             }
-        } else {
-            present = callIds.has(b.compressCallId);
         }
-        if (present) {
-            carried.add(`acp_summary_${b.blockId}`);
-        }
+        carried.add(`acp_summary_${b.blockId}`);
     }
     return messages.filter((m) => !(m.id ?? "").startsWith("acp_summary_") || !carried.has(m.id));
 }
@@ -4879,9 +4931,14 @@ export async function preflightCompressIfNeeded(
     // settleUsageReport). Unknown/mismatched origin → raw estimate, i.e. the
     // uncalibrated legacy behavior. #2117 B: the model dimension gates too — a
     // factor learned on another model acts as absent here rather than deciding
-    // with a cross-model billing scale (currentCalibrationFactor).
-    const kFactor = currentCalibrationFactor(session.stats, session.metadata?.lastModel);
-    const kOrigin = session.stats.calibratedEstimateOrigin;
+    // with a cross-model billing scale (currentCalibrationFactor). #5370: when
+    // the ring has published nothing applicable to this route, fall back to the
+    // provisional overflow-stated bias retained at arm time — on a fresh
+    // overflow-only session ring publication can never happen while every
+    // forward keeps overflowing, so the first overflow must steer from here.
+    const calibration = effectiveCalibration(session.stats, session.metadata?.lastModel, currentOrigin);
+    const kFactor = calibration.k;
+    const kOrigin = calibration.origin;
     const calibratedText = applyEstimateCalibration(textEstimate + overheadEstimate, kFactor, kOrigin, currentOrigin);
     const calibratedPayload = calibratedText + imageTokens;
     const tokenCount = unknownBaseline
@@ -5025,11 +5082,22 @@ export async function preflightCompressIfNeeded(
         upstreamEndpoint: route?.rewrittenUrl,
         knownKeys: Object.keys(opts.routes),
     });
-    // #3663 / #7537: the headroom label also belongs on forward diagnostics now
-    // that a local estimate no longer refuses the payload. Keep other shapes unchanged.
-    const diagnosticWallClause = buildEffectiveWallClause({ limit, configuredLimit: config.modelContextLimit, nativeWindow: resolvedNativeWindow, shrinkReason: windowShrinkReason });
-    const effectiveBudgetNote = diagnosticWallClause.startsWith("the effective input budget") ? `; effective limit is ${diagnosticWallClause}` : "";
-    const probeForEvidence = !growthArmed && !unknownBaseline && session.stats.lastInputTokens > 0 && baselineFloor <= 0 && prepared.processedMessages.length > 0;
+    // #4974: baselineFloor <= 0 has two causes — "no usage baseline at all"
+    // (handled by unknownBaseline above) and "a baseline exists but carries no
+    // current-route evidence". The second can itself be stale-small: an
+    // estimate-grade value measured on a ~10KB auxiliary call while the current
+    // payload is multi-MB. Such a baseline cannot describe THIS payload — the
+    // forward-once bet below would price the body against it and die in the
+    // doomed byte-gate with the refusal pinned (#4974's livelock), while
+    // folding would have healed the session. Same size test as effectiveTokenCount's
+    // anchorImpossible (#4805), minus the lastUsagePayloadUpper clause that
+    // only usage settles set (an estimate arm never does). Skip the probe and
+    // take the fold-first path zero-baseline sessions already use.
+    const probePayloadUpper = estimateCoreMessagesUpper(prepared.processedMessages) + overheadEstimate + imageTokens;
+    const staleSmallBaseline = session.stats.lastInputTokens > 0
+        && probePayloadUpper >= session.stats.lastInputTokens * SIDE_LANE_ANCHOR_IMPOSSIBLE_RATIO
+        && probePayloadUpper - session.stats.lastInputTokens > SIDE_LANE_ANCHOR_MIN_ABS_DELTA;
+    const probeForEvidence = !growthArmed && !unknownBaseline && !staleSmallBaseline && session.stats.lastInputTokens > 0 && baselineFloor <= 0 && prepared.processedMessages.length > 0;
     if (probeForEvidence && !wireMeter) {
         // #2490: mathematically-doomed probe guard. The forward-once below bets
         // one request on "the estimator might be wrong about size"; that bet has
@@ -5059,12 +5127,9 @@ export async function preflightCompressIfNeeded(
         // would block cannot acquire upstream evidence: use the normal fold
         // path instead, without recording a persistent route refusal.
         const coreTextBytes = estimateCoreMessagesUpperBytes(prepared.processedMessages);
-        const byteFloorTokens = Math.ceil(coreTextBytes / DOOMED_PROBE_BYTES_PER_TOKEN);
-        const overDoomBar = coreTextBytes > Math.max(DOOMED_PROBE_ABSOLUTE_BYTES, limit * DOOMED_PROBE_BYTES_PER_TOKEN);
-        const multiRoundInFlight = overDoomBar
-            && session.state.blocks.length > 0
-            && (prepared.nudge?.compressibleRanges ?? []).length > 0;
-        if (overDoomBar && !multiRoundInFlight) {
+        const wireOverheadBytes = estimateWireOverheadBytes(prepared.protocol, prepared.body);
+        const doomedProbeBytes = coreTextBytes + wireOverheadBytes;
+        if (doomedProbeBytes > Math.max(DOOMED_PROBE_ABSOLUTE_BYTES, limit * DOOMED_PROBE_BYTES_PER_TOKEN)) {
             // #7537 (owner ruling 2026-11-22): NO estimate-based refusal. The
             // doom math is a local guess multiplied by a window value that is
             // itself often wrong (fallback windows, #7205) — refusing on their
@@ -5073,7 +5138,7 @@ export async function preflightCompressIfNeeded(
             // answer with its own real numbers; bili logs the local
             // measurement as evidence next to the passthrough (see the
             // upstream size-error annotation in relay.ts, same issue).
-            log("warn", `[${session.id}] preflight size profile: core text alone ~${coreTextBytes} bytes (≥ ~${Math.ceil(coreTextBytes / DOOMED_PROBE_BYTES_PER_TOKEN)} tok at the densest observed density, #2122) vs window ${limit} (model=${model}${trustedForward ? `; upstream reality ~${session.stats.lastInputTokens} tok, ${evidenceSource}` : ""}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative${shrinkNote}${effectiveBudgetNote}`);
+            log("warn", `[${session.id}] preflight size profile: billable content ~${doomedProbeBytes} bytes (${coreTextBytes}B message text + ${wireOverheadBytes}B system/tools overhead; ≥ ~${Math.ceil(doomedProbeBytes / DOOMED_PROBE_BYTES_PER_TOKEN)} tok at the densest observed density, #2122) vs window ${limit} (model=${model}${trustedForward ? `; upstream reality ~${session.stats.lastInputTokens} tok, ${evidenceSource}` : ""}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative${shrinkNote}`);
             log("info", `[${session.id}] preflight forward core-text profile: ${describeCoreTextDuplication(prepared.processedMessages)}`);
             return prepared;
         }
@@ -5254,6 +5319,7 @@ export async function preflightCompressIfNeeded(
     registerRequestAbort(res, clientAbort);
     res.on("close", () => {
         if (!res.writableEnded) {
+            setAbortOrigin(res, "client-disconnect");
             clientAbort.abort();
             noteClientAbort(session);
         }
@@ -5427,13 +5493,11 @@ export async function preflightCompressIfNeeded(
         // quotes the same scale as this fit and the pre-fold tokenCount — quoting
         // the raw size there claimed a sub-window number exceeds the window when k̂>1.
         foldedCalibratedSize = rebuiltCalibrated;
-        // #5022: result.savedTokens is the raw meter delta while the A→B pair
-        // prints on the calibrated scale — side by side they read as two
-        // different savings in one line (605,998 vs 673,512 net in the incident
-        // log). Headline the delta of the two printed figures; the meter value
-        // stays the #3444 benefit-gate input and is untouched here.
-        const calibratedSaved = Math.max(0, tokenCount - foldedCalibratedSize);
-        log("info", `[${session.id}] preflight compressed ${result.compressedRanges} range(s), ~${calibratedSaved} tokens saved (${tokenCount} → ${foldedCalibratedSize}) in ${Date.now() - started}ms`);
+        // Quote savings from THIS line's own endpoints (#5370): result.savedTokens
+        // is the preflight meter (floored per round by the baseline), which can
+        // clamp to 0 while the quoted estimates still show real reduction — the
+        // incident logged "~0 tokens saved (913329 → 875788)".
+        log("info", `[${session.id}] preflight compressed ${result.compressedRanges} range(s), ~${Math.max(0, tokenCount - foldedCalibratedSize)} tokens saved (${tokenCount} → ${foldedCalibratedSize}) in ${Date.now() - started}ms`);
         fits = unknownBaseline ? result.fitsWindow : rebuiltCalibrated < limit;
         // #1820: anchor the meter to the rebuilt payload's measured size — the
         // rebuild request's own usage report (the only sample that can supersede
@@ -5720,10 +5784,12 @@ export async function preflightCompressIfNeeded(
             log("info", `[${session.id}] preflight forward core-text profile: ${describeCoreTextDuplication(outMsgs)}`);
             return outbound;
         }
-        const doomBytes = estimateCoreMessagesUpperBytes(outMsgs);
+        const doomTextBytes = estimateCoreMessagesUpperBytes(outMsgs);
+        const doomOverheadBytes = estimateWireOverheadBytes(outbound.protocol, outbound.body);
+        const doomBytes = doomTextBytes + doomOverheadBytes;
         if (doomBytes > Math.max(DOOMED_PROBE_ABSOLUTE_BYTES, limit * DOOMED_PROBE_BYTES_PER_TOKEN)) {
             // #7537: byte-math doom after maximum folding — forward anyway.
-            log("warn", `[${session.id}] core text alone is ~${doomBytes} bytes even after ${result.compressedRanges} fold(s) (≥ ~${Math.ceil(doomBytes / DOOMED_PROBE_BYTES_PER_TOKEN)} tok at the densest observed density vs window ${limit}, model=${model}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative${shrinkNote}${effectiveBudgetNote}`);
+            log("warn", `[${session.id}] billable content is ~${doomBytes} bytes (${doomTextBytes}B message text + ${doomOverheadBytes}B system/tools overhead) even after ${result.compressedRanges} fold(s) (≥ ~${Math.ceil(doomBytes / DOOMED_PROBE_BYTES_PER_TOKEN)} tok at the densest observed density vs window ${limit}, model=${model}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative${shrinkNote}`);
             log("info", `[${session.id}] preflight forward core-text profile: ${describeCoreTextDuplication(outMsgs)}`);
             return outbound;
         }
@@ -6001,7 +6067,7 @@ function logMsg(opts: ProxyOptions, level: string, msg: string): void {
     loggerLog(level, msg);
 }
 
-export { getUnrecognizedPathStats, getUnroutedModelEndpointStats, logUnroutedModelEndpoint, logDumpFailure, logUnrecognizedPath, _resetUnrecognizedPathStatsForTest } from "./server/observability.js";
+export { getRefusedForeignPathStats, getUnrecognizedPathStats, logDumpFailure, logRefusedForeignPath, logUnrecognizedPath } from "./server/observability.js";
 export { BILI_HOP_HEADER, parseLauncherModelWindows, anthropicBetaContextWindow, anthropicBetaMessageThreads, capRegistryWindowByStandard, expandedContextSuffixWindow } from "./server/context-window.js";
-export { BILI_TOOL_NAMES, isAudioOutputCall, isSideRequest, isStructuredOutputCall, outputBudgetField, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools, _resetNoOutputCeilingWarningsForTest, _resetMidBandWarningsForTest, OUTPUT_RESTORE_ABSOLUTE_FLOOR, type OutputBudgetField } from "./server/side-request.js";
-export { countSystemAndToolsTokens, estimateInputTokens, estimateWireOverhead, clampOutputBudget, emergencyNudge, projectThinkingMass, type ThinkingMassInput } from "./server/budget.js";
+export { BILI_TOOL_NAMES, isAudioOutputCall, isSideRequest, isStructuredOutputCall, outputBudgetField, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools, _resetNoOutputCeilingWarningsForTest, _resetDshMidBandWarningsForTest, OUTPUT_RESTORE_ABSOLUTE_FLOOR, type OutputBudgetField } from "./server/side-request.js";
+export { countSystemAndToolsTokens, estimateInputTokens, estimateWireOverhead, estimateWireOverheadBytes, clampOutputBudget, emergencyNudge, projectThinkingMass, type ThinkingMassInput } from "./server/budget.js";

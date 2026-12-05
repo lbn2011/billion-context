@@ -7,8 +7,8 @@ import type { ProxyOptions } from "../config.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, applyMsgIdPin, applyWireMsgIdPin, validateMsgIds, validateWireMsgIds, wirePinGroups } from "../msgid-pin.js";
 import { featureEnabled } from "../rollout.js";
 import { pluginAgentHeader, reconcilePluginFoldCallIds } from "../plugin.js";
-import { currentCalibrationFactor } from "../util.js";
-import { diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, kernelTokenCountSource, reapOrphansLogged, resolveKnownOutputCeiling, runNudgeDecision, stripKernelSummaries, usageGradeInputBaseline, type Prepared } from "../server.js";
+import { effectiveCalibration } from "../util.js";
+import { diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, reapOrphansLogged, resolveKnownOutputCeiling, runNudgeDecision, stripKernelSummaries, usageGradeInputBaseline, type Prepared } from "../server.js";
 import { isSubagentPrompt } from "../session-title.js";
 import { recordNudgeObservation } from "../context-analysis.js";
 import { yieldToEventLoop } from "../yield-loop.js";
@@ -18,8 +18,8 @@ import { applyFoldTaintToTurn } from "../fold-taint.js";
 import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
 import { maybeSnapshotView } from "./snapshot-render.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
-import { nudgeSuppressed } from "../session-self-heal.js";
-import { breakerRescueGrant, compressBreakerArmed, gateRefusalDamperArmed, withBreakerRescueSuffix } from "../stream.js";
+import { nudgeInjectionBlocked } from "../net-progress-guard.js";
+import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../stream.js";
 import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, coveredRealHistoryIds, detectUnannouncedHistoryRewrite, foldCoverage, markCompactionBoundary, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type Session } from "../session.js";
 import { getStore } from "../persist.js";
 import { buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
@@ -49,6 +49,7 @@ import { injectGoogleTool, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, recordAuthorityTurn, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
+import { auditGoogleSignatures, googleSigWarnDecision } from "./google-sig-audit.js";
 
 function appendGoogleNudge(contents: GoogleContent[], text: string, model?: string): GoogleContent[] {
     const last = contents[contents.length - 1];
@@ -420,7 +421,7 @@ export async function prepareGoogle(
         // advisory punches through per 3 consecutive decision failures.
         const decideTier1Arm = decide !== undefined && !!turn.nudge && turn.nudge.tier === 1 && turn.nudge.breakdown.emergencyOverride !== 1;
         const decideFallbackOverride = decideTier1Arm && ladderMode(session.metadata) === "fallback";
-        const nudgeEligible = opts.compress.injectNudge && !!turn.nudge && laneDecisions.compressSurfaceOn && (!nudgeSuppressed(session) || decideFallbackOverride) && !compressBreakerArmed(session) && !(autoFoldEngaged(loopConfig, session) && growthFoldingArmed(loopConfig, undefined, autoFoldFloor(session)));
+        const nudgeEligible = opts.compress.injectNudge && !!turn.nudge && laneDecisions.compressSurfaceOn && (!nudgeInjectionBlocked(session) || decideFallbackOverride) && !compressBreakerArmed(session) && !(autoFoldEngaged(loopConfig, session) && growthFoldingArmed(loopConfig, undefined, autoFoldFloor(session)));
         // #3461: pressure admitted by every standing gate but held by the backoff
         // is still an active nudge round — self-heal credit (#2155/#3004) must
         // not starve because we chose not to re-inject this round.
@@ -449,7 +450,7 @@ export async function prepareGoogle(
             hasNudgePlan: !!turn.nudge,
             compressSurfaceOn: laneDecisions.compressSurfaceOn,
             compactionTrigger: false,
-            suppressionBypassed: !nudgeSuppressed(session) || decideFallbackOverride,
+            suppressionBypassed: !nudgeInjectionBlocked(session) || decideFallbackOverride,
             breakerArmed: compressBreakerArmed(session),
             breakerRescue: breakerRescueGrant(session, modelWantsIt),
             autoFoldEngaged: autoFoldEngaged(loopConfig, session),
@@ -633,8 +634,36 @@ export async function prepareGoogle(
         processedMessages = [];
     }
 
+    // #5253: on a model that signs its calls, one unsigned functionCall/thought
+    // part 400s the WHOLE request upstream — until now the lane died silently
+    // every turn with no bili-side trace. Audit both sides of the rebuild so
+    // the first affected turn names the origin: client-resend loss (bili is a
+    // verbatim forwarder) vs a bili-side drop (a defect to report as such).
+    {
+        const inAudit = auditGoogleSignatures(Array.isArray(parsed.contents) ? parsed.contents : []);
+        const outAudit = auditGoogleSignatures(rebuiltContents);
+        const modelSigns = session.metadata.googleModelSigns === true
+            || inAudit.signedCalls + inAudit.signedThoughts + outAudit.signedCalls + outAudit.signedThoughts > 0;
+        if (modelSigns) session.metadata.googleModelSigns = true;
+        const unsignedIn = inAudit.unsignedCalls + inAudit.unsignedThoughts;
+        const unsignedOut = outAudit.unsignedCalls + outAudit.unsignedThoughts;
+        // The warn-cadence counter only matters on a model that signs its calls
+        // — for non-signing models unsigned parts are the normal state, and
+        // persisting a per-turn counter would perturb the session state the
+        // storage goldens pin (#5253).
+        let warnedTurns = typeof session.metadata.googleSigWarnedTurns === "number" ? session.metadata.googleSigWarnedTurns as number : 0;
+        if (modelSigns && unsignedOut > 0) session.metadata.googleSigWarnedTurns = ++warnedTurns;
+        const decision = googleSigWarnDecision({ modelSigns, unsignedIn, unsignedOut, warnedTurns });
+        if (decision.warn) {
+            log("warn", `[${sessionId}] [google-sig] forwarding ${unsignedOut} unsigned functionCall/thought part(s) (${outAudit.sites.join("; ") || "thought parts"}) to a model that signs its calls — upstream will reject with 400 'missing thought_signature'; ${decision.clientOrigin ? `${unsignedIn} arrived UNSIGNED in the client resend — bili forwards parts verbatim, so the loss is upstream of bili (host/plugin signature replay after history rework)` : "the client resent them SIGNED but bili's rebuild dropped the signature — bili-side defect, re-report with ACP_DUMP_BODY captures"} (#5253)`);
+        }
+    }
+
     const rebuilt: GoogleRequestBody = { ...parsed, contents: rebuiltContents, tools: toolsOut, systemInstruction };
-    clampOutgoingOutput(rebuilt as Record<string, unknown>, "generationConfig.maxOutputTokens", { systemText: googleClientSystem, tools: toolsOut, processedMessages, lastInputTokens: session.stats.lastInputTokens, lastInputTokensSource: session.stats.lastInputTokensSource, nativeWindow, headroomWindow: config.modelContextLimit, imageTokens: imageReserveFor(session, "google", rebuilt, opts, upstreamOrigin), kFactor: currentCalibrationFactor(session.stats, session.metadata?.lastModel), kOrigin: session.stats.calibratedEstimateOrigin, origin: upstreamOrigin, knownOutputCeiling: resolveKnownOutputCeiling(req.headers, parsed as Record<string, unknown>, opts.routes, upstreamOrigin, opts.sessionHeader, model) }, sessionId, log, (c) => { session.stats.lastOutputClamp = { ...c, at: Date.now() }; });
+    // #5370: ring k̂ first, provisional overflow-stated bias when the ring has
+    // nothing applicable to this route.
+    const calibration = effectiveCalibration(session.stats, session.metadata?.lastModel, upstreamOrigin);
+    clampOutgoingOutput(rebuilt as Record<string, unknown>, "generationConfig.maxOutputTokens", { systemText: googleClientSystem, tools: toolsOut, processedMessages, lastInputTokens: session.stats.lastInputTokens, lastInputTokensSource: session.stats.lastInputTokensSource, nativeWindow, headroomWindow: config.modelContextLimit, imageTokens: imageReserveFor(session, "google", rebuilt, opts, upstreamOrigin), kFactor: calibration.k, kOrigin: calibration.origin, origin: upstreamOrigin, ledgerFloorTokens: dshLedgerFloorTokens(session.metadata), knownOutputCeiling: resolveKnownOutputCeiling(req.headers, parsed as Record<string, unknown>, opts.routes, upstreamOrigin, opts.sessionHeader, model) }, sessionId, log, (c) => { session.stats.lastOutputClamp = { ...c, at: Date.now() }; });
     // #532: title-gen side requests carry their own tiny system — skip them.
     if (!isTitleGen && googleOutboundSystem !== undefined) {
         session.metadata.systemPromptTokens = countSystemAndToolsTokens(googleOutboundSystem, toolsOut);

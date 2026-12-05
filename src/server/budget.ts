@@ -293,66 +293,32 @@ function responsesSysDevItemText(item: Record<string, unknown>): string {
     return "";
 }
 
-// #6291: the overhead-exclusive system slice of a Responses body is EXACTLY
-// the set the kernel projection hoists OUT of the core view: top-level
-// instructions plus the LEADING run of role=system/developer items. Mid-
-// history sys/dev items land in projection.msgs instead (#4166) and are
-// billed by estimateCoreMessages — counting them here again doubled the
-// cold-start preflight base (core + overhead both carried the same bytes,
-// tripping spurious pre-compression when no usage baseline exists yet).
-// Projecting with the same codec the core view uses keeps both sides on one
-// definition; a body the codec refuses falls back to the legacy all-sys/dev
-// walk (fail-closed overcount — the call sites degrade to an empty core on
-// the same failure, so nothing goes unbilled).
-function responsesOverheadSystemText(parsed: Record<string, unknown>): string {
+/** Parse a wire body for overhead extraction; null when unparseable (callers
+ *  treat that as zero overhead — the legacy catch rule). */
+function parsedWireBody(body: string | Buffer | Record<string, unknown>): Record<string, unknown> | null {
+    if (typeof body === "object" && !Buffer.isBuffer(body)) return body;
     try {
-        return responsesToCore(parsed as ResponsesRequestBody).systemParts.join("\n");
+        return JSON.parse(typeof body === "string" ? body : body.toString("utf8")) as Record<string, unknown>;
     } catch {
-        const parts: string[] = [];
-        const instructions = parsed.instructions;
-        if (typeof instructions === "string" && instructions.length > 0) parts.push(instructions);
-        else if (Array.isArray(instructions)) {
-            const joined = instructions
-                .map((part) => (typeof (part as { text?: unknown })?.text === "string" ? (part as { text: string }).text : ""))
-                .join("\n");
-            if (joined.length > 0) parts.push(joined);
-        }
-        if (Array.isArray(parsed.input)) {
-            for (const raw of parsed.input as Array<unknown>) {
-                if (!raw || typeof raw !== "object") continue;
-                const item = raw as Record<string, unknown>;
-                if (item.role !== "system" && item.role !== "developer") continue;
-                const text = responsesSysDevItemText(item);
-                if (text.length > 0) parts.push(text);
-            }
-        }
-        return parts.join("\n");
+        return null;
     }
 }
 
-/** #470: tokens the wire payload carries OUTSIDE the message array —
- * system/instructions text and tool definitions (including the proxy-injected
- * ACP tools). estimateCoreMessages only counts messages, so without this term
- * the preflight trigger fires ~10-20K late on agent clients with big tool
- * manifests: text alone "fits" while the real billed input already overflows
- * the window. Same term estimateInputTokens applies to the output clamp (#467). */
-export function estimateWireOverhead(protocol: "anthropic" | "openai" | "responses" | "google", body: string | Buffer | Record<string, unknown>): number {
-    let parsed: Record<string, unknown>;
-    if (typeof body === "object" && !Buffer.isBuffer(body)) {
-        parsed = body;
-    } else {
-        try {
-            parsed = JSON.parse(typeof body === "string" ? body : body.toString("utf8")) as Record<string, unknown>;
-        } catch {
-            return 0;
-        }
-    }
-    // responses: instructions ride the projection's systemParts — counted once
-    // by responsesOverheadSystemText below, never here (#6291).
-    const sysRaw = protocol === "google"
-        ? googleSystemText(parsed as GoogleRequestBody)
-        : protocol === "responses"
-          ? undefined
+/** #5000: the exact text pieces a wire payload carries OUTSIDE the message
+ * array — system/instructions text and tool definitions (including the
+ * proxy-injected ACP tools, and responses' loaded-tool items). Single source
+ * of truth for BOTH calibers of this mass: estimateWireOverhead (tokens —
+ * trigger/clamp channel, #470) and estimateWireOverheadBytes (bytes — doom-
+ * gate floor, #5000). They extract here and differ only in how they count, so
+ * the two calibers can never drift apart. */
+export function wireOverheadTexts(
+    protocol: "anthropic" | "openai" | "responses" | "google",
+    parsed: Record<string, unknown>,
+): { sysText: string; toolsJson: string; loadedItemJsons: string[] } {
+    const sysRaw = protocol === "responses"
+        ? parsed.instructions
+        : protocol === "google"
+          ? googleSystemText(parsed as GoogleRequestBody)
           : parsed.system;
     let sysText = "";
     if (typeof sysRaw === "string") {
@@ -392,9 +358,50 @@ export function estimateWireOverhead(protocol: "anthropic" | "openai" | "respons
     if (protocol === "responses") {
         sysText = responsesOverheadSystemText(parsed);
     }
-    return defaultCountTokens(sysText)
-        + defaultCountTokens(JSON.stringify(protocol === "responses" ? modelVisibleTools(parsed.tools) : parsed.tools ?? []))
-        + (protocol === "responses" ? countLoadedToolTokens(parsed) : 0);
+    const toolsJson = JSON.stringify(protocol === "responses" ? modelVisibleTools(parsed.tools) : parsed.tools ?? []);
+    const loadedItemJsons: string[] = [];
+    if (protocol === "responses" && Array.isArray(parsed.input)) {
+        for (const item of parsed.input as Array<Record<string, unknown>>) {
+            if (["additional_tools", "tool_search_call", "tool_search_output", "mcp_list_tools"].includes(item?.type as string)) {
+                loadedItemJsons.push(JSON.stringify(item));
+            }
+        }
+    }
+    return { sysText, toolsJson, loadedItemJsons };
+}
+
+/** #470: tokens the wire payload carries OUTSIDE the message array —
+ * system/instructions text and tool definitions (including the proxy-injected
+ * ACP tools). estimateCoreMessages only counts messages, so without this term
+ * the preflight trigger fires ~10-20K late on agent clients with big tool
+ * manifests: text alone "fits" while the real billed input already overflows
+ * the window. Same term estimateInputTokens applies to the output clamp (#467). */
+export function estimateWireOverhead(protocol: "anthropic" | "openai" | "responses" | "google", body: string | Buffer | Record<string, unknown>): number {
+    const parsed = parsedWireBody(body);
+    if (parsed === null) return 0;
+    const { sysText, toolsJson, loadedItemJsons } = wireOverheadTexts(protocol, parsed);
+    return defaultCountTokens(sysText) + defaultCountTokens(toolsJson)
+        + loadedItemJsons.reduce((sum, j) => sum + defaultCountTokens(j), 0);
+}
+
+// #5000: byte twin of estimateWireOverhead for the doomed-gate floor
+// (#2490/#4079). The gates priced ONLY core message bytes while the trigger
+// priced messages PLUS this overhead — a payload whose multi-MB tool manifest
+// makes the billed total cross the window could still clear the floor on the
+// residual caliber. Bytes rather than tokens×density: the floor's invariant
+// (bytes ÷ densest observed density > window ⇒ no tokenizer fits it) holds
+// only for content that IS billed — everything extracted here renders into the
+// prompt on every provider (system text, tool schemas, loaded-tool items).
+// Media stays excluded (separate learned channel), and the JSON envelope is
+// deliberately NOT counted: transport syntax no tokenizer bills — counting it
+// would false-positive dense-but-fitting payloads (#3617 both-ways).
+export function estimateWireOverheadBytes(protocol: "anthropic" | "openai" | "responses" | "google", body: string | Buffer | Record<string, unknown>): number {
+    const parsed = parsedWireBody(body);
+    if (parsed === null) return 0;
+    const { sysText, toolsJson, loadedItemJsons } = wireOverheadTexts(protocol, parsed);
+    let bytes = Buffer.byteLength(sysText, "utf8") + Buffer.byteLength(toolsJson, "utf8");
+    for (const j of loadedItemJsons) bytes += Buffer.byteLength(j, "utf8");
+    return bytes;
 }
 
 /** #7621: the image-learning text side, in the SAME billing caliber as the usage
@@ -492,20 +499,27 @@ export function clampOutputBudget(requested: number, inputEstimate: number, nati
     return clampFor(inputEstimate);
 }
 
-/** #2490: translate the refused dsh compaction replay size (recorded on the
- *  session by the guard in handle.ts) into a token count. bytes/4 mirrors the
- *  default estimator's chars/4 caliber (the replay is JSON text riding the
- *  same wires). 0 when nothing was recorded — legacy behavior.
- *  STICKY BY DESIGN: the guard records a high-water mark and nothing decays
- *  or clears it while the session lives. It is a DIAGNOSTIC watermark of the
- *  host's raw-ledger scale (acp_status, refusal-storm logs), not a planning
- *  input: #5596 removed the one consumer that treated it as such — the output
- *  clamp now plans against the measured input of each request, because the
- *  refused bytes never leave bili's door and therefore are never a future
- *  forwarded input (the #2490 floor built on them pinned healthy lanes onto
- *  the 4096 budget floor for the session's life; #3384's gate did not catch
- *  it because the giant-request ground passes for any max_tokens >= 25% of
- *  the window). Lifetime ends with the session (metadata eviction). */
+/** #2490: translate the recorded dsh raw-ledger scale (stamped on the session
+ *  by the guard in handle.ts) into a token floor for the clamp's planning
+ *  basis. bytes/4 mirrors the default estimator's chars/4 caliber (the replay
+ *  is JSON text riding the same wires). 0 when nothing was recorded — legacy
+ *  behavior.
+ *  Two stamp regimes (#5289): the REFUSAL path stamps a STICKY high-water over
+ *  the envelope bytes — while compaction stays refused the raw ledger never
+ *  shrinks (refused checkpoints never land), so the max bounds every future
+ *  re-send, and decaying it would re-open the #2490 kill chain. The AUTHORED
+ *  path (#3733) stamps the EXACT bytes of the folded snapshot just handed to
+ *  dsh — that answer genuinely shrinks dsh's store to the snapshot, so the
+ *  floor follows reality instead of ratcheting to the pre-answer peak (which
+ *  starved small-window sessions permanently: 128K window − 93K stale floor
+ *  ≈ 33K max output forever while the folded wire sat at ~49K). Lifetime ends
+ *  with the session (metadata eviction). Known conservative residue: a
+ *  checkpoint landing through a path invisible to bili (direct bypass; the
+ *  #2028 opt-out was removed, #3666) leaves the old high until eviction —
+ *  fail-closed over-tightening, accepted.
+ *  Note (#3384): APPLICATION is gated by the clamp (see clampOutgoingOutput) —
+ *  a stale high-water mark can no longer starve a healthy session outside the
+ *  giant-request / enforced-target regimes. */
 export function dshLedgerFloorTokens(metadata: Record<string, unknown> | undefined | null): number {
     const bytes = metadata?.["dshCompactionRefusedBytes"];
     if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) return 0;
@@ -524,7 +538,7 @@ export function dshLedgerFloorTokens(metadata: Record<string, unknown> | undefin
 // compress would atomically reject — the nudge-vs-compress/acp_status
 // contradiction of #2104, which fed a compress-loop (4 rejected/burned calls
 // in 9 steps). Gate the override on the SAME submit gate compress applies —
-// chars >= minCompressRange (#847, the postCompressTail/handleAcpStatus
+// tokens >= minCompressRange (#847, the postCompressTail/handleAcpStatus
 // filter, mirroring the kernel's own pendingByTier expression): the emergency
 // line may only advertise ranges that are executable. minCompressRange 0
 // (default) preserves the legacy any-non-empty-list semantics for direct
@@ -553,7 +567,7 @@ export function emergencyNudge(nudge: NudgeDecision | null | undefined, escalati
     // cycle) — this early-advertising arm must not re-arm against the same
     // bad reading. Hand-built decisions without the bit keep pre-fix semantics.
     if ((nudge.breakdown?.pressureDeferredNoSample ?? 0) === 1) return false;
-    if (!nudge.compressibleRanges.some((r) => minCompressRange <= 0 || (r.chars ?? r.tokens * 4) >= minCompressRange)) return false;
+    if (!nudge.compressibleRanges.some((r) => minCompressRange <= 0 || r.tokens >= minCompressRange)) return false;
     const b = nudge.breakdown;
     const minBenefit = b?.minPressureBenefit;
     return !(typeof minBenefit === "number" && Number.isFinite(minBenefit) && minBenefit > 0 && (b.maxPending ?? 0) < minBenefit);

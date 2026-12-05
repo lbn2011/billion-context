@@ -31,7 +31,7 @@
 
 **闸门与恢复。** `preflight.ts`（hold 宽限、死路冷却）、`reasoning-guard`（签名载荷永不进折叠输入）、`request-body-budget`（收/解/发字节预算，可用性大于性能 #3128）、`content-encoding`（解压炸弹守卫，413）。错误形态：`stream-error`（最小 SSE 错误+收尾）、`fake-completion`（可选重试提示）、`degenerate-turn` / `degenerate-retry`、`exit-matrix`（wire 出口 × 关注点，#588）。
 
-**常驻规则与提醒。** 宿主只有在实际注入的常驻提示包含同一条完整规则时，才从 nudge 中移除重复文本；规则缺失或被改写时保留完整 fallback，用户引用不作为覆盖证据。成功且标明已创建块的压缩回执足以继续任务；结果缺失、含糊或选择新范围时仍需查询状态。短提醒尾句只提供指导，不作为删除依据：用户引用与无法区分的真实重放均保留。
+**明确的内容拒绝。** HTTP 400 的 error code 为 `content-blocked` 或 type 为 `agent_router_content_blocked` 时，停止通用重发、缓存键探测、去掉 thinking 重试和溢出恢复。恢复分支结算原轮已报告的 usage 后传递拒绝，不输出空的成功结束；Anthropic EOF 保留部分 usage，但不宣称完成。原生错误帧保留诊断及正文或 `x-request-id` / `request-id` 响应头中可用的请求 ID；Responses 将标识放入 `error.code`，Google 使用 400 / `INVALID_ARGUMENT`。已有显式 `streamErrorShape="completion"` 兼容渲染保持原语义。未知 400、真正的 schema／缓存／上下文错误和暂时性故障继续各自恢复路径。`WC-026` 登记已观察到的错误封装；fake 只模拟判决，不臆造内容检测规则。
 
 ## 关键入口
 

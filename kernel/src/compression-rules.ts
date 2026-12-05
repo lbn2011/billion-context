@@ -18,12 +18,13 @@
  * tier — ref-based media (remote URL / file id) became foldable; its handles ride the
  * stored summary mechanically (MEDIA REFS section) and the summarizer must keep them
  * verbatim at every tier.
- * 2026-10-18 amendment (#3726, owner-approved as enhancement): snapshot-staleness
- * clause for recorded values; image-ref carry-forward + BASELINE anchor for iterative
- * visual work; folded-images footer survival across T2/T3 distillation; dead-end rule
- * extended to abandoned tuning iterations. Motivated by a ~30-round headless-Chrome SVG
- * iteration where stale summary values silently invalidated edits and folded screenshots
- * were never restored for comparison (~10–20% of rounds wasted on re-screenshot/re-trial).
+ *
+ * 2026-10-09 amendment (billion-context#2522, migrated from billion-context-pi#592):
+ * write-side time-sensitivity clause added to the tier-1 rules (mirrored in the lean
+ * pack). Summaries' line numbers/code snippets are snapshots as of block creation and
+ * drift once files are edited — without the declaration they read as live facts, which
+ * drove a stale-oldText edit replay loop in a 2026-10-01 long session. Tier-2 already
+ * drops exact line numbers, so tier-1 is the only stale-anchor surface.
  */
 
 /** Opt-in language-preservation rule (#493): summaries must be written in the
@@ -61,6 +62,8 @@ KEEP VERBATIM — never paraphrase or abbreviate these:
 - Message refs of key anchors (\`m00420\`, \`m00510–m00520\`) — they let you or a later reader jump back via decompress to the exact original.
 - Media re-access handles — URLs and file IDs attached to the range (images or files referenced rather than inlined) MUST appear verbatim in the summary: after folding they are the only way to re-access the payload (decompress restores the original message itself). Preserve any \`MEDIA REFS\` section verbatim — never alter, reorder, or drop its entries.
 - Image-bearing ranges — carry every image placeholder ref (\`[image: … · mNNNNN]\`) into the summary verbatim: it is the ONLY handle for restoring the pixels later (\`decompress({ imageRef })\` or the host's original-image tool). A prose description of a shape ("tail looks like a paddle") never substitutes for the ref. For iterative visual/design work, end the summary with a one-line baseline anchor: \`BASELINE AS OF THIS BLOCK: <iteration/version> — <one-line description of what the current version looks like> + the parameters that define it\`, so the next fold knows which version was current and what defined it.
+
+TIME SENSITIVITY — the line numbers and code snippets kept above are a SNAPSHOT as of this block's creation: files edited since have drifted from them. Treat them as re-find anchors, not current facts — before using any of them for edit/grep/verification, re-read the file and confirm its current content; never anchor an edit to a snippet you have not confirmed live.
 
 DROP — extract the signal, discard the vessel:
 - Verbose logs (build/test/\`npm\` output) once you have captured the error line or the result.

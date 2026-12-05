@@ -19,7 +19,8 @@ import { dshLedgerFloorTokens } from "./server/budget.js";
 import { REMOTE_IMAGE_TOKENS } from "./image-tokens.js";
 import { getBlindTunnelStats } from "./mitm.js";
 import { pckAblations } from "./pck-probe.js";
-import { getUnrecognizedPathStats, getUnroutedModelEndpointStats } from "./server/observability.js";
+import { getRefusedForeignPathStats, getUnrecognizedPathStats } from "./server/observability.js";
+import { ccrEnabled, ccrLoopConfig, contentStoreOf } from "./store.js";
 import { coveredRefSpan } from "./decompress-shared.js";
 import { readGenerationBoundary } from "./generation-boundary.js";
 import { describeUncoveredRuns, formatProtectedMass, shortTokenCount, uncoveredAudit } from "./uncovered.js";
@@ -93,13 +94,10 @@ export function liveCompressionRanges(ctx: AcpStatusCtx): { nudge: NudgeDecision
         applyView: ctx.compressMessages,
     });
     if (!turn.nudge) return undefined;
-    const minChars = ctx.config.compress.minCompressRange;
+    const minTokens = ctx.config.compress.minCompressRange;
     return {
         nudge: turn.nudge,
-        // #7852: the host's remember-dead memory (#2638) applies to every advertised
-        // surface — without it acp_status lists spans the prepare-offer gate refuses,
-        // and the refusal receipt points the model back at that same list.
-        ranges: filterDeadRanges(ctx.session, excludeDeadRefRanges(viableRanges(turn.nudge.compressibleRanges).filter((r) => minChars <= 0 || (r.chars ?? r.tokens * 4) >= minChars), ctx.session.state.deadRefs)),
+        ranges: excludeDeadRefRanges(viableRanges(turn.nudge.compressibleRanges).filter((r) => minTokens <= 0 || r.tokens >= minTokens), ctx.session.state.deadRefs),
     };
 }
 
@@ -476,7 +474,7 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
                 extra.push(`MEDIA FLOOR: ${mediaFloor.count} live message(s) carry unrecoverable media (remote URL / file references with no stored bytes) ≈ ${mediaFloor.tokens} tok (text estimate + ${REMOTE_IMAGE_TOKENS} tok per remote image; ~${Math.round((100 * mediaFloor.tokens) / limit)}% of the ${limit}-token limit) — these can never fold (#1188/#2609) and turn integrity pins the turns around them (#684); the context floor includes this mass plus system/tools/block anchors. Only fewer such images (or a fresh session) lowers the floor.`);
             }
             // #847: only advertise ranges the submit gate accepts — the gate
-            // counts raw chars (minCompressRange), not tokens, so a range can
+            // counts tokens (minCompressRange), so a range can
             // be "viable" yet deterministically uncompressible.
             const protectedRanges = nudge.protectedRanges ?? [];
             // #2451 review (v2): the table is ALWAYS reported. It is live by
@@ -821,6 +819,20 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
             .join(", ");
         extra.push("");
         extra.push(`LAYER-BYPASSED (instance-level, #6641): ${Object.keys(unrt.endpoints).length} distinct model endpoint(s) were sent DIRECT (uncompressed) by the host plugin because their path is not a recognized model endpoint (${top}). Those sessions never entered the proxy, so their cache ledger is empty and compression is INACTIVE for them. To compress such a lane: declare the endpoint in "modelEndpointPatterns" in billion-context.json (e.g. {"match":"https://<host>/api/agent/v3/llm_utils_chat","wire":"openai"}), then restart the host. Exact per-endpoint counts: the unroutedModelEndpoints field of GET /__bili/stats.`);
+    }
+    const refused = getRefusedForeignPathStats();
+    if (refused.total > 0) {
+        // #5211: origin-form paths refused locally instead of spliced onto the
+        // configured upstream — a caller pointed at the proxy port is usually
+        // mistargeted (a local service's private API), and forwarding would
+        // have shipped its payload to a third party.
+        const topRefused = Object.entries(refused.paths)
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 10)
+            .map(([p, n]) => `${p}×${n}`)
+            .join(", ");
+        extra.push("");
+        extra.push(`REFUSED FOREIGN PATHS (instance-level): ${refused.total} origin-form request(s) to ${Object.keys(refused.paths).length} path(s) were answered with 404 locally since instance start — the paths are neither model API shapes nor declared destinations, so their payloads were NOT forwarded to the upstream (#5211) (${topRefused}). The caller should point its base URL at the real service, or use <proxy>/bili/<full-upstream-url> for model traffic. Exact per-path counts: the refusedForeignPaths field of GET /__bili/stats.`);
     }
     return toolOk(extra.length > 0 ? `${base}\n${extra.join("\n")}` : base);
 }

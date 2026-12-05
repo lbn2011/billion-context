@@ -245,10 +245,10 @@ export function createCommandcodeAdapter(
             return lineBuf(JSON.stringify({ type: "tool-call", toolCallId: call.callId, toolName: call.name, input }));
         },
 
-        emitMarker(toolName, result) {
+        emitMarker(toolName, result, outcome) {
             // The base openai marker is SSE-framed; on this wire the marker
             // rides as prose inside a text-delta (WC-5).
-            return lineBuf(JSON.stringify({ type: "text-delta", text: buildVisibilityMarker(toolName, result) }));
+            return lineBuf(JSON.stringify({ type: "text-delta", text: buildVisibilityMarker(toolName, result, outcome) }));
         },
 
         emitCompletion(opts?: EmitCompletionOpts): Buffer {
@@ -263,8 +263,8 @@ export function createCommandcodeAdapter(
             return lineBuf(JSON.stringify({ type: "finish", finishReason: opts?.finishReason ?? "stop", totalUsage }));
         },
 
-        emitError(message: string): Buffer {
-            return lineBuf(JSON.stringify({ type: "error", error: "acp_proxy_error", message }));
+        emitError(message, rejection): Buffer {
+            return lineBuf(JSON.stringify({ type: "error", error: rejection?.code ?? rejection?.type ?? "acp_proxy_error", message }));
         },
     };
 }

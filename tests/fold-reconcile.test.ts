@@ -1628,18 +1628,7 @@ describe("reconcileFoldCoverage model-switch churn (#2636)", () => {
         assert.equal(logs.filter((l) => l.level === "error").length, 0, "sanctioned reasoning drop must not escalate");
         assert.equal(session.metadata.foldDriftStreak, undefined, "tolerated drop accrues no destroy streak");
         assert.equal(session.metadata.foldDriftEscalated, undefined, "the latch must not set on a healthy fold");
-        // #3849: the tolerated-drop info runs until the dead cores retire on
-        // their third evidence-less pass; afterwards the passes are clean and
-        // only the live text cores keep coverage.
-        assert.equal(logs.filter((l) => /covered reasoning core\(s\) dropped by the host/.test(l.msg)).length, 3, "tolerated-drop info stops when the dead cores retire");
-        const retired = logs.filter((l) => l.level === "info" && /retired from fold coverage/.test(l.msg));
-        assert.equal(retired.length, 1, "one-time retirement notice for the 12 dead cores");
-        assert.match(retired[0].msg, /12 covered id\(s\)/);
-        assert.deepEqual(
-            (session.state.blocks[0] as { effectiveMessageIds: string[] }).effectiveMessageIds,
-            survivors.map((m) => m.id!),
-            "only the live text cores keep coverage after retirement",
-        );
+        assert.equal(logs.filter((l) => l.level === "warn" && /covered reasoning core\(s\) dropped by the host/.test(l.msg)).length, 5, "each tolerated pass reports warn once with the cache cost named");
     });
 
     test("reasoning drop plus one honest user edit still never escalates (#2193 follow-up)", () => {

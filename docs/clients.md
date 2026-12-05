@@ -271,14 +271,50 @@ the tab degrades to a restart notice plus an open-Web-UI button instead of
 guessing. Plain React from dsh's own runtime — no iframe, no added
 dependencies.
 
-**Free-model plugin (`x-ofm-signature`) — known conflict, refused permanently (#4632):** the dsh free-model plugin signs every request to its EAC channel with `x-ofm-signature` (HMAC-SHA256 over timestamp + method + path + body hash). The service side blocks bili-routed traffic on this channel, and its terms do not allow third-party proxies to intercept or re-sign those requests — so bili ships NO re-signer for this scheme on purpose. Every request on this channel is refused locally with a loud 403 (never silently rewritten upstream into a failed signature), and bili keeps telling you so at startup, in the dsh plugin log, and in the web UI — with your options spelled out:
+**Long-running sessions can hit a wall that no automatic recovery reaches
+(#5058).** In plugin mode dsh keeps its own full local session log, and dsh's
+pre-send overflow guard measures THAT local log — not what bili renders onto
+the wire. While bili owns the lane, dsh's native compaction is stood down by
+design (above), so in a long-lived session (hundreds of turns, days — e.g. a
+QQ-bridge companion) the local log grows until it exceeds the model window;
+from then on dsh refuses every request BEFORE sending it. No provider error
+ever happens, so dsh's overflow recovery (which waits for the provider's
+`CONTEXT_WINDOW_EXCEEDED`) never fires, and — because nothing is sent — no
+traffic reaches bili either: nudge-driven compression, manual `/compact`, and
+any host-side fallback keyed on provider errors are all unreachable. The
+session is permanently unusable; the only exit is deleting it and starting a
+fresh one (in companion scenarios that means losing the conversation memory —
+keep durable memory OUTSIDE the context: character card, journal, memory
+files). In the reported case the local log reached 30 MB / 24,051 events and
+dsh's native compaction had never run once in that session's life. One
+clarification: the compress action cost on the MODEL-facing side is bounded —
+re-sent compress calls ride the wire stubbed to ~200 chars per range entry —
+what grows unboundedly is the host's local store.
 
-- keep both plugins: this channel stays loudly refused, every other model in the profile compresses normally — no uninstall needed;
-- **selective routing via the `/bili/` prefix (keeps both working):** remove the billion-context plugin from the profile (`bili plugin remove dsh`) — while it is installed it pulls the free-model channel's traffic into the proxy, which is what triggers the refusals — then set ONLY the providers you want compressed to `baseURL = http://localhost:8787/bili/<upstream>` and leave the free-model endpoint untouched (`bili start` must be running): those models go direct with valid signatures, everything else still compresses. If your profile runs dsh's own auto-compaction (web presets), it returns when the plugin is removed — leave at most one compactor on;
-- remove the plugin and re-route nothing: the whole profile goes direct, uncompressed;
-- wait for an official bili-compatible mode from the service side.
+Known refusal wording (for host-side detection regexes, as of the #5058
+report):
 
-Do NOT set `resign["x-ofm-signature"].enabled: false` / `BILI_RESIGN=0` to "fix" it: that restores pre-resign rewrite handling, which ships signature-invalid requests to a service side that already blocks you — account risk, zero benefit. Position statement: this project does not support software that violates others' terms of service; the compatibility handling for this scheme exists only so the rest of your setup keeps working with bili. Details: [configuration.md](configuration.md) (Server Settings → `resign`).
+> payload core text alone is ~… bytes … that is >= ~… tokens vs the model
+> window …; no upstream can accept it, so it was NOT forwarded even for
+> evidence.
+
+Mitigations for companion / always-on sessions:
+
+- **Rotate the session periodically** (e.g. daily) and keep persistent memory
+  in files, not in context length.
+- **Raise `compress.nudgeGrowthTokens`** (e.g. `500000`) or turn nudging off
+  for such sessions, so the compression cadence does not chase the session's
+  own growth.
+- **Watch the session file size** (`~/.dsh/sessions/…/session.v4.jsonl.zstd`)
+  — several MB of compressed events is a warning long before the window
+  fills.
+- Since this build, bili's **net-progress guard** stops sending compression
+  nudges once consecutive folds stop shrinking the session (Web UI badge
+  "swelling", `[net-progress]` lines in the proxy log, 10-minute wall cap).
+  It breaks the compress-action feedback loop that accelerates the approach to
+  the wall; it cannot trim dsh's local store itself.
+- A per-session "transport only, no compression" setting is tracked in
+  [#5052](https://github.com/ranxianglei/billion-context/issues/5052).
 
 **DSH Go host (third-party Android app):** the app
 (`ccch1mneyyy/dsh-Go`) ships its own dsh runtime — dsh `0.2.2-rc.1` on node

@@ -2,7 +2,7 @@ import type { CoreMessage } from "acp-kernel";
 import { isRenderedSummaryMessage } from "acp-kernel";
 import { coreToOpenai, injectOpenaiSystem } from "acp-kernel/wire";
 import { buildVisibilityMarker } from "./core.js";
-import { composeStreamFilters, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter } from "./tag-echo-filter.js";
+import { composeStreamFilters, createBareRefHeadFilter, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter } from "./tag-echo-filter.js";
 import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
 import { createSseFramer, sseEventData, replaceSseEventData } from "../sse-util.js";
@@ -318,6 +318,7 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
             // m00885: the shipped request text lets the filter keep an
             // emission-shaped span the user asked to be output verbatim.
             const requestText = JSON.stringify(requestBody);
+            // #5259: outermost — the bare-ref head guard acts on final outgoing bytes.
             const makeFieldFilter = () => composeStreamFilters(
                 composeStreamFilters(
                     createTagEchoFilter((snippet, duringDrain) => {
@@ -331,9 +332,14 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
                         loggerLog("warn", `[marker-echo] stripped model-emitted ACP confirmation marker: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
                     }),
                 ),
-                createBiliArtifactFilter((snippet) => {
-                    loggerLog("warn", `[bili-artifact] stripped model-emitted internal artifact: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
-                }),
+                composeStreamFilters(
+                    createBiliArtifactFilter((snippet) => {
+                        loggerLog("warn", `[bili-artifact] stripped model-emitted internal artifact: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
+                    }),
+                    createBareRefHeadFilter((snippet) => {
+                        loggerLog("warn", `[bare-ref-head] stripped model-emitted bare ref head (#5259): ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
+                    }),
+                ),
             );
             // Both instances exist up front: the degenerate gate below reads
             // the CONTENT filter's stats only (visible prose), and a reasoning-
@@ -612,13 +618,15 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
                     const hadToolCalls = [...pending.values()].some((tc) => tc.name.length > 0 || tc.id.length > 0);
                     yield* settleToolCalls();
                     const u = parsed.usage as Record<string, unknown> | undefined;
-                    if (u) lastUsageRaw = u;
-                    yield {
-                        kind: "usage",
-                        inputTokens: typeof u?.prompt_tokens === "number" ? u.prompt_tokens : undefined,
-                        outputTokens: typeof u?.completion_tokens === "number" ? u.completion_tokens : undefined,
-                        cachedTokens: u ? openaiCachedTokens(u) : undefined,
-                    } as ParsedStreamEvent;
+                    if (u) {
+                        lastUsageRaw = u;
+                        yield {
+                            kind: "usage",
+                            inputTokens: typeof u.prompt_tokens === "number" ? u.prompt_tokens : undefined,
+                            outputTokens: typeof u.completion_tokens === "number" ? u.completion_tokens : undefined,
+                            cachedTokens: openaiCachedTokens(u),
+                        } as ParsedStreamEvent;
+                    }
                     if (sawRealToolCall) {
                         // The raw finish chunk (provider-measured usage) reaches
                         // the host verbatim — no rewriting.
@@ -740,8 +748,8 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
             return buildToolCall(call);
         },
 
-        emitMarker(toolName, result) {
-            return buildContent(buildVisibilityMarker(toolName, result));
+        emitMarker(toolName, result, outcome) {
+            return buildContent(buildVisibilityMarker(toolName, result, outcome));
         },
 
         emitCompletion(opts?: EmitCompletionOpts) {
@@ -753,21 +761,27 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
             const rawDetails = raw.prompt_tokens_details && typeof raw.prompt_tokens_details === "object"
                 ? raw.prompt_tokens_details as Record<string, unknown>
                 : undefined;
-            const usage = opts?.usage
+            const hasRealUsage =
+                opts?.usage &&
+                (opts.usage.inputTokens !== undefined ||
+                    opts.usage.outputTokens !== undefined ||
+                    opts.usage.cachedTokens !== undefined);
+            const usage = hasRealUsage
                 ? {
                       ...raw,
-                      prompt_tokens: opts.usage.inputTokens ?? 0,
-                      completion_tokens: opts.usage.outputTokens ?? 0,
-                      total_tokens: (opts.usage.inputTokens ?? 0) + (opts.usage.outputTokens ?? 0),
-                      ...(typeof opts.usage.cachedTokens === "number"
-                          ? { prompt_tokens_details: { ...rawDetails, cached_tokens: opts.usage.cachedTokens } }
+                      prompt_tokens: opts.usage!.inputTokens ?? 0,
+                      completion_tokens: opts.usage!.outputTokens ?? 0,
+                      total_tokens:
+                          (opts.usage!.inputTokens ?? 0) + (opts.usage!.outputTokens ?? 0),
+                      ...(typeof opts.usage!.cachedTokens === "number"
+                          ? { prompt_tokens_details: { ...rawDetails, cached_tokens: opts.usage!.cachedTokens } }
                           : {}),
                   }
                 : null;
             return Buffer.concat([buildFinish(finishReason, usage), Buffer.from("data: [DONE]\n\n", "utf8")]);
         },
 
-        emitError(message) {
+        emitError(message, rejection) {
             // #1455: present the failure AS a failure (see the anthropic twin). The
             // legacy shape — error text + finish_reason "stop" + [DONE] — read as a
             // normal completion to clients and suppressed their retry logic. The
@@ -782,7 +796,7 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
                 ]);
             }
             return Buffer.concat([
-                Buffer.from(`data: ${JSON.stringify({ error: { type: "server_error", code: "upstream_error", message: `[acp-proxy: ${message}]` } })}\n\n`, "utf8"),
+                Buffer.from(`data: ${JSON.stringify({ error: { type: rejection?.type ?? rejection?.code ?? "server_error", code: rejection?.code ?? rejection?.type ?? "upstream_error", message: rejection ? message : `[acp-proxy: ${message}]` } })}\n\n`, "utf8"),
                 Buffer.from("data: [DONE]\n\n", "utf8"),
             ]);
         },

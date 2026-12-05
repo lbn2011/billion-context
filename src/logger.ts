@@ -64,6 +64,37 @@ const MAX_BYTES = (): number => logRetention().segmentBytes;
 
 export type Logger = (level: string, msg: string) => void;
 
+// ── Mid-stream abort origin (#7661) ─────────────────────────────────────────
+// The "client aborted mid-stream" log line (server.ts dispatch catch,
+// inline-engine, plugin pipe) fires for BOTH a client that hung up AND a
+// bili-initiated abort (runaway guard, upstream watchdog), because both
+// surface as a generic AbortError on a destroyed/ended response. This
+// per-response tag lets the catch sites say WHO initiated the abort — the
+// observability gap #7661's 20% DSH mid-stream aborts were stuck on. The
+// symbol rides the global Symbol.for registry so the tag is readable across
+// module boundaries without an import cycle (logger is the one leaf every
+// abort site already imports).
+export const ABORT_ORIGIN = Symbol.for("bili.abortOrigin");
+type AbortOrigin = "client-disconnect" | "runaway-guard" | "upstream-watchdog" | "bili-internal";
+
+export function setAbortOrigin(res: object, origin: AbortOrigin): void {
+    Object.defineProperty(res, ABORT_ORIGIN, { value: origin, enumerable: false, writable: true });
+}
+
+export function getAbortOrigin(res: object): AbortOrigin | undefined {
+    return (res as unknown as Record<symbol, unknown>)[ABORT_ORIGIN] as AbortOrigin | undefined;
+}
+
+/** The mid-stream abort log line, attributed by origin. A bili-initiated abort
+ *  (runaway guard / watchdog) is no longer mislabeled "client"; the origin tag
+ *  rides the tail so the base phrase stays grep-stable. `msg` is optional — the
+ *  plugin pipe sites log the bare phrase, the dispatch catches append the error. */
+export function abortMidStreamLine(msg: string | undefined, origin: AbortOrigin | undefined): string {
+    const tail = msg !== undefined ? `: ${msg}` : "";
+    if (origin && origin !== "client-disconnect") return `bili-initiated abort mid-stream${tail} [origin: ${origin}]`;
+    return `client aborted mid-stream${tail}`;
+}
+
 // ── Request-scoped session attribution ─────────────────────────────────────
 // enterSessionContext() is called once per inbound model request, at the point
 // where identity resolves (server.ts main pipeline funnel). Because it rides
@@ -187,6 +218,20 @@ export function isBenignSocketRaceError(err: unknown): boolean {
     const stack = err.stack;
     if (typeof stack !== "string") return false;
     return stack.includes("node:_http_server") || stack.includes("node:internal/streams/writable");
+}
+
+/** undici's "terminated": the upstream closed a response mid-body (socket cause
+ *  attached). The message and cause code already say everything, so callers log
+ *  one line instead of eight stack frames. Matched exactly so no other TypeError
+ *  loses its stack. */
+export function isUpstreamTerminated(err: unknown): err is TypeError {
+    if (!(err instanceof TypeError) || err.message !== "terminated") return false;
+    const cause = err.cause as { code?: unknown } | undefined;
+    return typeof cause?.code === "string" && cause.code.startsWith("UND_ERR_");
+}
+
+export function describeUpstreamTerminated(err: TypeError): string {
+    return `upstream closed the connection mid-response (${(err.cause as { code: string }).code})`;
 }
 
 /** Flip to file-only logging after stderr died. Idempotent; the [warn] goes

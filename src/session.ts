@@ -13,17 +13,7 @@ import type { AnonymousProvenance } from "./anon-provenance.js";
 import type { WireProtocol } from "./util.js";
 import type { InboundSlot, SeamSlot } from "./cache-ledger.js";
 import { isResponsesTurnSeparatorId } from "./turn-separator.js";
-import {
-    HISTORY_GENERATIONS_KEY,
-    buildHistoryGeneration,
-    historyIndex,
-    maxBlockIdNumber,
-    metaOf,
-    type HistoryArchive,
-    type HistoryGeneration,
-    type HistoryGenerationMeta,
-} from "./history-generations.js";
-import { CODEX_CHECKPOINT_METADATA_KEY, readCodexCheckpoint } from "./codex-checkpoint.js";
+import { forgetOrphanStreaks } from "./orphan-gc.js";
 import type { FoldReconcileResult } from "./fold-reconcile.js";
 import type { UnpromptedGateState } from "./unprompted-gate.js";
 
@@ -787,7 +777,35 @@ export type Session = {
           *  value in the window carries it; one legacy sample in the window
           *  keeps the factor inert until the window flushes it out. */
          calibrationRing?: { origin: string; model?: string; values: number[]; provenances?: (string | undefined)[] };
-        /** #1933 F1: pending pairing input — local estimate of the LAST
+         /** #7778: the session's peak local estimate (billed caliber) seen so
+          *  far — the reference for the calibration mass-gate. A sample whose
+          *  estimate is a small fraction of this peak is a side call (fixed-
+          *  overhead-dominated, biased ratio) and must not teach the ring.
+          *  Persisted so a restart keeps the gate warm; reset at the same
+          *  native-compaction boundary as the ring. */
+         calibrationPeakEstimate?: number;
+         /** #5370: provisional estimator scale from a SINGLE overflow 400's
+          *  stated counts — ratio = upstream-stated message count ÷ the same
+          *  payload's local estimate at arm time, clamped like k̂. The ring
+          *  above publishes only from ≥2 agreeing samples and is a single slot
+          *  that any other-origin/model settle clobbers; on a fresh
+          *  overflow-only session (resume-miss sub-session, no usage history)
+          *  publication can therefore never happen while every forward keeps
+          *  overflowing — a permanent 400 loop (#5370). This field makes the
+          *  first overflow steer local judgments immediately (effectiveCalib-
+          *  ration falls back to it when the ring has nothing applicable to
+          *  the decision route); a ring-published k̂ supersedes it. Update
+          *  rule: keep the MAX ratio seen for this origin+model (conservative
+          *  direction — over-folding costs summary tokens, never wire
+          *  integrity). Persisted like the ring; reset at compaction
+          *  boundaries with it. */
+          /** #5370: the stated count was ≥4× / ≤¼ of bili's own view of the
+           *  same payload — it describes content bili does not hold (host-side
+           *  invisible mass, foreign payload state), so the factor must NOT
+           *  steer local judgments (effectiveCalibration skips it); kept for
+           *  observability and so a later sane measurement can supersede it. */
+          overflowBias?: { ratio: number; origin: string; model?: string; measured: number; estimate: number; mismatched?: boolean };
+         /** #1933 F1: pending pairing input — local estimate of the LAST
          *  prepared outbound in BILLED caliber (estimateCoreMessages +
          *  system/tools overhead + image reserve, defaultCountTokens rate;
          *  includes host-projected thinking mass since #2407),
@@ -2066,6 +2084,7 @@ export function dropSessionForGc(id: string): boolean {
     const s = sessions.get(id);
     if (!s || s.inFlight > 0) return false;
     sessions.delete(id);
+    forgetOrphanStreaks(id);
     return true;
 }
 
@@ -2122,6 +2141,16 @@ export function findSessionByCanonicalId(canonicalId: string): Session | undefin
         if (canonicalIdOf(s) === canonicalId) return s;
     }
     return undefined;
+}
+
+/** #5300: per-session compression opt-out — exact session id, runtime-set via
+ *  POST /__bili/session/<id>/compress, read back via GET on the same path.
+ *  While true the pipeline forwards that session's model requests verbatim
+ *  (the passthrough tail): no fold, no nudge, no tool/philosophy injection,
+ *  no preflight; explicit compress tool calls are refused loudly. Prospective
+ *  only — spans folded before exclusion stay folded (decompress restores). */
+export function isCompressionDisabled(session: Session): boolean {
+    return session.metadata.compressionDisabled === true;
 }
 
 /** Overwrite the session's full-conversation snapshot with the latest client
@@ -2328,6 +2357,13 @@ export function resetSessionCompression(session: Session): void {
     // #5952: same boundary — the factor's text-only provenance dies with it.
     delete session.stats.calibratedEstimateProvenance;
     delete session.stats.calibrationRing;
+    // #7778: the mass-gate reference dies with the ring — the rebuilt
+    // conversation is a new size regime, and a stale peak would keep gating
+    // out the rebuilt session's own (honest) samples.
+    delete session.stats.calibrationPeakEstimate;
+    // #5370: same boundary — the bias described the pre-compaction payload's
+    // billing scale; the rebuilt conversation re-measures from zero.
+    delete session.stats.overflowBias;
     delete session.stats.lastLocalTextEstimate;
     delete session.stats.lastLocalTextEstimateOrigin;
     delete session.stats.lastCalibrationPolicy;
@@ -2340,14 +2376,16 @@ export function resetSessionCompression(session: Session): void {
     delete session.metadata.postRebuildAnchor;
     session.stats.contextTokens = 0;
     delete session.stats.contextTokensSource;
-    // #5984: the rebase restarts the ref space, so the compress-failure
-    // accounting written against the pre-rebase generation is void — drop both
-    // keys here (they were the two failure-accounting fields this reset
-    // historically missed; only a successful compress cleared them, letting a
-    // pre-rebase streak carry across the boundary and arm mid-loop on the new
-    // refs). Covered by the trailing markDirty below.
-    delete session.metadata[COMPRESS_LOOP_KEY];
-    delete session.metadata[FAIL_STREAK_KEY];
+    // #5925: the conversation was rebuilt — its host id generation starts
+    // fresh, so the pre-rebase needle is dead. A dead needle would make the
+    // #4805/#5925 fail-closed gate refuse every post-rebase sample forever
+    // (honest main requests carry new ids that never match it); clearing it
+    // re-opens bootstrap until the first id-carrying request replants the
+    // family.
+    if (session.transient) {
+        delete session.transient.latestKnownMsgId;
+        delete session.transient.needlePayloadUpper;
+    }
     session.metadata.nativeCompactionAt = Date.now();
     markDirty(session);
 }
@@ -2965,6 +3003,7 @@ function evictOldest(opts?: { overrideGrace?: boolean }): boolean {
         return false;
     }
     sessions.delete(oldestId);
+    forgetOrphanStreaks(oldestId);
     stampEvictedWeight(oldestId, sessionWeight(s));
     evictedTotal++;
     lastEviction = { id: oldestId, weightBytes: sessionWeight(s), at: Date.now() };
@@ -2989,6 +3028,7 @@ export function _resetSessionsForTest(max?: number, maxBytes?: number): void {
     initialized = false;
     for (const s of sessions.values()) {
         if (s.inFlight > 0) s.inFlight = 0;
+        forgetOrphanStreaks(s.id);
     }
     sessions.clear();
     evictedWeights.clear();

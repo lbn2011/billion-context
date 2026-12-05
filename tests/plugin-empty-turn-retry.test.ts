@@ -633,7 +633,7 @@ test("plugin chat keeps the legacy completed-turn shape when streamErrorShape is
     const refetch = () => Promise.resolve(streamOf(thinkingOnlyTurn()));
     await pipePluginChatWithStrip(
         streamOf(unclosedEchoTurn()), makeRes(out), "openai", makeSession(), undefined, refetch,
-        undefined, undefined, undefined, undefined, undefined, "completion",
+        undefined, undefined, undefined, undefined, undefined, undefined, "completion",
     );
     const text = out.join("");
     // The opt-in escape hatch restores the #870/#2689 shape: the error text rides
@@ -669,7 +669,7 @@ test("plugin chat (anthropic) #7235: the second-failure fallback passes through 
     const refetch = () => Promise.resolve(streamOf(anthropicEchoOnlyTurn()));
     await pipePluginChatWithStrip(
         streamOf(anthropicEchoOnlyTurn()), makeRes(out), "anthropic", makeSession(), undefined, refetch,
-        undefined, undefined, undefined, undefined, undefined, "completion",
+        undefined, undefined, undefined, undefined, undefined, undefined, "completion",
     );
     const text = out.join("");
     // #7235: the Anthropic protocol passes the empty turn through on the second

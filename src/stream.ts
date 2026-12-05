@@ -14,7 +14,7 @@ import { drainPendingRetrievals } from "./store.js";
 import { recordThreadTail } from "./server/thread-tracking.js";
 import { storedTailViewStatus } from "./persist.js";
 import { imagePlaceholdersForSummary } from "./image-note.js";
-import { containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, stripAcpTags } from "./loop/tag-echo-filter.js";
+import { containsBareRefHeadText, containsBiliInternalText, containsEchoResidue, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, stripAssistantProse } from "./loop/tag-echo-filter.js";
 import { maxShrinkPerCompress } from "./fetch-util.js";
 import { compressResult, toolFail, type ProxyToolResult } from "./proxy-tool-result.js";
 import { attachSubagentSessions, subagentSessionNote, subagentSessionsOf, syncSubagentSessions } from "./subagent-sessions.js";
@@ -27,7 +27,7 @@ import { AUTO_FOLD_MIN_BENEFIT_TOKENS } from "./external-summary-settings.js";
 import { executeProxyToolAsync } from "./loop/core.js";
 import { NUDGE_CREDIT_ROUNDS, unpromptedGateOf } from "./unprompted-gate.js";
 import { describeUncoveredRuns, formatProtectedMassCompact, PROTECTED_MASS_RENDER_FLOOR, shortTokenCount, uncoveredAudit } from "./uncovered.js";
-import { supersededRefRejection } from "./superseded-refs.js";
+import { recordNetProgressBaseline } from "./net-progress-guard.js";
 
 export type RewriteCtx = {
     core: CompressionCore;
@@ -37,6 +37,13 @@ export type RewriteCtx = {
      *  `messages` view has pruned/hidden content (so block anchors can't
      *  resolve) pass the unpruned log here (billion-context-pi#195). */
     compressMessages?: CoreMessage[];
+    /** View the block-content ORIGINAL cache is built from (applyRanges).
+     *  Defaults to the fold view (`compressMessages ?? messages`, #6834).
+     *  The plugin-tool lane passes the TAGGED processed view the model saw:
+     *  its fold view is the raw client history WITHOUT ACP tags, and a full
+     *  decompress must return originals with citable refs (session-
+     *  continuity proof). */
+    blockContentSource?: CoreMessage[];
     session: Session;
     log: (msg: string) => void;
     debug?: boolean;
@@ -121,9 +128,9 @@ function compressionRecovery(ctx: RewriteCtx): { hint: string; canRetry: boolean
         // is exactly the cost this issue reports.
         const last = ctx.lastNudge;
         if (last?.shouldInject && last.compressibleRanges && last.compressibleRanges.length > 0) {
-            const minChars = ctx.config.compress.minCompressRange;
+            const minTokens = ctx.config.compress.minCompressRange;
             const submitGate = (r: CompressibleRangeItem): boolean =>
-                minChars <= 0 || (r.chars ?? r.tokens * 4) >= minChars;
+                minTokens <= 0 || r.tokens >= minTokens;
             const ranges = excludeDeadRefRanges(viableRanges(last.compressibleRanges).filter(submitGate), ctx.session.state.deadRefs);
             if (ranges.length > 0) {
                 const formatted = formatRanges(ranges, []).replace(/\s*\n\s*/g, " ");
@@ -478,8 +485,17 @@ export function noteCompressLoopFailure(ctx: RewriteCtx, specLabel: string, errs
  *  working" — it must not reset the strikes, or the "fail×N → trivial
  *  success×1 → fail×N" loop never arms the breaker. A substantial fold means
  *  the model found a range that genuinely shrank the context, so the loop is
- *  over and the strikes reset. */
-function clearCompressLoopStreak(session: Session, tokensCompressed: number): void {
+ *  over and the strikes reset.
+ *  2026-11-25 (session 01a20b76, qwen3.8-27b): the same shape reappeared with
+ *  PHANTOM folds — the model aimed endIds past the session's highest allocated
+ *  ref (m04152–m04235, then m04249–m04300), the kernel clamped each to the
+ *  live frontier and reported a 2K-token success, and each success discharged
+ *  the streak between failures, so the 3-strike breaker never armed while the
+ *  model walked m04261 → m04300 → m04365 → m04433 → m04503. A fold the kernel
+ *  had to clamp from a phantom endId is the model still probing numbers that
+ *  cannot exist — it must not reset the strikes either (frontierClamped). */
+function clearCompressLoopStreak(session: Session, tokensCompressed: number, frontierClamped = false): void {
+    if (frontierClamped) return;
     if (tokensCompressed < COMPRESS_LOOP_DISCHARGE_MIN_TOKENS) return;
     if (readCompressLoopStreak(session)) writeCompressLoopStreak(session, undefined);
 }
@@ -766,50 +782,19 @@ export function effectiveCompressedDetail(
         .join(", ");
 }
 
-// #3726: the canonical folded-images footer span the host appends to block
-// summaries; the mNNNNN refs inside are the ONLY keys to archived pixels.
-const FOLD_FOOTER_OPEN = "[folded images: ";
-const FOLD_FOOTER_CLOSE = " — decompress({ imageRef }) restores pixels]";
-
-/** #3726: the placeholder tokens inside a summary's folded-images footer spans
- *  ("[image: png 1024x768 · m00042]", "[media: image ~12KB]" — placeholders
- *  contain inner spaces, so tokenizing is bracket-based, not whitespace-based). */
-function foldFooterNotes(summary: string): string[] {
-    const notes: string[] = [];
-    let i = 0;
-    while ((i = summary.indexOf(FOLD_FOOTER_OPEN, i)) !== -1) {
-        const close = summary.indexOf(FOLD_FOOTER_CLOSE, i + FOLD_FOOTER_OPEN.length);
-        if (close === -1) break;
-        const body = summary.slice(i + FOLD_FOOTER_OPEN.length, close);
-        let j = 0;
-        while (j < body.length) {
-            while (j < body.length && body[j] !== "[") j += 1;
-            if (j >= body.length) break;
-            const end = body.indexOf("]", j + 1);
-            if (end === -1) break;
-            notes.push(body.slice(j, end + 1));
-            j = end + 1;
-        }
-        i = close + FOLD_FOOTER_CLOSE.length;
-    }
-    return notes;
-}
-
-/** #3726: remove every canonical folded-images footer span from a summary so
- *  re-appending yields exactly one canonical copy (the model may already have
- *  carried one into its new text per the carry-forward rule). */
-function stripFoldFooters(summary: string): string {
-    let out = "";
-    let rest = summary;
-    for (;;) {
-        const open = rest.indexOf(FOLD_FOOTER_OPEN);
-        if (open === -1) break;
-        const close = rest.indexOf(FOLD_FOOTER_CLOSE, open + FOLD_FOOTER_OPEN.length);
-        if (close === -1) break;
-        out += rest.slice(0, open);
-        rest = rest.slice(close + FOLD_FOOTER_CLOSE.length);
-    }
-    return (out + rest).replace(/\n{3,}/g, "\n\n").replace(/\n+$/, "");
+/** 2026-11-25 (session 01a20b76): did THIS fold's kernel warnings carry the
+ *  #4521 frontier clamp — a requested endpoint above the session's highest
+ *  ALLOCATED ref, clamped down to the live frontier? That is the model aiming
+ *  at numbers that cannot exist (a phantom endId): the success is a probe, so
+ *  it must not discharge the breaker streak (same rule as #7300's trivial
+ *  fold) and the receipt must re-state the frontier. The other snap notes
+ *  (pruned content, covered blocks, orphan calls, consumed tiers) anchor on
+ *  things that exist and stay harmless. String-matched against the kernel's
+ *  snap sentence in kernel/src/boundaries.ts ("is above this session's highest
+ *  allocated ref … clamped to it"); if it drifts the detection misses and the
+ *  pre-fix behavior returns, which is no worse than today. */
+export function hasFrontierClampWarning(warnings: readonly string[]): boolean {
+    return warnings.some((w) => w.includes("is above this session's highest allocated ref"));
 }
 
 /** #2592/F3: after a host-native compaction rebase (resetSessionCompression)
@@ -979,27 +964,67 @@ const UNCOVERED_RECEIPT_FLOOR_TOKENS = 10_000;
 // is kernel-owned) — this is pure bili-side gating.
 type CompressibleRangeItem = NonNullable<NudgeDecision["compressibleRanges"]>[number];
 
-// Refs are zero-padded mNNNNN, stable across folds (kernel id-never-reused
-// contract); compare numeric parts. Two [start,end] spans overlap iff neither
-// ends before the other starts.
-function spanNum(ref: string): number {
-    const n = Number(ref.replace(/\D/g, ""));
-    return Number.isFinite(n) ? n : 0;
+// Refs are zero-padded mNNNNN message indices, stable across folds (kernel
+// id-never-reused contract). refToIndex resolves them to a number and returns
+// null for any other shape — block refs (bN) live in a different numbering
+// space and must never be read as message indices.
+//
+// #6809: subtract the spans this call just folded from an offered [lo,hi]
+// range, returning the residual sub-ranges that were NOT folded. The old
+// boolean intersection (spansOverlap) dropped the ENTIRE offered range on any
+// overlap, so folding the head of a range silently hid its tail from the
+// receipt. Cuts are clipped to [lo,hi] and merged before the gaps are taken.
+function subtractSpans(lo: number, hi: number, cuts: Array<[number, number]>): Array<[number, number]> {
+    const clipped: Array<[number, number]> = [];
+    for (const [cLo, cHi] of cuts) {
+        const a = Math.max(cLo, lo);
+        const b = Math.min(cHi, hi);
+        if (a <= b) clipped.push([a, b]);
+    }
+    const merged = mergeIntervals(clipped);
+    const gaps: Array<[number, number]> = [];
+    let cursor = lo;
+    for (const [a, b] of merged) {
+        if (cursor <= a - 1) gaps.push([cursor, a - 1]);
+        cursor = Math.max(cursor, b + 1);
+    }
+    if (cursor <= hi) gaps.push([cursor, hi]);
+    return gaps;
 }
-function spansOverlap(aStart: string, aEnd: string, bStart: string, bEnd: string): boolean {
-    const aLo = Math.min(spanNum(aStart), spanNum(aEnd));
-    const aHi = Math.max(spanNum(aStart), spanNum(aEnd));
-    const bLo = Math.min(spanNum(bStart), spanNum(bEnd));
-    const bHi = Math.max(spanNum(bStart), spanNum(bEnd));
-    return aLo <= bHi && bLo <= aHi;
+
+// Scale an offered range's estimates to a residual sub-range by index fraction
+// so the receipt's token/char/count numbers are honest about the sub-range.
+// The residual is a strict subset of a viable range; the caller re-runs the
+// viability floor + submit gate (a shrunken residual can fall below them).
+function makeResidual(orig: CompressibleRangeItem, lo: number, hi: number, aLo: number, aHi: number): CompressibleRangeItem {
+    const aSpan = aHi - aLo + 1;
+    const frac = aSpan > 0 ? (hi - lo + 1) / aSpan : 0;
+    return {
+        ...orig,
+        startRef: indexToRef(lo),
+        endRef: indexToRef(hi),
+        count: Math.max(1, Math.round(orig.count * frac)),
+        tokens: Math.max(1, Math.round(orig.tokens * frac)),
+        chars: orig.chars !== undefined ? Math.max(1, Math.round(orig.chars * frac)) : undefined,
+        userMsgs: orig.userMsgs !== undefined ? Math.max(0, Math.round(orig.userMsgs * frac)) : undefined,
+        // orig's startIndex/endIndex are the FULL offer range's array positions
+        // — stale for this sub-slice. formatRanges orders/merges by position, so
+        // leaving them would merge a head+tail residual pair back into the full
+        // range and re-advertise the just-folded middle. Clear them (and the
+        // position-relative noMergeBefore) so formatRanges falls back to
+        // ref-number ordering, which is exact for a contiguous ref sub-slice.
+        startIndex: undefined,
+        endIndex: undefined,
+        noMergeBefore: undefined,
+    };
 }
 
 function postCompressTail(ctx: RewriteCtx, cleanSuccess: boolean, submitted: Array<{ startRef: string; endRef: string }>): string {
-    // Same gates as handleAcpStatus: viability floor + the submit gate's raw char
+    // Same gates as handleAcpStatus: viability floor + the submit gate's token
     // count — never advertise a range the kernel would reject (#847).
-    const minChars = ctx.config.compress.minCompressRange;
+    const minTokens = ctx.config.compress.minCompressRange;
     const submitGate = (r: CompressibleRangeItem): boolean =>
-        minChars <= 0 || (r.chars ?? r.tokens * 4) >= minChars;
+        minTokens <= 0 || r.tokens >= minTokens;
     let base: CompressibleRangeItem[];
     let tier: number | null;
     if (ctx.lastNudge) {
@@ -1044,12 +1069,47 @@ function postCompressTail(ctx: RewriteCtx, cleanSuccess: boolean, submitted: Arr
         }
         tier = nudge.tier ?? null;
     }
-    // Drop the offers this call just folded; everything else stays advertised
-    // ("compressed 2 of 3 -> show the 1"). Only when ALL offered folded does the
-    // stop signal fire below. Ranges not in the pre-fold offer never appear here.
-    const remaining = ctx.lastNudge
-        ? base.filter((r) => !submitted.some((s) => spansOverlap(r.startRef, r.endRef, s.startRef, s.endRef)))
-        : base;
+    // Subtract the spans this call just folded from the offers; the residuals
+    // (the parts NOT folded) stay advertised ("folded the head of a range ->
+    // show its tail"). Only when nothing remains does the stop signal fire
+    // below. Ranges not in the pre-fold offer never appear here. Without a
+    // pinned offer (ctx.lastNudge undefined) there is nothing to subtract from,
+    // so base passes through untouched.
+    let remaining: CompressibleRangeItem[];
+    if (!ctx.lastNudge) {
+        remaining = base;
+    } else {
+        // Only message-ref submitted spans (refToIndex !== null) are valid cuts
+        // on the message-ref offer; block refs (bN) live in a different
+        // numbering space and are skipped.
+        const cuts: Array<[number, number]> = [];
+        for (const s of submitted) {
+            const sLo = refToIndex(s.startRef);
+            const sHi = refToIndex(s.endRef);
+            if (sLo === null || sHi === null) continue;
+            cuts.push([Math.min(sLo, sHi), Math.max(sLo, sHi)]);
+        }
+        remaining = [];
+        for (const r of base) {
+            const aLo = refToIndex(r.startRef);
+            const aHi = refToIndex(r.endRef);
+            if (aLo === null || aHi === null) {
+                // Offer ref is not a clean message index — can't subtract; keep
+                // the whole range (the downstream gates own that receipt).
+                remaining.push(r);
+                continue;
+            }
+            const lo = Math.min(aLo, aHi);
+            const hi = Math.max(aLo, aHi);
+            for (const [gLo, gHi] of subtractSpans(lo, hi, cuts)) {
+                remaining.push(makeResidual(r, gLo, gHi, lo, hi));
+            }
+        }
+        // Residuals are strict sub-ranges; re-apply the viability floor + submit
+        // gate so a shrunken residual that falls below them is not advertised
+        // (the kernel would reject it, #847).
+        remaining = viableRanges(remaining).filter(submitGate);
+    }
     // #7318: the receipt's "fold more" recommendation — the remaining-offer
     // range list AND the uncovered-history note — is opt-in via
     // compress.postComPressTail (default OFF, stamped per round on
@@ -1118,13 +1178,21 @@ function postCompressTail(ctx: RewriteCtx, cleanSuccess: boolean, submitted: Arr
                 // resets the latch (in-memory field) — at most one extra note.
                 if (!ctx.session.uncoveredReceiptNoted) {
                     ctx.session.uncoveredReceiptNoted = true;
+                    // #6809: "all offered ranges are folded" is only true when an
+                    // offer actually existed (ctx.lastNudge set). On a lane without a
+                    // pinned offer the recompute found nothing actionable, so the
+                    // honest clause is "no ranges were offered in this call" — the
+                    // old wording falsely claimed an offer was exhausted.
+                    const offerClause = ctx.lastNudge
+                        ? "all offered ranges are folded"
+                        : "no ranges were offered in this call";
                     // #7463: name the protected mass in the same note — before
                     // this, the meter-vs-offer gap (usage bills it, no offer
                     // carries it, no surface names it) was unexplainable from
                     // the model's side after a drained-fold receipt. Rides the
                     // same #6522 latch: at most one note per nudge cycle.
                     const protectedNote = formatProtectedMassCompact(audit.mass);
-                    return `\n\nUncovered history remains — all offered ranges are folded, but ${totalMsgs} msg(s) across ${runs.length} run(s), ${shortTokenCount(totalTok)} tok, sit outside every active block and are not in this call's offer: ${describeUncoveredRuns(runs)}. The context is not at its minimum (runs may sit below the fold-size gate — named for visibility, not as fold suggestions);${protectedNote} inspect with acp_status(scope:"uncompressed").`;
+                    return `\n\nUncovered history remains — ${offerClause}, but ${totalMsgs} msg(s) across ${runs.length} run(s), ${shortTokenCount(totalTok)} tok, sit outside every active block and are not in this call's offer: ${describeUncoveredRuns(runs)}. The context is not at its minimum (runs may sit below the fold-size gate — named for visibility, not as fold suggestions);${protectedNote} inspect with acp_status(scope:"uncompressed").`;
                 }
                 // Latch already fired this cycle but material mass still sits
                 // uncovered (totalTok >= floor): stay silent, do NOT fall
@@ -1386,58 +1454,13 @@ function mergeByPosition(ranges: CompressibleRange[]): Array<{ startRef: string;
         endPos: number;
         noMergeBefore: boolean;
     }
-    const entries: Entry[] = ranges.map((r) => ({
-        startRef: r.startRef,
-        endRef: r.endRef,
-        startPos: r.startIndex ?? refNum(r.startRef),
-        endPos: r.endIndex ?? refNum(r.endRef),
-        noMergeBefore: r.noMergeBefore ?? false,
-    }));
-    entries.sort((a, b) => a.startPos - b.startPos || refNum(a.startRef) - refNum(b.startRef));
-    const merged: Entry[] = [];
-    for (const e of entries) {
-        const last = merged[merged.length - 1];
-        if (last && !e.noMergeBefore && e.startPos <= last.endPos + 1) {
-            last.endRef = e.endRef;
-            last.endPos = Math.max(last.endPos, e.endPos);
-        } else {
-            merged.push({ ...e });
-        }
-    }
-    return merged.map((e) => ({ startRef: e.startRef, endRef: e.endRef }));
-}
-
-function formatIntervals(intervals: Array<[number, number]>): string {
-    if (intervals.length === 0) return "(none)";
-    return intervals.map(([a, b]) => `${indexToRef(a)}–${indexToRef(b)}`).join(", ");
-}
-
-/** The recommended intervals for THIS call: the union of this request's
- *  prepare-time offer (the exact list the nudge text showed) and a live
- *  recompute (the exact list acp_status shows) — the model may have been
- *  advertised by either, so the gate accepts spans from both. Same filters as
- *  the advertised surfaces: viable + dead-ref exclusion + minCompressRange.
- *  #7816: merged by POSITION (mirroring formatRanges) before converting to
- *  ref-number spans, so a positionally-merged advertised line is accepted as a
- *  whole even when its raw ranges are ref-number-disjoint (non-monotonic refs);
- *  each merged entry contributes its [min,max] ref span, matching what the
- *  display's orderedRefPair prints. */
-function recommendedIntervals(ctx: RewriteCtx): Array<[number, number]> {
-    const raw: CompressibleRange[] = [];
-    if (ctx.lastNudge) raw.push(...(ctx.lastNudge.compressibleRanges ?? []));
-    const live = liveCompressionRanges(ctx)?.ranges;
-    if (live) raw.push(...live);
-    const minChars = ctx.config.compress.minCompressRange;
-    const filtered = excludeDeadRefRanges(
-        viableRanges(raw).filter((r) => minChars <= 0 || (r.chars ?? r.tokens * 4) >= minChars),
-        ctx.session.state.deadRefs,
-    );
+    const minTokens = ctx.config.compress.minCompressRange;
     const out: Array<[number, number]> = [];
-    for (const r of mergeByPosition(filtered)) {
-        const a = refToIndex(r.startRef);
-        const b = refToIndex(r.endRef);
-        if (a === null || b === null) continue;
-        out.push([Math.min(a, b), Math.max(a, b)]);
+    for (const r of ranges ?? []) {
+        if (minTokens > 0 && r.tokens < minTokens) continue;
+        const s = refToIndex(r.startRef);
+        const e = refToIndex(r.endRef);
+        if (s !== null && e !== null && s <= e) out.push([s, e]);
     }
     return mergeIntervals(out);
 }
@@ -2004,19 +2027,29 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             const scrubbed = scrubTurnSeparatorIds(ctx.session.state.blocks);
             if (scrubbed > 0) ctx.log(`[acp-proxy: scrubbed ${scrubbed} turn-separator id(s) from fold coverage (#2627)]`);
         }
-        // Cache original content for newly-created blocks. At compress time the
-        // source messages are still in ctx.messages (this round's view, before
-        // the next processTurn folds them) — or in ctx.compressMessages when an
-        // EMPTY-view fold recovered its source from the unified store (#3982);
-        // collecting against [] would leave those blocks uncached for later
-        // decompress/range-restore. Storing the text here lets decompress work
-        // in later rounds where neither carries the originals.
+        // Cache original content for newly-created blocks. The source MUST be
+        // the SAME view applyCompression folded (ctx.compressMessages ??
+        // ctx.messages, above): the display view (ctx.messages) can be CLIPPED
+        // by emergency truncation (middle of large tool-results replaced by a
+        // marker) while the raw resend stays complete — caching the clipped
+        // view would make a later whole-block full decompress serve incomplete
+        // originals even though the fold had the complete source (#6834).
+        // ctx.compressMessages also covers the EMPTY-view fold that recovered
+        // its source from the unified store (#3982); collecting against []
+        // would leave those blocks uncached for later decompress/range-restore.
+        // EXCEPTION: the plugin-tool lane (plugin.ts) passes
+        // ctx.blockContentSource — the TAGGED processed view the model saw —
+        // because its fold view (mem.original) is the raw client history
+        // WITHOUT ACP tags, and a full decompress must return originals with
+        // citable refs (session-continuity proof).
+        // Storing the text here lets decompress work in later rounds where
+        // neither live view carries the originals.
         // Two views are cached so decompress can honor the `full` flag: `one`
         // (direct messages + nested child summaries) and `full` (all originals).
         // Leaf blocks have no active nested children, so both kernel paths
         // emit byte-identical text — persist a single copy in that case
         // (#401: the duplicate was 50% of blockContents bytes on disk).
-        const contentSource = ctx.messages.length > 0 ? ctx.messages : (ctx.compressMessages ?? ctx.messages);
+        const contentSource = ctx.blockContentSource ?? ctx.compressMessages ?? ctx.messages;
         for (const b of res.state.blocks) {
             if (beforeIds.has(b.blockId)) continue;
             const full = collectBlockContent(res.state, b, contentSource, { full: true });
@@ -2078,18 +2111,17 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             // anything, so only append it when active blocks exist.
             const spanHint = compressibleSpanHint(ctx);
             // #1112: when the ENTIRE visible context is under the minimum, no
-            // COMBINATION of ranges can succeed either (the kernel sums chars
+            // COMBINATION of ranges can succeed either (the kernel sums tokens
             // across ranges against one threshold) — the generic "combine more
             // messages" advice sent models into acp_status/search_context
             // retry loops on fresh sessions. Append a conclusive verdict to the
             // standard failure (keeping the kernel reason + #847 reversal note
             // intact, all on one line for the client marker) so the model stops
             // inspecting state and lets the original turn continue.
-            const minChars = ctx.config.compress.minCompressRange;
-            const totalChars = (ctx.messages.length > 0 ? ctx.messages : (ctx.compressMessages ?? ctx.messages))
-                .reduce((n, m) => n + (m.text ?? "").length, 0);
-            const noViableAnywhere = minChars > 0 && totalChars < minChars
-                ? ` This conversation holds only ${totalChars} char(s) — below the ${minChars}-char minimum, so NO range can succeed yet; do not retry compress or call acp_status/search_context about it — continue answering the user's task.`
+            const minTokens = ctx.config.compress.minCompressRange;
+            const totalTokens = (ctx.messages.length > 0 ? ctx.messages : (ctx.compressMessages ?? ctx.messages)).reduce((n, m) => n + countMessageTokens(m), 0);
+            const noViableAnywhere = minTokens > 0 && totalTokens < minTokens
+                ? ` This conversation holds only ~${totalTokens} token(s) — below the ${minTokens}-token minimum, so NO range can succeed yet; do not retry compress or call acp_status/search_context about it — continue answering the user's task.`
                 : "";
             const dropped = droppedEntriesNote(diagnostics);
             const specKey = normalizedSpecKey(ranges);
@@ -2187,11 +2219,19 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             .filter((b) => !beforeIds.has(b.blockId) || beforeSummaries.get(b.blockId) !== b.summary)
             .reduce((n, b) => n + defaultCountTokens(b.summary), 0);
         const netSaved = Math.max(0, r.tokensCompressed - newSummaryTokens);
-        clearFoldTaint(ctx.session); // #7049: a proven fold clears the refusal taint
-        clearCompressLoopStreak(ctx.session, netSaved);
-        // #7051: any successful commit breaks the gate-refusal loop — the model
-        // found a working call, so the nudge may resume inviting it.
-        clearGateRefusalStreak(ctx.session);
+        // 2026-11-25 (session 01a20b76, qwen3.8-27b): a fold the kernel had to
+        // CLAMP from a phantom endId (above the session's highest allocated
+        // ref) is the model probing numbers that cannot exist — the same
+        // "still probing, not done" signal as #7300's trivial fold, so it must
+        // not discharge the breaker streak either. In the incident the clamped
+        // ~2K-token successes discharged the strikes between failures and the
+        // model walked m04261 → m04300 → m04365 → m04433 → m04503 while the
+        // breaker sat disarmed.
+        const frontierClamped = hasFrontierClampWarning(r.warnings);
+        if (frontierClamped && netSaved >= COMPRESS_LOOP_DISCHARGE_MIN_TOKENS && readCompressLoopStreak(ctx.session)) {
+            ctx.log(`[warn: compress-loop] frontier-clamped success (requested endId above the session's highest allocated ref) does NOT discharge the breaker streak — refs above the frontier cannot exist`);
+        }
+        clearCompressLoopStreak(ctx.session, netSaved, frontierClamped);
 
         // #189 observability: record the rewrite magnitude + fold point so a
         // downstream transient rejection (GLM 3007) can be correlated with it.
@@ -2226,9 +2266,10 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         }
         // This-fold ratio only: lastCompress, the degenerate-fold gate and the
         // staged-compress note all judge ONE rewrite, never the session (#4227).
-        // #3307: keep the raw-inbound total alongside (log-only) so one capture
-        // shows the view-factor collapse — V=live vs Vraw=inbound — separating it
-        // from the residual chars/4-vs-BPE estimator factor without a second trip.
+        // #3307: keep the raw-inbound total alongside (log + the #5058
+        // net-progress baseline below) so one capture shows the view-factor
+        // collapse — V=live vs Vraw=inbound — separating it from the residual
+        // chars/4-vs-BPE estimator factor without a second trip.
         let rawViewTokens = 0;
         for (const m of ctx.compressMessages ?? ctx.messages) rawViewTokens += countMessageTokens(m);
         // #4228 SD1: a multi-fold round (preflight commitFold) calls this once per
@@ -2299,6 +2340,15 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         if (shrinkRatio >= DEGENERATE_FOLD_COVERAGE) {
             ctx.log(`[warn: degenerate-fold] [acp-compress-obs] covers ${Math.round(shrinkRatio * 100)}% of the live context (${ratioDetail}) leaving ${activeBlockCount} active block(s), anchor≈${anchorTok} tok — the whole prefix rewrites and the prefix cache restarts from scratch on the next request`);
         }
+        // #5058: cross-round net-progress baseline — later rounds are measured
+        // against THIS inbound-resend level, the SAME array class the round
+        // check counts (src/server/handle.ts over prepared.originalMessages);
+        // folds that never bring the resent context back below it arm the
+        // per-session nudge quiet-down. The rendered live view (viewTokens)
+        // must NOT feed this pair: proxy-mode resends never shrink under bili
+        // folds, and mixing spaces would distort the bar by the reasoning-drop
+        // delta on heavy-reasoning hosts.
+        recordNetProgressBaseline(ctx.session, rawViewTokens, postCtx);
         // #800: feed the cache ledger — the next request's usage report will
         // attribute its re-pay cliff to these folds via decomposeSample.
         const newFoldBlocks = res.state.blocks.filter((b) => !beforeIds.has(b.blockId));
@@ -2320,7 +2370,16 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // #6855: headline echoes the EFFECTIVE (kernel-clamped) range, not the
         // requested one — the requested number stays in `warn` for correlation.
         const effectiveDetail = effectiveCompressedDetail(ranges, highestMappedRef(ctx.session.state), r.warnings);
-        let msg = `[Compressed ${effectiveDetail} → ${r.blocksCreated} block(s), ~${r.tokensCompressed} tokens saved.${warn}${applyErrorNote(r)}]`;
+        // 2026-11-25 (session 01a20b76): when the kernel clamped a phantom
+        // endId, the success headline reads clean and the model's NEXT call
+        // anchors further above the frontier — that session walked six
+        // over-shoots, each receipt repeating "higher numbers do not exist"
+        // with no working pointer. Re-state the frontier with the same
+        // snapshot the failure path already carries ("NOTHING numbered above
+        // hiId exists … request only refs inside the newest such snapshot, or
+        // call acp_status") — the one line a clamped success is missing.
+        const frontierFix = frontierClamped ? currentRefsSnapshot(ctx) : "";
+        let msg = `[Compressed ${effectiveDetail} → ${r.blocksCreated} block(s), ~${r.tokensCompressed} tokens saved.${warn}${frontierFix}${applyErrorNote(r)}]`;
         // 2026-11-18 (owner): receipts are the only system lines that quote
         // user speech (Last-user anchor / summary content) yet carry NO <acp>
         // time tag on the wire — a weak model cannot tell when a fold happened
@@ -2528,9 +2587,9 @@ function* rewriteJsonSteps(body: unknown, ctx: RewriteCtx): Generator<JsonToolCa
     let requestText: string | undefined;
     for (const blk of newContent) {
         const t = (blk as { type?: string; text?: string }).text;
-        if (typeof t === "string" && (containsRenderTagText(t) || containsMarkerLineText(t) || containsBiliInternalText(t) || (absorbArmed && containsToolCallEmissionText(t)))) {
+        if (typeof t === "string" && (containsRenderTagText(t) || containsMarkerLineText(t) || containsBiliInternalText(t) || containsBareRefHeadText(t) || containsEchoResidue(t) || (absorbArmed && containsToolCallEmissionText(t)))) {
             ctx.log(`[tag-echo] stripped: non-stream model output ACP echo (render tags/markers/internal artifacts): ${t.slice(0, 120).replace(/\n/g, " ")}`);
-            (blk as { text?: string }).text = stripAcpTags(t, absorbArmed, absorbArmed ? (requestText ??= JSON.stringify(ctx.messages)) : undefined);
+            (blk as { text?: string }).text = stripAssistantProse(t, absorbArmed, absorbArmed ? (requestText ??= JSON.stringify(ctx.messages)) : undefined);
         }
     }
     return body;

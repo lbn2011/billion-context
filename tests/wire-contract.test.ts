@@ -22,7 +22,7 @@ import http from "node:http";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { emitStreamError } from "../src/stream-error.ts";
-import { validateResponsesContentIndex } from "./wire-contract-fakes.ts";
+import { contentRejectionEnvelope, validateResponsesContentIndex } from "./wire-contract-fakes.ts";
 
 process.env.NODE_ENV = "test";
 
@@ -54,7 +54,7 @@ import {
     RULE_TOOL_RESPONSES,
     RULE_TOOL_GOOGLE,
 } from "../src/compress-tool.ts";
-import { verifySdkHmac, WIRE_RULES, WIRE_HEADER_RULES, VALIDATORS, startFakeUpstream, validateResponsesWsCreate, validateCodexResponsesWsCreate, validateGoSessionHeaders, validateVertexAnthropicBody, vertexAnthropicPathInfo, vertexErrorEnvelope, type Wire } from "./wire-contract-fakes.ts";
+import { verifySdkHmac, WIRE_RULES, WIRE_HEADER_RULES, VALIDATORS, startFakeUpstream, validateResponsesWsCreate, validateCodexResponsesWsCreate, validateGoSessionHeaders, validateVertexAnthropicBody, validateMistralChatBody, vertexAnthropicPathInfo, vertexErrorEnvelope, type Wire } from "./wire-contract-fakes.ts";
 
 type ToolShape = Record<string, unknown>;
 
@@ -95,6 +95,18 @@ test("WC-015 validates message-item IDs without constraining provider namespaces
     assert.deepEqual(VALIDATORS.responses({ input: [{ type: "reasoning", id: "rs_1" }] }), []);
     assert.deepEqual(VALIDATORS.responses({ input: [{ type: "function_call", id: "fc_1", call_id: "c1", name: "f", arguments: "{}" }] }), []);
     assert.match(VALIDATORS.responses({ input: [{ type: "message", role: "assistant", id: "marker-1791393957942-2", content: "x" }] })[0], /WC-015/);
+});
+
+test("WC-027 Google function responses carry media-only parts and local named references", () => {
+    const image = { inlineData: { mimeType: "image/png", data: "AAAA", displayName: "shot.png" } };
+    const body = (parts: unknown[], response: unknown = { image: { $ref: "shot.png" } }) => ({ contents: [{ role: "user", parts: [{ functionResponse: { name: "screenshot", response, parts } }] }] });
+    assert.deepEqual(VALIDATORS.google(body([image])), []);
+    assert.deepEqual(VALIDATORS.google(body([], { output: "ordinary tool output" })), []);
+    assert.deepEqual(VALIDATORS.google(body([{ fileData: { mimeType: "image/png", fileUri: "gs://bucket/shot.png", displayName: "shot.png" } }])), []);
+    for (const invalid of [body([{ text: "resized image" }]), body([]), body([image, image]), body([image], { images: [{ $ref: "missing.png" }] }), body([{ ...image, fileData: { fileUri: "gs://bucket/shot.png" } }])]) {
+        assert.ok(VALIDATORS.google(invalid).some(error => error.startsWith("WC-027")));
+    }
+    assert.deepEqual(VALIDATORS.google(body([], { $ref: "literal", sibling: true })), [], "arbitrary JSON objects are not exact media references");
 });
 
 test("WC-022 tool_addition/tool_removal blocks are only valid inside role:system messages", () => {
@@ -375,6 +387,7 @@ test("wire-contract ledger: every rule has a live enforcement clause", () => {
             { input: [{ type: "function_call", id: "fc-1", call_id: "c-orphan", name: "f", arguments: "{}" }, { type: "message", role: "user", content: "next" }] },
         ],
         google: [
+            { contents: [{ role: "user", parts: [{ functionResponse: { name: "screenshot", response: {}, parts: [{ text: "resized image" }] } }] }] },
             { tools: [{ functionDeclarations: [{ name: "bad-name", parameters: { type: "object", properties: {} } }] }] },
             { tools: [{ functionDeclarations: [{ name: "ok", parameters: { anyOf: [] } }] }] },
             // WC-018: the #3159 shape — plain text after a functionResponse part.
@@ -394,6 +407,15 @@ test("wire-contract ledger: every lane-scoped rule has a live enforcement clause
     // Lane-scoped constraints hold on ONE client's lane only — the shared wire validator
     // cannot enforce them (WC-013 forbids exactly what WC-017 requires, same frame shape).
     const laneProbes: Array<{ ruleId: string; validate: (body: unknown) => string[]; body: unknown }> = [
+        {
+            ruleId: "WC-027", body: null,
+            validate: () => {
+                const rejection = contentRejectionEnvelope();
+                const error = JSON.parse(rejection.body).error;
+                return rejection.status === 400 && error.code === "content-blocked" && error.type === "agent_router_content_blocked"
+                    ? ["WC-027 explicit content rejection envelope"] : [];
+            },
+        },
         { ruleId: "WC-026", validate: validateResponsesContentIndex, body: { type: "response.output_text.delta", output_index: 0, delta: "x" } },
         { ruleId: "WC-017", validate: validateCodexResponsesWsCreate, body: { type: "response.create", input: [] } },
         // WC-019/020/021 are the Vertex Anthropic lane (lane: "vertex-anthropic") — the wire rules that
@@ -413,6 +435,13 @@ test("wire-contract ledger: every lane-scoped rule has a live enforcement clause
             validate: (streaming: unknown) =>
                 Array.isArray(JSON.parse(vertexErrorEnvelope(streaming === true, "x").body)) ? ["WC-021 stream errors are array-wrapped"] : [],
             body: true,
+        },
+        // WC-023 is the Mistral lane — its message schema forbids the strict-echo field bili injects on
+        // assistant tool-call messages (#5260). End-to-end assertions live in tests/issue5260-strict-echo-veto.test.ts.
+        {
+            ruleId: "WC-023",
+            validate: validateMistralChatBody,
+            body: { messages: [{ role: "assistant", content: "", tool_calls: [{ id: "c1" }], reasoning_content: "" }] },
         },
     ];
     for (const { ruleId, validate, body } of laneProbes) {
@@ -765,7 +794,27 @@ for (const lane of LANES) {
     });
 }
 
-test("wire-contract D: opt-in lane (absorb+rules) forwards the extended surface legally", async () => {
+test("WC-027: explicit content rejection is forwarded once without a cache-key probe", async () => {
+    const lane = LANES.find((candidate) => candidate.wire === "responses")!;
+    const fake = await startFakeUpstream("responses", { lane: "agentrouter-content-rejected" });
+    let rig: Rig | undefined;
+    try {
+        rig = await startRig(fake.url, lane.model, {});
+        const response = await fetch(`${rig.proxyUrl}${lane.path}`, {
+            method: "POST", headers: { "content-type": "application/json", "x-acp-session": "wc-content" },
+            body: JSON.stringify({ ...lane.clientBody, prompt_cache_key: "wc-content-key" }),
+        });
+        assert.equal(response.status, 400);
+        assert.equal(await response.text(), contentRejectionEnvelope().body);
+        assert.equal(fake.requests.length, 1, "no internal retry for the explicit upstream verdict");
+        assert.deepEqual(fake.violations, [], "the fixture rejects content independently of wire validity");
+    } finally {
+        if (rig) await rig.close();
+        await fake.close();
+    }
+});
+
+test("wire-contract D: opt-in lane (absorb+rules+ccr) forwards the extended surface legally", async () => {
     const lane = LANES[0];
     const fake = await startFakeUpstream(lane.wire);
     let rig: Rig | undefined;

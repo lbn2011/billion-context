@@ -19,9 +19,9 @@ import { applyFoldTaintToTurn } from "../fold-taint.js";
 import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
 import { maybeSnapshotView } from "./snapshot-render.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
-import { nudgeSuppressed } from "../session-self-heal.js";
-import { breakerRescueGrant, compressBreakerArmed, gateRefusalDamperArmed, withBreakerRescueSuffix } from "../stream.js";
-import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, coveredRealHistoryIds, detectUnannouncedHistoryRewrite, foldCoverage, markCompactionBoundary, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type Session } from "../session.js";
+import { nudgeInjectionBlocked } from "../net-progress-guard.js";
+import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../stream.js";
+import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, coveredRealHistoryIds, detectUnannouncedHistoryRewrite, foldCoverage, markCompactionBoundary, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type PendingRetrieval, type Session } from "../session.js";
 import { getStore } from "../persist.js";
 import { carriesClaudeNativeCompactionSummary } from "./claude-compaction-guard.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
@@ -234,6 +234,11 @@ export async function prepareAnthropic(
     // it honored on every lane. Extraction stays here (anthropic is the only
     // wire whose system is a block array); the decision is lane-decisions'.
     const anthropicBillingBlock = laneDecisions.billingBlockWanted ? extractBillingAttributionBlock(clientSystem) : undefined;
+    // #4974: title-gen-shaped request (tiny output budget). Hoisted from the
+    // try block below so the meter writes at the tail can skip it — its
+    // ~10KB payload would clobber the conversation's measurement (the openai
+    // and responses lanes already gate their writes on the same shape).
+    const anthropicTitleGen = typeof parsed.max_tokens === "number" && parsed.max_tokens <= 200;
     // Plugin-mode agents own their context management and may already apply
     // their own cache-friendly head handling (#1085 scope: plain-proxy mode
     // only) — anchoring them would double-process.
@@ -470,27 +475,13 @@ export async function prepareAnthropic(
         if (earlyRebased) {
             log("info", `[${sessionId}] [acp-gen-boundary] ref ledger belongs to a previous generation — ACP compression state rebased onto the current one`);
         }
-        // #5767: Claude Code's auto-compact (CLAUDE_CODE_AUTO_COMPACT_WINDOW)
-        // lands the SAME shape — [continuation summary, retained tail…]
-        // against the same session id — but its framing is the CC continuation
-        // sentence, which the dsh detector does not know, so the landing fell
-        // through to detectUnannouncedHistoryRewrite below and lit the alarm
-        // banner for the client's own auto-compact. Same marker+rebase
-        // treatment as the dsh lane; the framing check is lane-scoped (a dsh
-        // session never matches the claude sentence and vice versa).
-        let nativeRebased = false;
-        const anthropicTitleGen = typeof parsed.max_tokens === "number" && parsed.max_tokens <= 200;
-        const dshLane = laneDecisions.profile.compactsClientSide;
-        const claudeLane = laneDecisions.profile.identity === "claude-responses" || conflictClientOf(session) === "claude";
-        if (!anthropicTitleGen && (dshLane || claudeLane) && session.state.blocks.some((b) => b.active)) {
-            const coveredBeforeNativeCompact = coveredRealHistoryIds(session.state.blocks); // #2627: same real-history caliber
-            const nativeGap = foldCoverage(coveredBeforeNativeCompact, msgs.map((m) => m.id));
-            // #2621 novelty gate enforced here (knownRefsBefore = pre-turn ref map).
-            const dshFramed = dshLane && (carriesDshLocalCompactionSummary(msgs) || carriesBiliSnapshotCheckpoint(msgs));
-            const claudeFramed = claudeLane && carriesClaudeNativeCompactionSummary(msgs, knownRefsBefore);
-            if (nativeGap && (dshFramed || claudeFramed)) {
-                const missing = nativeGap.expected - nativeGap.matched;
-                if (missing >= DSH_LOCAL_COMPACTION_MIN_MISSING && missing * 2 >= nativeGap.expected) {
+        let dshRebased = false;
+        if (!anthropicTitleGen && laneDecisions.profile.compactsClientSide && session.state.blocks.some((b) => b.active)) {
+            const coveredBeforeDshCompact = coveredRealHistoryIds(session.state.blocks); // #2627: same real-history caliber
+            const dshGap = foldCoverage(coveredBeforeDshCompact, msgs.map((m) => m.id));
+            if (dshGap && (carriesDshLocalCompactionSummary(msgs) || carriesBiliSnapshotCheckpoint(msgs))) {
+                const missing = dshGap.expected - dshGap.matched;
+                if (missing >= DSH_LOCAL_COMPACTION_MIN_MISSING && missing * 2 >= dshGap.expected) {
                     // #3733: our own <bili-snapshot v1 …/> tag = authored checkpoint.
                     const authored = dshFramed && carriesBiliSnapshotCheckpoint(msgs);
                     if (authored) session.metadata.dshAuthoredCheckpointLanded = true;
@@ -611,7 +602,7 @@ export async function prepareAnthropic(
         // consecutive decision failures.
         const decideTier1Arm = decide !== undefined && !!turn.nudge && turn.nudge.tier === 1 && turn.nudge.breakdown.emergencyOverride !== 1;
         const decideFallbackOverride = decideTier1Arm && ladderMode(session.metadata) === "fallback";
-        const nudgeEligible = opts.compress.injectNudge && !!turn.nudge && laneDecisions.compressSurfaceOn && (!nudgeSuppressed(session) || decideFallbackOverride) && !compressBreakerArmed(session) && !(autoFoldEngaged(loopConfig, session) && growthFoldingArmed(loopConfig, undefined, autoFoldFloor(session)));
+        const nudgeEligible = opts.compress.injectNudge && !!turn.nudge && laneDecisions.compressSurfaceOn && (!nudgeInjectionBlocked(session) || decideFallbackOverride) && !compressBreakerArmed(session) && !(autoFoldEngaged(loopConfig, session) && growthFoldingArmed(loopConfig, undefined, autoFoldFloor(session)));
         // #3461: pressure admitted by every standing gate but held by the backoff
         // is still an active nudge round — self-heal credit (#2155/#3004) must
         // not starve because we chose not to re-inject this round.
@@ -638,7 +629,7 @@ export async function prepareAnthropic(
             hasNudgePlan: !!turn.nudge,
             compressSurfaceOn: laneDecisions.compressSurfaceOn,
             compactionTrigger: false,
-            suppressionBypassed: !nudgeSuppressed(session) || decideFallbackOverride,
+            suppressionBypassed: !nudgeInjectionBlocked(session) || decideFallbackOverride,
             breakerArmed: compressBreakerArmed(session),
             breakerRescue: breakerRescueGrant(session, modelWantsIt),
             autoFoldEngaged: autoFoldEngaged(loopConfig, session),
@@ -935,33 +926,30 @@ export async function prepareAnthropic(
     // above failed, processedMessages is empty and the forwarded body is the
     // UNPROCESSED projection — measure that instead so the fallback isn't
     // blinded to a system+tools-only floor.
-    // Unprocessed projection — measure that instead so the fallback isn't
-    // blinded to a system+tools-only floor. The image reserve is shared by
-    // both calibers below (one tree walk instead of two).
-    const imageReserve = imageReserveFor(session, "anthropic", rebuilt, opts, upstreamOrigin);
-    session.stats.localInputEstimate = estimateCoreMessagesUpper(processedMessages.length > 0 ? processedMessages : originalMessages)
-        + countSystemAndToolsTokens(extractSystem(systemOut), toolsOut)
-        + imageReserve;
-    // #1933 F1: billed-caliber twin of the row above (chars/4 instead of
-    // char-count upper bound) — settleUsageReport pairs it with this turn's
-    // usage report to learn the per-route estimate-calibration factor k̂.
-    session.stats.lastLocalTextEstimate = estimateCoreMessages(processedMessages.length > 0 ? processedMessages : originalMessages)
-        + countSystemAndToolsTokens(extractSystem(systemOut), toolsOut)
-        + imageReserve;
-    // #4805: id-membership evidence for the settle gate — the envelope ids
-    // when the lane sends them (any rollout state), else the tool-call ids
-    // resent in the history. Placed after the payload row above so the
-    // main-scale tiebreak sees this request's own upper bound.
-    probeRequestMembership(session, collectRequestIds(incomingMsgIds, originalMessages), session.stats.localInputEstimate ?? 0);
-    if (upstreamOrigin) session.stats.lastLocalTextEstimateOrigin = upstreamOrigin;
-    // #5880: egress output-budget clamp, same call-site family as the openai/
-    // responses/google lanes (prepare-openai.ts). Wrapper providers on this
-    // wire bill completion against the SAME stated window as input (DeepSeek's
-    // 400: "N in the messages, M in the completion" against one wall), so an
-    // input-only fit judgment must be backed by an output clamp here too; for
-    // canonical Anthropic (separate input/output limits) the requested
-    // max_tokens already rides under the window and the clamp is a no-op.
-    clampOutgoingOutput(rebuilt as Record<string, unknown>, "max_tokens", { systemText: extractSystem(systemOut), tools: toolsOut, processedMessages, lastInputTokens: session.stats.lastInputTokens, lastInputTokensSource: session.stats.lastInputTokensSource, nativeWindow, headroomWindow: config.modelContextLimit, imageTokens: imageReserve, kFactor: currentCalibrationFactor(session.stats, session.metadata?.lastModel), kOrigin: session.stats.calibratedEstimateOrigin, origin: upstreamOrigin, ledgerFloorTokens: dshLedgerFloorTokens(session.metadata), knownOutputCeiling: resolveKnownOutputCeiling(req.headers, parsed as Record<string, unknown>, opts.routes, upstreamOrigin, opts.sessionHeader, modelIdOf(parsed)) }, sessionId, log, (c) => { session.stats.lastOutputClamp = { ...c, at: Date.now() }; });
+    // #4974: title-gen side requests are skipped like the openai lane's
+    // isTitleGen gate and the responses lane's isCompactionTrigger gate —
+    // their tiny payload would clobber the conversation's measurement.
+    if (!anthropicTitleGen) {
+        // Unprocessed projection — measure that instead so the fallback isn't
+        // blinded to a system+tools-only floor. The image reserve is shared by
+        // both calibers below (one tree walk instead of two).
+        const imageReserve = imageReserveFor(session, "anthropic", rebuilt, opts, upstreamOrigin);
+        session.stats.localInputEstimate = estimateCoreMessagesUpper(processedMessages.length > 0 ? processedMessages : originalMessages)
+            + countSystemAndToolsTokens(extractSystem(systemOut), toolsOut)
+            + imageReserve;
+        // #1933 F1: billed-caliber twin of the row above (chars/4 instead of
+        // char-count upper bound) — settleUsageReport pairs it with this turn's
+        // usage report to learn the per-route estimate-calibration factor k̂.
+        session.stats.lastLocalTextEstimate = estimateCoreMessages(processedMessages.length > 0 ? processedMessages : originalMessages)
+            + countSystemAndToolsTokens(extractSystem(systemOut), toolsOut)
+            + imageReserve;
+        // #4805: id-membership evidence for the settle gate — the envelope ids
+        // when the lane sends them (any rollout state), else the tool-call ids
+        // resent in the history. Placed after the payload row above so the
+        // main-scale tiebreak sees this request's own upper bound.
+        probeRequestMembership(session, collectRequestIds(incomingMsgIds, originalMessages), session.stats.localInputEstimate ?? 0);
+        if (upstreamOrigin) session.stats.lastLocalTextEstimateOrigin = upstreamOrigin;
+    }
     if (nudgeOutcome === "injected") recordNudgeInject(session, nudge);
     // Plugin envelope ack (4-lane): the client anchors its NEXT turn on this
     // ack (op_seq + element count) — unparseable/absent → it re-creates.

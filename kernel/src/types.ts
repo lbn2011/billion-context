@@ -159,6 +159,17 @@ export interface NudgeState {
    *  tiers. Using a record (not N named fields) so adding tier 4+ needs no
    *  schema change. */
   lastShownByTier: Record<number, number>;
+  /** Last tier that received a nudge slot (growth or pressure path). Unlike
+   *  lastShownByTier this is NOT cleared by a successful applyCompression: it
+   *  is the rotation memory that keeps an explicitly configured
+   *  tier2Trigger/tier3Trigger alternating with T1 instead of being starved by
+   *  a persistently high T1 pending (#509). Absent-only storage: a slot stamp
+   *  writes the actual tier and nothing ever stores null — absent = never
+   *  injected = legacy T1-first (the sole reader normalizes undefined via
+   *  `?? null`). A stored null default would serialize into every re-
+   *  hydrated snapshot and drift the storage-corpus pins. */
+  lastInjectedTier?: CompressionTier | null;
+
   /** #5415: growth debt + absorb count booked by the host's #5293
    *  abort-absorb. absorbAbortedTurnGrowth() re-anchors the reference to
    *  the current meter, which skips not just the aborted turn's unreported
@@ -173,15 +184,24 @@ export interface NudgeState {
    *  by applyCompression alongside the other baselines. */
   absorbedDebt?: number;
   absorbCount?: number;
-  /** #5698: pendingT1 (effective) recorded at the last tier-1 nudge fire —
-   *  the denominator for T1 harvest-stall detection. Consumed by the first
-   *  applyCompression after the fire; re-recorded at every tier-1 fire. */
+
+  /** #5698: the raw T1 pending mass (decision breakdown.pendingT1) recorded
+   *  when the most recent T1 nudge fired (growth or pressure path). Consumed
+   *  by the next successful applyCompression, which compares its own
+   *  tokensCompressed against it to set or clear t1HarvestStall — this is how
+   *  partial compliance ("every nudge folds only a few K") becomes measurable
+   *  as T1-channel ineffectiveness instead of invisible. Optional for
+   *  pre-#5698 persisted states (absent = nothing armed = no measurement). */
   lastT1FirePending?: number;
-  /** #5698: the last tier-1 fire was answered by a fold harvesting <
-   *  STALL_HARVEST_RATIO of the offered pending — the T1 channel is not
-   *  draining (partial model compliance). While set, tier arbitration lets
-   *  a mass-qualified T2/T3 fire ahead of T1 instead of starving forever.
-   *  Cleared by a compliant harvest or any distillation. */
+  /** #5698: latched by applyCompression when the last successful T1-shaped
+   *  fold harvested less than STALL_HARVEST_RATIO of the offered mass. While
+   *  set, decideNudge routes the growth-path slot to a higher tier whose MASS
+   *  leg crossed its own threshold (dropping the legacy "> t1Eff" demand) and
+   *  removes T1 from the pressure candidates whenever the remaining tiers can
+   *  clear minPressureBenefit. Cleared by a harvest at/above the ratio or by a
+   *  distillation fold. Optional, absent-only storage: a latch stores true, a clear
+   *  DELETES the key rather than storing false, so feature-inactive snapshots stay
+   *  byte-identical to pre-#5698 ones. Absent = no stall = legacy arbitration. */
   t1HarvestStall?: boolean;
   /** #5865 estimate-hold backstop: count of CONSECUTIVE processTurn events
    *  whose meter reading was estimate-grade. Reset to 0 by any usage-grade
@@ -222,14 +242,14 @@ export interface AbsorbRecord {
 
 export interface AbsorbConfig {
   enabled: boolean;
-  /** Model-facing absorb tool name (adapters may rename, e.g. acp_absorb). */
-  toolName: string;
-  /** Only tool results >= this many tokens get the forced absorb prompt. 0 = all. */
-  minToolTokens: number;
-  /** Only prompt when context usage >= this fraction of modelContextLimit. 0 = size gate alone. */
-  contextThresholdPct: number;
-  /** Tool-name patterns (glob suffix allowed) never absorbable, independent of protectedTools. */
-  excludeTools: string[];
+  /** Model-facing absorb tool name (adapters may rename, e.g. acp_absorb). Default "absorb". */
+  toolName?: string;
+  /** Only tool results >= this many tokens get the forced absorb prompt. 0 = all. Default 4000. */
+  minToolTokens?: number;
+  /** Only prompt when context usage >= this fraction of modelContextLimit. 0 = size gate alone. Default 0. */
+  contextThresholdPct?: number;
+  /** Tool-name patterns (glob suffix allowed) never absorbable, independent of protectedTools. Default []. */
+  excludeTools?: string[];
   /** #3402: when true, only image-bearing tool results are candidates, and they bypass minToolTokens. */
   mediaOnly?: boolean;
 }
@@ -241,6 +261,14 @@ export interface AbsorbConfig {
 export interface BlockOpsConfig {
   enabled: boolean;
 }
+
+/** AbsorbConfig after default-backed fields have been resolved against
+ *  DEFAULT_ABSORB_CONFIG (see resolveAbsorbConfig). mediaOnly stays optional:
+ *  the kernel deliberately leaves it unset, while the host chooses its policy.
+ *  Partial AbsorbConfig values are legal input — `enabled` is the activation
+ *  switch, everything else inherits its default. */
+export type ResolvedAbsorbConfig = Required<Omit<AbsorbConfig, "mediaOnly">> &
+  Pick<AbsorbConfig, "mediaOnly">;
 
 /** Emitted when the session's irreducible floor (system prompt + block
  *  summaries + protected zones + small uncompressible tail) exceeds
@@ -280,8 +308,28 @@ export interface RulesConfig {
   maxRuleChars?: number;
 }
 
+export interface CcrConfig {
+  enabled: boolean;
+  /** Model-facing retrieve tool name (adapters may rename, e.g. acp_retrieve). Default "acp_retrieve". */
+  toolName?: string;
+  /** Only tool results >= this many tokens are stored + replaced. 0 = all. Default 4000. */
+  minToolTokens?: number;
+  /** Tool-name patterns (glob suffix allowed) never CCR-stored, independent of protectedTools. Default []. */
+  excludeTools?: string[];
+  /** Max characters for the placeholder's head/command preview. Default 96. */
+  maxHeadChars?: number;
+  /** Retrieved originals below this many tokens are inlined into the
+   *  acp_retrieve tool result; at/above it they are exported to a file under
+   *  the host-provided export dir (pointer rides the tool result). Default
+   *  4000 (RETRIEVE_INLINE_TOKENS_DEFAULT). */
+  retrieveInlineTokens?: number;
+}
 
-
+/** CcrConfig after every field has been resolved against DEFAULT_CCR_CONFIG
+ *  (see resolveCcrConfig): the shape consumers of a resolved config receive.
+ *  Partial CcrConfig values are legal input — `enabled` is the activation
+ *  switch, everything else inherits its default. */
+export type ResolvedCcrConfig = Required<CcrConfig>;
 
 export interface CompressionState {
   blocks: CompressionBlock[];
@@ -443,11 +491,15 @@ export interface CompressionState {
 export interface TierConfig {
   enabled: boolean;
   /** Distill to tier 2 once the count of ACTIVE tier-1 blocks reaches this.
-   *  Default 5. Independent of raw-message pending: summaries are ~10:1
-   *  condensed, so a token-mass comparison against T1 pending would starve. */
+   *  Default 1000 (#379: block count is not a need signal, so the path
+   *  defaults OFF; lowering it explicitly opts back in, and a count-ready
+   *  tier then alternates slots with a ready T1 on the growth path instead
+   *  of being short-circuited behind it — #509). Independent of raw-message
+   *  pending: summaries are ~10:1 condensed, so a token-mass comparison
+   *  against T1 pending would starve. */
   tier2Trigger: number;
   /** Condense to tier 3 once the count of ACTIVE tier-2 blocks reaches this.
-   *  Default 10. */
+   *  Default 2000 (#379, see tier2Trigger). */
   tier3Trigger: number;
 }
 
@@ -535,7 +587,7 @@ export interface TruncateConfig {
 }
 
 export interface CompressValidationConfig {
-  /** Minimum total chars of original messages in a range to allow compression. 0 = disabled. Default 5000. */
+  /** Minimum total TOKENS of original messages in a range to allow compression (same token unit as the rest of the kernel — language-neutral). 0 = disabled. Default 1250. */
   minCompressRange: number;
   /** Maximum summary length (chars). Summary exceeding this is rejected unless summaryMaxChars override is used. 0 = disabled. Default 20000. */
   maxSummaryLength: number;
@@ -700,14 +752,13 @@ export interface CompressibleRange {
   endRef: string;
   count: number;
   tokens: number;
-  /** Range size in characters (sum of message text lengths). The apply-side
-   *  minCompressRange gate counts raw `msg.text.length`, so recommend-side
-   *  gates must use this field — NOT `tokens` — or the two sides disagree
-   *  whenever a host injects a tokenizer where tokens != chars/4 (e.g. a
-   *  CJK-aware estimator: 1 token per char, making `tokens*4` a ~4x
-   *  overestimate). Always set on ranges produced by buildCompressibleRanges
-   *  / mergeRangesToThreshold; hand-built ranges without it fall back to the
-   *  historical tokens*4 estimate for backwards compat. */
+  /** Range size in characters (sum of message text lengths) — informational /
+   *  display only. The minCompressRange gate counts TOKENS (`tokens`), not
+   *  chars, so both recommend- and apply-side gates read `tokens` and stay
+   *  language-neutral (#511). Always set on ranges produced by
+   *  buildCompressibleRanges / mergeRangesToThreshold; hand-built ranges
+   *  without it fall back to the historical tokens*4 estimate for backwards
+   *  compat. */
   chars?: number;
   toolPct: number;
   textPct: number;

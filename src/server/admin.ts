@@ -1,5 +1,6 @@
 import type http from "node:http";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import v8 from "node:v8";
 import type { CompressionCore, Config } from "acp-kernel";
@@ -21,12 +22,12 @@ import { fetchWithTimeout } from "../fetch-util.js";
 import { log as loggerLog, getLogPath, logRetentionStatus } from "../logger.js";
 import { logGenerations } from "../log-retention.js";
 import { getBlindTunnelStats } from "../mitm.js";
-import { handlePluginAttribution, handlePluginBypass, handlePluginCompress, handlePluginCompact, handlePluginFork, handlePluginManifest, handlePluginRegister, handlePluginRuntimeInfo, handlePluginSessionName, handlePluginSnapshot, handlePluginStatus, handlePluginTool, handlePluginUnrouted } from "../plugin.js";
+import { handlePluginAttribution, handlePluginCompact, handlePluginDelete, handlePluginFork, handlePluginManifest, handlePluginRegister, handlePluginRuntimeInfo, handlePluginSessionName, handlePluginSnapshot, handlePluginStatus, handlePluginTool } from "../plugin.js";
 import { parseAgentProviderReport, recordAgentProviders, agentProviderRecipes, sanitizeAgentProviderField } from "../agent-providers.js";
 import { configDir, defaultLogFile } from "../paths.js";
 import { getUpdateVisibility, updateBannerPayload } from "../update-notes.js";
 import { clearPinAction, installVersionAction, pinCurrentAction, triggerManualCheck, updateActionsAvailable, updateStateSnapshot } from "./update-actions.js";
-import { getUnrecognizedPathStats, getUnroutedModelEndpointStats } from "./observability.js";
+import { getRefusedForeignPathStats, getUnrecognizedPathStats } from "./observability.js";
 import { getStore } from "../persist.js";
 import { r3FaultTracker } from "../snapshot/plane.js";
 import { isCodexClient } from "../codex-compact.js";
@@ -35,8 +36,8 @@ import { dismissHostPlugin, visibleHostPluginNotices } from "../host-plugin-noti
 import { dismissUpgradeNotice } from "../pck-notice.js";
 import { mergedNotices, localDismissKey, localDismissMode, markInstanceDismissal } from "../announcements.js";
 import { remoteAnnouncementPayloads, remoteDismissKey, remoteDismissMode } from "../remote-notices.js";
-import { listSessions, memoryReport, peekSession, splitSessionWarnings, totalInFlight } from "../session.js";
-import { BILI_TUNNEL_HEADER } from "../tunnel-guard.js";
+import { isCompressionDisabled, listSessions, markDirty, memoryReport, peekSession, splitSessionWarnings, totalInFlight } from "../session.js";
+import { BILI_TUNNEL_HEADER, getDnsResolveStats } from "../tunnel-guard.js";
 import { isLoopbackAddress } from "../util.js";
 import { clearUpstreamAlertsForHost, getUpstreamAlerts, getUpstreamHealthReport } from "../upstream-alerts.js";
 import { pckAblations } from "../pck-probe.js";
@@ -121,18 +122,20 @@ function isTrustedAdminOrigin(origin: string | undefined, host: string | undefin
     if (!origin) return true; // non-browser client (curl, CLI UI) on a trusted Host
     try {
         const parsed = new URL(origin);
-        // #3513 (desktop variant): the dsh desktop Electron app renders its
-        // settings pane from the custom scheme origin dsh-app://app, not an
-        // http origin. Browsers set the Origin header themselves — page
-        // content cannot forge it — and the dsh-app scheme exists only inside
-        // the dsh Electron app (a registered custom protocol), so a website
-        // can never produce a request whose Origin is dsh-app://. Accepting
-        // that exact origin (scheme dsh-app, hostname "app") admits the
-        // desktop embed probe without weakening the anti-rebinding property:
-        // rebinding attacks arrive with http/https attacker hostnames and
-        // still fail the hostname check below. Any other custom scheme or a
-        // different dsh-app hostname stays rejected.
-        if (parsed.protocol === "dsh-app:") {
+        // #3513/#5203 (desktop variant): the dsh desktop Electron app renders
+        // its settings pane from a custom scheme origin, not an http origin —
+        // dsh-app://app on older builds, dsh-desktop://app from DSH Desktop
+        // 0.13.0 onward (renderer flags --standard-schemes/--cors-schemes/
+        // --fetch-schemes=dsh-desktop). Browsers set the Origin header
+        // themselves — page content cannot forge it — and each scheme exists
+        // only inside the dsh Electron app (a registered custom protocol), so
+        // a website can never produce a request whose Origin uses one of them.
+        // Accepting exactly those origins (hostname "app") admits the desktop
+        // embed probe without weakening the anti-rebinding property: rebinding
+        // attacks arrive with http/https attacker hostnames and still fail the
+        // hostname check below. Any other custom scheme or a different
+        // hostname under these schemes stays rejected.
+        if (parsed.protocol === "dsh-app:" || parsed.protocol === "dsh-desktop:") {
             return normalizeAdminHostname(parsed.hostname) === "app";
         }
         if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
@@ -211,6 +214,28 @@ function auxProxyShot(opts: ProxyOptions): { proxy: string | null; source: strin
     }
 }
 
+// #5300: parse /__bili/session/<id>/compress → decoded id, or undefined when
+// the shape doesn't match (method is judged by the caller; query strings are
+// tolerated and stripped). Exact-match discipline: ids never contain "/",
+// overlong or malformed encodings are rejected rather than guessed.
+const SESSION_COMPRESS_PREFIX = "/__bili/session/";
+const SESSION_COMPRESS_SUFFIX = "/compress";
+function sessionCompressIdFromUrl(url: string | undefined): string | undefined {
+    if (!url || !url.startsWith(SESSION_COMPRESS_PREFIX)) return undefined;
+    const rest = url.slice(SESSION_COMPRESS_PREFIX.length);
+    const q = rest.indexOf("?");
+    const pathPart = q === -1 ? rest : rest.slice(0, q);
+    if (!pathPart.endsWith(SESSION_COMPRESS_SUFFIX) || pathPart.length <= SESSION_COMPRESS_SUFFIX.length) return undefined;
+    let id: string;
+    try {
+        id = decodeURIComponent(pathPart.slice(0, pathPart.length - SESSION_COMPRESS_SUFFIX.length));
+    } catch {
+        return undefined;
+    }
+    if (id.length === 0 || id.length > 512 || id.includes("/")) return undefined;
+    return id;
+}
+
 export async function handleAdminRoute(req: http.IncomingMessage, res: http.ServerResponse, ctx: AdminCtx): Promise<void> {
     const { opts, core, config, log, instanceId, instanceStartedAt, startupConfigEpoch, proxyWatchers, initialWatcherPid, watcherLastSeen } = ctx;
     // SECURITY: the /__bili/ management endpoints (config read/write, reload,
@@ -285,7 +310,19 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     // #3917: one folded message's text, addressed by its mNNNNN ref — the leaf
     // rows of the tier tree fetch their bytes one click at a time.
     if (req.method === "GET" && req.url !== undefined && isSessionMessagePath(req.url)) return sendWebSessionMessage(res, req.url);
-    if (req.method === "GET" && req.url === "/") {
+    // #5024: the local convenience routes below (welcome page + favicon) must
+    // only answer requests addressed to THIS gateway. In MITM mode a decrypted
+    // vhost request (e.g. GET https://chatgpt.com/) re-enters this same handler
+    // carrying the UPSTREAM vhost's Host header; matching on path alone 302'd
+    // real browser navigation onto the local admin UI, answered the JSON health
+    // fallback instead of forwarding, and served bili's own icon for the
+    // vhost's favicon probe. Foreign-Host requests fall through to the normal
+    // forward path, exactly like every other path. The trusted-hostname gate
+    // is the same identity judgment the /__bili/ origin check uses (#1537):
+    // loopback names (+ concrete bind host), port-insensitive so SSH forwards
+    // keep working.
+    const addressedToGateway = isTrustedAdminOrigin(req.headers.origin, req.headers.host, adminTrustedHostnames(opts.host));
+    if (req.method === "GET" && req.url === "/" && addressedToGateway) {
         // Browser visits root → redirect to the web UI. curl / health probes
         // (Accept: */* or no Accept) still get the JSON health check so
         // existing scripts and Docker-style health probes keep working.
@@ -307,7 +344,10 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     // client ever asks for. The panel page declares the bundled icon (page.ts)
     // so well-behaved browsers fetch it once and cache it; this route is what
     // serves those bytes (plus the backstop for probes that skip the page).
-    if (req.method === "GET" && req.url?.split("?", 2)[0] === "/favicon.ico") {
+    // #5024: same addressed-to-gateway gate as the welcome route above — a
+    // MITM vhost's own favicon probe (Host: <vhost>) must forward, not get
+    // answered with bili's icon bytes.
+    if (req.method === "GET" && req.url?.split("?", 2)[0] === "/favicon.ico" && addressedToGateway) {
         res.writeHead(200, { "content-type": "image/x-icon", "cache-control": "no-cache" });
         res.end(Buffer.from(FAVICON_ICO_BASE64, "base64"));
         return;
@@ -327,7 +367,9 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         // operators can see whether this proxy dies with its sessions (armed)
         // or outlives them all (daemon squatting a stable port).
         const aux = auxProxyShot(opts);
-        res.end(JSON.stringify({ ok: true, upstream: opts.upstream, version: VERSION, commit: BUILD_COMMIT, instanceId, pid: process.pid, startedAt: instanceStartedAt, configEpoch: startupConfigEpoch, blindTunnels: getBlindTunnelStats(), auxProxy: aux.proxy, auxProxySource: aux.source, watchdog: { armed: initialWatcherPid !== null, parentPid: initialWatcherPid ?? undefined, watchers: [...proxyWatchers] } }));
+        // #4973: dnsResolve counters let an operator tell "cache is serving"
+        // from "the resolver is actually dead" on the spot.
+        res.end(JSON.stringify({ ok: true, upstream: opts.upstream, version: VERSION, commit: BUILD_COMMIT, instanceId, pid: process.pid, startedAt: instanceStartedAt, blindTunnels: getBlindTunnelStats(), dnsResolve: getDnsResolveStats(), auxProxy: aux.proxy, auxProxySource: aux.source, watchdog: { armed: initialWatcherPid !== null, parentPid: initialWatcherPid ?? undefined, watchers: [...proxyWatchers] } }));
         return;
     }
     // Web config UI (served as HTML, separate from the JSON health check above).
@@ -715,6 +757,62 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             log("info", `[admin] POST /__bili/storage/restore ${parsed.sessionId} → ${JSON.stringify(result)}`);
             res.writeHead(result?.ok ? 200 : 404, { "content-type": "application/json" });
             res.end(JSON.stringify({ ok: result?.ok === true, error: result?.reason ?? (result ? undefined : "unified store unavailable") }));
+            return;
+        } catch (err) {
+            res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: false, error: String(err) }));
+            return;
+        }
+    }
+    // #5300: per-session compression opt-out — the scope between the
+    // global/provider/model compress merge and all-or-nothing route
+    // passthrough. Flag lives in session.metadata (persisted with the record,
+    // survives restarts); EXACT id match only — a silent prefix/label mis-hit
+    // would defeat the feature's purpose (no silent folding). Excluded
+    // sessions take the pipeline's verbatim-forward tail (handle.ts): no fold,
+    // no nudge, no injection, no preflight, no marker; window overflow surfaces
+    // as an explicit upstream error instead of a quiet fold. Loopback-gated
+    // like every /__bili/ route.
+    const sessionCompressId = req.method === "GET" || req.method === "POST" ? sessionCompressIdFromUrl(req.url) : undefined;
+    if (req.method === "GET" && sessionCompressId !== undefined) {
+        const id = sessionCompressId;
+        const resident = peekSession(id);
+        if (resident) {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: true, sessionId: id, compression: { enabled: !isCompressionDisabled(resident) }, resident: true }));
+            return;
+        }
+        const loaded = await getStore().loadAsync(id);
+        if (!loaded) {
+            res.writeHead(404, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: false, error: `unknown session "${id}" — no such record in this proxy instance` }));
+            return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, sessionId: id, compression: { enabled: !isCompressionDisabled(loaded) }, resident: false }));
+        return;
+    }
+    if (req.method === "POST" && sessionCompressId !== undefined) {
+        const id = sessionCompressId;
+        try {
+            const parsed = JSON.parse((await readBody(req)).toString("utf8")) as { enabled?: unknown };
+            if (typeof parsed.enabled !== "boolean") {
+                res.writeHead(400, { "content-type": "application/json" });
+                res.end(JSON.stringify({ ok: false, error: 'expected { "enabled": true|false }' }));
+                return;
+            }
+            const session = peekSession(id);
+            if (!session) {
+                res.writeHead(404, { "content-type": "application/json" });
+                res.end(JSON.stringify({ ok: false, error: `unknown session "${id}" — not resident in this proxy instance; a model request under its id re-binds it` }));
+                return;
+            }
+            if (parsed.enabled) delete session.metadata.compressionDisabled;
+            else session.metadata.compressionDisabled = true;
+            markDirty(session);
+            log("info", `[admin] POST /__bili/session/${id}/compress — compression ${parsed.enabled ? "re-enabled" : "disabled"} (#5300)`);
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: true, sessionId: id, compression: { enabled: parsed.enabled } }));
             return;
         } catch (err) {
             res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
@@ -1154,6 +1252,20 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             return;
         }
     }
+    if (req.method === "POST" && req.url === "/__bili/plugin/delete") {
+        // #2935: host-side conversation deletion co-deletes this conversation's
+        // compression artifacts. Inherits the /__bili/ loopback + trusted-origin
+        // gate above — no web-UI surface is exposed for it (anti-misfire).
+        try {
+            const body = await readBody(req);
+            handlePluginDelete(body.toString("utf8"), res);
+            return;
+        } catch (err) {
+            res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: false, error: String(err) }));
+            return;
+        }
+    }
     // Unknown /__bili/ or /__acp/ path → 404 locally. These are bili's own
     // management prefixes; forwarding would leak the internal path to the
     // upstream (which 403s it) — #346. #3100: a frozen pre-update process 404s
@@ -1432,7 +1544,10 @@ function replicaIdFromUrl(url: string, suffix = ""): string | null {
 /** GET /__bili/memory — resident-pool diagnostics (#R3): process numbers plus
  * the per-session resident breakdown (lastMessages / pluginSnapshot /
  * blockContents / contentStore / state / other). Read-only, loopback-gated
- * with the rest of /__bili. Top 25 sessions by bytes. */
+ * with the rest of /__bili. Top 25 sessions by bytes.
+ * #3437: cpuUserNs/cpuSystemNs are cumulative since process start — samplers
+ * take deltas between polls. Normalization: core-equivalents = Δns / Δwall_ns
+ * (1.0 = one core fully busy); Task-Manager-style percent = Δns / (Δwall_ns × cpus). */
 async function sendMemoryReport(res: http.ServerResponse): Promise<void> {
     let peakRssBytes: number | null = null;
     try {
@@ -1443,20 +1558,12 @@ async function sendMemoryReport(res: http.ServerResponse): Promise<void> {
         // non-linux: peak stays null
     }
     const mu = process.memoryUsage();
-    const hs = v8.getHeapStatistics();
+    const cu = process.cpuUsage();
     const report = memoryReport();
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({
         ok: true,
-        process: { rssBytes: mu.rss, heapUsedBytes: mu.heapUsed, heapTotalBytes: mu.heapTotal, externalBytes: mu.external, peakRssBytes },
-        v8: {
-            heapSizeLimitBytes: hs.heap_size_limit,
-            heapSizeTotalBytes: hs.total_heap_size,
-            heapSizeUsedBytes: hs.used_heap_size,
-            heapAvailableBytes: hs.total_available_size,
-            mallocedBytes: hs.malloced_memory,
-            peakMallocedBytes: hs.peak_malloced_memory,
-        },
+        process: { rssBytes: mu.rss, heapUsedBytes: mu.heapUsed, heapTotalBytes: mu.heapTotal, externalBytes: mu.external, peakRssBytes, cpuUserNs: cu.user, cpuSystemNs: cu.system, cpus: os.cpus().length },
         pool: report.pool,
         breakdown: report.breakdown,
         sessions: report.sessions.slice(0, 25),
@@ -1560,7 +1667,7 @@ function sendStats(res: http.ServerResponse): void {
         };
     });
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ sessions, blindTunnels: getBlindTunnelStats(), unrecognizedPaths: getUnrecognizedPathStats(), unroutedModelEndpoints: getUnroutedModelEndpointStats(), conflicts: summarizeConflicts(all) }, null, 2));
+    res.end(JSON.stringify({ sessions, blindTunnels: getBlindTunnelStats(), unrecognizedPaths: getUnrecognizedPathStats(), refusedForeignPaths: getRefusedForeignPathStats(), conflicts: summarizeConflicts(all) }, null, 2));
 }
 
 /** #2152: the `advisory` field exposed by BOTH /__bili/status and /__bili/overview —

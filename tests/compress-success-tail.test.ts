@@ -302,62 +302,77 @@ test("#1387: tail recompute still advertises ranges under real pressure (shouldI
     assert.ok(!out.includes(NO_RANGES_REMAIN_TEXT), "stop signal must not fire while over-limit ranges remain:\n" + out);
 });
 
-test("#4228 SD1: a multi-fold round obs nets against the running baseline, not the stale full view", () => {
-    // Preflight commitFold calls applyRanges once per range against the SAME stale
-    // ctx.messages; passing its running currentTokens as roundBefore makes each
-    // line report the live remainder instead of re-printing the whole view (#4224).
-    const msgs = Array.from({ length: 9 }, (_, i) => textMsg(`raw_${i + 1}`, i % 2 === 0 ? "user" : "assistant", "x".repeat(5000)));
+test("#6809: folding only the head of an offered range advertises the residual tail (span subtraction, not boolean drop)", () => {
+    // Defect B: the old spansOverlap filter dropped the ENTIRE offered range on
+    // ANY overlap with a submitted span, so folding the head of a range silently
+    // hid its tail from the receipt. The fix subtracts the folded span and
+    // advertises the residual. Offer one range m00001–m00008, fold only
+    // m00001–m00003 → the residual m00004–m00008 must be advertised. A regression
+    // to the boolean drop makes the whole range vanish and the stop signal fire.
+    const msgs = Array.from({ length: 10 }, (_, i) => textMsg(`raw_${i + 1}`, i % 2 === 0 ? "user" : "assistant", "x".repeat(5000)));
     const ctx = withRefs(makeCtx(msgs, { preserveRecentMessages: 2, preserveRecentTokens: 0 }));
     ctx.session.stats.lastInputTokens = 100000;
-    const roundBefore = 40000;
-    applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: "m00004", summary: "TAIL-TEST-SUMMARY-PAYLOAD-LONG-ENOUGH-FOR-THE-KERNEL-MIN-LENGTH-CHECK" }] }), ctx, { loopTracking: false, roundBefore });
-    const obs = ctx.logs.find((l) => l.includes("[acp-compress-obs]"));
-    assert.ok(obs, "obs line must be logged on success:\n" + ctx.logs.join("\n"));
-    assert.ok(obs!.includes("(round)"), "round-aware fold must tag its ratio:\n" + obs!);
-    assert.ok(obs!.includes(`/${roundBefore} tok (round)`), "ratio denominator must be the running baseline, not the stale view:\n" + obs!);
-    // postCtx must equal roundBefore minus the NET saving (gross removed less the
-    // re-entering summary) — matching preflight's own currentTokens bookkeeping.
-    const gross = ctx.session.lastCompress?.tokensCompressed ?? 0;
-    const newSummaryTok = ctx.session.state.blocks.filter((b) => b.active).reduce((n, b) => n + defaultCountTokens(b.summary), 0);
-    const expectedPost = Math.max(0, roundBefore - Math.max(0, gross - newSummaryTok));
-    const m = /postCtx≈(\d+)/.exec(obs!);
-    assert.ok(m, "postCtx must be present:\n" + obs!);
-    assert.equal(Number(m![1]), expectedPost, `postCtx must net against the running baseline: ${obs}`);
+    setOffer(ctx, [offerRange("m00001", "m00008", 8)]);
+    const out = runApply(ctx, { content: [{ startId: "m00001", endId: "m00003", summary: "TAIL-TEST-SUMMARY-PAYLOAD-LONG-ENOUGH-FOR-THE-KERNEL-MIN-LENGTH-CHECK" }] });
+    assert.ok(out.startsWith("[Compressed"), `expected success, got: ${out.slice(0, 120)}`);
+    assert.ok(out.includes(RANGES_HEADER), "the residual tail must be advertised (not dropped wholesale):\n" + out);
+    assert.ok(out.includes("m00004"), "the residual head (just after the fold) must be listed:\n" + out);
+    assert.ok(out.includes("m00008"), "the offered range's tail must be listed:\n" + out);
+    assert.ok(!out.includes(NO_RANGES_REMAIN_TEXT), "stop signal must not fire while a residual remains:\n" + out);
 });
 
-test("#4228 SD1: the model-tool lane (no roundBefore) keeps the #1911 gross-over-view formula byte-identical", () => {
-    const msgs = Array.from({ length: 9 }, (_, i) => textMsg(`raw_${i + 1}`, i % 2 === 0 ? "user" : "assistant", "x".repeat(5000)));
+test("#6809: a no-offer (plugin-style) ctx must not claim 'all offered ranges are folded'", () => {
+    // Defect C: the post-compress tail's uncovered-history branch used to say
+    // "all offered ranges are folded" even when NO offer existed (ctx.lastNudge
+    // undefined — the plugin lane before the #6809 backfill, or any recompute
+    // fallback). That is a false statement: nothing was offered, so nothing was
+    // "folded from the offer". The honest clause is "no ranges were offered in
+    // this call".
+    //
+    // Construction: a session UNDER the nudge threshold (shouldInject=false →
+    // base=[] → remaining=[]) with a large block of raw, compressible history.
+    // Folding a small head succeeds (cleanSuccess, tier=null), remaining is
+    // empty, and the uncovered audit finds the large tail (>= 10K tok) → the
+    // uncovered-history branch fires. Old wording emitted the false "all offered
+    // ranges are folded"; the fix emits "no ranges were offered in this call".
+    const msgs = Array.from({ length: 20 }, (_, i) => textMsg(`raw_${i + 1}`, i % 2 === 0 ? "user" : "assistant", "x".repeat(5000)));
     const ctx = withRefs(makeCtx(msgs, { preserveRecentMessages: 2, preserveRecentTokens: 0 }));
-    ctx.session.stats.lastInputTokens = 100000;
-    applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: "m00004", summary: "TAIL-TEST-SUMMARY-PAYLOAD-LONG-ENOUGH-FOR-THE-KERNEL-MIN-LENGTH-CHECK" }] }), ctx);
-    const obs = ctx.logs.find((l) => l.includes("[acp-compress-obs]"));
-    assert.ok(obs, "obs line must be logged:\n" + ctx.logs.join("\n"));
-    assert.ok(!obs!.includes("(round)"), "model-tool lane must not carry the round marker:\n" + obs!);
-    let viewTokens = 0;
-    for (const msg of ctx.messages) viewTokens += countMessageTokens(msg);
-    const gross = ctx.session.lastCompress?.tokensCompressed ?? 0;
-    const expectedPost = Math.max(0, viewTokens - gross);
-    const mm = /postCtx≈(\d+)/.exec(obs!);
-    assert.ok(mm, "postCtx must be present:\n" + obs!);
-    assert.equal(Number(mm![1]), expectedPost, `legacy postCtx must stay gross-over-view: ${obs}`);
-    assert.ok(obs!.includes(`/${viewTokens} tok`), "legacy ratio denominator must be the full view:\n" + obs!);
-});
-
-test("#4228 SD2: the drained-offer stop signal never asserts the whole context is at its minimum", () => {
-    const msgs = [
-        textMsg("raw_1", "user", "x".repeat(20000)),
-        textMsg("raw_2", "assistant", "x".repeat(20000)),
-        textMsg("raw_3", "user", "x".repeat(5000)),
-        textMsg("raw_4", "assistant", "x".repeat(5000)),
-        textMsg("raw_5", "user", "x".repeat(5000)),
-        textMsg("raw_6", "assistant", "x".repeat(5000)),
-        textMsg("raw_7", "user", "x".repeat(5000)),
-    ];
-    const ctx = withRefs(makeCtx(msgs, { preserveRecentMessages: 5 }));
-    ctx.session.stats.lastInputTokens = 80000;
+    ctx.session.stats.lastInputTokens = 50000; // well under the 200K window → no nudge pressure
     const out = runApply(ctx, { content: [{ startId: "m00001", endId: "m00002", summary: "TAIL-TEST-SUMMARY-PAYLOAD-LONG-ENOUGH-FOR-THE-KERNEL-MIN-LENGTH-CHECK" }] });
     assert.ok(out.startsWith("[Compressed"), `expected success, got: ${out.slice(0, 120)}`);
-    assert.ok(out.includes(NO_RANGES_REMAIN_TEXT), "stop signal must fire when the offer drains:\n" + out);
-    assert.ok(!out.includes("already at its minimum"), "stop signal must not claim a global minimum it did not verify:\n" + out);
-    assert.ok(out.includes("only the ranges you were offered"), "stop signal must scope itself to the offer list:\n" + out);
+    // THE assertion: the false offer-exhaustion claim must never appear on a
+    // no-offer lane.
+    assert.ok(!out.includes("all offered ranges are folded"), "a no-offer lane must not claim the offer was exhausted:\n" + out);
+    // When the uncovered audit fires it must use the honest clause.
+    if (out.includes("Uncovered history remains")) {
+        assert.ok(out.includes("no ranges were offered in this call"), "the uncovered branch must state no offer existed:\n" + out);
+    }
+});
+
+test("#6809: folding the MIDDLE of a position-carrying offer advertises both residuals (no merge-back)", () => {
+    // Defect B (position variant): makeResidual spreads ...orig, which kept the
+    // FULL offer range's startIndex/endIndex on each residual. formatRanges
+    // orders/merges by POSITION, so a head+tail residual pair (same stale
+    // startPos/endPos) merged back into the full range — re-advertising the
+    // just-folded middle. Production offers carry startIndex/endIndex
+    // (buildCompressibleRanges), so this is the realistic shape. Offer
+    // m00001–m00012 WITH positions, fold the middle m00004–m00009 → the two
+    // residuals m00001–m00003 and m00010–m00012 must be advertised SEPARATELY;
+    // a regression to the stale-position spread merges them back into m00001–m00012.
+    const msgs = Array.from({ length: 12 }, (_, i) => textMsg(`raw_${i + 1}`, i % 2 === 0 ? "user" : "assistant", "x".repeat(5000)));
+    const ctx = withRefs(makeCtx(msgs, { preserveRecentMessages: 0, preserveRecentTokens: 0 }));
+    ctx.session.stats.lastInputTokens = 100000;
+    const offer: CompressibleRange = {
+        startRef: "m00001", endRef: "m00012", count: 12, tokens: 24000,
+        chars: 96000, toolPct: 0, textPct: 100, startIndex: 0, endIndex: 11,
+    };
+    ctx.lastNudge = { compressibleRanges: [offer], tier: null } as unknown as NudgeDecision;
+    const out = runApply(ctx, { content: [{ startId: "m00004", endId: "m00009", summary: "MIDDLE-FOLD-SUMMARY-PAYLOAD-LONG-ENOUGH-FOR-THE-KERNEL-MIN-LENGTH-CHECK" }] });
+    assert.ok(out.startsWith("[Compressed"), `expected success, got: ${out.slice(0, 120)}`);
+    assert.ok(out.includes(RANGES_HEADER), "both residuals must be advertised:\n" + out);
+    assert.ok(out.includes("m00001–m00003"), "the head residual must be listed:\n" + out);
+    assert.ok(out.includes("m00010–m00012"), "the tail residual must be listed:\n" + out);
+    // THE regression: the folded middle must not be merged back into the full range.
+    assert.ok(!out.includes("m00001–m00012"), "the folded middle must not be re-advertised as the full range:\n" + out);
+    assert.ok(!out.includes(NO_RANGES_REMAIN_TEXT), "stop signal must not fire while residuals remain:\n" + out);
 });

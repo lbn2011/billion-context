@@ -36,6 +36,8 @@ KEEP VERBATIM — never paraphrase or abbreviate these:
 - Media re-access handles — URLs and file IDs attached to the range (images or files referenced rather than inlined) MUST appear verbatim in the summary: after folding they are the only way to re-access the payload (decompress restores the original message itself). Preserve any `MEDIA REFS` section verbatim — never alter, reorder, or drop its entries.
 - Image-bearing ranges — carry every image placeholder ref (`[image: … · mNNNNN]`) into the summary verbatim: it is the ONLY handle for restoring the pixels later (`decompress({ imageRef })` or the host's original-image tool). A prose description of a shape ("tail looks like a paddle") never substitutes for the ref. For iterative visual/design work, end the summary with a one-line baseline anchor: `BASELINE AS OF THIS BLOCK: <iteration/version> — <one-line description of what the current version looks like> + the parameters that define it`, so the next fold knows which version was current and what defined it.
 
+TIME SENSITIVITY — the line numbers and code snippets kept above are a SNAPSHOT as of this block's creation: files edited since have drifted from them. Treat them as re-find anchors, not current facts — before using any of them for edit/grep/verification, re-read the file and confirm its current content; never anchor an edit to a snippet you have not confirmed live.
+
 DROP — extract the signal, discard the vessel:
 - Verbose logs (build/test/`npm` output) once you have captured the error line or the result.
 - Duplicate file reads once the needed content is recorded.

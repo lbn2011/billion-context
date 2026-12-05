@@ -485,35 +485,20 @@ export type CompressSettings = {
     preserveRecentMessages?: number;
     /** Token budget reserved for recent messages (kernel `preserveRecentTokens`). */
     preserveRecentTokens?: number;
-    /** #4593: per-turn retention. All messages of the last N turns (a turn =
-      *  one user message plus everything up to the next user message) join
-      *  the soft-protected zone: a submitted range is truncated/carved at the
-      *  boundary with an auditable warning, and a range entirely inside it is
-      *  rejected. 0 or unset = off. Deepest level wins across global →
-      *  provider → model, like the other compress fields. Maps to kernel
-      *  `preserveRecentTurns` (acp-kernel >= 0.0.164). */
-    preserveRecentTurns?: number;
-    /** #4593: hard-protect every user text message (kernel
-      *  `protectUserMessages`). User instructions are the only non-regenerable
-      *  input in a session — once folded into a summary they can no longer be
-      *  checked verbatim. Off unless explicitly enabled at some level. Maps to
-      *  kernel `protectUserMessages` (acp-kernel >= 0.0.164). */
-    protectUserMessages?: boolean;
-    /** Pin the opening user message unconditionally (`true`, default) or allow
-     *  dynamic pruning once covered while another uncovered user turn survives
-     *  (`false`). Maps to kernel `preserveFirstUser`. */
-    preserveFirstUser?: boolean;
-    /** Minimum compressible range size, in CHARACTERS (not tokens); smaller
-     *  ranges are skipped. English/code averages ~4 chars per token, CJK
-     *  ~1-2 chars per token, so the same number is ~4× more permissive for
-     *  English text than a token-based reading. Maps to kernel
-     *  `compress.minCompressRange` (default 5000 chars). */
-    minCompressRangeChars?: number;
-    /** Deprecated alias of {@link minCompressRangeChars} kept for backward
-     *  compatibility. When both keys are set at the same level the new name
+    /** Minimum compressible range size, in TOKENS; smaller ranges are
+     *  skipped. Language-neutral: CJK counts ~1 char per token, English/code
+     *  ~4 chars per token, so one value encodes the same token budget for any
+     *  script. Maps to kernel `compress.minCompressRange` (default 1250
+     *  tokens — the old 5000-char default expressed in tokens). */
+    minCompressRange?: number;
+    /** Deprecated alias of {@link minCompressRange} kept for backward
+     *  compatibility. Values written under this name were historically
+     *  interpreted as CHARACTERS and are now reinterpreted as TOKENS: a legacy
+     *  `5000` now requires ~5000 tokens (≈20000 Latin chars) instead of 5000
+     *  chars. When both keys are set at the same level the canonical name
      *  wins; across levels the deeper level wins regardless of which name it
      *  uses. */
-    minCompressRange?: number;
+    minCompressRangeChars?: number;
     /** Hard character cap on ONE generated summary; longer replies are
      *  rejected whole by the kernel and the external-summary executor. Maps to
      *  kernel `compress.maxSummaryLength` (default 20000; 0 = unbounded).

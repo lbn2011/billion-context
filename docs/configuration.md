@@ -339,9 +339,7 @@ This index is generated from `website/config-reference/*.yaml` — edit the seed
 | `compress.streamSummary` | boolean | false (unset) | — | Force preflight summarization to run as a streaming (SSE) call from the first attempt. The error-driven self-learn handles stream-mandating upstreams on its own (any 400 on a non-streaming summary triggers a one-shot SSE probe, #2494) but NEVER arms on gateway timeouts (e.g. Cloudflare HTTP 524): set this where such a gateway sits between bili and the origin, or simply to skip the one probe round-trip. |
 | `compress.preserveRecentMessages` | number | 3 | — | The most recent messages stay soft-protected from folds. |
 | `compress.preserveRecentTokens` | number | kernel ≈5000 | — | The most recent tokens stay soft-protected from folds. |
-| `compress.preserveRecentTurns` | number | off | — | All messages of the last N turns (turn = user message → next user message) join the soft-protected zone (#4593). |
-| `compress.protectUserMessages` | boolean | off | — | Every user text message is hard-protected, never compressible (#4593). |
-| `compress.minCompressRangeChars` | number (deprecated alias: minCompressRange) | kernel ≈5000 | — | Smallest foldable range, in characters; shorter ranges never fold. |
+| `compress.minCompressRange` | number (deprecated alias: minCompressRangeChars) | kernel ≈1250 | — | Smallest foldable range, in tokens; shorter ranges never fold. |
 | `compress.maxSummaryLength` | number | kernel 20000 | — | Hard character cap on ONE generated summary; longer replies are rejected whole (no truncation, no retry). External summarizers are told this exact cap up front (#3635). 0 = unbounded. |
 | `compress.minSummaryLength` | number | kernel 50 | — | Character floor for generated summaries: a single range must meet it alone; a multi-range batch passes when its combined summaries reach it (#5894). 0 = disabled. External summarizers remain held to the per-summary floor (#3635). |
 | `compress.reconcile` | "off" \| "warn" \| "repair" | "repair" | BILI_FOLD_RECONCILE | Reconcile folded state when the client rewinds or rewrites history between turns. |
@@ -412,7 +410,7 @@ This index is generated from `website/config-reference/*.yaml` — edit the seed
 | `compress.reasoning.drop` | boolean | true | — | Drop finished-round reasoning runs longer than the threshold. |
 | `compress.reasoning.threshold` | number | 2048 | — | Character threshold above which finished reasoning runs are dropped. |
 | `compress.reasoning.tail` | boolean | false | — | (#7144 follow-up) Also drop reasoning from any CLOSED round in the protected tail, not only compress turns — a tool call whose result arrived with at least one message after it, or an assistant text turn that is no longer the last message. Those rounds leave the protected window at the next fold anyway, so dropping early reclaims the tokens now; the in-flight round is never touched. Strict-echo upstreams are unaffected: #762/#2169 blank-echo normalization runs after the drop. |
-| `compress.minCompressRange` | number | same as minCompressRangeChars | — | Deprecated alias of minCompressRangeChars (accepted, mapped onto it). _(deprecated)_ |
+| `compress.minCompressRangeChars` | number | same as minCompressRange | — | Deprecated alias of minCompressRange (accepted, mapped onto it; legacy char values are now read as tokens). _(deprecated)_ |
 | `compress.cacheLedgerLinesMax` | number (≥ 0) | 0 | BILI_CACHE_LEDGER_LINES_MAX | Cap on the cache-ledger `lines` array kept in session metadata. The ledger rides inside metadata_json, which is rewritten as one blob on every save; unbounded, one session reached 39,448 lines / 16.7 MiB and made each save multi-second. Off by default (0 = unlimited) because the ledger is a diagnostic history; opt in to bound the per-save cost. |
 | `compress.foldMaxOrder` | number (≥ 1) | 32768 | BILI_FOLD_MAX_ORDER | Length of the fold order backbone (ids + positional canon) persisted in session metadata, and the anchor window kept alongside it. Larger values tolerate longer client resends before the backbone is treated as stale; the default keeps the blob near 4.6 MB on a 1,400-block session. |
 | `compress.foldFastResendDelta` | number (≥ 1) | 512 | BILI_FOLD_FAST_RESEND_DELTA | Largest appended tail (in messages) still recognized as a clean resend: the fold reconcile pass then rolls the backbone forward instead of walking the full claim ladder. On a 78k-message steady-state turn that walk cost 3.2 s of a 7.5 s local turn. |
@@ -1464,6 +1462,27 @@ A URL-keyed lane (or a named entry with `bind`) can send **its own** credential 
 
 Compression behaviour is controlled by the `compress` block, which can appear at three levels. They merge **per-field, deepest wins**: a field set at a deeper level overrides the same field higher up, but an *unset* field at a deeper level never clears a value set higher up. In other words, the child covers the parent field-by-field — it never replaces the whole object.
 
+### Per-session opt-out (#5300)
+
+The merge above is the only *static* scope. For one session whose history must never be folded (e.g. a long-lived companion/roleplay conversation where the original wording itself is the asset), exclude it at runtime — no config key, **exact session id** (deliberately no prefix/label matching: a mis-hit would fail silently, defeating the purpose), and the flag persists in the session record across restarts:
+
+```bash
+# turn compression OFF for one session
+curl -s -X POST -H 'content-type: application/json' -d '{"enabled":false}' \
+  http://127.0.0.1:<bili-port>/__bili/session/<session-id>/compress
+
+# read it back — the guard against silent re-enablement (resident sessions
+# answer from memory, cold ones from the store; unknown ids 404)
+curl -s http://127.0.0.1:<bili-port>/__bili/session/<session-id>/compress
+# → {"ok":true,"sessionId":"…","compression":{"enabled":false},"resident":true}
+
+# re-enable when you are done
+curl -s -X POST -H 'content-type: application/json' -d '{"enabled":true}' \
+  http://127.0.0.1:<bili-port>/__bili/session/<session-id>/compress
+```
+
+Semantics while excluded (the same verbatim tail as [`passthrough`](#passthrough), scoped to one session): no fold, no nudge, no tool injection, no preflight, no marker — the client's bytes go out untouched, so the conversation grows unbounded and **window overflow surfaces as the upstream's own error** instead of a quiet fold (that is the point: an explicit failure you can see beats irreversible silent loss). Already-folded blocks stay folded (`decompress` still restores them), and plugin-lane hosts calling the compress tool get a loud refusal (`409 COMPRESSION_DISABLED`) instead of a silent no-op. Every other session on the same model keeps compressing normally. Loopback-only like every `/__bili/` route.
+
 ### Shared external summary service
 
 The optional `compress.externalSummary` block sends compression summaries to one or more separately configured models. It lives at all three `compress` levels like every other field, with whole-chain semantics: a chain set at a deeper level (provider or model) **replaces** the entire chain above it — there is no per-target or per-budget sub-merge, exactly like `tiers`. It is disabled unless `enabled` is `true`; when enabled, targets are tried in order and a failed or unusable target falls through to the next one. The main request provider, model, and authorization are never reused for these calls. This feature changes the compression tool contract so `summary` is an optional non-authoritative hint; the proxy keeps the original messages recoverable and commits only a validated returned summary. Because the conversation model no longer writes the committed summary, its injected compress prompt drops the summary-writing rules (`HOW TO COMPRESS`, `KEEP VERBATIM`, `DROP`, `PRIORITY`) and the per-summary length budget while the chain is enabled; the summary requests themselves still carry the full rules (#4460).
@@ -1643,38 +1662,18 @@ For each request, the proxy resolves the settings by longest-URL-prefix match (t
 - **Status:** ACTIVE
 - **Description:** Token budget reserved for recent-message protection. Maps to the kernel field `preserveRecentTokens`.
 
-#### `preserveRecentTurns`
+#### `minCompressRange`
 
 - **Type:** `number`
-- **Default:** off (`0` or unset)
-- **Status:** ACTIVE (#4593, requires `acp-kernel` ≥ 0.0.197)
-- **Description:** Per-turn retention. A "turn" is one user message plus everything up to the next user message. All messages of the last N turns join the soft-protected zone alongside `preserveRecentMessages`/`preserveRecentTokens`/the latest-user pin — one union set, no internal priority. Message counts don't bound a turn (a single turn spans dozens of tool calls/results), which is why count-based retention alone either cuts mid-turn or over-retains. Deterministic behavior for a submitted compress range:
-  - **Range entirely inside the protected zone** → no-op success (#4521, landed on master after this PR branched): nothing folds, the receipt warns `folded nothing — it lies entirely inside the protected zone … do not resend this range` (a rejection would send retry loops back into the same zone).
-  - **Range partially overlapping** → the protected part is filtered out (truncated at the first interior protected message so no summary lands above the question it answers, #3953); the rest compresses normally, and the receipt carries an auditable warning listing exactly which refs were skipped and their cause (`…of which N in last-turns retention`). If the remainder falls below `minCompressRange`, the existing too-small rejection applies.
-  - Recommended ranges (`acp_status`) never cross the boundary — only hand-picked ranges hit the carve.
-  - Overflow relaxation (#330) zeroes `preserveRecentMessages`/`preserveRecentTokens` but deliberately NOT this knob: folding user instructions under pressure defeats the feature, so an unresolvable overflow fails loudly instead.
-- **Example:** `{ "compress": { "preserveRecentTurns": 3 } }`
-
-#### `protectUserMessages`
-
-- **Type:** `boolean`
-- **Default:** off (unset = `false`)
-- **Status:** ACTIVE (#4593, requires `acp-kernel` ≥ 0.0.197)
-- **Description:** Hard-protect every user text message — the only non-regenerable input in a session: tool results can be re-run, summaries rewritten, but once a user instruction is folded into a model-written summary it can no longer be checked verbatim. Protection is a HARD exclusion like `protectedTools`: matching refs render as `BLOCKED`, are never advertised as compressible, and a submitted range containing them has them carved out with an auditable receipt warning (`Excluded N user message(s) … (protectUserMessages)`); a range consisting solely of such messages is a no-op success (#4521, landed on master after this PR branched) — nothing folds, the receipt warns `folded nothing … do not resend this range`. Conservative by design: host-injected runtime-context user messages are covered too (over-protection costs compression ratio; under-protection loses instructions). Summary carriers — user-role messages whose text starts with the kernel's SUMMARY_HEADER — and tool results (role `tool`) do NOT match. Deepest level wins across global → provider → model like the other compress fields.
-- **Example:** `{ "compress": { "protectUserMessages": true } }`
+- **Default:** *(kernel default, typically `1250`)*
+- **Status:** ACTIVE
+- **Description:** Minimum range size, in **tokens**, for a message range to be eligible for compression; smaller ranges are skipped. Language-neutral: CJK counts ~1 char per token, English/code ~4, so one value encodes the same token budget for any script. Maps to the kernel field `compress.minCompressRange`.
 
 #### `minCompressRangeChars`
 
 - **Type:** `number`
-- **Default:** *(kernel default, typically `5000`)*
-- **Status:** ACTIVE
-- **Description:** Minimum range size, in **characters** (not tokens), for a message range to be eligible for compression; smaller ranges are skipped. English/code averages ~4 chars per token, CJK ~1-2, so the same number reads ~4× more permissive for English text than a token-based mental model. Maps to the kernel field `compress.minCompressRange`.
-
-#### `minCompressRange`
-
-- **Type:** `number`
-- **Status:** DEPRECATED (alias of `minCompressRangeChars`, kept for backward compatibility)
-- **Description:** Legacy name for `minCompressRangeChars` — same kernel mapping (`compress.minCompressRange`), same unit (characters). When both keys are set at the same level the canonical name wins; across levels the deeper level wins regardless of which name it uses.
+- **Status:** DEPRECATED (alias of `minCompressRange`, kept for backward compatibility)
+- **Description:** Legacy name for `minCompressRange` — same kernel mapping (`compress.minCompressRange`). Values written under this name were historically interpreted as **characters** and are now reinterpreted as **tokens**: a legacy `5000` now requires ~5000 tokens (≈20000 Latin chars) instead of 5000 chars. When both keys are set at the same level the canonical name wins; across levels the deeper level wins regardless of which name it uses.
 
 #### `maxSummaryLength`
 

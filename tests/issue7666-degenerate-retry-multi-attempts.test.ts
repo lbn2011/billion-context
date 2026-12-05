@@ -295,7 +295,7 @@ test("chat: with maxAttempts=2 the second retry's prose lands without #870", asy
         calls += 1;
         return Promise.resolve(streamOf(calls === 1 ? thinkingRetryTurn() : proseTurn("finally the real answer")));
     };
-    await pipePluginChatWithStrip(streamOf(echoOnlyTurn()), makeRes(out), "openai", makeSession(), undefined, refetch, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 2);
+    await pipePluginChatWithStrip(streamOf(echoOnlyTurn()), makeRes(out), "openai", makeSession(), undefined, refetch, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 2);
     const text = out.join("");
     assert.equal(calls, 2, "the first retry is thinking-only, the second is used");
     const deltas = [...text.matchAll(/"content":"((?:[^"\\]|\\.)*)"/g)].map((m) => JSON.parse(`"${m[1]}"`) as string).join("");
@@ -325,7 +325,7 @@ test("chat: with maxAttempts=2 the exhausted error names the plural nudges", asy
         calls += 1;
         return Promise.resolve(streamOf(thinkingRetryTurn()));
     };
-    await pipePluginChatWithStrip(streamOf(echoOnlyTurn()), makeRes(out), "openai", makeSession(), undefined, refetch, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 2);
+    await pipePluginChatWithStrip(streamOf(echoOnlyTurn()), makeRes(out), "openai", makeSession(), undefined, refetch, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 2);
     const text = out.join("");
     assert.equal(calls, 2, "both attempts were spent before the terminal");
     assert.ok(text.includes("the turn degenerated again after 2 continuation nudges"), `plural #870 wording, got: ${text.slice(0, 400)}`);
@@ -339,7 +339,7 @@ test("chat: maxAttempts=0 disables the degenerate retry (no re-issue, no #870)",
         calls += 1;
         return Promise.resolve(streamOf(proseTurn("unwanted")));
     };
-    await pipePluginChatWithStrip(streamOf(echoOnlyTurn()), makeRes(out), "openai", makeSession(), undefined, refetch, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 0);
+    await pipePluginChatWithStrip(streamOf(echoOnlyTurn()), makeRes(out), "openai", makeSession(), undefined, refetch, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 0);
     const text = out.join("");
     assert.equal(calls, 0, "the off switch must not re-issue (#5897's opt-out, now per-config)");
     assert.ok(!text.includes('"code":"stream_error"'), "off means the emptied turn passes through silently");
@@ -368,7 +368,7 @@ test("responses: with maxAttempts=2 an empty first retry is retried a second tim
             ),
         );
     };
-    await pipePluginResponsesWithStrip(streamOf(responsesEchoOnlyTurn()), makeRes(out), makeSession(), undefined, refetch, undefined, undefined, undefined, undefined, undefined, undefined, 2);
+    await pipePluginResponsesWithStrip(streamOf(responsesEchoOnlyTurn()), makeRes(out), makeSession(), undefined, refetch, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 2);
     assert.equal(calls, 2, "the second attempt is spent");
     assert.equal(responsesDeltas(out.join("")).includes("second retry prose"), true, "the second retry's text lands");
     assert.ok(!out.join("").includes('"code":"stream_error"'), "the responses lane never raises #870");
@@ -381,7 +381,7 @@ test("responses: exhausted budget passes the empty turn through without error (l
         calls += 1;
         return Promise.resolve(streamOf(responsesEchoOnlyTurn()));
     };
-    await pipePluginResponsesWithStrip(streamOf(responsesEchoOnlyTurn()), makeRes(out), makeSession(), undefined, refetch, undefined, undefined, undefined, undefined, undefined, undefined, 2);
+    await pipePluginResponsesWithStrip(streamOf(responsesEchoOnlyTurn()), makeRes(out), makeSession(), undefined, refetch, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 2);
     const text = out.join("");
     assert.equal(calls, 2, "both attempts spent");
     assert.ok(!text.includes('"code":"stream_error"'), "no in-band error on this lane");
@@ -395,6 +395,6 @@ test("responses: maxAttempts=0 disables the retry", async () => {
         calls += 1;
         return Promise.resolve(streamOf(responsesEchoOnlyTurn()));
     };
-    await pipePluginResponsesWithStrip(streamOf(responsesEchoOnlyTurn()), makeRes(out), makeSession(), undefined, refetch, undefined, undefined, undefined, undefined, undefined, undefined, 0);
+    await pipePluginResponsesWithStrip(streamOf(responsesEchoOnlyTurn()), makeRes(out), makeSession(), undefined, refetch, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 0);
     assert.equal(calls, 0, "off switch honored on the responses lane too");
 });

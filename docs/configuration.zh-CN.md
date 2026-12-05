@@ -339,9 +339,7 @@ helper 只在启动时把配置文件读入进程内存一次，之后不会自�
 | `compress.streamSummary` | boolean | false (unset) | — | 强制 preflight 摘要从首次尝试起就走流式（SSE）请求。要求流式的上游现在由错误驱动自学习自动处理（非流式摘要的任何 400 都会触发一次性 SSE 探测，#2494），但网关超时（如 Cloudflare HTTP 524）永远无法触发自学习：在此类网关位于 bili 与源站之间时设置此项，或用于省去一次探测往返。 |
 | `compress.preserveRecentMessages` | number | 3 | — | 最近的消息软保护、免于折叠。 |
 | `compress.preserveRecentTokens` | number | kernel ≈5000 | — | 最近的 token 软保护、免于折叠。 |
-| `compress.preserveRecentTurns` | number | off | — | 最近 N 轮（轮 = 一条 user 消息到下一条 user 消息）的全部消息加入软保护区（#4593）。 |
-| `compress.protectUserMessages` | boolean | off | — | 所有 user 文本消息硬保护、永不压缩（#4593）。 |
-| `compress.minCompressRangeChars` | number (deprecated alias: minCompressRange) | kernel ≈5000 | — | 可折叠片段的最小字符数；更短的永不折叠。 |
+| `compress.minCompressRange` | number (deprecated alias: minCompressRangeChars) | kernel ≈1250 | — | 可折叠片段的最小 token 数；更短的永不折叠。 |
 | `compress.maxSummaryLength` | number | kernel 20000 | — | 单条生成摘要的硬字符上限；超长的回复被整段拒绝（不截断、不重试）。外部摘要模型会被提前告知这个确切上限（#3635）。0 = 不限制。 |
 | `compress.minSummaryLength` | number | kernel 50 | — | 生成摘要的字符下限：单段压缩按自身判定；批量压缩按合计判定——一段偷懒不再拖垮整批（#5894）。0 = 禁用。外部摘要模型仍受逐段下限约束（#3635）。 |
 | `compress.reconcile` | "off" \| "warn" \| "repair" | "repair" | BILI_FOLD_RECONCILE | 客户端在轮次之间回退或改写历史时校准已折叠状态。 |
@@ -412,7 +410,7 @@ helper 只在启动时把配置文件读入进程内存一次，之后不会自�
 | `compress.reasoning.drop` | boolean | true | — | 丢弃超过阈值的已结束轮次推理块。 |
 | `compress.reasoning.threshold` | number | 2048 | — | 已结束推理块被丢弃的字符阈值。 |
 | `compress.reasoning.tail` | boolean | false | — | （#7144 后续）保护尾内不止 compress 轮次、任意已关闭轮次的推理块也丢弃——工具调用结果已到且其后还有消息，或助手文本不再是最后一条。这些轮次下次折叠时反正会连推理一起离开窗口，提前丢即回收 token；进行中的轮次绝不触碰。严格推理上游不受影响：#762/#2169 空回显归一化跑在丢弃之后。 |
-| `compress.minCompressRange` | number | same as minCompressRangeChars | — | minCompressRangeChars 的弃用别名（接受，映射到后者）。 _(已弃用)_ |
+| `compress.minCompressRangeChars` | number | same as minCompressRange | — | minCompressRange 的弃用别名（接受，映射到前者；旧按字符计的取值现按 token 解读）。 _(已弃用)_ |
 | `compress.cacheLedgerLinesMax` | number (≥ 0) | 0 | BILI_CACHE_LEDGER_LINES_MAX | 会话元数据中 cache-ledger `lines` 数组的上限。账本存在 metadata_json 里，每次保存整块重写；不设上限时（有会话达到 39,448 行 / 16.7 MiB）单次保存需数秒。默认关闭（0＝不限制），因为账本是诊断历史，需要限制时可自行开启。 |
 | `compress.foldMaxOrder` | number (≥ 1) | 32768 | BILI_FOLD_MAX_ORDER | 会话元数据中持久化的折叠顺序主干（ids＋位置 canon）长度，以及同时保留的锚点窗口。值越大，可容忍的客户端重发越长；默认值在 1,400 块的会话上把该块控制在约 4.6 MB。 |
 | `compress.foldFastResendDelta` | number (≥ 1) | 512 | BILI_FOLD_FAST_RESEND_DELTA | 仍视为干净重发的最大追加尾部（消息数）：此时折叠对账只前推主干，不再走完整声明阶梯。在 78k 消息的稳态回合中，该遍历曾占 7.5 秒本地耗时的 3.2 秒。 |
@@ -1461,6 +1459,26 @@ URL 键通道（或带 `bind` 的命名条目）可以向上游发送**自己的
 
 压缩行为由 `compress` 块控制，它可以出现在三个层级。它们按**逐字段、最深层胜出**的方式合并：在更深层设置的字段会覆盖上层同名字段，但更深层*未设置*的字段**永远不会**清除上层已设置的值。换言之，子级按字段覆盖父级 —— 它绝不是整体替换对象。
 
+### 按会话排除压缩（#5300）
+
+上面的三级合并是唯一的**静态**作用域。如果某个会话的历史绝不能被折叠（例如长期陪伴 / 角色扮演会话，原始措辞本身就是资产），可以在运行时把它排除——没有配置键，**精确匹配会话 id**（刻意不做前缀 / 标签匹配：误命中会静默失效，正好毁掉这个功能的目的），开关存进会话记录、跨重启生效：
+
+```bash
+# 对单个会话关闭压缩
+curl -s -X POST -H 'content-type: application/json' -d '{"enabled":false}' \
+  http://127.0.0.1:<bili端口>/__bili/session/<session-id>/compress
+
+# 读回——防「静默恢复压缩」的保险（驻留会话从内存回答，冷会话从存储回答，未知 id 返回 404）
+curl -s http://127.0.0.1:<bili端口>/__bili/session/<session-id>/compress
+# → {"ok":true,"sessionId":"…","compression":{"enabled":false},"resident":true}
+
+# 用完后重新开启
+curl -s -X POST -H 'content-type: application/json' -d '{"enabled":true}' \
+  http://127.0.0.1:<bili端口>/__bili/session/<session-id>/compress
+```
+
+排除期间的语义（与 [`passthrough`](#passthrough) 同一条 verbatim 转发尾，但只作用于一个会话）：不折叠、不 nudge、不注入工具、不 preflight、不打 marker——客户端的字节原样发出，会话因此无限增长，**窗口溢出会以上游自己的错误形式显式冒出来**，而不是被悄悄折掉（这正是设计目的：看得见的显式失败好过不可逆的静默丢失）。已折叠的块保持折叠（`decompress` 仍能恢复），插件车道宿主调用 compress 工具会得到响亮的拒绝（`409 COMPRESSION_DISABLED`），而不是静默空转。同一模型上的其余会话照常压缩。与所有 `/__bili/` 路由一样仅限 loopback。
+
 ### 共享外部摘要服务
 
 可选的 `compress.externalSummary` 会把压缩摘要交给一个或多个独立配置的模型。它与其余 `compress` 字段一样存在于全部三个层级，采用整链替换语义：在更深层级（provider 或 model）设置的链会**整体替换**上层链，不做按目标或按预算的子字段合并，与 `tiers` 完全一致。只有 `enabled` 为 `true` 时才启用；启用后按顺序调用目标，目标失败或返回不可用摘要时继续使用下一个目标。摘要请求不会复用主请求的 provider、模型或认证信息。启用该功能后，压缩工具中的 `summary` 变为可选的、非权威提示；代理仍保留原文可恢复，只提交通过校验的外部摘要。由于会话模型不再撰写最终摘要，链启用期间注入的压缩系统提示会去掉摘要撰写规则（`HOW TO COMPRESS`、`KEEP VERBATIM`、`DROP`、`PRIORITY`）和单条摘要长度预算；摘要请求本身仍携带完整规则（#4460）。
@@ -1640,38 +1658,18 @@ ACP 原生 agent（当前为 `pi` 扩展）会在每个进程内向代理上报�
 - **状态：** ACTIVE
 - **说明：** 为最近消息保护预留的 token 预算。映射到内核字段 `preserveRecentTokens`。
 
-#### `preserveRecentTurns`
+#### `minCompressRange`
 
 - **类型：** `number`
-- **默认值：** 关闭（`0` 或未设置）
-- **状态：** ACTIVE（#4593，需要 `acp-kernel` ≥ 0.0.197）
-- **说明：** 按轮保留。一轮 = 一条 user 消息 + 到下一条 user 消息为止的全部内容。最近 N 轮的全部消息与 `preserveRecentMessages`/`preserveRecentTokens`/最新 user 钉住一起并入软保护区——同一个并集，无内部优先级。一条轮往往横跨几十条工具调用/结果，按条数保留要么截在轮中间、要么过度保留，这正是本键存在的理由。提交压缩区间时的确定行为：
-  - **区间完全落在保护区内** → 空操作成功（#4521，在本 PR 分支后合入 master）：不折叠任何消息，回执警告 `folded nothing — it lies entirely inside the protected zone … do not resend this range`（若拒绝会把重试循环送回同一保护区）。
-  - **区间部分重叠** → 受保护部分被过滤掉（在第一条内部受保护消息处截断，保证摘要不会落在它所回答的问题之上，#3953），其余部分正常压缩；回执里带一条可审计警告，逐条列出被跳过的 ref 及原因（`…of which N in last-turns retention`）。若剩余不足 `minCompressRange`，走既有的 too-small 拒绝。
-  - 推荐区间（`acp_status`）永不跨边界——只有手工挑选的区间才会触发过滤。
-  - 溢出松弛（#330）会把 `preserveRecentMessages`/`preserveRecentTokens` 清零，但**有意不**清本键：压力下折叠用户指令等于让本功能失效，因此无法解决的溢出会响亮地失败而不是悄悄折掉指令。
-- **示例：** `{ "compress": { "preserveRecentTurns": 3 } }`
-
-#### `protectUserMessages`
-
-- **类型：** `boolean`
-- **默认值：** 关闭（未设置 = `false`）
-- **状态：** ACTIVE（#4593，需要 `acp-kernel` ≥ 0.0.197）
-- **说明：** 硬保护所有 user 文本消息——会话中唯一不可再生的输入：工具结果可以重跑、摘要可以重写，但用户指令一旦被折进模型自写的摘要，就无法再逐字核对。保护是 HARD 排除，语义同 `protectedTools`：匹配的 ref 显示为 `BLOCKED`、永不出现在可压缩推荐里；提交的区间包含它们时会被过滤并留下可审计的回执警告（`Excluded N user message(s) … (protectUserMessages)`）；整段全是这类消息的区间是空操作成功（#4521，在本 PR 分支后合入 master）——不折叠任何消息，回执警告 `folded nothing … do not resend this range`。刻意保守：宿主注入的 runtime-context user 消息也在保护范围内（误保护只损失压缩比，误折叠会丢指令）。摘要载体——文本以内核 SUMMARY_HEADER 开头的 user 消息——与工具结果（role `tool`）不匹配。与其他 compress 字段一样，global → provider → model 最深层生效。
-- **示例：** `{ "compress": { "protectUserMessages": true } }`
+- **默认值：** *（内核默认值，通常为 `1250`）*
+- **状态：** ACTIVE
+- **说明：** 一个消息范围可被纳入压缩的最小长度，单位为 **token**；更小的范围会被跳过。语言中立：CJK 约 1 字符/token，英文/代码约 4 字符/token，同一数值对任何文字编码相同的 token 预算。映射到内核字段 `compress.minCompressRange`。
 
 #### `minCompressRangeChars`
 
 - **类型：** `number`
-- **默认值：** *（内核默认值，通常为 `5000`）*
-- **状态：** ACTIVE
-- **说明：** 一个消息范围可被纳入压缩的最小长度，单位为**字符**（不是 token）；更小的范围会被跳过。英文/代码平均约 4 字符/token，CJK 约 1-2 字符/token，同一数值对英文的实际语义比 token 直觉宽松约 4 倍。映射到内核字段 `compress.minCompressRange`。
-
-#### `minCompressRange`
-
-- **类型：** `number`
-- **状态：** DEPRECATED（`minCompressRangeChars` 的弃用别名，向后兼容保留）
-- **说明：** `minCompressRangeChars` 的旧名，内核映射（`compress.minCompressRange`）与单位（字符）完全相同。同层两键并存时新名优先；跨层时更深层优先，与键名无关。
+- **状态：** DEPRECATED（`minCompressRange` 的弃用别名，向后兼容保留）
+- **说明：** `minCompressRange` 的旧名，内核映射（`compress.minCompressRange`）相同。该键名下的历史取值曾按**字符**解读，现改按 **token** 解读：旧的 `5000` 现在要求约 5000 token（≈20000 拉丁字符）而非 5000 字符。同层两键并存时规范名优先；跨层时更深层优先，与键名无关。
 
 #### `tiers`
 
