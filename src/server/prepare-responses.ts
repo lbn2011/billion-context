@@ -287,7 +287,7 @@ export async function prepareResponses(
             log("info", `[${sessionId}] envelope: minimal body spliced (${env.cmd}, ${(parsed.input as unknown[]).length} wire element(s) from ${env.cmd === "create" ? "entries" : "ledger+tail"})`);
         }
         const projection = responsesToCore(parsed);
-        if (checkpoint && checkpoint !== session.metadata.codexNativeCompactionKey) {
+        if (checkpoint && checkpoint !== (session.metadata.codexNativeCompactionKey ?? session.metadata.codexCheckpointFp)) {
             const covered = coveredRealHistoryIds(session.state.blocks);
             const gap = foldCoverage(covered, projection.msgs.map(message => message.id));
             // A checkpoint may predate this process's first observation (for
@@ -295,10 +295,12 @@ export async function prepareResponses(
             // exists; only missing coverage or an empty substrate needs rebasing.
             const rebase = covered.size === 0 || gap !== null;
             if (rebase) {
+                recordConflict(session, "native-compaction", `codex native opaque checkpoint landed (${gap ? `${gap.matched}/${gap.expected}` : "0/0"} covered id(s) retained); rebasing ACP state (#4929)`);
                 markNativeCompactionBoundary(session);
                 reconcileNativeCompactionBoundary(session);
             }
             session.metadata.codexNativeCompactionKey = checkpoint;
+            session.metadata.codexCheckpointFp = checkpoint;
             markDirty(session);
             log("info", `[${sessionId}] native opaque Responses checkpoint observed; ACP state ${rebase ? "rebased" : "retained (coverage intact)"}`);
         }
@@ -451,6 +453,7 @@ export async function prepareResponses(
         // #3686: host policy — a declared plugin host with a codex-shaped UA is not codex.
         const codexLane = !isCompactionTrigger && isCodexHost(req.headers);
         const dshLane = !isCompactionTrigger && laneDecisions.profile.compactsClientSide; // #3417 registry property (dsh native compaction, #2432)
+        let localCompactRebased = false;
         if ((codexLane || dshLane) && session.state.blocks.some((b) => b.active)) {
             const coveredBeforeLocalCompact = coveredRealHistoryIds(session.state.blocks);
             const localGap = foldCoverage(coveredBeforeLocalCompact, msgs.map((m) => m.id));
@@ -475,6 +478,7 @@ export async function prepareResponses(
                     }
                     markNativeCompactionBoundary(session);
                     reconcileNativeCompactionBoundary(session);
+                    localCompactRebased = true;
                 }
             }
         }

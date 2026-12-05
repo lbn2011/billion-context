@@ -164,18 +164,54 @@ export function isBiliCompactionItem(item: unknown): boolean {
 /** Native opaque checkpoints are explicit epoch boundaries; never decode them.
  *  The last checkpoint identifies the current epoch across echoes and restarts. */
 export function nativeCompactionKey(input: unknown): string | undefined {
-    if (!Array.isArray(input)) return undefined;
-    for (let i = input.length - 1; i >= 0; i--) {
-        const item = input[i] as { type?: unknown; encrypted_content?: unknown } | null;
-        if (!item || item.type !== "compaction" || isBiliCompactionItem(item)) continue;
-        if (typeof item.encrypted_content !== "string" || item.encrypted_content.length === 0) continue;
-        return createHash("sha256").update(item.encrypted_content).digest("hex");
-    }
-    return undefined;
+    return findNativeCodexCheckpoint(input) ?? undefined;
 }
 
 export function stripBiliCompactionItems<T>(input: T[]): T[] {
     return input.filter((item) => !isBiliCompactionItem(item));
+}
+
+// #4929: newer codex builds land their LOCAL auto-compaction as a NATIVE
+// Responses compaction item carrying an OPAQUE provider blob (encrypted_content)
+// instead of the legacy text summary message (#2372). The kernel projection
+// drops such items into the preamble (no core id ever exists for them), so the
+// text detector above can never see them and the fold coverage of the replaced
+// head simply vanishes from the resent history.
+export const CODEX_NATIVE_CHECKPOINT_TYPE = "compaction";
+
+/** #4929: shape of a NATIVE provider-issued compaction checkpoint. The
+ *  structural marker (type + opaque encrypted_content) is marker-DECISIVE in
+ *  the #2193 sense: only a client that adopted a real OpenAI compaction
+ *  response carries an item of this wire shape, and user text cannot forge one.
+ *  bili-generated items (fc_bili_ id / bili:acp: sentinel) are excluded — they
+ *  are bili's own forged blobs, already handled by the echo-replace path above.
+ *  Malformed shapes (missing / non-string / empty encrypted_content) never
+ *  match; they are ignored, never fatal. */
+function isNativeCodexCheckpointItem(item: unknown): boolean {
+    const it = item as { type?: unknown; encrypted_content?: unknown } | null;
+    if (!it || typeof it !== "object" || it.type !== CODEX_NATIVE_CHECKPOINT_TYPE) return false;
+    if (isBiliCompactionItem(it)) return false;
+    return typeof it.encrypted_content === "string" && it.encrypted_content.length > 0;
+}
+
+/** #4929: identity of a native checkpoint WITHOUT decoding the opaque blob —
+ *  sha256 hex over the raw encrypted_content bytes. Persisted per session so
+ *  repeated echoes and cold loads recognize the SAME checkpoint and preserve
+ *  later folds instead of re-basing onto it again. */
+export function nativeCodexCheckpointFingerprint(item: unknown): string | null {
+    if (!isNativeCodexCheckpointItem(item)) return null;
+    const blob = (item as { encrypted_content: string }).encrypted_content;
+    return createHash("sha256").update(blob, "utf8").digest("hex");
+}
+
+/** Fingerprint of the newest native provider checkpoint, or null when absent. */
+export function findNativeCodexCheckpoint(input: unknown): string | null {
+    if (!Array.isArray(input)) return null;
+    for (let i = input.length - 1; i >= 0; i--) {
+        const fp = nativeCodexCheckpointFingerprint(input[i]);
+        if (fp !== null) return fp;
+    }
+    return null;
 }
 
 // The summary text a forged blob carries (sentinel-prefixed plaintext).
