@@ -149,6 +149,11 @@ export type DshCompactionGateTelemetry = {
     /** #7190: the register() wrap is installed — from here a runtime zero is
      *  a covered zero, not an unknown. */
     runtimeWrapped?: boolean;
+    /** #7169: true once the runtime agentPresets.register() wrapper is
+     *  installed (covers presets registered at runtime, not just via the
+     *  internal/config hook). Absent on telemetry records created before
+     *  this field existed — readers should treat undefined as false. */
+    runtimePresetHookInstalled?: boolean;
 };
 
 function noteGateCoverage(entryName: string, rows: number, isFactory: boolean): void {
@@ -186,6 +191,7 @@ function noteRuntimeWrapped(): void {
     const telemetry: DshCompactionGateTelemetry = current ?? { covered: [], sawFactoryPreset: false };
     if (telemetry.runtime === undefined) telemetry.runtime = [];
     telemetry.runtimeWrapped = true;
+    telemetry.runtimePresetHookInstalled = true;
     store[DSH_COMPACTION_GATE_TELEMETRY_KEY] = telemetry;
 }
 
@@ -203,7 +209,9 @@ export function _resetDshCompactionGateTelemetryForTest(): void {
 
 /** #6770: one-line coverage summary shared by the durable profile notes (#3962)
  *  and bili-native's first-request log line. Pure over the record; "no entry
- *  rewritten" is the honest frame because preset configs resolve lazily. */
+ *  rewritten" is the honest frame because preset configs resolve lazily.
+ *  #7169: also reports the runtime agentPresets.register() wrapper state, so
+ *  a zero-rewrite process can still show the runtime hook is in place. */
 export function compactionCoverageText(telemetry: DshCompactionGateTelemetry | null = dshCompactionGateTelemetry()): string {
     let base: string;
     if (telemetry === null || telemetry.covered.length === 0) {
@@ -221,6 +229,9 @@ export function compactionCoverageText(telemetry: DshCompactionGateTelemetry | n
             ? "register() covered — no runtime preset registrations so far"
             : `${runtime.length} runtime preset ${runtime.length === 1 ? "registration" : "registrations"} rewritten (${runtime.map((r) => `${r.entry}\u00d7${r.rows}`).join(", ")})`;
         base = `${base}; ${fragment}`;
+    }
+    if (telemetry?.runtimePresetHookInstalled && !telemetry.runtimeWrapped) {
+        base += " (runtime agentPresets.register() wrapper installed)";
     }
     return base;
 }
@@ -330,6 +341,13 @@ export type CompactionDisableHost = {
     // #7190: cordis' generic service accessor (returns undefined for a
     // non-provided service, per dsh's own tool-subagent usage).
     get?: (name: string) => unknown;
+    /** #7169: cordis inject — the gate uses it to wrap agentPresets.register()
+     *  for runtime-registered presets. Absent on hosts that predate the
+     *  inject API; the wrapper is skipped in that case (fail-safe). The
+     *  callback's sub-context is typed as `unknown` here (the host's
+     *  PluginContext carries the injected services as properties; the gate
+     *  extracts `agentPresets` with a structural cast inside the callback). */
+    inject?: (deps: readonly string[], callback: (sub: unknown) => void) => unknown;
 };
 type MiddlewareSelf = { entry?: { options?: { name?: unknown } } | undefined };
 
@@ -391,6 +409,14 @@ export function registerCompactionDisable(ctx: CompactionDisableHost): void {
             return { ...config, plugins: disableBasicCompaction(config.plugins) };
         }, { global: true });
     }
+    // #7169: services can appear after this entry applies. Reuse the same
+    // idempotent wrapper for injected and immediately available registries.
+    if (typeof ctx.inject === "function") {
+        ctx.inject(["agentPresets"], (sub) => {
+            if (sub === null || typeof sub !== "object") return;
+            installRuntimePresetCoverage(sub as CompactionDisableHost);
+        });
+    }
     // Publish only after the middleware is registered; the host owns both lifetimes.
     ctx.reflect?.provide?.(BILI_COMPACTION_DISABLE_SERVICE, Object.freeze({ owner: "billion-context", issue: "#3354" }));
     // #7190: the register() wrap covers the one row population no config layer
@@ -409,7 +435,13 @@ type CompactionOverlayGap = "no-config-hook" | "no-service-provide";
  *  preset inject latch never opens — either way dsh native basic compaction
  *  stays ARMED. Exposed so the caller can turn the SILENT fail-safe degradation
  *  into a loud boot-time alarm (#3806) instead of letting the user discover an
- *  armed compactor days later through a destroyed fold base. */
+ *  armed compactor days later through a destroyed fold base.
+ *  #7169: an absent `inject` is deliberately NOT a gap — the loader-path
+ *  overlay (the internal/config hook) still latches without it, so the
+ *  "could not latch / likely ARMED" alarm would over-claim. Hosts that predate
+ *  the inject API also predate the runtime agentPresets.register() surface,
+ *  and the wire-level refusal guard (#1729) stays their backstop; the wrapper
+ *  state is observable through the telemetry/coverage text instead. */
 export function detectCompactionOverlayGap(ctx: CompactionDisableHost): CompactionOverlayGap | null {
     if (typeof ctx.on !== "function") return "no-config-hook";
     if (typeof ctx.reflect?.provide !== "function") return "no-service-provide";
