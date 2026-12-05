@@ -104,12 +104,12 @@ function appendInserts(db: Harness["db"], sid: string, n: number, startRid: numb
 }
 
 function checkpointCount(db: Harness["db"], sessionId: string): number {
-    const row = db.prepare("SELECT COUNT(DISTINCT ckpt_seq) AS c FROM egress_checkpoint WHERE session_id = ?").get(sessionId) as { c: number };
+    const row = db.prepare("SELECT COUNT(DISTINCT ckpt_seq) AS c FROM eg_checkpoint WHERE session_id = ?").get(sessionId) as { c: number };
     return Number(row.c);
 }
 
 function flowRowCount(db: Harness["db"], sessionId: string): number {
-    const row = db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ?").get(sessionId) as { c: number };
+    const row = db.prepare("SELECT COUNT(*) AS c FROM eg_flow WHERE session_id = ?").get(sessionId) as { c: number };
     return Number(row.c);
 }
 
@@ -143,7 +143,7 @@ test("recovery: floor + bounded replay, prefix never judged", () => {
         // Append 12 ops (checkpoints at 5, 10; keep 3 → both survive).
         appendInserts(h2.db, sid, 12, 1, Date.now());
         // Corrupt the state table (simulate state loss).
-        h2.db.prepare("DELETE FROM egress_state WHERE session_id = ?").run(sid);
+        h2.db.prepare("DELETE FROM eg_state WHERE session_id = ?").run(sid);
         // Recovery: egressStateRead should use the latest checkpoint (op 10)
         // as the floor and replay only the suffix (ops 11, 12).
         const view = egressStateRead(h2.db, sid);
@@ -154,7 +154,7 @@ test("recovery: floor + bounded replay, prefix never judged", () => {
             assert.equal(view[i].bytes, `bytes-${i + 1}`, `row ${i} bytes`);
         }
         // The state table is re-materialized.
-        const stateRows = h2.db.prepare("SELECT COUNT(*) AS c FROM egress_state WHERE session_id = ?").get(sid) as { c: number };
+        const stateRows = h2.db.prepare("SELECT COUNT(*) AS c FROM eg_state WHERE session_id = ?").get(sid) as { c: number };
         assert.equal(Number(stateRows.c), 12, "state re-materialized with 12 rows");
     } finally {
         close(h2);
@@ -168,7 +168,7 @@ test("recovery: no checkpoint → full-history replay (3.4 backstop)", () => {
         // Append 3 ops (less than everyOps=5, so no checkpoint is written).
         appendInserts(h2.db, sid, 3, 1, Date.now());
         // Corrupt the state table.
-        h2.db.prepare("DELETE FROM egress_state WHERE session_id = ?").run(sid);
+        h2.db.prepare("DELETE FROM eg_state WHERE session_id = ?").run(sid);
         // No checkpoint exists → full-history replay.
         const view = egressStateRead(h2.db, sid);
         assert.equal(view.length, 3, "recovered 3 rows via full replay");
@@ -229,7 +229,7 @@ test("rollback: invalidates checkpoints newer than the target (no silent undo)",
         assert.equal(checkpointCount(h2.db, sid), 1, "newer checkpoint invalidated by the rollback");
         // A later state loss must recover the ROLLED-BACK live set {1, 2},
         // not the newer checkpoint's {1}.
-        h2.db.prepare("DELETE FROM egress_state WHERE session_id = ?").run(sid);
+        h2.db.prepare("DELETE FROM eg_state WHERE session_id = ?").run(sid);
         const view = egressStateRead(h2.db, sid);
         assert.equal(view.length, 2, "recovery after rollback restores the rolled-back live set (m2 alive)");
         const msgids = view.map((r) => r.msgid).sort();
@@ -296,11 +296,11 @@ test("cross-version fixture: a prefix that fails current validation is never jud
         // it simulates an old-version row that fails current-version
         // validation. It is NOT in the floor's live set, so the floor
         // recovery ignores it; a full-history replay would die on it.
-        h2.db.prepare("UPDATE egress_flow SET payload = 'MALFORMED' WHERE session_id = ? AND op_seq = 2").run(sid);
+        h2.db.prepare("UPDATE eg_flow SET payload = 'MALFORMED' WHERE session_id = ? AND op_seq = 2").run(sid);
         // op 4: a healthy suffix insert (m3, after m1).
         egressStateAppend(h2.db, sid, [{ type: "I", rid: 3, msgid: h("m3"), after: 1, tokens: 10, typeTag: "text", bytes: "bytes-3" }], Date.now());
         // Corrupt the state table (simulate state loss).
-        h2.db.prepare("DELETE FROM egress_state WHERE session_id = ?").run(sid);
+        h2.db.prepare("DELETE FROM eg_state WHERE session_id = ?").run(sid);
         // Recovery MUST succeed: the floor (op 3, live set {1}) is the truth;
         // only the suffix (op 4) is replayed. The corrupt prefix row (op 2)
         // is NEVER replayed or judged — a full-history replay would have
@@ -323,7 +323,7 @@ test("walk-back: a surviving floor bounds the scan to the suffix", () => {
         // op 6: a healthy suffix insert (m6).
         egressStateAppend(h2.db, sid, [{ type: "I", rid: 6, msgid: h("m6"), after: 5, tokens: 10, typeTag: "text", bytes: "bytes-6" }], Date.now());
         // Corrupt op 6 into a delete of a missing rid: applyRow throws on it.
-        h2.db.prepare("UPDATE egress_flow SET row_type = 'D', payload = ? WHERE session_id = ? AND op_seq = 6").run(JSON.stringify({ start: 99, end: 99 }), sid);
+        h2.db.prepare("UPDATE eg_flow SET row_type = 'D', payload = ? WHERE session_id = ? AND op_seq = 6").run(JSON.stringify({ start: 99, end: 99 }), sid);
         // Walk-back: the floor (op 5) is the starting point; the scan covers
         // only the suffix (op > 5). The first suffix row (op 6) does not
         // apply → the newest healthy prefix is the floor's prefix (op 5).
@@ -372,13 +372,13 @@ test("block checkpoint: write ring + recovery", () => {
         assert.equal(latest!.opSeq, 10, "latest checkpoint at op 10");
         assert.equal(latest!.blockIds.length, 6, "block checkpoint has 6 blocks (at op 10)");
         // Corrupt the block state table (malformed payload → EgressBlockCorruptError).
-        h2.db.prepare("DELETE FROM egress_block_state WHERE session_id = ?").run(sid);
-        h2.db.prepare("INSERT INTO egress_block_state (session_id, block_id, pos, op_seq, flow_op_seq, payload, created_at) VALUES (?, ?, 0, 1, 0, 'CORRUPTED', ?)").run(sid, "corrupt", Date.now());
+        h2.db.prepare("DELETE FROM eg_block_state WHERE session_id = ?").run(sid);
+        h2.db.prepare("INSERT INTO eg_block_state (session_id, block_id, pos, op_seq, flow_op_seq, payload, created_at) VALUES (?, ?, 0, 1, 0, 'CORRUPTED', ?)").run(sid, "corrupt", Date.now());
         // Recovery: egressBlockStateRead should use the checkpoint floor.
         const blocks = egressBlockStateRead(h2.db, sid);
         assert.equal(blocks.size, 6, "recovered 6 blocks");
         // The block state is re-materialized.
-        const stateRows = h2.db.prepare("SELECT COUNT(*) AS c FROM egress_block_state WHERE session_id = ?").get(sid) as { c: number };
+        const stateRows = h2.db.prepare("SELECT COUNT(*) AS c FROM eg_block_state WHERE session_id = ?").get(sid) as { c: number };
         assert.equal(Number(stateRows.c), 6, "block state re-materialized with 6 rows");
     } finally {
         close(h2);
@@ -401,7 +401,7 @@ test("fold trigger: checkpointOnFold writes a checkpoint on a block I op", () =>
                 snapshot: { tier: 1, startMsgid: h("m1"), startSeq: 1, endMsgid: h("m1"), endSeq: 1, supersedesBlockId: null, active: true, reaped: false, one: null, full: "" },
             }], null, Date.now());
             assert.equal(checkpointCount(h2.db, sid), 1, "fold trigger wrote a checkpoint");
-            const blkCkpt = h2.db.prepare("SELECT COUNT(*) AS c FROM egress_block_checkpoint WHERE session_id = ?").get(sid) as { c: number };
+            const blkCkpt = h2.db.prepare("SELECT COUNT(*) AS c FROM eg_block_checkpoint WHERE session_id = ?").get(sid) as { c: number };
             assert.equal(Number(blkCkpt.c), 1, "block ring holds the folded block");
             // A non-fold (block U op) does NOT trigger another checkpoint.
             egressBlockAppend(h2.db, sid, [{
@@ -429,7 +429,7 @@ test("egressCheckpointRecover: bounded replay with validation", () => {
         assert.ok(floor, "checkpoint exists");
         assert.equal(floor!.opSeq, 5, "floor at op 5");
         // Corrupt the state table.
-        h2.db.prepare("DELETE FROM egress_state WHERE session_id = ?").run(sid);
+        h2.db.prepare("DELETE FROM eg_state WHERE session_id = ?").run(sid);
         // Bounded recovery: build the floor view + replay the suffix (ops 6-10).
         const view = egressCheckpointRecover(h2.db, sid, floor!);
         assert.equal(view.length, 10, "recovered 10 rows");
