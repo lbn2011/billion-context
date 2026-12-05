@@ -400,9 +400,11 @@ for scripting (`/__bili/stats`, `/__bili/sessions`, `/__bili/config`, …).
 
 **When does compression happen?** It is model-driven: the injected context
 tools are called by the model as context grows, gentle growth nudges
-(~50K-token steps by design, adjustable via `compress.nudgeGrowthTokens`)
-prompt it along the way, and preflight fires as a hard backstop when the input
-alone exceeds the window (#470). Watch it live with `/acp` or the web UI.
+(~50K-token steps by design, adjustable via `compress.nudgeGrowthTokens`, or
+fully throughput-adaptive via `compress.nudgeAdaptive` so the step widens on
+bulk file/log reads and narrows on quiet interactive turns) prompt it along the
+way, and preflight fires as a hard backstop when the input alone exceeds the
+window (#470). Watch it live with `/acp` or the web UI.
 
 **Does compression shrink my client's own conversation file?** No — the most
 common surprise in very long sessions (#5796). Compression shrinks **what is

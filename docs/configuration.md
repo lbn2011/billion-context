@@ -1531,6 +1531,27 @@ For each request, the proxy resolves the settings by longest-URL-prefix match (t
   - `requireRecommendation` (scope gate): every submitted range must stay within what bili currently RECOMMENDS folding — the same live compressible set the nudge text and `acp_status` show (this request's prepare-time offer when present, else a live recompute, with the usual viable + dead-ref + `minCompressRangeChars` filters). Judgment is by COVERAGE, not equality: subdividing a recommended span into smaller chunks passes (bili's own first-sight guidance encourages splitting), and messages already folded into active blocks are exempt so refolds updating an existing block's summary stay legal. A range carrying any other still-live message is refused whole, naming the offending span(s) and pointing at `acp_status`.
   - Exemptions & interactions: bili's OWN overflow backstop folds (preflight / auto-fold — no model call involved) are exempt from both gates, so a gated session never dies of context overflow; availability is unaffected even while the nudge channel itself is suppressed (self-heal D1). Hosts that drive compression through their own mechanisms (e.g. codex's compaction trigger, which is not a bili nudge) fall outside the timing gate's notion of "prompted" — scope these settings to the affected provider/model rather than globally if such lanes share the route. No new environment variables; no behavior change unless a level explicitly enables a flag.
 
+#### `nudgeAdaptive`
+
+- **Type:** `boolean`
+- **Default:** *(unset — static behavior)*
+- **Status:** ACTIVE (opt-in)
+- **Description:** Throughput-adaptive nudge cadence (#1997). When `true`, the fixed `nudgeGrowthTokens` step is replaced by an adaptive step derived from the session's recent per-call input throughput: large per-call arrivals (bulk file/log reads) widen the step so folding does not interrupt the work, while small arrivals (quiet interactive turns) narrow it so context stays lean. The step is clamped to [`nudgeGrowthMin`, `nudgeGrowthMax`] and falls back to the clamped `nudgeGrowthTokens` seed until three samples exist. It deliberately references both growth magnitude *and* call count (a bounded window of recent requests), not wall-clock time or cache occupancy. Default unset/`false` → the static `nudgeGrowthTokens` behavior is byte-for-byte unchanged.
+
+#### `nudgeGrowthMin`
+
+- **Type:** `number`
+- **Default:** `10000`
+- **Status:** ACTIVE (only when `nudgeAdaptive` is enabled)
+- **Description:** Lower clamp (tokens) for the adaptive nudge step. Consulted only when `nudgeAdaptive` is enabled.
+
+#### `nudgeGrowthMax`
+
+- **Type:** `number`
+- **Default:** `200000`
+- **Status:** ACTIVE (only when `nudgeAdaptive` is enabled)
+- **Description:** Upper clamp (tokens) for the adaptive nudge step. Consulted only when `nudgeAdaptive` is enabled.
+
 #### `preserveRecentMessages`
 
 - **Type:** `number`

@@ -1528,6 +1528,27 @@ ACP 原生 agent（当前为 `pi` 扩展）会在每个进程内向代理上报�
   - `requireRecommendation`（范围门禁）：提交的每个范围必须落在 bili 当前**推荐**折叠的集合内——与 nudge 文案、`acp_status` 展示的同一份实时可压缩列表（有本轮 prepare 快照用快照，否则实时重算，带常规的 viable + dead-ref + `minCompressRangeChars` 过滤）。按「覆盖」判定而非精确相等：把推荐跨度拆成小段通过（bili 自己的首见消化指南就鼓励拆分）；已折进活跃块的消息豁免，重折已有块更新摘要保持合法。范围里含任何其他仍存活消息则整体拒绝，回执点名越界跨度并指向 `acp_status`。
   - 豁免与交互：bili **自己**的溢出兜底折叠（preflight / auto-fold——不涉及模型调用）两个门禁都豁免，被门禁的会话不会因上下文溢出而死掉；即使 nudge 通道本身被自愈机制抑制（D1），可用性也不受影响。通过宿主自身机制驱动压缩的车道（如 codex 的 compaction trigger——它不是 bili 的提醒）不在时序门禁「已提示」的定义内——若这类车道与目标共用路由，请把这些设置限定到受影响的 provider/model 而不是全局开启。无新增环境变量；未显式开启任何一级时行为不变。
 
+#### `nudgeAdaptive`
+
+- **类型：** `boolean`
+- **默认值：** *（未设置 —— 静态行为）*
+- **状态：** ACTIVE（需显式开启）
+- **说明：** 吞吐自适应的 nudge 节奏（#1997）。设为 `true` 时，固定的 `nudgeGrowthTokens` 步长会被一个根据会话近期「每次调用输入吞吐」推导出的自适应步长取代：单次到达量大（批量读文件/日志）时步长放宽，避免折叠打断工作；单次到达量小（安静的交互式轮次）时步长收窄，让上下文保持精简。步长被夹在 [`nudgeGrowthMin`, `nudgeGrowthMax`] 之间，在积累到三个样本之前回退到夹取后的 `nudgeGrowthTokens` 种子值。它刻意同时参考增长幅度*与*调用次数（一个有界的近期请求窗口），而非墙钟时间或缓存占用。默认未设置/`false` → 静态 `nudgeGrowthTokens` 行为逐字节保持不变。
+
+#### `nudgeGrowthMin`
+
+- **类型：** `number`
+- **默认值：** `10000`
+- **状态：** ACTIVE（仅当 `nudgeAdaptive` 启用时生效）
+- **说明：** 自适应 nudge 步长的下界（tokens）。仅当 `nudgeAdaptive` 启用时才会读取。
+
+#### `nudgeGrowthMax`
+
+- **类型：** `number`
+- **默认值：** `200000`
+- **状态：** ACTIVE（仅当 `nudgeAdaptive` 启用时生效）
+- **说明：** 自适应 nudge 步长的上界（tokens）。仅当 `nudgeAdaptive` 启用时才会读取。
+
 #### `preserveRecentMessages`
 
 - **类型：** `number`

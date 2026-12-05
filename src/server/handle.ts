@@ -7,7 +7,8 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { defaultPrompts, type CompressionCore, type Config, type PackSurface, type Prompts } from "acp-kernel";
 import { conversationSignalAnthropic, conversationSignalGoogle, conversationSignalOpenai, conversationIdentityResponses, conversationSignalResponses, googleSystemText, responsesToCore, type AnthropicRequestBody, type GoogleRequestBody, type OpenAIRequestBody, type ResponsesRequestBody } from "acp-kernel/wire";
-import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig, type CompressSettings } from "../compress-settings.js";
+import { applyAdaptiveNudgeStep, resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig, type CompressSettings } from "../compress-settings.js";
+import { ADAPTIVE_WINDOW } from "../nudge-adaptive.js";
 import { storeUnpromptedGate } from "../unprompted-gate.js";
 import { FALLBACK_EFFECTIVE_WINDOW_FLOOR, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveDeclaredProtocol, resolveModelEntry, type ProxyOptions } from "../config.js";
 import { resolveProxyDecision } from "../upstream-proxy.js";
@@ -1062,6 +1063,7 @@ async function handleRequest(
     // absolute number, a "70%" string of the native window, or unset → native)
     // overrides the table.
     let reqConfig = config;
+    let adaptiveMerged: CompressSettings | undefined;
     // #736: the resolved NATIVE window (before the compress.modelContextLimit
     // override and the codex align) plus what shrank the effective window below
     // it — threaded into preflightCompressIfNeeded so a fail-fast can tell the
@@ -1212,6 +1214,7 @@ async function handleRequest(
             // #2336: agent-registry recipes are the FALLBACK layer — bili's
             // own named providers (file) win per provider name.
             reqConfig = resolveRequestConfig(config, opts.routes, embeddedUrl, model, native, opts.compress, { ...agentProviderRecipes(), ...opts.namedProviders ?? {} });
+            adaptiveMerged = resolveCompress(opts.routes, embeddedUrl, model, opts.compress);
         // C4 (PR #7684): remember that THIS request judged the model on the
         // anonymous default window (no declaration of any kind, and an
         // operator-tuned window never counts as the default). The session-local
@@ -2137,6 +2140,20 @@ async function handleRequest(
         // re-send really gets cheaper.
         if (parsed !== null && typeof parsed === "object") {
             session.metadata.rawInputTokens = estimateRawBodyTokens(parsed) + imageTokensInParsedBody(protocol, parsed, imageBillingFor(opts, upstreamOrigin), imageTokenCapFor(opts, upstreamOrigin));
+        }
+        // #1997 throughput-adaptive nudge cadence: fold this request's raw
+        // payload size into a bounded per-session ring, then overlay the
+        // adaptive nudge band onto the resolved config (a no-op unless the
+        // operator opted in via compress.nudgeAdaptive).
+        if (parsed !== null && typeof parsed === "object") {
+            const sample = session.metadata.rawInputTokens;
+            if (typeof sample === "number" && Number.isFinite(sample) && sample > 0) {
+                const prev = Array.isArray(session.metadata.nudgeInputHistory) ? (session.metadata.nudgeInputHistory as number[]) : [];
+                const ring = prev.slice();
+                if (ring[ring.length - 1] !== sample) ring.push(sample);
+                while (ring.length > ADAPTIVE_WINDOW) ring.shift();
+                session.metadata.nudgeInputHistory = ring;
+            }
         }
         if (anonAffinity) {
             prefixAffinity.note(sessionId, anonAffinity.incomingDepth, anonAffinity.tailHash, anonAffinity.itemHashes, false, anonAffinity.sketches, anonAffinity.userFlags, undefined, anonAffinity.tailFragments);
@@ -3399,6 +3416,13 @@ async function handleRequest(
         // turn's reqConfig so processTurn protects the carriers now.
         // effectiveConfig() re-resolves both from the lane id at read time, so
         // /__bili/plugin/tool sees them too.
+        // #1997: apply after every window/config recomputation so the adaptive
+        // band survives session-window ratcheting and headroom reservation.
+        reqConfig = applyAdaptiveNudgeStep(
+            reqConfig,
+            Array.isArray(session.metadata.nudgeInputHistory) ? (session.metadata.nudgeInputHistory as number[]) : [],
+            adaptiveMerged ?? {},
+        );
         storeEffectiveConfig(session, reqConfig, opts.configSourceEpoch);
         const durableClassifier = pluginAgent ? durableMessageToolPaths[pluginAgent] : undefined;
         if (durableClassifier !== undefined) reqConfig = withDurableProtection(reqConfig, durableClassifier);
