@@ -5,7 +5,9 @@
 // bootstrap blocks.
 
 import path from "node:path";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { piPackageStrings } from "../plugin-install.js";
 
 /** dist/agent/<entry>.js → dist/index.js (the package bin). Resolved at
  *  runtime so the artifact works from any install root. */
@@ -146,6 +148,23 @@ export function isLegacyBcpEntry(entry: string): boolean {
     return bare === "billion-context-pi"
         || /^billion-context-pi@/.test(bare)
         || /(^|[/\\])billion-context-pi([/\\]|$)/.test(e);
+}
+
+/** packages[] entries in one pi settings.json that load billion-context-pi. */
+export function legacyBcpEntriesIn(file: string): string[] {
+    let text: string;
+    try {
+        text = readFileSync(file, "utf8");
+    } catch {
+        return [];
+    }
+    try {
+        const parsed = JSON.parse(text) as { packages?: unknown };
+        // #3131: preserve string specs and object entries ({ source: "…" }).
+        return piPackageStrings(parsed.packages).filter(isLegacyBcpEntry);
+    } catch {
+        return [];
+    }
 }
 
 /** Concurrent callers share one in-flight bootstrap — a burst of failures

@@ -43,6 +43,18 @@ const NODE_BUILTINS = new Set(builtinModules);
  *  evidence, not convenience. */
 const ALLOWED_EXTERNALS = [
     {
+        spec: "@earendil-works/pi-coding-agent",
+        kinds: ["static"],
+        files: ["agent/pi-inprocess.js"],
+        reason: "#2008 explicit pi-host compression entry — SessionManager and host config resolve from pi itself; separately bundled so no shared chunk or default host entry depends on pi",
+    },
+    {
+        spec: "@earendil-works/pi-tui",
+        kinds: ["static"],
+        files: ["agent/pi-inprocess.js"],
+        reason: "#2008 explicit pi-host compression entry — Box/Text are provided by the pi host; no other dist artifact may import them",
+    },
+    {
         spec: "jimp",
         kinds: ["dynamic"],
         reason: "#3516 optional image-rescale dependency — loaded at first use (src/image-rescale.ts) and degrades to pass-through when absent; a static form would crash thin installs at module load",

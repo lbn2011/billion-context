@@ -12,7 +12,10 @@
     "./package.json": "./package.json",
     "./dsh/package.json": "./package.json",
     "./envelope-client": "./dist/agent/envelope-client.js",
-    "./client": "./dist/agent/dsh-native-client.js"
+    "./client": "./dist/agent/dsh-native-client.js",
+    "./pi": "./dist/agent/pi-inprocess.js",
+    "./contract": "./dist/agent/pi-inprocess-contract.js",
+    "./contract/schema": "./src/agent/pi-inprocess/schema/bcp-block-v1.json"
   },
   "bin": {
     "bili": "./dist/index.js",
@@ -108,7 +111,8 @@
     "paper/*.md",
     "paper/figures/*.png",
     "website/articles.json",
-    "website/blog/posts"
+    "website/blog/posts",
+    "src/agent/pi-inprocess/schema"
   ],
   "pi": {
     "image": "https://raw.githubusercontent.com/ranxianglei/billion-context/master/docs/logo.png",

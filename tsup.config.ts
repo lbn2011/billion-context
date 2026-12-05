@@ -88,6 +88,30 @@ defineConfig({
         js: "import { createRequire as __biliCreateRequire } from 'node:module';\nconst require = __biliCreateRequire(import.meta.url);",
     },
 }),
+// #2008: the explicit pi-host entry uses the host's SessionManager and TUI.
+// Keep it outside the shared chunk graph and the pi-host stub alias above:
+// otherwise host imports can leak into ordinary server/client entry chunks.
+// The dist-external gate permits host imports ONLY in pi-inprocess.js.
+defineConfig({
+    entry: {
+        "agent/pi-inprocess": "src/agent/pi-inprocess/index.ts",
+        "agent/pi-inprocess-contract": "src/agent/pi-inprocess/contract-entry.ts",
+    },
+    format: ["esm"],
+    target: "node20",
+    platform: "node",
+    outDir: "dist",
+    clean: false,
+    sourcemap: false,
+    splitting: false,
+    shims: false,
+    esbuildOptions(options) { options.minifyWhitespace = true; },
+    external: ["jimp", "@earendil-works/pi-coding-agent", "@earendil-works/pi-tui"],
+    noExternal: ["acp-kernel", "billion-context-pi-subagents", "fzstd", "node-forge", "semver", "tar", "undici", "jsonc-parser", "ws", "typebox"],
+    banner: {
+        js: "import { createRequire as __biliCreateRequire } from 'node:module';\nconst require = __biliCreateRequire(import.meta.url);",
+    },
+}),
 // #1590: dsh web-profile settings entry (dsh.client browser half). Built as a
 // classic script: CJS body wrapped in window.__ModuleLoader__.load({id,
 // factory}) — the banner/footer locals shadow module/exports so esbuild's CJS

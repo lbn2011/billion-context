@@ -96,6 +96,25 @@ test("a STATIC form of an allowlisted dynamic-only entry still fails", async () 
     }
 });
 
+test("pi host imports are confined to the explicit in-process bundle", async () => {
+    const { mkdirSync, writeFileSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const path = await import("node:path");
+    const dir = path.join(tmpdir(), `bili-pi-ext-guard-${process.pid}-${Date.now()}`);
+    mkdirSync(path.join(dir, "agent"), { recursive: true });
+    mkdirSync(path.join(dir, "chunks"), { recursive: true });
+    try {
+        const hostImports = 'import{SessionManager}from"@earendil-works/pi-coding-agent";import{Box}from"@earendil-works/pi-tui";';
+        writeFileSync(path.join(dir, "agent", "pi-inprocess.js"), hostImports, "utf8");
+        assert.equal(checkDistExternal(dir).length, 0, "explicit host entry may resolve pi's packages");
+        writeFileSync(path.join(dir, "agent", "pi-native.js"), hostImports, "utf8");
+        writeFileSync(path.join(dir, "chunks", "shared.js"), hostImports, "utf8");
+        assert.equal(checkDistExternal(dir).length, 2, "default native entry and shared chunks must never depend on pi");
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test("react is confined to the dsh browser bundle", async () => {
     const { mkdirSync, writeFileSync, rmSync } = await import("node:fs");
     const { tmpdir } = await import("node:os");
