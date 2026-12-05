@@ -124,14 +124,22 @@ const MAIN_INTERACTIVE_SYSTEM = ["You are Claude Code, Anthropic's official CLI 
 const MAIN_PRINT_SYSTEM = ["x-anthropic-billing-header: cc_version=...", "You are a Claude agent, built on Anthropic's...", "You are an interactive agent that helps..."];
 const GENERAL_PURPOSE_SUB_SYSTEM = ["x-anthropic-billing-header: cc_version=...", "You are a Claude agent, built on Anthropic's...", "This session is a background job. The..."];
 const EXPLORE_SUB_SYSTEM = ["x-anthropic-billing-header: cc_version=...", "You are a Claude agent, built on Anthropic's...", "You are a file search specialist for..."];
-const CLAUDE_CODE_SDK_SUB_SYSTEM = [
-    "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.",
-    "You are an agent for Claude Code, Anthropic's official CLI for Claude. Given the user's message, you should use the tools available to complete the task...",
-];
-const CLAUDE_CODE_SDK_MAIN_SYSTEM = [
-    "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.",
-    "\nYou are an agent working with the user toward their goals, using your own judgment along the way.",
-];
+const SDK_BANNER = "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.";
+const SDK_SUB_SYSTEM = [SDK_BANNER, "You are an agent for Claude Code, Anthropic's official CLI for Claude."];
+const SDK_MAIN_SYSTEM = [SDK_BANNER, "You are an agent working with the user toward their goals..."];
+
+test("claudeSubagentAgentId: SDK banner is shared, SDK main evidence remains decisive (#5724)", () => {
+    assert.equal(claudeSubagentAgentId(subagentHeaders, SDK_SUB_SYSTEM), SUB_AGENT);
+    assert.equal(claudeSubagentAgentId(subagentHeaders, SDK_MAIN_SYSTEM), undefined);
+    assert.equal(claudeSubagentAgentId(subagentHeaders, [`  ${SDK_BANNER}`]), SUB_AGENT);
+    assert.equal(claudeSubagentAgentId({ "x-claude-code-parent-agent-id": "parent" }, SDK_SUB_SYSTEM), "parent");
+    assert.equal(claudeSubagentAgentId(sessionHeaders, SDK_SUB_SYSTEM), undefined, "no declared agent identity cannot split");
+    assert.equal(
+        claudeSubagentAgentId(subagentHeaders, ["You are Claude Code, Anthropic's official CLI for Claude. Later prose mentions running within the Claude Agent SDK."]),
+        undefined,
+        "only the exact SDK banner is excluded, not a main prompt mentioning the SDK",
+    );
+});
 
 test("claudeSubagentAgentId: two-signal discrimination (headers + main system prefixes)", () => {
     assert.equal(claudeSubagentAgentId(subagentHeaders, GENERAL_PURPOSE_SUB_SYSTEM), SUB_AGENT, "general-purpose subagent splits");
@@ -165,6 +173,21 @@ test("claudeRequestClassOf: validates the per-task label against the known set",
     assert.equal(claudeRequestClassOf({ "x-claude-code-request-class": "bogus" }), undefined, "unknown value is treated as absent");
     assert.equal(claudeRequestClassOf({}), undefined, "absent header is undefined");
     assert.equal(claudeRequestClassOf({ "x-claude-code-request-class": ["subagent"] }), undefined, "array-valued (repeated) header is ambiguous → absent");
+});
+
+test("#5724 channel aliases, precedence and fallback preserve main/subagent isolation", () => {
+    const agent = { "x-claude-code-agent-id": SUB_AGENT };
+    const declared = (headers: Record<string, string | string[] | undefined>, system = SDK_SUB_SYSTEM) => claudeSubagentAgentId({ ...agent, ...headers }, system);
+    const reworded = ["You are Claude Code, Anthropic's official CLI for Claude, reworded banner."];
+    assert.equal(declared({ "x-claude-code-request-class": "blocking-subagent" }, reworded), SUB_AGENT);
+    assert.equal(declared({ "x-claude-1p-request-class": "blocking-subagent" }, reworded), SUB_AGENT);
+    assert.equal(declared({ "x-claude-1p-request-class": "main" }), undefined);
+    assert.equal(declared({ "x-claude-code-request-class": "main", "x-claude-1p-request-class": "subagent" }), undefined);
+    assert.equal(declared({ "x-claude-code-request-class": "  ", "x-claude-1p-request-class": " subagent " }, reworded), SUB_AGENT);
+    assert.equal(declared({ "x-claude-code-request-class": ["main", "subagent"] }), SUB_AGENT, "ambiguous class falls back to SDK text");
+    assert.equal(declared({ "x-claude-code-request-class": "future", "x-claude-1p-request-class": "main" }), SUB_AGENT, "unknown primary keeps text fallback, not twin precedence");
+    assert.equal(declared({ "x-claude-code-request-class": "future" }, MAIN_INTERACTIVE_SYSTEM), undefined);
+    assert.equal(claudeSubagentAgentId({ "x-claude-code-request-class": "subagent" }, reworded), undefined);
 });
 
 test("#7439 request-class override: subagent label beats a main-like system; main label beats an agent-id", () => {
@@ -242,6 +265,26 @@ test("#970 split: subagent lands on its own session; main identity is stable", a
         assert.equal(main2.status, 200, `main turn 2: ${main2.text}`);
         assert.equal(peekSession(SESSION)!.stats.requests, 2, "later main turns accumulate on the MAIN session");
         assert.equal(peekSession(SUB_SESSION)!.stats.requests, 1, "subagent session must not absorb main turns");
+    } finally {
+        await close(proxy);
+        await close(upstream);
+    }
+});
+
+test("#5724 SDK main and subagent requests accumulate on independent HTTP lanes", async () => {
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    setRegistryForTest({});
+    _resetSessionsForTest();
+    const upstream = startMockAnthropicUpstream(0).server;
+    await listen(upstream);
+    const { proxy, post } = await startHarness(upstream);
+    const body = (system: string[]) => ({ model: "claude-test", stream: true, max_tokens: 1024, system: system.map((text) => ({ type: "text", text })), messages: [{ role: "user", content: "hi" }] });
+    try {
+        assert.equal((await post({ ...sessionHeaders, "x-claude-code-agent-id": SUB_AGENT }, body(SDK_MAIN_SYSTEM))).status, 200);
+        assert.equal((await post(subagentHeaders, body(SDK_SUB_SYSTEM))).status, 200);
+        assert.equal((await post({ ...subagentHeaders, "x-claude-1p-request-class": "blocking-subagent" }, body(MAIN_INTERACTIVE_SYSTEM))).status, 200);
+        assert.equal(peekSession(SESSION)?.stats.requests, 1, "SDK main stays on the original lane");
+        assert.equal(peekSession(SUB_SESSION)?.stats.requests, 2, "SDK text and declared twin header both isolate the subagent");
     } finally {
         await close(proxy);
         await close(upstream);

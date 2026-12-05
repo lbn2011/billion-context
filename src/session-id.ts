@@ -594,18 +594,9 @@ export function codexTurnIdentity(headers: Record<string, string | string[] | un
  * first request head-of-line-blocks the main turn (and vice versa) for the
  * full upstream latency.
  *
- * Discrimination is layered, each signal verified against live Claude Code
- * traffic (2.1.274 `-p` mode AND custom agent types like Explore; 2.1.308+
- * / 2.1.326 SDK field captures, #5724):
- *
- * 0. CHANNEL HEADER (decisive when present): the host names its own lane in
- *    `x-claude-code-request-class` (plus the `x-claude-1p-request-class`
- *    twin) — `subagent` / `blocking-subagent` → split on agentId ??
- *    parentId, `main` → main session. It is the host's protocol declaration,
- *    not prose, so it survives any rewording of the system prompts and
- *    short-circuits signals 1-2 below. Absent or unrecognized values fall
- *    through to them (older clients; an unknown future class is never
- *    guessed).
+ * Without a recognized channel declaration, discrimination is two-signal,
+ * verified against live Claude Code 2.1.274 traffic (`-p` mode AND custom
+ * agent types like Explore) and 2.1.308+ SDK captures (#5724):
  *
  * 1. HEADER: the request carries `x-claude-code-agent-id` and/or
  *    `x-claude-code-parent-agent-id`. Main-turn requests carry agent-id only
@@ -646,36 +637,25 @@ export function codexTurnIdentity(headers: Record<string, string | string[] | un
  * Responses branch. Clients without these headers (older Claude Code, other
  * agents, curl) are untouched.
  */
-const MAIN_SYSTEM_PREFIXES = [
-    "You are Claude Code",
-    "You are an interactive agent",
-    "You are an agent working with the user toward their goals",
-] as const;
-
-// Claude Code 2.1.308+ / Claude Agent SDK harness banner, present as a
-// leading system block on EVERY SDK turn (main and subagent alike) — shared
-// state, no classification signal (#5724). Exact prefix on purpose: if the
-// banner is reworded it degrades to counting as "You are Claude Code" (main
-// evidence → subagents stop splitting), never to mis-splitting a main turn.
-const CLAUDE_SDK_HARNESS_BANNER = "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK";
+// #5724: SDK main/subagent turns share this exact banner. It is not main
+// evidence; the SDK main turn has its own prefix in the list below.
+const CLAUDE_SDK_HARNESS_BANNER = "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.";
+const MAIN_SYSTEM_PREFIXES = ["You are Claude Code", "You are an interactive agent", "You are an agent working with the user toward their goals"] as const;
 
 /** #7439: claude-code ≥2.1.247 sends a per-task class header
  *  `x-claude-code-request-class` (main / subagent / workflow / compaction /
  *  auxiliary / side_reply) — but ONLY when not on a 3rd-party base URL unless
  *  `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` is set (bili's launcher sets it, see
- *  the `extras` on the claude preset in src/launcher.ts); on a 1p base URL the
- *  twin `x-claude-1p-request-class` carries the same declaration (#5724 CC
- *  2.1.308+ SDK field capture, which also observed `blocking-subagent`).
- *  Validated against the observed set; undefined when absent or unknown so
- *  callers keep the legacy agent-id/system-prefix path byte-for-byte. */
+ *  the `extras` on the claude preset in src/launcher.ts). Validated against the
+ *  observed set; undefined when absent or unknown so callers keep the legacy
+ *  agent-id/system-prefix path byte-for-byte. */
 const CLAUDE_REQUEST_CLASSES = ["main", "subagent", "blocking-subagent", "workflow", "compaction", "auxiliary", "side_reply"] as const;
 
 export function claudeRequestClassOf(headers: Record<string, string | string[] | undefined>): string | undefined {
-    const pick = (raw: unknown): string => (typeof raw === "string" ? raw.trim() : "");
-    const main = pick(headers["x-claude-code-request-class"]);
-    // The main header, when present, shadows the 1p twin: one request declares
-    // its class once, and the gateway-facing header is authoritative.
-    const v = main !== "" ? main : pick(headers["x-claude-1p-request-class"]);
+    const raw = headers["x-claude-code-request-class"];
+    const raw1p = headers["x-claude-1p-request-class"];
+    const v = (typeof raw === "string" && raw.trim() !== "" ? raw.trim() : undefined)
+        ?? (typeof raw1p === "string" ? raw1p.trim() : "");
     return v !== "" && (CLAUDE_REQUEST_CLASSES as readonly string[]).includes(v) ? v : undefined;
 }
 
