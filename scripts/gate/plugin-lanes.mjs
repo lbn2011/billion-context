@@ -98,6 +98,13 @@ const MODEL_IDS = String(MODEL1.model).split(",").map((s) => s.trim()).filter(Bo
 // scripts keep importing it from here.
 export { gateRolloutCfg };
 
+// The opt-in marathon follows GATE_SNAPBASE specifically; the shared rollout
+// resolver may also arm the egress plane via GATE_ENVELOPE alone.
+function snapbaseOn() {
+  const snap = String(process.env.GATE_SNAPBASE || "");
+  return !!snap && snap !== "0" && snap.toLowerCase() !== "off";
+}
+
 const MODEL_MAIN = MODEL_IDS[0];
 const AGENTS = (process.env.GATE_AGENTS || "dsh,pi,codex,opencode,claude")
   .split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
