@@ -45,8 +45,8 @@ import { canonicalDigest, canonicalize, sha256 } from "./canonical.ts";
 import { sqliteCorruptionDetail } from "./sqlite-errors.ts";
 import { recordSidecarInstance, recordSidecarOpenFailure } from "./runtime-status.ts";
 import type { SqliteEngineName, SqliteEngineSource } from "./driver.ts";
-import type { MessageRow, BlockRow, SessionRow, RefRow, MessageRefContentRow, MessageIdContentRow, MessageIdReadMode } from "./store.js";
-import type { CoreMessage } from "acp-kernel";
+import type { MessageRow, BlockRow, SessionRow, RefRow, MessageRefContentRow, MessageIdContentRow } from "./store.js";
+import type { CompressionBlock, CoreMessage, MessageContentStore } from "acp-kernel";
 
 // True once quick_check proved this process's index corrupt. such a boot is
 // alarm-only by design (files stay put; the operator repairs/moves them by
@@ -1026,6 +1026,8 @@ export class UnifiedShadow {
                 // #6785 step 7: the orphan journal now lives in orphan_blocks;
                 // getOrphanViews also unions any legacy column entries.
                 builder.addOrphanViews(store.getOrphanViews(id) ?? {});
+                builder.addStateFields(store.getStateFields(id) ?? {});
+                warnCorruptSkips(id, builder);
                 // The builder preserves every MERGE_STATE_FIELDS key; its
                 // generic state declaration only needs widening here.
                 const view = builder.finish();
@@ -1956,6 +1958,8 @@ export class UnifiedShadow {
                     }
                     // #6785 step 7: same orphan-journal union on the async leg.
                     builder.addOrphanViews(await reader.getOrphanViews(id) ?? {});
+                    builder.addStateFields(await reader.getStateFields(id) ?? {});
+                    warnCorruptSkips(id, builder);
                     return builder.finish() as LegacySessionLike;
                 });
                 if (!loaded) return null;
@@ -2244,6 +2248,25 @@ function warnCorruptSkips(
     }
 }
 
+/** #7335: poison-row isolation report — unparseable rows the builder skipped
+ *  so a single corrupt row cannot abort the whole load (previously one bad
+ *  row threw out of finish(), the session was rebuilt from scratch and every
+ *  block and ref was discarded). */
+function warnCorruptSkips(
+    id: string,
+    builder: { skippedCorruptRows: { table: string; key: string; error: string }[] },
+): void {
+    const rows = builder.skippedCorruptRows;
+    if (rows.length > 0) {
+        loggerLog(
+            "warn",
+            `[storage] unified view degraded for ${id}: ${rows.length} unparseable row(s) skipped (${rows
+                .map((r) => `${r.table} ${r.key}: ${r.error}`)
+                .join("; ")}); the session loaded without them (#7335)`,
+        );
+    }
+}
+
 function shadowDigest(view: unknown): string {
     return canonicalDigest(view);
 }
@@ -2344,8 +2367,18 @@ class BatchedViewVerification {
 
     addMessages(rows: MessageRow[]): void {
         for (const row of rows) {
-            const raw = JSON.parse(row.content);
-            this.messages.set(row.seq, { sig: messageSignature(raw), raw, ts: row.ts });
+            let raw: unknown;
+            try {
+                raw = JSON.parse(row.content);
+            } catch {
+                // #7335: a poisoned row must not abort the whole save — the
+                // verify-sample throw retried on every subsequent save until
+                // the store was cleaned. Skip it and mark drift so the
+                // comparison surfaces the disagreement loudly instead.
+                this.changed("messages");
+                continue;
+            }
+            this.messages.set(row.seq, { sig: messageSignature(raw), raw });
         }
     }
 

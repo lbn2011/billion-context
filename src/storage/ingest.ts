@@ -921,19 +921,12 @@ export class LegacyViewBuilder {
     }
 
     addMessages(rows: LegacyViewRows["messages"]): void {
-        const stamps = this.state.tsStamps;
         for (const m of rows) {
-            const message = JSON.parse(m.content) as CoreMessage;
-            // The column also carries a batch-time fallback for pre-feature
-            // messages. Only the existing kernel ledger proves a real stamp.
-            if (stamps && typeof stamps === "object" && !Array.isArray(stamps) && Object.hasOwn(stamps, message.id)) {
-                const stamp: unknown = Reflect.get(stamps, message.id);
-                if (typeof stamp !== "number" || !Number.isSafeInteger(stamp) || stamp < 0 || m.ts !== stamp || (message.ts !== undefined && message.ts !== stamp)) {
-                    throw new Error("Stored message timestamp conflicts with durable kernel provenance");
-                }
-                message.ts = stamp;
+            try {
+                this.messagesBySeq.set(m.seq, JSON.parse(m.content) as CoreMessage);
+            } catch (err) {
+                this.skippedCorruptRows.push({ table: "messages", key: `seq=${m.seq}`, error: String(err) });
             }
-            this.messagesBySeq.set(m.seq, message);
         }
     }
 

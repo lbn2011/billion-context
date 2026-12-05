@@ -44,6 +44,7 @@ function seed(id: string): LegacySessionLike {
 
 function fixture(t: TestContext): { store: UnifiedStore; db: ReturnType<typeof openSqliteDatabase>["db"]; dir: string } {
     const dir = mkdtempSync(join(tmpdir(), "bili-poison-row-"));
+    const previousConfigFile = process.env.BILI_CONFIG_FILE;
     process.env.BILI_CONFIG_FILE = join(dir, "no-config.json");
     const store = UnifiedStore.open(join(dir, "index.db"));
     const db = openSqliteDatabase(join(dir, "index.db"), "node:sqlite").db;
@@ -54,7 +55,12 @@ function fixture(t: TestContext): { store: UnifiedStore; db: ReturnType<typeof o
     // is still open is a deterministic EBUSY on Windows (unlink of an open
     // file), not an AV flake. rmrf (tests/tmp-rm.ts) keeps the exponential
     // retry ladder for the true external AV/indexer race (#2799/#2908).
-    t.after(() => { store.close(); db.close(); });
+    t.after(() => {
+        store.close();
+        db.close();
+        if (previousConfigFile === undefined) delete process.env.BILI_CONFIG_FILE;
+        else process.env.BILI_CONFIG_FILE = previousConfigFile;
+    });
     return { store, db, dir };
 }
 
