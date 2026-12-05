@@ -429,7 +429,6 @@ export class UnifiedShadow {
     get dbFilePath(): string | null {
         return this.dbPath;
     }
-    }
 
     /** Opens the sidecar when a knob asks for one; null (no cost) otherwise.
      *  THROWS when the environment is broken (transient open failures) or
