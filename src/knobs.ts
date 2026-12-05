@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 // #2030: canonical home for runtime knobs. Every knob resolves
 // env var > config file > default:
 //  - the ENV tier is byte-exact with the historical parsing (deployments and
@@ -102,6 +103,21 @@ export function upstreamTimeoutMs(): number {
 export function upstreamFirstByteMs(): number {
     const v = tNum("BILI_UPSTREAM_FIRST_BYTE_MS", fileNetwork().upstreamFirstByteMs);
     return Number.isInteger(v) && v > 0 ? v : upstreamTimeoutMs();
+}
+
+const WS_IDLE_TIMEOUT_MS_DEFAULT = 600_000; // owner-set on #6171: 10 minutes
+
+/** BILI_WS_IDLE_TIMEOUT_MS > network.wsIdleTimeoutMs > 10 minutes. Inter-event idle
+ *  budget for the Responses WebSocket leg (#6171): any upstream frame re-arms it, so
+ *  steady streaming never trips it — only a full stall does. The HTTP lane's
+ *  equivalent is the fetchWithTimeout watchdog; the WS leg owns its own socket and had
+ *  no server-side bound, so a stalled supplier hung the exchange until the client gave
+ *  up. Covers the handshake too (a wedged upgrade request fails fast instead of
+ *  waiting forever). On fire the exchange gets its single terminal state and the
+ *  connection drops for a fresh reconnect next turn. */
+export function wsIdleTimeoutMs(): number {
+    const v = tNum("BILI_WS_IDLE_TIMEOUT_MS", fileNetwork().wsIdleTimeoutMs);
+    return Number.isInteger(v) && v > 0 ? v : WS_IDLE_TIMEOUT_MS_DEFAULT;
 }
 
 /** BILI_CA_FILE > network.caFile > unset. Path to a PEM bundle of extra root CAs
@@ -664,12 +680,24 @@ export function dshContextTabEnabled(): boolean {
 /** dsh.contextTabLabel (#4237): custom label for that Context tab. File-only
  *  on purpose (#2030 env-var discipline: a display preference, not a secret /
  *  spawn channel / host posture) and settable from the Web config page. A
- *  trimmed non-empty string wins over the built-in localized label; anything
- *  else keeps it. */
+ *  trimmed non-empty string wins over the default display name
+ *  "billion-context"; anything else keeps it. */
 export function dshContextTabLabel(): string | undefined {
     const f = loadConfigFile().dsh?.contextTabLabel;
     const s = typeof f === "string" ? f.trim() : "";
     return s.length > 0 ? s : undefined;
+}
+
+/** dsh.settingsTab (#6436): whether the DSH settings page shows the bili
+ *  section (settings.section slot). Default ON = today's behavior; false
+ *  removes only that navigation entry — compression, the Context tab, the
+ *  plugin bundle config face and the Web UI keep working. File-only on
+ *  purpose (#2030 env-var discipline: a display preference, not a secret /
+ *  spawn channel / host posture). Resolved by the host half at page-load
+ *  time and shipped to the browser half via the __BILI__ snapshot /
+ *  /bili/origin route. */
+export function dshSettingsTabEnabled(): boolean {
+    return loadConfigFile().dsh?.settingsTab !== false;
 }
 
 type PluginBypassOverride = "auto" | "on" | "off";
@@ -883,10 +911,26 @@ export function dumpGcMaxAgeMs(): number | null {
     return 3 * 86_400_000;
 }
 
-/** ACP_RENDER_NONE > diagnostics.renderNone > false (any non-empty env value enables). */
+/** #2483: request-scoped render override from the matched provider route
+ *  (`providers[<url>].renderNone`). Set by the request handler around the
+ *  prepare pipeline so every render-strategy reader (prepare-*, inject,
+ *  count_tokens, the compress-loop rebuild) agrees for that request. */
+const routeRender = new AsyncLocalStorage<{ renderNone: boolean }>();
+
+/** Run `fn` with the route's renderNone in scope; undefined = no route override. */
+export function withRouteRenderNone<T>(value: boolean | undefined, fn: () => T): T {
+    return value === undefined ? fn() : routeRender.run({ renderNone: value }, fn);
+}
+
+/** ACP_RENDER_NONE > providers[<url>].renderNone > diagnostics.renderNone > false
+ *  (any non-empty env value enables). The route value wins over the global
+ *  file flag in either direction, so one lane can opt in (a stateful
+ *  claude-code relay such as magpie) or out while the rest keep the default. */
 export function renderNone(): boolean {
     const envRaw = process.env.ACP_RENDER_NONE;
     if (envRaw !== undefined) return envRaw.length > 0;
+    const route = routeRender.getStore();
+    if (route !== undefined) return route.renderNone;
     return fileDiag().renderNone === true;
 }
 

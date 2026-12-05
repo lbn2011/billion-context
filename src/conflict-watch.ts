@@ -142,6 +142,8 @@ export function conflictRemediation(client: string | undefined): string {
             return "the bili extension cancels the client's native auto-compaction while it carries the conversation — seeing this suggests missing carriage evidence or an old version; report client + bili version";
         case "antigravity":
             return "Antigravity manages its own context window and periodically re-slices history without telling bili — expected lane behavior, not double compression; folded content stays offline-recoverable (export --full), but start a new task/session when you need the pruned context back";
+        case "hermes":
+            return "set hermes top-level `compression.enabled` to `false` to stop its native auto-compaction (the installer latch for this is the open ask #7095), then start a fresh session — the ledger is per-session, so old entries clear with the old session";
         default:
             return "disable the client's own auto-compaction (or route this session around bili), then start a fresh session — the ledger is per-session, so old entries clear with the old session";
     }

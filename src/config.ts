@@ -86,6 +86,14 @@ export type ProviderRoute = {
      *  verbatim, no session state. For upstreams whose anti-cheat fingerprints
      *  the request body (e.g. ZCode 405/3012). */
     passthrough?: boolean;
+    /** Route-scoped render-tags switch (#2483): `true` renders no ACP tags
+     *  into history for requests matching this route, `false` forces them on,
+     *  unset follows `diagnostics.renderNone`. For upstreams that keep a live
+     *  session per conversation and validate the echoed history against their
+     *  own transcript (claude-code-based relays such as magpie), where render
+     *  tags on assistant text break session reuse every turn. ACP_RENDER_NONE
+     *  still wins over both. */
+    renderNone?: boolean;
     /** Client-side routing exemption (#1622): this upstream never gets pointed
      *  through bili at all. Store-rewriting native lanes (zcode today) skip
      *  matching entries instead of wrapping them, so traffic flows
@@ -436,6 +444,10 @@ export type CompressSettings = {
       *  checked verbatim. Off unless explicitly enabled at some level. Maps to
       *  kernel `protectUserMessages` (acp-kernel >= 0.0.164). */
     protectUserMessages?: boolean;
+    /** Pin the opening user message unconditionally (`true`, default) or allow
+     *  dynamic pruning once covered while another uncovered user turn survives
+     *  (`false`). Maps to kernel `preserveFirstUser`. */
+    preserveFirstUser?: boolean;
     /** Minimum compressible range size, in CHARACTERS (not tokens); smaller
      *  ranges are skipped. English/code averages ~4 chars per token, CJK
      *  ~1-2 chars per token, so the same number is ~4× more permissive for
@@ -572,6 +584,19 @@ export type CompressSettings = {
      *  rebuilt history. `false` suppresses them entirely, for deployments where
      *  models imitate or narrate around the markers (#862). Default `true`. */
     visibilityMarkers?: boolean;
+    /** #memory-toc: inject a compact one-line index of the session's ACTIVE
+     *  compression blocks (`bN [T2]: topic`) into the system block so the model
+     *  always knows which past milestones are available for
+     *  `search_context`/`decompress` instead of searching blind or re-deriving
+     *  forgotten decisions. Rendered last, so the cache anchor above it stays
+     *  byte-stable between folds. Env: `BILI_MEMORY_TOC`. Default `true`. */
+    memoryToc?: boolean;
+    /** #memory-toc: number of MOST RECENT active blocks rendered in the
+     *  memory index. Older blocks collapse into a single overflow range line;
+     *  `search_context` continues to reach them. A value <= 0 lists every
+     *  active block without truncation. Env: `BILI_MEMORY_TOC_WINDOW`.
+     *  Default 10. */
+    memoryTocWindow?: number;
     /** #4313 (PR #5236; default-on follow-up): stamp each message with its
      *  immutable local time-of-occurrence and render it in the <acp> tag
      *  (`time="..."`) — DEFAULT ON since the leak-audit follow-up: stamps are
@@ -666,6 +691,20 @@ export type CompressSettings = {
     blockOps?: {
         /** Enable the block-lifecycle tools for this scope. Absent/false = off. */
         enabled?: boolean;
+    };
+    /** Deterministic Anchor Sidecar (kernel `Config.anchorSidecar`, acp-kernel
+     *  >= 0.0.212): mechanically appends a bounded verbatim index of file
+     *  paths, failure signatures, and durable IDs to folded summaries and
+     *  carries them forward across T2/T3 distillation and refolds. Default off
+     *  (byte-identical summaries). Merged sub-field-wise across global →
+     *  provider → model. */
+    anchorSidecar?: {
+        /** Enable deterministic anchor sidecar extraction. Absent/false = off. */
+        enabled?: boolean;
+        /** Maximum anchors emitted per block (integer >= 1; kernel default 16). */
+        maxAnchors?: number;
+        /** Maximum characters for the appended ANCHORS section (integer >= 120; kernel default 1200). */
+        maxSectionChars?: number;
     };
     /** [#1336] Planning-aware retrieval: when `planAware` is true,
      *  search_context re-ranks its candidate blocks against the session's
@@ -1212,6 +1251,18 @@ export type ProxyOptions = {
      *  BILI_PERSONA_SPLIT=0 or `personaSplit: false` in the config file
      *  (env wins). */
     personaSplit?: boolean;
+    /** Opt-in degenerate-turn continuation retry on the agent-facing plugin and
+     *  proxy chat lanes (#732/#821/#2303; default OFF): when a turn ends with
+     *  zero visible output (reasoning-only silent stop, or output that is
+     *  nothing but a render-tag echo), re-issue the agent's own request ONCE
+     *  with a neutral continuation nudge appended; if the retry is also empty,
+     *  the client gets an in-band #870 error instead of a silently empty turn.
+     *  OFF by default: the nudge re-bills the full request, and on sessions
+     *  already deep in degeneration the retry just degenerates again. The
+     *  compress loop's internal retry is NOT governed by this switch (it
+     *  heals the proxy's own fold requests and stays on).
+     *  Enable with `degenerateRetry: true` or env BILI_DEGENERATE_RETRY=1. */
+    degenerateRetry?: boolean;
     /** Opt-in fork block-adoption (#629, default off). ANONYMOUS clients
      *  (prefix-affinity) that fork their history inherit the parent's
      *  fully-present compression blocks instead of restarting at zero.
@@ -1276,12 +1327,14 @@ export type ProxyOptions = {
  *  `allowDshCompaction` escape hatch was REMOVED (#3651) — dsh native
  *  compaction is now refused unconditionally by the #1729 wire guard on every
  *  lane, and a landed checkpoint durably shadows the raw history
- *  (irreversible), so no opt-in remains. The one live key is
- *  `authoredCompaction` (#3723/#3901). Leftover removed keys still sit in old
- *  files: the section stays RECOGNIZED so they don't trip the unknown-key
- *  warning, and each is ignored with a once-per-process deprecation note
- *  (warnRemovedDshAllowKey). */
+ *  (irreversible), so no opt-in remains. Live keys are `authoredCompaction`
+ *  (#3723/#3901), `contextTab` / `contextTabLabel` (#4237) and `settingsTab`.
+ *  Leftover removed keys still sit in old files: the section stays RECOGNIZED
+ *  so they don't trip the unknown-key warning, and each is ignored with a
+ *  once-per-process deprecation note (warnRemovedDshAllowKey). */
 interface DshFileSettings {
+    /** Explicit native-compaction models; optional trailing * matches a model family. */
+    nativeCompactionModels?: Array<{ provider?: string; model: string }>;
     /** #3723/#3901: bili-authored compaction answers (ON by default since
      *  the 0.1.203 dogfood window; `false` or env `BILI_DSH_AUTHORED_COMPACTION=0`
      *  restores the #1729 refusal path). */
@@ -1301,13 +1354,20 @@ interface DshFileSettings {
      *  rename exists for machines where another plugin occupies the same name
      *  (dsh-context ships its own "上下文"). */
     contextTabLabel?: string;
+    /** #6436: show the bili section on the DSH settings page (settings.section
+     *  slot). ON by default; `false` removes only that navigation entry — the
+     *  panel stays reachable through the plugin bundle config face and the
+     *  Web UI. Resolved per page load by the host half and shipped to the
+     *  browser half through the __BILI__ snapshot / /bili/origin route.
+     *  File-only (display preference, no env tier per #2030). */
+    settingsTab?: boolean;
 }
 
 /** The routing fields a provider entry can carry — exactly what
  *  {@link parseRouteEntry} consumes per route. When they sit on a non-URL key
  *  WITHOUT `bind` they are inert (longest-prefix matching never hits a name),
  *  so loadRoutes warns loudly instead of letting them sit dead (#1469). */
-const NAMED_PROVIDER_ROUTING_FIELDS = ["compress", "models", "proxy", "passthrough", "compressProtocol", "protocol", "compat", "imageBilling", "imageTokenCap"] as const;
+const NAMED_PROVIDER_ROUTING_FIELDS = ["compress", "models", "proxy", "passthrough", "compressProtocol", "protocol", "compat", "imageBilling", "imageTokenCap", "renderNone"] as const;
 
 // Once-per-signature dedup so hot-reload / repeated launcher loads don't spam
 // the same named-provider warning (same pattern as the absorb warnings below).
@@ -1912,6 +1972,7 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
         subagentSplit: (env.BILI_SUBAGENT_SPLIT ?? (fileConfig.subagentSplit === false ? "0" : "1")) !== "0",
         personaSplit: (env.BILI_PERSONA_SPLIT ?? (fileConfig.personaSplit === false ? "0" : "1")) !== "0",
         forkAdoption: (env.BILI_FORK_ADOPTION ?? (fileConfig.forkAdoption === true ? "1" : "0")) !== "0",
+        degenerateRetry: (env.BILI_DEGENERATE_RETRY ?? (fileConfig.degenerateRetry === true ? "1" : "0")) !== "0",
         affinitySimhash: (env.BILI_AFFINITY_SIMHASH ?? (fileConfig.affinitySimhash === false ? "0" : "1")) !== "0",
         resumeInheritance: (env.BILI_RESUME_INHERITANCE ?? (fileConfig.resumeInheritance === false ? "0" : "1")) !== "0",
         chainContentDetection: (env.BILI_CHAIN_CONTENT ?? (fileConfig.chainContentDetection === true ? "1" : "0")) !== "0",
@@ -2190,6 +2251,10 @@ type FileConfig = {
      *  BILI_CHAIN_STAMP=1 wins over the file). Independent of
      *  chainContentDetection. */
     chainEgressStamp?: boolean;
+    /** #732/#821/#2303 opt-in: re-issue a zero-output terminal turn once with
+     *  a continuation nudge on the plugin/proxy lanes. Default false; env
+     *  BILI_DEGENERATE_RETRY=1 or config `degenerateRetry: true` enables. */
+    degenerateRetry?: boolean;
     /** Set `true` to enable the sticky head-system anchor (#1085, default
      *  OFF; env BILI_STABLE_SYSTEM_ANCHOR wins). */
     stableSystemAnchor?: boolean;
@@ -2214,6 +2279,13 @@ type FileConfig = {
      *  `keepResponseId` (#2030): set `true` to preserve previous_response_id
      *  on rebuilt Responses requests (env ACP_KEEP_RESPONSE_ID=1 wins). */
     compat?: { roles?: Record<string, string>; streamErrorShape?: string; degenerateTurn?: string; dropFields?: string[]; noCacheControl?: boolean; keepResponseId?: boolean };
+    /** #7235: degenerate-terminal retry block. `exemptEnvelopes` is the list of
+     *  harness tag names that mark a background-event message (default
+     *  ["task-notification", "system-reminder"]); a request whose LAST user
+     *  message is a pure background event is exempted from the empty-turn
+     *  continuation nudge. Harness tags differ across clients — extend the list
+     *  here to exempt teammate / other-session messages. */
+    degenerateRetry?: { exemptEnvelopes?: string[] };
     /** Global image billing mode (#767): "auto" | "pixels" | "bytes".
      *  Per-provider `imageBilling` overrides it; env BILI_IMAGE_BILLING wins
      *  over both. See ProviderRoute.imageBilling. */
@@ -2398,6 +2470,12 @@ type FileConfig = {
          *  answers fails fast instead of silently eating the full 12-minute watchdog
          *  while the client times out first (#5904). */
         upstreamFirstByteMs?: number;
+        /** Inter-event idle budget for the Responses WebSocket leg (was env-only
+         *  BILI_WS_IDLE_TIMEOUT_MS; default 600000 = 10 min). Any upstream frame
+         *  re-arms it — steady streaming never trips it, only a full stall does.
+         *  Covers the handshake too; on fire the exchange gets its single terminal
+         *  state and the connection drops for a fresh reconnect next turn (#6171). */
+        wsIdleTimeoutMs?: number;
         /** Request watchdog budget (was BILI_REQUEST_WATCHDOG_MS; default 2× upstream timeout). */
         requestWatchdogMs?: number;
         /** Server keep-alive timeout (was BILI_KEEP_ALIVE_TIMEOUT_MS; default 5000). */
@@ -2648,7 +2726,7 @@ const KNOWN_TOP_LEVEL_KEYS = new Set([
     "upstreamProxy", "upstreamProxyMode",
     "logFile", "compress", "promptCache", "mitm", "maskHosts",
     "subagentSplit", "personaSplit", "forkAdoption", "affinitySimhash", "resumeInheritance",
-    "chainContentDetection", "chainEgressStamp", "stableSystemAnchor",
+    "chainContentDetection", "chainEgressStamp", "stableSystemAnchor", "degenerateRetry",
     "rollout",
     "dsh",
     "compat", "imageBilling", "imageTokenCap", "claude", "native", "resign",
@@ -2660,6 +2738,9 @@ const KNOWN_TOP_LEVEL_KEYS = new Set([
     "network", "persist", "sessions", "plugin", "update", "diagnostics",
     "fakeCompletion", "codexCompact", "decompressTmpCap",
     "autoModeForge", "imageRescale", "guardrails",
+    // #7243: degenerateRetry block (exemptEnvelopes) — without this mirror entry
+    // a documented key warned as unknown on load (same class as #5706).
+    "degenerateRetry",
     // #3376:
     "cacheKeepalive",
     // #6003 phase 2: user-registerable egress body-rewrite pipeline.
@@ -2673,13 +2754,13 @@ const COMPRESS_SETTING_FIELDS = new Set([
     "modelContextLimit", "maxContextLimit", "emergencyThresholdPercent",
     "nudgeGrowthTokens", "nudgeAdaptive", "nudgeGrowthMin", "nudgeGrowthMax", "minPressureBenefitTokens", "requireUsageSampleForPressure", "maxEstimateHoldRounds", "tierNudgeTokens", "nudgeModelDecided", "nudgeDecisionMaxTokens",
     "requireNudge", "requireRecommendation", "postComPressTail",
-    "preserveRecentMessages", "preserveRecentTokens", "preserveRecentTurns", "protectUserMessages",
+    "preserveRecentMessages", "preserveRecentTokens", "preserveRecentTurns", "protectUserMessages", "preserveFirstUser",
     "minCompressRange", "minCompressRangeChars",
     "cacheLedgerLinesMax", "foldMaxOrder", "foldFastResendDelta",
     "outputHeadroomMaxPct", "tiers", "protectedLatestTools", "protectedTools",
     "neverPreserveRecentTools", "preserveRecentTools",
-    "visibilityMarkers", "messageTimestamps", "rules", "injectTool", "injectNudge",
-    "acknowledgePromptsRisk", "absorb", "blockOps", "search",
+    "visibilityMarkers", "messageTimestamps", "memoryToc", "memoryTocWindow", "rules", "injectTool", "injectNudge",
+    "acknowledgePromptsRisk", "absorb", "blockOps", "anchorSidecar", "search",
     "prompts", "promptPack", "reasoningGuard", "outputSteering", "priceProfile",
     "reconcile", "streamSummary", "externalSummary",
     // #3635: summary-length caps — previously accepted nowhere, silently dropped.
@@ -2833,9 +2914,10 @@ function warnRemovedDshAllowKey(obj: Record<string, unknown>): void {
     const d = obj.dsh;
     if (d !== null && typeof d === "object" && !Array.isArray(d)) {
         // authoredCompaction (#3723/#3901), contextTab + contextTabLabel
-        // (#4237) are the LIVE keys in the section — everything else found
-        // here is removed/unknown and gets named.
-        const live = new Set(["authoredCompaction", "contextTab", "contextTabLabel"]);
+        // (#4237), settingsTab (#6436) and nativeCompactionModels (#6121) are
+        // the LIVE keys in the section — everything else found here is
+        // removed/unknown and gets named.
+        const live = new Set(["authoredCompaction", "contextTab", "contextTabLabel", "settingsTab", "nativeCompactionModels"]);
         for (const key of Object.keys(d as Record<string, unknown>)) if (!live.has(key)) hits.push(`dsh.${key}`);
     }
     hits.sort();
@@ -3241,7 +3323,7 @@ export function parseRouteEntry(v: unknown): ProviderRoute | undefined {
     // is the KEY in the providers map (identical to the /bili/<url> string),
     // so it is NOT repeated inside the value.
     if (v && typeof v === "object" && !Array.isArray(v)) {
-        const obj = v as { models?: Record<string, ModelEntry>; proxy?: string; compressProtocol?: string; protocol?: unknown; compress?: CompressSettings; cacheKeepalive?: unknown; compat?: { roles?: unknown; dropFields?: unknown }; passthrough?: boolean; direct?: boolean; imageBilling?: unknown; imageTokenCap?: unknown; calibration?: unknown; baseUrl?: unknown; api?: unknown; apiKeyEnv?: unknown; credentialRef?: unknown };
+        const obj = v as { models?: Record<string, ModelEntry>; proxy?: string; compressProtocol?: string; protocol?: unknown; compress?: CompressSettings; cacheKeepalive?: unknown; compat?: { roles?: unknown; dropFields?: unknown }; passthrough?: boolean; renderNone?: unknown; direct?: boolean; imageBilling?: unknown; imageTokenCap?: unknown; calibration?: unknown; baseUrl?: unknown; api?: unknown; apiKeyEnv?: unknown; credentialRef?: unknown };
         const route: ProviderRoute = { models: obj.models };
         if (typeof obj.proxy === "string") route.proxy = obj.proxy;
         if (obj.compressProtocol === "marker" || obj.compressProtocol === "tools") route.compressProtocol = obj.compressProtocol;
@@ -3264,6 +3346,7 @@ export function parseRouteEntry(v: unknown): ProviderRoute | undefined {
         if (compatDrops) compat.dropFields = compatDrops;
         if (Object.keys(compat).length > 0) route.compat = compat;
         if (typeof obj.passthrough === "boolean") route.passthrough = obj.passthrough;
+        if (typeof obj.renderNone === "boolean") route.renderNone = obj.renderNone;
         if (typeof obj.direct === "boolean") route.direct = obj.direct;
         const imageBilling = parseImageBilling(obj.imageBilling);
         if (imageBilling) route.imageBilling = imageBilling;
@@ -3512,6 +3595,10 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
         if (typeof obj.tiers !== "boolean") ok = false;
         else out.tiers = obj.tiers;
     }
+    if ("preserveFirstUser" in obj) {
+        if (typeof obj.preserveFirstUser !== "boolean") ok = false;
+        else out.preserveFirstUser = obj.preserveFirstUser;
+    }
     if ("tierNudgeTokens" in obj && obj.tierNudgeTokens !== undefined) {
         const v = obj.tierNudgeTokens;
         if (!v || typeof v !== "object" || Array.isArray(v)) {
@@ -3591,6 +3678,15 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
     if ("visibilityMarkers" in obj) {
         if (typeof obj.visibilityMarkers !== "boolean") ok = false;
         else out.visibilityMarkers = obj.visibilityMarkers;
+    }
+    if ("memoryToc" in obj) {
+        if (typeof obj.memoryToc !== "boolean") ok = false;
+        else out.memoryToc = obj.memoryToc;
+    }
+    if ("memoryTocWindow" in obj) {
+        const v = obj.memoryTocWindow;
+        if (typeof v !== "number" || !Number.isFinite(v)) ok = false;
+        else out.memoryTocWindow = Math.trunc(v);
     }
     if ("messageTimestamps" in obj) {
         if (typeof obj.messageTimestamps !== "boolean") ok = false;
@@ -3686,6 +3782,30 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
                 cleaned.enabled = v;
             }
             if (ok) out.blockOps = cleaned;
+        }
+    }
+    if ("anchorSidecar" in obj && obj.anchorSidecar !== undefined) {
+        const a = obj.anchorSidecar;
+        if (!a || typeof a !== "object" || Array.isArray(a)) {
+            ok = false;
+        } else {
+            const ao = a as Record<string, unknown>;
+            const cleaned: NonNullable<CompressSettings["anchorSidecar"]> = {};
+            for (const key of ["enabled", "maxAnchors", "maxSectionChars"] as const) {
+                if (!(key in ao)) continue;
+                const v = ao[key];
+                if (key === "enabled") {
+                    if (typeof v !== "boolean") { ok = false; continue; }
+                    cleaned.enabled = v;
+                } else if (key === "maxAnchors") {
+                    if (typeof v !== "number" || !Number.isInteger(v) || v < 1) { ok = false; continue; }
+                    cleaned.maxAnchors = v;
+                } else {
+                    if (typeof v !== "number" || !Number.isInteger(v) || v < 120) { ok = false; continue; }
+                    cleaned.maxSectionChars = v;
+                }
+            }
+            if (ok) out.anchorSidecar = cleaned;
         }
     }
     if ("search" in obj && obj.search !== undefined) {

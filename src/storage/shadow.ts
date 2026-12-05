@@ -654,7 +654,7 @@ export class UnifiedShadow {
     // engine/engineSource introspection lives in engineInfo (sqlite-only
     // diagnostics widened for network backends); runtime-status reads that.
 
-    /** Ingest + verify one committed record. Never throws.
+    /** Ingest + verify one committed record. Required commits propagate failures.
      *
      *  `rawTail` (#2960 ⑤): the live in-memory conversation tail when the
      *  caller has one. The envelope persists only a pruned+truncated view of
@@ -675,7 +675,9 @@ export class UnifiedShadow {
         let sessionId: string | undefined;
         try {
             const loaded = this.legacyLoad(record);
-            if (!loaded) return;
+            if (!loaded) {
+                return;
+            }
             sessionId = loaded.id;
             // #4216/#4242: the reap shape (blockContents without their
             // state.blocks entries) is now REPRESENTABLE — planIngest
@@ -1113,6 +1115,27 @@ export class UnifiedShadow {
         }
     }
 
+    /** #5599 bulk migration: one-shot digest verification of a freshly imported
+     *  session against its legacy source view — the same verifier as the
+     *  steady-state sample in record(), without the latch/freeze side effects
+     *  (the migrate tool reports, it does not heal). Null on network backends
+     *  (no sync read path); throws only when the ingest vanished its own row. */
+    verifyImported(legacy: LegacySessionLike): ReturnType<BatchedViewVerification["finish"]> | null {
+        if (this.sync === null) return null;
+        const sessionRow = this.sync.getSessionRow(legacy.id);
+        if (!sessionRow) throw new Error(`session row missing after import: ${legacy.id}`);
+        const verifier = new BatchedViewVerification(legacy, sessionRow, this.sync.getRefs(legacy.id), this.sync.getDeadRefs(legacy.id), this.sync.getCcrEntries(legacy.id), this.sync.getStateFields(legacy.id), this.sync.getOrphanViews(legacy.id) ?? {});
+        for (let offset = 0; ; offset += VERIFY_BATCH_SIZE) {
+            const rows = this.sync.getBlocks(legacy.id, { limit: VERIFY_BATCH_SIZE, offset });
+            verifier.addBlocks(rows);
+            if (rows.length < VERIFY_BATCH_SIZE) break;
+        }
+        for (let i = 0; i < verifier.messageSeqs.length; i += VERIFY_BATCH_SIZE) {
+            verifier.addMessages(this.sync.getMessages(legacy.id, { seqs: verifier.messageSeqs.slice(i, i + VERIFY_BATCH_SIZE) }));
+        }
+        return verifier.finish();
+    }
+
     /** GC parity: remove the session's rows when the legacy files are deleted. */
     remove(id: string): void {
         if (this.sync === null) return;
@@ -1443,6 +1466,18 @@ export class UnifiedShadow {
         }
     }
 
+    /** #5599: row-backed msg ids (live OR retired) for the re-stamp
+     *  completeness check — same full-trust gate as seqByRaw. Null when the
+     *  store cannot answer; the caller fails safe to keeping legacy refs. */
+    backedMsgIds(sessionId: string, msgIds: string[]): Set<string> | null {
+        if (this.sync === null) return null;
+        try {
+            return this.sync.backedMsgIds(sessionId, msgIds);
+        } catch {
+            return null;
+        }
+    }
+
     /** #4316 PR3/3: live (non-retired) message row count. */
     liveRowCount(sessionId: string): number {
         if (this.sync !== null) return this.sync.liveRowCount(sessionId);
@@ -1494,6 +1529,169 @@ export class UnifiedShadow {
     listSessionExt(sessionId: string): { key: string; value: unknown; updatedAt: number }[] {
         if (this.sync === null) return [];
         return this.sync.listSessionExt(sessionId);
+    }
+
+    // ------------------------------------------------------------------
+    // #5643 fastpath v6 identity plane passthroughs. SQLite fast lane only:
+    // on a network backend (mysql) sync === null → every method returns the
+    // "lane unavailable" value (null / empty / false) so the request path
+    // degrades softly onto the legacy watermark path (§7-A②).
+    // ------------------------------------------------------------------
+
+    pfAvailable(): boolean {
+        if (this.sync === null) return false;
+        try {
+            return this.sync.pfAvailable();
+        } catch {
+            return false;
+        }
+    }
+
+    pfProbePairs(sessRaw: string, ledgerIds: string[]): Map<string, { sid: string; pos: number }> | null {
+        if (this.sync === null) return null;
+        try {
+            return this.sync.pfProbePairs(sessRaw, ledgerIds);
+        } catch {
+            return null; // mid-call degrade: treat as unavailable, lane rides baseline
+        }
+    }
+
+    pfMeta(
+        sid: string,
+    ): {
+        ckpt: { ckptLsSeq: number; metaJson: string; checksum: string; updatedAt: number } | null;
+        log: { lsSeq: number; kind: string; payloadJson: string; bornPosHi: number; ts: number }[];
+    } | null {
+        if (this.sync === null) return null;
+        try {
+            return this.sync.pfMeta(sid);
+        } catch {
+            return null;
+        }
+    }
+
+    pfLatestGeom(sid: string): { t: number; maxPos: number } | null {
+        if (this.sync === null) return null;
+        try {
+            return this.sync.pfLatestGeom(sid);
+        } catch {
+            return null;
+        }
+    }
+
+    /** Throws are NOT swallowed here deliberately: a failed turn commit must
+     *  be loud to the caller (it re-parses nothing and fails soft for that
+     *  turn only — see fastpath-v6). Network backends: null (unavailable). */
+    pfCommitTurn(
+        sid: string,
+        args: {
+            rows: { pos: number; ledgerId: string; sessRaw: string; coreId: string; coreJson: string }[];
+            logEntries: { kind: string; payloadJson: string; bornPosHi: number; ts?: number }[];
+        },
+    ): number | null {
+        if (this.sync === null) return null;
+        return this.sync.pfCommitTurn(sid, args);
+    }
+
+    pfCompact(sid: string, args: { metaJson: string; nextLsSeq: number }): void {
+        if (this.sync === null) return;
+        this.sync.pfCompact(sid, args);
+    }
+
+    pfHydrateWindow(sid: string, posFrom: number, posTo: number): Map<number, string> {
+        if (this.sync === null) return new Map();
+        try {
+            return this.sync.pfHydrateWindow(sid, posFrom, posTo);
+        } catch {
+            return new Map();
+        }
+    }
+
+    pfLedgerIds(sid: string): { pos: number; ledgerId: string; coreId: string }[] | null {
+        if (this.sync === null) return null;
+        try {
+            return this.sync.pfLedgerIds(sid);
+        } catch {
+            return null;
+        }
+    }
+
+    pfNeedsCompaction(opts: { entriesAfterCkpt: number; logBytesEstimate: number; lastEntryTsMs: number }): boolean {
+        if (this.sync === null) return false;
+        try {
+            return this.sync.pfNeedsCompaction(opts);
+        } catch {
+            return false;
+        }
+    }
+
+    pfDeleteAll(sids: string[]): void {
+        if (this.sync === null || sids.length === 0) return;
+        try {
+            this.sync.pfDeleteAll(sids);
+        } catch {
+            // teardown sweep: log-and-continue semantics like sibling sweeps
+        }
+    }
+
+    // #5664 render snapshot plane — same soft-degrade shape as the identity
+    // plane: reads return empty/null, the turn commit returns null (the v6
+    // lane fails soft onto the legacy full path for that turn only).
+
+    pfRenderAvailable(): boolean {
+        if (this.sync === null) return false;
+        try {
+            return this.sync.pfRenderAvailable();
+        } catch {
+            return false;
+        }
+    }
+
+    pfRenderRows(sid: string): { pos: number; rowJson: string | null }[] {
+        if (this.sync === null) return [];
+        try {
+            return this.sync.pfRenderRows(sid);
+        } catch {
+            return [];
+        }
+    }
+
+    /** Throws are NOT swallowed deliberately (same as pfCommitTurn): a failed
+     *  render commit must be loud to the caller. Network backends: null. */
+    pfRenderCommit(
+        sid: string,
+        args: {
+            rows: { pos: number; rowJson: string | null }[];
+            logEntries: { kind: string; payloadJson: string }[];
+            checkpointMetaJson?: string;
+            ts?: number;
+        },
+    ): number | null {
+        if (this.sync === null) return null;
+        return this.sync.pfRenderCommit(sid, args);
+    }
+
+    pfRenderMeta(
+        sid: string,
+    ): {
+        ckpt: { ckptLsSeq: number; metaJson: string; checksum: string; updatedAt: number } | null;
+        log: { lsSeq: number; kind: string; payloadJson: string; ts: number }[];
+    } | null {
+        if (this.sync === null) return null;
+        try {
+            return this.sync.pfRenderMeta(sid);
+        } catch {
+            return null;
+        }
+    }
+
+    pfRenderCkptIntact(sid: string): boolean {
+        if (this.sync === null) return false;
+        try {
+            return this.sync.pfRenderCkptIntact(sid);
+        } catch {
+            return false;
+        }
     }
 
     deleteSessionExt(sessionId: string, key?: string): number {
@@ -1887,11 +2085,57 @@ export class UnifiedShadow {
 
 /** #4390: tail/pluginSnapshot pointers whose backing row is gone used to be
  *  silently dropped — the view shrank with no trace (legacy tail 缺行静默
- *  缩水). Make it loud: every load path reports the gap count. */
+ *  缩水). Make it loud: every load path reports the gap count.
+ *
+ *  The report routes through a swappable sink (#8267). The DEFAULT sink logs
+ *  one warn per gapped session — the running-proxy behavior, where a session
+ *  is loaded one at a time and the per-session line is the timely signal. A
+ *  bulk load (the CLI `bili sessions` / `bili storage` commands, which walk
+ *  every session) installs a COLLECTING sink via withTailGapSummary so the
+ *  same N observations collapse into ONE summary line instead of flooding the
+ *  log. The sink is process-wide but only the CLI ever swaps it; the proxy
+ *  keeps the default. */
+type TailGapSink = (id: string, gaps: number) => void;
+
+const LOG_TAIL_GAP: TailGapSink = (id, gaps) => {
+    loggerLog("warn", `[storage] ${gaps} tail pointer(s) for ${id} reference missing rows — view is shorter than the recorded tail (#4390)`);
+};
+
+let tailGapSink: TailGapSink = LOG_TAIL_GAP;
+
 function warnTailGaps(id: string, view: { tailGaps?: number }): void {
-    if ((view.tailGaps ?? 0) > 0) {
-        loggerLog("warn", `[storage] ${view.tailGaps} tail pointer(s) for ${id} reference missing rows — view is shorter than the recorded tail (#4390)`);
+    const gaps = view.tailGaps ?? 0;
+    if (gaps > 0) tailGapSink(id, gaps);
+}
+
+/** #8267: scope a bulk store operation (the CLI `bili sessions` / `bili
+ *  storage` commands) so tail-pointer gap warnings (#4390) are COLLECTED and
+ *  reported as a single summary line instead of one line per gapped session.
+ *  The running proxy never enters this scope — it keeps the per-session warn.
+ *  The sink is restored even if `fn` throws, and the summary (when any gaps
+ *  were collected) is logged in the finally, before the caller proceeds. */
+export async function withTailGapSummary<T>(fn: () => T | Promise<T>): Promise<T> {
+    const collected = new Map<string, number>();
+    const prev = tailGapSink;
+    tailGapSink = (id, gaps) => {
+        collected.set(id, (collected.get(id) ?? 0) + gaps);
+    };
+    try {
+        return await fn();
+    } finally {
+        tailGapSink = prev;
+        if (collected.size > 0) {
+            const total = [...collected.values()].reduce((a, b) => a + b, 0);
+            loggerLog("warn", `[storage] ${collected.size} session(s) with ${total} tail pointer(s) referencing missing rows — view is shorter than the recorded tail (#4390)`);
+        }
     }
+}
+
+/** Test seam: route one tail-gap observation through the active sink (the
+ *  exact path every load/verify call site uses) so the collect-vs-log switch
+ *  is testable without standing up a full store. */
+export function reportTailGapsForTests(id: string, gaps: number): void {
+    warnTailGaps(id, { tailGaps: gaps });
 }
 
 function shadowDigest(view: unknown): string {

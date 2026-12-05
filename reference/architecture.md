@@ -41,6 +41,9 @@ billion-context/
 │   │   ├── dsh-authored-compaction.ts #   Bili-authored dsh compaction: answers the summarize call locally (#3733)
 │   │   ├── fastpath.ts           #   Watermark fastpath: full-resend turns decode head + tail only (#5403)
 │   │   ├── fastpath-scan.ts      #   Zero-decode structural span scan of chat-completions bodies (#5403)
+│   │   ├── fastpath-v6-render.ts #   #5664 fastpath v6 render-snapshot plane: steady rounds append one captured row per new element; any recast kills the plane for that sid
+│   │   ├── fastpath-v6.ts        #   #5643 fastpath v6: (sessionid,msgid) composite-identity incremental fast lane — hit turns transform only the new element spans
+│   │   ├── fold-summary-ccr.ts   #   Fold summaries out as CCR [acp-stored] placeholders, egress view only (POC, default-off, #6111)
 │   │   ├── lane-decisions.ts     #   Single resolver for per-lane gating decisions (#3417)
 │   │   ├── pi-subagent-channel.ts #   Channel fallback for pi-subagent children missing ACP tools (#2268)
 │   │   ├── snapshot-render.ts    #   Snapshot render: outbound prefix from server transcript (#3756) + egress stable-prefix cache splice/cut (#5874 v2)
@@ -107,11 +110,13 @@ billion-context/
 │   ├── decompress-shared.ts      # Shared decompress logic + large-decompress tmp retention cap
 │   ├── fold-reconcile.ts         # Fold-anchor reconciliation for stable prefix cache
 │   ├── generation-boundary.ts    # Standing generation-boundary note for post-switch stale-ref residue (#4305)
+│   ├── memory-toc.ts             # Windowed active compression-block index and env/file knob resolution (#5657)
 │   ├── orphan-gc.ts              # Orphan block garbage collection
 │   ├── foreign-block-sweep.ts    # Legacy cross-session fold-block sweep: covered-ids with zero transcript intersection → reversible archive (#5312)
 │   ├── fork-adoption.ts          # Fork block adoption on mid-history divergence (#629)
 │   ├── prefix-affinity.ts        # Anonymous prefix-affinity session resolution (#309)
-│   ├── affinity-persist.ts       # Prefix-affinity persistence across proxy restarts (#499)
+│   ├── affinity-persist.ts       # Prefix-affinity persistence across proxy restarts (#499) — immutable journal, never rewrites the legacy file
+│   ├── snapshot-journal.ts       # Immutable-publication journal for the machine-global state snapshot (src/affinity-persist.ts — the second original consumer, src/order-persist.ts, was retired with the trust-stamped-id GA before this landed): a private staging dir is renamed onto a unique never-reused `pub-*` name (atomic, no overwrite, no hard links, no copy), corruption-preserving per-input census; reclamation is coverage-gated — a census leaf is unlinked only when the caller's `covers(output, input)` holds for that leaf's own privately parsed data, so a bounded/merged view keeps the leaves holding records its cap dropped (reported once as `PublishResult.uncovered`) — and durability-gated: a failed directory fsync (Windows, some network mounts) leaves the publication visible but reclaims NOTHING, reporting the same `uncovered` coverage it actually has and counting as `retained` only the census leaves still on disk
 │   ├── affinity-neutral.ts       # Wire-neutral affinity turn projection across protocol switches (#2791)
 │   ├── affinity-simhash.ts       # 64-bit simhash + Hamming chain alignment for rewritten histories (#2265)
 │   ├── cache-warn.ts             # Upstream prompt-cache collapse warning (#499)
@@ -255,6 +260,7 @@ billion-context/
 │   │   ├── dsh-compaction-disable.ts #   Load-time overlay standing dsh basic compaction down (#3354)
 │   │   ├── dsh-compaction-gate.ts #   Always-on compaction gate entry, independent of bili-native (#3662)
 │   │   ├── envelope-attach.ts    #   Envelope attach SDK (discussions/7978): the shared 4-lane wire-side attach — gate mirror, wire detect, per-wire vendor key/system carrier, entry zip, ack state machine, loud bail; pi/dsh host seams import it, never reimplement
+│   │   ├── dsh-native-compaction.ts #   Model ownership, bounded native handoff and durable generation isolation (#6121)
 │   │   ├── envelope-client.ts    #   Envelope client SDK (discussions/7978): EnvelopeClientState — the ONLY sanctioned state machine for x_bili_env attach (create/append decision, ack memory, 400 recovery); integrators import it, never reimplement
 │   │   ├── fork-adopt.ts         #   Client half of fork adoption: prefix match + receipt (#2399, msgid track #6262)
 │   │   ├── host-log.ts           #   Host-safe log channel: durable record, zero terminal traffic (#2827)

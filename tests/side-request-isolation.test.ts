@@ -3,11 +3,11 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
 import { defaultConfig, createInitialState, defaultCountTokens } from "acp-kernel";
-import { startServer, isSideRequest, isStructuredOutputCall, outputBudgetField, restoreOutputBudget, sideRequestGuard, resolveKnownOutputCeiling, _resetNoOutputCeilingWarningsForTest, _resetDshMidBandWarningsForTest, OUTPUT_RESTORE_ABSOLUTE_FLOOR } from "../src/server.ts";
+import { startServer, isSideRequest, isStructuredOutputCall, outputBudgetField, restoreOutputBudget, sideRequestGuard, resolveKnownOutputCeiling, _resetNoOutputCeilingWarningsForTest, _resetDshMidBandWarningsForTest, OUTPUT_RESTORE_ABSOLUTE_FLOOR, measuredBreakdownClause, measuredTopKeysClause } from "../src/server.ts";
 import { resolveSideLane, SIDE_REQUEST_MAX_TOKENS } from "../src/server/side-request.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { recordPluginRuntimeInfo, _resetPluginStateForTest } from "../src/plugin.ts";
-import { estimateRawBodyTokens, estimateRawBodyBreakdown } from "../src/preflight.ts";
+import { estimateRawBodyTokens, estimateRawBodyBreakdown, estimateRawBodyTopKeys } from "../src/preflight.ts";
 import { inspectContextOverflow } from "../src/util.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { mkdtempSync } from "node:fs";
@@ -606,7 +606,7 @@ test("estimateRawBodyBreakdown: splits the same total on the top-level field (#5
     assert.ok(b.tools >= toolsMass, "tools[] mass lands in the tools bucket");
     assert.ok(b.messages >= defaultCountTokens("m".repeat(1_000)), "message text lands in the messages bucket");
     assert.ok(b.system >= defaultCountTokens("s".repeat(1_000)), "system text lands in the system bucket");
-    assert.equal(b.total, b.messages + b.tools + b.system + b.other, "buckets are exhaustive");
+    assert.equal(b.total, b.messages + b.tools + b.system + b.input + b.other, "buckets are exhaustive");
     // the #5000 shape: a body whose mass rides tools[] — the doom message must
     // be able to name THAT dimension, not "trim the oversized content".
     assert.ok(b.tools > b.messages + b.system + b.other, "tools-dominant body reports tools-dominant");
@@ -616,6 +616,92 @@ test("estimateRawBodyBreakdown: splits the same total on the top-level field (#5
     // non-object bodies bucket into other (or nothing) without throwing.
     assert.equal(estimateRawBodyBreakdown(null).total, 0, "null body");
     assert.equal(estimateRawBodyBreakdown("plain string").total, defaultCountTokens("plain string"), "bare string counts as other");
+});
+
+test("estimateRawBodyBreakdown.otherTop: names the specific top-level field carrying the 'other' mass (#6957)", () => {
+    // The #6957 shape: a body whose mass rides a top-level field OTHER than
+    // messages/tools/system (the dsh→official-DeepSeek wire put ~1.6M tokens in
+    // an unknown top-level field). otherTop must name THAT field so the doom
+    // message is actionable.
+    const body = {
+        messages: [{ role: "user", content: "m".repeat(1_000) }],
+        tools: [{ type: "function", function: { name: "t", description: "d".repeat(1_000) } }],
+        system: "s".repeat(1_000),
+        // two "other" fields: the big one must sort first.
+        reasoning_history: "r".repeat(20_000),
+        metadata: "x".repeat(2_000),
+    };
+    const b = estimateRawBodyBreakdown(body);
+    assert.ok(b.other > 0, "the two extra top-level fields land in the other bucket");
+    assert.equal(b.otherTop.length, 2, "both 'other' top-level fields are named");
+    assert.equal(b.otherTop[0].field, "reasoning_history", "the bigger field sorts first");
+    assert.equal(b.otherTop[1].field, "metadata", "the smaller field follows");
+    assert.ok(b.otherTop[0].tokens > b.otherTop[1].tokens, "sorted desc by tokens");
+    // otherTop tokens sum to the other bucket (exhaustive within 'other').
+    assert.equal(b.otherTop.reduce((s, e) => s + e.tokens, 0), b.other, "otherTop is exhaustive over the other bucket");
+    // messages/tools/system fields never leak into otherTop.
+    assert.ok(!b.otherTop.some((e) => e.field === "messages" || e.field === "tools" || e.field === "system"), "named buckets stay out of otherTop");
+    // a body with no 'other' mass has an empty otherTop.
+    const noOther = estimateRawBodyBreakdown({ messages: [{ role: "user", content: "m" }], system: "s" });
+    assert.equal(noOther.otherTop.length, 0, "no other mass ⇒ empty otherTop");
+    // a null body has an empty otherTop (no top-level object to name).
+    assert.equal(estimateRawBodyBreakdown(null).otherTop.length, 0, "null body ⇒ empty otherTop");
+});
+
+test("measuredBreakdownClause: names the oversized 'other' field in the doom message (#6957)", () => {
+    // #6957: the doom message must say WHICH top-level field carries the "other"
+    // mass, so "trim the oversized dimension" is actionable.
+    const b = estimateRawBodyBreakdown({
+        messages: [{ role: "user", content: "m".repeat(1_000) }],
+        system: "s".repeat(1_000),
+        reasoning_history: "r".repeat(20_000),
+    });
+    const clause = measuredBreakdownClause(b);
+    assert.ok(clause.includes("other ~"), "the other bucket is still reported");
+    assert.ok(clause.includes("reasoning_history"), "the oversized top-level field is named");
+    // a body with no "other" mass gets no "(other: …)" suffix.
+    const noOther = estimateRawBodyBreakdown({ messages: [{ role: "user", content: "m" }], system: "s" });
+    assert.ok(!measuredBreakdownClause(noOther).includes("(other:"), "no other mass ⇒ no field suffix");
+});
+
+test("estimateRawBodyTopKeys: names the offending top-level field when the fuse fires (#7273)", () => {
+    // The #7273 shape: a body whose mass rides a top-level field the
+    // contextView NEVER counts (not messages/tools/system) — the four-bucket
+    // clause reports it as "other", a black box. The top-key view must NAME
+    // that field so the operator can localize it without a body dump.
+    const secretMass = "x".repeat(200_000);
+    const body = {
+        system: "s".repeat(1_000),
+        tools: [{ type: "function", function: { name: "t", description: "d".repeat(4_000) } }],
+        messages: [{ role: "user", content: "m".repeat(2_000) }],
+        dshInjectedState: { blob: secretMass },
+    };
+    const keys = estimateRawBodyTopKeys(body, 0); // full per-key map
+    // sum of every key's tokens equals the plain meter exactly (same walk,
+    // same CJK meter, same NON_TEXT_BODY_KEYS exclusions).
+    assert.equal(keys.reduce((s, k) => s + k.tokens, 0), estimateRawBodyTokens(body), "sum of all key tokens equals the plain meter");
+    // the offending field is named and dominates.
+    const byKey = Object.fromEntries(keys.map((k) => [k.key, k]));
+    assert.ok(byKey.dshInjectedState, "the offending top-level key is present");
+    assert.ok(byKey.dshInjectedState.tokens >= defaultCountTokens(secretMass), "the offending key carries its own mass");
+    assert.ok(byKey.dshInjectedState.tokens > byKey.messages.tokens + byKey.system.tokens + byKey.tools.tokens, "the offending key dominates the body");
+    // default top-N (8) caps the list but still includes the dominant key.
+    const top8 = estimateRawBodyTopKeys(body);
+    assert.match(measuredTopKeysClause(top8), /dshInjectedState ~[\d,]+tok\/~[\d,]+B/, "#7273 forwarding diagnostics name the dominant field with tokens and bytes");
+    assert.ok(top8.length <= 8, "top-N caps the list");
+    assert.equal(top8[0].key, "dshInjectedState", "the dominant key is first (sorted tokens desc)");
+    // bytes track UTF-8 size.
+    assert.ok(byKey.dshInjectedState.bytes >= Buffer.byteLength(secretMass, "utf8"), "bytes track UTF-8 size");
+    // image payloads stay excluded from the top-key view too (#5932).
+    const imgKeys = estimateRawBodyTopKeys({ image_url: `data:image/png;base64,${"A".repeat(50_000)}` }, 0);
+    assert.equal(imgKeys.reduce((s, k) => s + k.tokens, 0), 0, "image_url stays excluded");
+    // non-object bodies: a single <root> key, no throw.
+    const rootKeys = estimateRawBodyTopKeys("plain string", 0);
+    assert.equal(rootKeys.length, 1, "bare string is one <root> key");
+    assert.equal(rootKeys[0].key, "<root>");
+    assert.equal(rootKeys[0].tokens, defaultCountTokens("plain string"));
+    const nullKeys = estimateRawBodyTopKeys(null, 0);
+    assert.equal(nullKeys.length, 0, "null body has no top-level keys (consistent with breakdown total 0)");
 });
 
 test("inspectContextOverflow: exceed_context_size_error pattern + (A / B > W) window parse (#554)", () => {

@@ -92,7 +92,7 @@ test("measuredBreakdownClause names the field dominating other (#6844 item 3)", 
     const extra = "E".repeat(50_000);
     const bd = estimateRawBodyBreakdown({ ...body, custom_extension: extra });
     const clause = measuredBreakdownClause(bd);
-    assert.match(clause, /other ~[\d,]+ \(top field: custom_extension ~[\d,]+\)/, `the 413 clause must name the dominating field, got: ${clause}`);
+    assert.match(clause, /other ~[\d,]+ \(other: custom_extension ~[\d,]+/, `the 413 clause must name the dominating field, got: ${clause}`);
     assert.match(clause, /^messages ~[\d,]+ · tools\[\] ~[\d,]+ · system ~[\d,]+ · other /, "the four-bucket shape is unchanged");
 });
 

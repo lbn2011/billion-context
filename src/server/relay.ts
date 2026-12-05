@@ -49,7 +49,7 @@ import { dumpsDir } from "../paths.js";
 import { noteKnownAttachmentIds } from "../phantom-attachment.js";
 import { pipePluginChatWithStrip, pipePluginJson, pipePluginJsonlWithStrip, pipePluginResponsesWithStrip, type UpstreamMeta } from "../plugin.js";
 import { extractWsOversizeError } from "../responses-ws.js";
-import { describeCoreTextDuplication, formatForwardFieldSizes, estimateCoreMessages, estimateCoreMessagesUpperBytes } from "../preflight.js";
+import { describeCoreTextDuplication, formatForwardFieldSizes, estimateCoreMessages, estimateCoreMessagesUpperBytes, estimateRawBodyTopKeys } from "../preflight.js";
 import { reasoningGuardEngages, runReasoningGuard } from "../reasoning-guard.js";
 import { wrapStreamWithRunawayGuard } from "../runaway-guard.js";
 import { closeCodexResponseCompaction, diagnoseSuccessWithoutUsage, lastCompressSuffix, markDirty, releaseNudgeHold, rejectNudge, markNativeCompactionBoundary, withSessionLock, type Session } from "../session.js";
@@ -79,7 +79,7 @@ import { bodyDumpEnabled, logDumpFailure } from "./observability.js";
 import { rejectionDiagnosticSuffix } from "./rejection-diagnostics.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
 import { awaitDrain, bufferStreamIfFits, bufferToStream, dumpStreamToFile, pipeThrough, readStreamToBuffer } from "./stream-io.js";
-import { buildForwardTarget, measuredBreakdownClause, measuredOutbound, outboundPayloadBreakdown, registerRequestAbort, beginStreamKeepalive, effectiveTokenCount, googlePathKind, imageBillingFor, imageTokenCapFor, inboundResignCredential, outboundContextEstimates, resolveUpstream, stripKernelSummaries, usageGradeInputBaseline, DOOMED_PROBE_ABSOLUTE_BYTES, DOOMED_PROBE_BYTES_PER_TOKEN, type Prepared } from "../server.js";
+import { buildForwardTarget, measuredBreakdownClause, measuredOutbound, measuredTopKeysClause, outboundPayloadBreakdown, registerRequestAbort, beginStreamKeepalive, effectiveTokenCount, googlePathKind, imageBillingFor, imageTokenCapFor, inboundResignCredential, outboundContextEstimates, resolveUpstream, stripKernelSummaries, usageGradeInputBaseline, DOOMED_PROBE_ABSOLUTE_BYTES, DOOMED_PROBE_BYTES_PER_TOKEN, type Prepared } from "../server.js";
 
 /** Retry the same input when the provider proved only its output reservation overflows. */
 function capOverflowOutput(body: string | Buffer, info: ContextOverflowInfo): { body: string; cap: number } | null {
@@ -325,6 +325,11 @@ function answerLocalThrottleReject(
 // this raw-header peek cannot see — those fall through to the post-ingest gate
 // and are refused there exactly as before.
 export const EARLY_HOLD_GATE_MIN_BYTES = 1024 * 1024;
+
+// #7589: below this total outbound size no single top-level field can be a
+// telemetry-bloat problem, so the per-field size log (and its O(body)
+// re-serialization) is skipped — it only earns its cost on large bodies.
+const FIELD_SIZE_LOG_MIN_BYTES = 512 * 1024;
 
 export function tryAnswerEarlyHold(o: {
     method?: string;
@@ -1053,8 +1058,12 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         // #4079: the declared window can be wrong SMALL (stale config, registry
         // miss, #3993-style catalog fallback) — never size the catastrophic bar
         // below the largest common window, or the fuse false-blocks bodies the
-        // real upstream accepts.
-        const fuseWindow = Math.max(declaredWindow, MIN_ASSUMED_WINDOW_TOKENS);
+        // real upstream accepts. #5937: an explicit compress.modelContextLimit
+        // is NOT a guess — it is the operator's deliberate wall, the same value
+        // the judging chain already runs on — so it sizes the bar directly and
+        // the anti-guess floor does not apply to it.
+        const operatorDeclared = prepared.session.metadata.operatorWindowTuned === true;
+        const fuseWindow = operatorDeclared ? declaredWindow : Math.max(declaredWindow, MIN_ASSUMED_WINDOW_TOKENS);
         if (declaredWindow > 0) {
             const fuseMsgs = prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages;
             // #5000/#4543: the byte floor below prices only m.text — a body whose
@@ -1096,14 +1105,25 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 // small. Log the measurement as evidence and forward; the
                 // upstream answers with its own real numbers (annotated in
                 // the upstream size-error branch below, same issue).
-                log("warn", `[${prepared.session.id}] egress window fuse profile: outbound body measures ~${fuseRawTokens.toLocaleString("en-US")} tokens (${measuredBreakdownClause(fuseMeasured.breakdown)}; the #554 meter) vs the effective model window ${declaredWindow.toLocaleString("en-US")} (model=${prepared.model ?? "unknown"}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative`);
+                const fuseWallClause = operatorDeclared
+                    ? `vs the operator-declared model window ${declaredWindow.toLocaleString("en-US")} (compress.modelContextLimit, #5937)`
+                    : `vs the effective model window ${declaredWindow.toLocaleString("en-US")} (bars never assume below ${MIN_ASSUMED_WINDOW_TOKENS} tokens, #4079)`;
+                log("warn", `[${prepared.session.id}] egress window fuse profile: outbound body measures ~${fuseRawTokens.toLocaleString("en-US")} tokens (${measuredBreakdownClause(fuseMeasured.breakdown)}; the #554 meter) ${fuseWallClause} (model=${prepared.model ?? "unknown"}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative`);
                 log("info", `[${prepared.session.id}] egress window fuse profile (duplication): ${describeCoreTextDuplication(fuseMsgs)}`);
+                // #7273 diagnostics remain additive; #7537 keeps the upstream authoritative.
+                const topKeys = estimateRawBodyTopKeys(fuseMeasured.parsed);
+                const topKeysClause = topKeys.length > 0 ? measuredTopKeysClause(topKeys) : "(unparseable body)";
+                log("warn", `[${prepared.session.id}] egress window fuse profile top-level keys: ${topKeysClause}`);
             }
             const fuseBytes = estimateCoreMessagesUpperBytes(fuseMsgs);
             if (fuseBytes > Math.max(DOOMED_PROBE_ABSOLUTE_BYTES, fuseWindow * DOOMED_PROBE_BYTES_PER_TOKEN)) {
                 // #7537: byte-math profile over the local window bar — log and
                 // forward, same ruling as above.
-                log("warn", `[${prepared.session.id}] egress window fuse profile: outbound core text alone is ~${fuseBytes} bytes (≥ ~${Math.ceil(fuseBytes / DOOMED_PROBE_BYTES_PER_TOKEN)} tok at the densest observed density, #2122) vs the effective model window ${declaredWindow} (model=${prepared.model ?? "unknown"}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative`);
+                const fuseFloorTokens = Math.ceil(fuseBytes / DOOMED_PROBE_BYTES_PER_TOKEN);
+                const wallClause = operatorDeclared
+                    ? `vs the operator-declared model window ${declaredWindow} (compress.modelContextLimit, #5937)`
+                    : `vs the effective model window ${declaredWindow} (bars never assume below ${MIN_ASSUMED_WINDOW_TOKENS} tokens, #4079)`;
+                log("warn", `[${prepared.session.id}] egress window fuse profile: outbound core text alone is ~${fuseBytes} bytes (≥ ~${fuseFloorTokens} tok at the densest observed density, #2122) ${wallClause} (model=${prepared.model ?? "unknown"}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative`);
             }
         }
     }
@@ -1206,6 +1226,16 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             sentParsed = p && typeof p === "object" && !Array.isArray(p) ? (p as Record<string, unknown>) : null;
         } catch {
             sentParsed = null;
+        }
+        // #7589: per-top-level-field byte sizes for telemetry-bloat diagnosis —
+        // a body bloated by a non-prompt field (DSH's dsh_session_log) 413s with
+        // no log line naming the culprit field. Gated on total size (small bodies
+        // have no bloat to attribute, and the per-field re-serialization is
+        // O(body) work we don't pay for them); non-prompt fields are marked so
+        // the bloat is attributable to telemetry vs real model context.
+        if (sentParsed !== null && Buffer.byteLength(sentBody, "utf8") >= FIELD_SIZE_LOG_MIN_BYTES) {
+            const fieldSizes = formatForwardFieldSizes(sentParsed, prepared.protocol);
+            if (fieldSizes) log("info", `[${prepared.session.id}] [forward] field sizes: ${fieldSizes}`);
         }
         // Publish this send, not a historical usage baseline with a fresh timestamp.
         const est = outboundContextEstimates(prepared, sentBody, opts, upstreamUrl, sentParsed);
@@ -2345,13 +2375,15 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                     }
                     // #732/#821 applies to this pipe too (#871): the agent's own
                     // body, held here with its URL and headers, is re-issued once
-                    // when the turn completes with nothing visible.
+                    // when the turn completes with nothing visible. Opt-in via
+                    // degenerateRetry (default OFF): without it the empty turn
+                    // passes through unchanged and the pipe logs the not-armed note.
                     await pipePluginResponsesWithStrip(
                         pluginBody,
                         res,
                         prepared.session,
                         (msg) => log("info", `[${prepared.session.id}] ${msg}`),
-                        makeContinuationRefetch({
+                        opts.degenerateRetry === true ? makeContinuationRefetch({
                             protocol: "responses",
                             body,
                             model: throttleModel ?? prepared.google?.model,
@@ -2363,7 +2395,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                             log,
                             label: prepared.session.id,
                             nudges: degenerateRetryCfg?.nudges,
-                        }),
+                        }) : undefined,
                         targetOrigin,
                         absorbInstructed,
                         wireBodyText,
@@ -2394,14 +2426,14 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                     // #732/#821: the plugin pipe re-issues the agent's own body
                     // once when a turn ends with nothing visible (the render-tag
                     // echo case) — it holds the URL and headers, this is where
-                    // they live.
+                    // they live. Opt-in via degenerateRetry (default OFF).
                     await pipePluginChatWithStrip(
                         pluginBody,
                         res,
                         prepared.protocol,
                         prepared.session,
                         (msg) => log("info", `[${prepared.session.id}] ${msg}`),
-                        makeContinuationRefetch({
+                        opts.degenerateRetry === true ? makeContinuationRefetch({
                             protocol: prepared.protocol,
                             body,
                             model: throttleModel ?? prepared.google?.model,
@@ -2413,7 +2445,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                             log,
                             label: prepared.session.id,
                             nudges: degenerateRetryCfg?.nudges,
-                        }),
+                        }) : undefined,
                         targetOrigin,
                         absorbInstructed,
                         wireBodyText,
@@ -2558,7 +2590,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                     res,
                     undefined,
                     tagLog,
-                    makeContinuationRefetch({
+                    opts.degenerateRetry === true ? makeContinuationRefetch({
                         protocol: "responses",
                         body,
                         model: throttleModel ?? prepared.google?.model,
@@ -2570,7 +2602,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                         log,
                         label: prepared.session.id,
                         nudges: degenerateRetryCfg?.nudges,
-                    }),
+                    }) : undefined,
                     undefined,
                     undefined,
                     undefined,
@@ -2620,7 +2652,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                     res,
                     undefined,
                     tagLog,
-                    p.sidePassthrough ? undefined : makeContinuationRefetch({
+                    !p.sidePassthrough && opts.degenerateRetry === true ? makeContinuationRefetch({
                         protocol: "responses",
                         body,
                         model: throttleModel ?? p.google?.model,
@@ -2632,7 +2664,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                         log,
                         label: p.session.id,
                         nudges: degenerateRetryCfg?.nudges,
-                    }),
+                    }) : undefined,
                     undefined,
                     undefined,
                     undefined,
@@ -2648,7 +2680,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                     p.protocol,
                     undefined,
                     tagLog,
-                    p.sidePassthrough ? undefined : makeContinuationRefetch({
+                    !p.sidePassthrough && opts.degenerateRetry === true ? makeContinuationRefetch({
                         protocol: p.protocol,
                         body,
                         model: throttleModel ?? p.google?.model,
@@ -2661,7 +2693,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                         log,
                         label: p.session.id,
                         nudges: degenerateRetryCfg?.nudges,
-                    }),
+                    }) : undefined,
                     undefined,
                     undefined,
                     undefined,
@@ -2848,7 +2880,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             const loopBillingUpstream = route?.rewrittenUrl ?? (/^https?:\/\//i.test(req.url ?? "") ? req.url ?? undefined : opts.upstream);
             const loop = runCompressLoop(
                 responseBody,
-                { core, config, messages: prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages, compressMessages: prepared.originalMessages, session: prepared.session, reply, log: ctx.log, proxyUrl, skippedProxy, upstreamOrigin: targetOrigin, protocol: prepared.protocol, textProtocol, debug: opts.debug, refreshFolded, separatorSlots: () => loopSeparatorSlots, visibilityMarkers, dumpSse: loopDumpDir ? (name, stream) => dumpStreamToFile(stream, loopDumpDir, name) : undefined, imageLearn: { host: upstreamHost(loopBillingUpstream), fp: `${imageBillingFor(opts, loopBillingUpstream)}:${imageTokenCapFor(opts, loopBillingUpstream)}` } },
+                { core, config, degenerateRetry: opts.degenerateRetry === true, messages: prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages, compressMessages: prepared.originalMessages, session: prepared.session, reply, log: ctx.log, proxyUrl, skippedProxy, upstreamOrigin: targetOrigin, protocol: prepared.protocol, textProtocol, debug: opts.debug, refreshFolded, separatorSlots: () => loopSeparatorSlots, visibilityMarkers, dumpSse: loopDumpDir ? (name, stream) => dumpStreamToFile(stream, loopDumpDir, name) : undefined, imageLearn: { host: upstreamHost(loopBillingUpstream), fp: `${imageBillingFor(opts, loopBillingUpstream)}:${imageTokenCapFor(opts, loopBillingUpstream)}` } },
                 parsedReq,
                 // #3280: egress goes out enveloped via wireTransform, so every
                 // round-2+ response comes back enveloped too — unwrap at the loop's

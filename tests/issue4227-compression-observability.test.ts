@@ -32,7 +32,7 @@ import { ConfiguredSummaryPlan } from "../src/external-summary-runtime.js";
 //    offer (lastNudge) — same source/scope/moment the walk acted on, the
 //    same discipline the relay lane already follows (#2404).
 
-const NO_RANGES_REMAIN_TEXT = "No compressible ranges remain — the context is already at its minimum; continue the task without compressing.";
+const NO_RANGES_REMAIN_TEXT = "All compressible ranges offered this turn are folded — continue the task and do not re-issue compress(). This covers only the ranges you were offered, not a verdict that the session is at its minimum: the proxy's preflight pass keeps auto-compressing any residual overflow.";
 const RANGES_HEADER = "Current compressible ranges (use these refs exactly as listed):";
 
 type Ctx = Omit<RewriteCtx, "log"> & { log: (m: string) => void; logs: string[] };

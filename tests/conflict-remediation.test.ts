@@ -82,12 +82,16 @@ test("conflictRemediation: one line per known client, generic fallback for the r
     const ag = conflictRemediation("antigravity");
     assert.ok(ag.includes("not double compression"), ag);
     assert.ok(ag.includes("export --full"), ag);
+    const hm = conflictRemediation("hermes");
+    assert.ok(hm.includes("compression.enabled"), hm);
+    assert.ok(hm.includes("#7095"), hm);
+    assert.ok(hm.includes("fresh session"), hm);
     const gen = conflictRemediation(undefined);
     assert.ok(gen.includes("fresh session"), gen);
-    for (const c of ["dsh", "kimi", "hermes", "zcode", "gemini-cli"]) {
+    for (const c of ["dsh", "kimi", "zcode", "gemini-cli"]) {
         assert.equal(conflictRemediation(c), gen, `${c} falls back to the generic hint`);
     }
-    for (const c of ["opencode", "claude", "codex", "pi", "omp", "antigravity", undefined]) {
+    for (const c of ["opencode", "claude", "codex", "pi", "omp", "antigravity", "hermes", undefined]) {
         assert.ok(!conflictRemediation(c).includes("\n"), "hints render inline — one line only");
     }
 });
@@ -136,6 +140,7 @@ test("i18n: every conflict.hint.* key exists in BOTH locales; server map and web
         "conflict.hint.pi",
         "conflict.hint.omp",
         "conflict.hint.antigravity",
+        "conflict.hint.hermes",
         "conflict.hint.generic",
         "conflict.hint_more",
         "conflict.docs",
@@ -146,7 +151,7 @@ test("i18n: every conflict.hint.* key exists in BOTH locales; server map and web
         assert.ok(typeof zh === "string" && zh.length > 0, `zh-CN missing ${k}`);
         assert.ok(typeof en === "string" && en.length > 0, `en missing ${k}`);
     }
-    for (const c of ["opencode", "claude", "codex", "pi", "omp", "antigravity"]) {
+    for (const c of ["opencode", "claude", "codex", "pi", "omp", "antigravity", "hermes"]) {
         assert.ok(MESSAGES["zh-CN"][`conflict.hint.${c}`] && MESSAGES["en"][`conflict.hint.${c}`], `drift: ${c} missing from i18n`);
     }
 });
@@ -179,6 +184,10 @@ test("web hint block: one line per client, unknown → generic, capped at 3, doc
     assert.ok(out.includes("which set it for you"), "opencode-specific line");
     assert.ok(out.includes("the ledger is per-session"), "unknown client dsh → generic line");
     assert.ok(out.includes("Detecting other compression plugins (#1206)"), "docs pointer present");
+
+    const hm = f(["hermes"]);
+    assert.ok(hm.includes("compression.enabled"), "hermes-specific line");
+    assert.ok(hm.includes("#7095"), "hermes line cites the open ask");
 
     const many = f(["opencode", "claude", "codex", "pi"]);
     assert.ok(many.includes("aligns CLAUDE_CODE_AUTO_COMPACT_WINDOW automatically"), many);

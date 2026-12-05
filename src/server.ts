@@ -87,7 +87,7 @@ import { auditStartupSummaryCredentials } from "./external-summary-credentials.j
 import { applyRanges } from "./stream.js";
 import { attachSubagentSessions } from "./subagent-sessions.js";
 import { buildSessionCacheReport, handleAcpCache, learnedImageReserve, noteClientAbort, readKeySwitchStats, readModelSwitchStats, setEgressUsageSink, setEgressUsageStatsSink, settleUsageReport } from "./cache-ledger.js";
-import { extractBillingAttributionBlock, extractSummaryFromSse, preflightCompress, estimateCoreMessages, estimateCoreMessagesUpper, estimateCoreMessagesUpperBytes, describeCoreTextDuplication, estimateRawBodyTokens, estimateRawBodyBreakdown, type PreflightDeps, type PreflightResult, type RawBodyBreakdown } from "./preflight.js";
+import { extractBillingAttributionBlock, extractSummaryFromSse, preflightCompress, estimateCoreMessages, estimateCoreMessagesUpper, estimateCoreMessagesUpperBytes, describeCoreTextDuplication, estimateRawBodyTokens, estimateRawBodyBreakdown, type PreflightDeps, type PreflightResult, type RawBodyBreakdown, type RawBodyTopKey } from "./preflight.js";
 import { epochConfirmPending } from "./fold-reconcile.js";
 import { buildDecisionPrompt, buildDirectiveText, consumeFallback, DEFAULT_DECIDE_MAX_TOKENS, DECIDE_TIMEOUT_MS, extractDecisionText, ladderMode, parseDecision, recordDecision, resolveDecisionRange, type DecideConfig, type DecisionOutcome } from "./nudge-decide.js";
 import { gcConfigFromEnv, gcSessionFiles } from "./session-gc.js";
@@ -95,6 +95,8 @@ import { activeDumpDirs, dumpRetentionState, formatUnboundedDumpWarning, measure
 import { countImagesInParsedBody, countImagesInRawBody, imageTokensInRawBody, imageTokensInParsedBody, resolveImageBilling, upstreamHost, type ResolvedImageBilling } from "./image-tokens.js";
 import { APIG_RESIGN_HEADER, APIG_RESIGN_CREDENTIAL_HEADER, APIG_RESIGN_SCHEME, KNOWN_SIGNATURE_SCHEMES, clearSignedRefusal, decodeApigCredential, flushResignPending, inboundSignedScheme, readPendingRefusals, recordSignedRefusal, resignApig, signedRefusal, unresolvedRefusals, type ApigCredential } from "./apig-resign.js";
 import { renderUI, handleConfigGet, handleConfigPut, handleSummaryCredentialPut, buildOverview, buildSessionList, buildSessionPage, buildSessionDetail, hiddenEmptyCount } from "./web/index.js";
+import { configureChangelogProxy } from "./web/changelog.js";
+import { configureBlogRefreshProxy } from "./web/blog-refresh.js";
 import { reapOrphanBlocks } from "./orphan-gc.js";
 import { conflictScanEnabled, isDesignBenign, scanClientPlugins, sniffScanClient } from "./thirdparty-scan.js";
 import { clearConflictEvents, recordConflict, summarizeConflicts } from "./conflict-watch.js";
@@ -1287,6 +1289,9 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         exposureTimer.unref?.();
     }
     setMaskHostsEnabled(opts.maskHosts ?? true);
+    const webGithubProxyResolver = (url: string) => resolveProxy(opts.routes, opts.proxy, url, opts.auxProxyFallback ?? opts.proxyFallback);
+    configureChangelogProxy(webGithubProxyResolver);
+    configureBlogRefreshProxy(webGithubProxyResolver);
     if (opts.mitm.enabled) {
         // Non-loopback bind (--host 0.0.0.0 / LAN IP) opts into serving
         // remote clients: CONNECT is then allowed for non-loopback clients
@@ -4069,6 +4074,31 @@ export function buildWindowShrinkNote(args: {
     return head + `it was aligned down to codex's own window perception; set compress.modelContextLimit explicitly if your upstream serves the larger window.`;
 }
 
+/** #3663: label the wall the preflight fail-fast headline cites. When bili's own
+ *  output-headroom reservation (handle.ts rewrites modelContextLimit in place and
+ *  records NO shrink reason) is what sits between the cited wall and the model's
+ *  native window, name it as the effective INPUT budget and point at the setting
+ *  that controls it — calling that budget "the model window" made readers chase
+ *  model metadata instead of compress.outputHeadroomMaxPct / max_tokens. Every
+ *  other shape keeps today's wording byte-identical: operator/codex shrink reasons
+ *  carry their own notes (#736), and a wall strictly below config.modelContextLimit
+ *  means the stated-wall overflow arm (#3450) bound, not headroom. */
+export function buildEffectiveWallClause(args: {
+    limit: number;
+    configuredLimit: number;
+    nativeWindow?: number;
+    shrinkReason: "operator" | "codex" | undefined;
+}): string {
+    const { limit, configuredLimit, nativeWindow, shrinkReason } = args;
+    const headroomShrunk = shrinkReason === undefined
+        && nativeWindow !== undefined
+        && limit === configuredLimit
+        && configuredLimit < nativeWindow;
+    return headroomShrunk
+        ? `the effective input budget ${limit} (model window ${nativeWindow}, ${nativeWindow - configuredLimit} tokens reserved for model output via compress.outputHeadroomMaxPct)`
+        : `the model window ${limit}`;
+}
+
 // #5000/#4543: the core-text byte floor (estimateCoreMessagesUpperBytes) prices
 // only m.text — tools[], tool_calls[].function.arguments, the system prompt and
 // the JSON envelope are invisible to it, so a body can ride multi-MB over the
@@ -4085,22 +4115,44 @@ export function buildWindowShrinkNote(args: {
 interface MeasuredOutbound {
     tokens: number;
     breakdown: RawBodyBreakdown;
+    /** The parsed body the breakdown was computed on — lets a caller derive
+     *  the per-top-level-key view (#7273) without re-parsing. */
+    parsed: unknown;
 }
 
 // #5000 item 3: dimension clause for the measured-doom messages — which part
 // of the body carries the mass, so "trim the oversized content" tells the
 // operator WHERE (a 55.2 MiB #5000 body with 1.44 MiB of messages[] means the
-// mass is tools[], not a giant paste). #6844: `other` is a catch-all bucket —
-// when it is non-empty the clause also names the top-level field dominating
-// it, so the operator sees WHICH host-attached field is being metered without
-// manual arithmetic (the incident's 88%-`other` body took a body dump to
-// attribute).
+// mass is tools[], not a giant paste). #6844: `other` names its dominant
+// top-level field so the operator can identify host-attached mass.
+// #6876: name the Responses `input` bucket and its `encrypted_content`
+// sub-mass. Chat bodies keep the four-bucket clause; sizes only, no contents.
 export function measuredBreakdownClause(b: RawBodyBreakdown): string {
-    const top = b.otherTop[0];
-    const other = b.other > 0 && top
-        ? `other ~${b.other.toLocaleString("en-US")} (top field: ${top.field} ~${top.tokens.toLocaleString("en-US")})`
-        : `other ~${b.other.toLocaleString("en-US")}`;
-    return `messages ~${b.messages.toLocaleString("en-US")} · tools[] ~${b.tools.toLocaleString("en-US")} · system ~${b.system.toLocaleString("en-US")} · ${other}`;
+    const parts = [
+        `messages ~${b.messages.toLocaleString("en-US")}`,
+        `tools[] ~${b.tools.toLocaleString("en-US")}`,
+        `system ~${b.system.toLocaleString("en-US")}`,
+    ];
+    if (b.input > 0) {
+        parts.push(`input ~${b.input.toLocaleString("en-US")}` + (b.encryptedContent > 0 ? ` (enc ~${b.encryptedContent.toLocaleString("en-US")})` : ""));
+    }
+    parts.push(`other ~${b.other.toLocaleString("en-US")}`);
+    let s = parts.join(" · ");
+    // #6957: name up to three top-level fields carrying the other mass.
+    if (b.other > 0 && b.otherTop.length > 0) {
+        const top = b.otherTop.slice(0, 3).map((e) => `${e.field} ~${e.tokens.toLocaleString("en-US")}`).join(", ");
+        s += ` (other: ${top})`;
+    }
+    return s;
+}
+
+// #7273: per-top-level-key clause — the four-bucket "other" is a black box, so
+// when the egress fuse fires on mass that the contextView never counts, name
+// the offending field (key + bytes + est. tokens) instead of just "other".
+export function measuredTopKeysClause(keys: RawBodyTopKey[]): string {
+    return keys
+        .map((k) => `${k.key} ~${k.tokens.toLocaleString("en-US")}tok/~${k.bytes.toLocaleString("en-US")}B`)
+        .join(" · ");
 }
 
 export function measuredOutbound(prepared: { body: string | Buffer; parsedBody?: unknown; protocol?: WireProtocol }): MeasuredOutbound | undefined {
@@ -4117,7 +4169,7 @@ export function measuredOutbound(prepared: { body: string | Buffer; parsedBody?:
     // field (e.g. Responses `input` riding alongside OpenAI `messages`) is not
     // metered — the upstream never bills it, and counting it false-trips the fuse.
     const breakdown = estimateRawBodyBreakdown(parsed, prepared.protocol);
-    return { tokens: breakdown.total, breakdown };
+    return { tokens: breakdown.total, breakdown, parsed };
 }
 
 function responsesPreflightMeter(prepared: Prepared, limit: number) {
@@ -4151,6 +4203,11 @@ export async function preflightCompressIfNeeded(
     model: string | undefined,
     resolvedNativeWindow: number | undefined,
     windowShrinkReason: "operator" | "codex" | undefined,
+    // #5937: the operator's explicit compress.modelContextLimit for this request
+    // (post-self-heal, pre output-headroom), or undefined when no explicit
+    // setting exists. Metering bars judge it in preference to the raw native
+    // window; proven upstream evidence still clamps lower via `limit` (#5191).
+    operatorWindow: number | undefined,
     route: ReturnType<typeof resolveUpstream>,
     affinity: string | undefined,
     anonymous: boolean,
@@ -4492,6 +4549,10 @@ export async function preflightCompressIfNeeded(
         upstreamEndpoint: route?.rewrittenUrl,
         knownKeys: Object.keys(opts.routes),
     });
+    // #3663 / #7537: the headroom label also belongs on forward diagnostics now
+    // that a local estimate no longer refuses the payload. Keep other shapes unchanged.
+    const diagnosticWallClause = buildEffectiveWallClause({ limit, configuredLimit: config.modelContextLimit, nativeWindow: resolvedNativeWindow, shrinkReason: windowShrinkReason });
+    const effectiveBudgetNote = diagnosticWallClause.startsWith("the effective input budget") ? `; effective limit is ${diagnosticWallClause}` : "";
     const probeForEvidence = !growthArmed && !unknownBaseline && session.stats.lastInputTokens > 0 && baselineFloor <= 0 && prepared.processedMessages.length > 0;
     if (probeForEvidence && !wireMeter) {
         // #2490: mathematically-doomed probe guard. The forward-once below bets
@@ -4536,7 +4597,7 @@ export async function preflightCompressIfNeeded(
             // answer with its own real numbers; bili logs the local
             // measurement as evidence next to the passthrough (see the
             // upstream size-error annotation in relay.ts, same issue).
-            log("warn", `[${session.id}] preflight size profile: core text alone ~${coreTextBytes} bytes (≥ ~${Math.ceil(coreTextBytes / DOOMED_PROBE_BYTES_PER_TOKEN)} tok at the densest observed density, #2122) vs window ${limit} (model=${model}${trustedForward ? `; upstream reality ~${session.stats.lastInputTokens} tok, ${evidenceSource}` : ""}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative${shrinkNote}`);
+            log("warn", `[${session.id}] preflight size profile: core text alone ~${coreTextBytes} bytes (≥ ~${Math.ceil(coreTextBytes / DOOMED_PROBE_BYTES_PER_TOKEN)} tok at the densest observed density, #2122) vs window ${limit} (model=${model}${trustedForward ? `; upstream reality ~${session.stats.lastInputTokens} tok, ${evidenceSource}` : ""}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative${shrinkNote}${effectiveBudgetNote}`);
             log("info", `[${session.id}] preflight forward core-text profile: ${describeCoreTextDuplication(prepared.processedMessages)}`);
             return prepared;
         }
@@ -4627,9 +4688,12 @@ export async function preflightCompressIfNeeded(
         const imageNote = remainingImageTokens >= limit
             ? ` Images alone account for ~${remainingImageTokens} estimated tokens (≥ window ${limit}); reduce the remaining image payload or raise the window.`
             : "";
+        // #3663: label the cited wall by what actually set it (native window vs
+        // headroom-reserved effective input budget) instead of always "model window".
+        const wallClause = buildEffectiveWallClause({ limit, configuredLimit: config.modelContextLimit, nativeWindow: resolvedNativeWindow, shrinkReason: windowShrinkReason });
         const sizeClause = foldedTokens !== undefined && foldedTokens < tokenCount
-            ? `context ~${foldedTokens} tokens (down from ~${tokenCount} before preflight) exceeds the model window ${limit}`
-            : `context ~${tokenCount} tokens exceeds the model window ${limit}`;
+            ? `context ~${foldedTokens} tokens (down from ~${tokenCount} before preflight) exceeds ${wallClause}`
+            : `context ~${tokenCount} tokens exceeds ${wallClause}`;
         const rangesClause = rangesLeft !== undefined ? `, with ${rangesLeft} compressible range(s) still visible` : "";
         // #736: when the wall is bili's own shrunken window, say so — "raise the
         // model context window" otherwise sends operators to the upstream when
@@ -4746,6 +4810,7 @@ export async function preflightCompressIfNeeded(
         prompts: prepared.prompts ?? defaultPrompts,
         surface: prepared.surface,
         protocol: prepared.protocol,
+        renderTags: prepared.renderTags,
         billingBlock: prepared.anthropicBillingBlock,
         v1Meta,
         url: upstreamUrl,
@@ -4895,7 +4960,13 @@ export async function preflightCompressIfNeeded(
         // quotes the same scale as this fit and the pre-fold tokenCount — quoting
         // the raw size there claimed a sub-window number exceeds the window when k̂>1.
         foldedCalibratedSize = rebuiltCalibrated;
-        log("info", `[${session.id}] preflight compressed ${result.compressedRanges} range(s), ~${result.savedTokens} tokens saved (${tokenCount} → ${foldedCalibratedSize}) in ${Date.now() - started}ms`);
+        // #5022: result.savedTokens is the raw meter delta while the A→B pair
+        // prints on the calibrated scale — side by side they read as two
+        // different savings in one line (605,998 vs 673,512 net in the incident
+        // log). Headline the delta of the two printed figures; the meter value
+        // stays the #3444 benefit-gate input and is untouched here.
+        const calibratedSaved = Math.max(0, tokenCount - foldedCalibratedSize);
+        log("info", `[${session.id}] preflight compressed ${result.compressedRanges} range(s), ~${calibratedSaved} tokens saved (${tokenCount} → ${foldedCalibratedSize}) in ${Date.now() - started}ms`);
         fits = unknownBaseline ? result.fitsWindow : rebuiltCalibrated < limit;
         // #1820: anchor the meter to the rebuilt payload's measured size — the
         // rebuild request's own usage report (the only sample that can supersede
@@ -5136,8 +5207,19 @@ export async function preflightCompressIfNeeded(
     const deterministicExhaustion = f?.kind === "exhausted" && f.deterministic;
     const noUpstreamEvidence = session.stats.lastInputTokens <= 0 && statedWall <= 0 && deterministicExhaustion;
     const outboundCalibrated = foldedCalibratedSize ?? calibratedPayload;
-    const nativeFitAfterClamp = statedWall <= 0 && outboundBudgetTokens !== undefined && typeof resolvedNativeWindow === "number" && resolvedNativeWindow > 0
-        && outboundCalibrated + outboundBudgetTokens <= resolvedNativeWindow;
+    // #5937: the window the size-metering judgments run against. An explicit
+    // compress.modelContextLimit REPLACES the resolved native window (same
+    // substitution the judging chain above already applies via `limit`): a body
+    // over the operator's declared wall can never fit even when it fits the raw
+    // native window. Without an explicit setting this IS resolvedNativeWindow
+    // (or undefined) — behavior unchanged. Proven upstream evidence still wins:
+    // statedWall > 0 closes this arm entirely, and `limit` clamps every other
+    // judgment below (#5191).
+    const meteringWindow = typeof operatorWindow === "number" && operatorWindow > 0
+        ? operatorWindow
+        : typeof resolvedNativeWindow === "number" && resolvedNativeWindow > 0 ? resolvedNativeWindow : undefined;
+    const nativeFitAfterClamp = statedWall <= 0 && outboundBudgetTokens !== undefined && typeof meteringWindow === "number"
+        && outboundCalibrated + outboundBudgetTokens <= meteringWindow;
     // trustedForward joins the #3146/#4185 arms: for an identified session
     // with same-origin+model upstream reality, "still over window after
     // maximum folding" forwards the outbound instead of failing fast (the
@@ -5165,7 +5247,7 @@ export async function preflightCompressIfNeeded(
         const doomBytes = estimateCoreMessagesUpperBytes(outMsgs);
         if (doomBytes > Math.max(DOOMED_PROBE_ABSOLUTE_BYTES, limit * DOOMED_PROBE_BYTES_PER_TOKEN)) {
             // #7537: byte-math doom after maximum folding — forward anyway.
-            log("warn", `[${session.id}] core text alone is ~${doomBytes} bytes even after ${result.compressedRanges} fold(s) (≥ ~${Math.ceil(doomBytes / DOOMED_PROBE_BYTES_PER_TOKEN)} tok at the densest observed density vs window ${limit}, model=${model}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative${shrinkNote}`);
+            log("warn", `[${session.id}] core text alone is ~${doomBytes} bytes even after ${result.compressedRanges} fold(s) (≥ ~${Math.ceil(doomBytes / DOOMED_PROBE_BYTES_PER_TOKEN)} tok at the densest observed density vs window ${limit}, model=${model}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative${shrinkNote}${effectiveBudgetNote}`);
             log("info", `[${session.id}] preflight forward core-text profile: ${describeCoreTextDuplication(outMsgs)}`);
             return outbound;
         }
@@ -5180,7 +5262,7 @@ export async function preflightCompressIfNeeded(
             return outbound;
         } else {
             const viaNativeFit = nativeFitAfterClamp && !noUpstreamEvidence && !unknownBaseline;
-            log("info", `[${session.id}] payload still over window ${limit} by local estimate (~${Math.round(result.payloadEstimate)} tok, ${result.compressedRanges} range(s) folded) ${viaNativeFit ? `but the outbound view (~${Math.round(outboundCalibrated)} tok) + clamped output budget ${outboundBudgetTokens ?? 0} fits the native window ${resolvedNativeWindow}` : "with no upstream evidence"} — forwarding once for the upstream to arbitrate size before failing fast (#3146/#4185)`);
+            log("info", `[${session.id}] payload still over window ${limit} by local estimate (~${Math.round(result.payloadEstimate)} tok, ${result.compressedRanges} range(s) folded) ${viaNativeFit ? `but the outbound view (~${Math.round(outboundCalibrated)} tok) + clamped output budget ${outboundBudgetTokens ?? 0} fits the effective window ${meteringWindow}` : "with no upstream evidence"} — forwarding once for the upstream to arbitrate size before failing fast (#3146/#4185, #5937)`);
             return outbound;
         }
     }
@@ -5234,7 +5316,7 @@ export async function preflightCompressIfNeeded(
             return failFast(413, f?.detail ?? "the payload still exceeds the window after preflight compression — the upstream has already proved this wall and nothing more can fold", false, result.compressedRanges > 0 ? foldedCalibratedSize : undefined, result.rangesRemaining);
         }
         const fwdMsgs = outbound.processedMessages.length > 0 ? outbound.processedMessages : outbound.originalMessages;
-        log("warn", `[${session.id}] fold walk exhausted deterministically (nothing more can fold and the payload is still over window ${limit} by local estimate (~${Math.round(result.payloadEstimate)} tok, ${result.compressedRanges} range(s) folded) — no proven upstream wall on record — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative${shrinkNote}`);
+        log("warn", `[${session.id}] fold walk exhausted deterministically (nothing more can fold and the payload is still over window ${limit} by local estimate (~${Math.round(result.payloadEstimate)} tok, ${result.compressedRanges} range(s) folded) — no proven upstream wall on record — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative${shrinkNote}${effectiveBudgetNote}`);
         log("info", `[${session.id}] preflight forward core-text profile: ${describeCoreTextDuplication(fwdMsgs)}`);
         return outbound;
     }

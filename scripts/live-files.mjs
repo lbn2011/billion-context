@@ -114,6 +114,16 @@ export const LIVE_FILES = [
     // #4612: spawns an idle node child as the "other live process" fixture;
     // binds no ports, mkdtemp-isolated per test
     "tests/issue4612-gc-online-guard.test.ts",
+    // #1724/#3397/#4125: spawns `node --import tsx` writer children (one per
+    // simulated instance), a four-writer IPC read-barrier fan-out, and
+    // store-resolver children. Their sockets are stdio/IPC only — the journal
+    // is a filesystem protocol, so no zone band is needed; the entry exists for
+    // the spawn tripwire alone, like #3890. Concurrency reviewed: each test owns
+    // a `freshDir` mkdtemp state dir (the fan-out writers deliberately SHARE
+    // one journal dir — that is the race under test), the barrier is explicit
+    // IPC rather than sleeps, and nothing binds a port, so in-file tests are
+    // parallel-safe and the suite needs no serialization.
+    "tests/snapshot-journal.test.ts",
     // #5487: spawns a one-shot sealer child (process.execPath) against its own
     // mkdtemp dir to exercise concurrent sealing; no sockets are bound, so no
     // zone port band is needed — the entry is for the SPAWN_RE tripwire alone
@@ -141,6 +151,9 @@ export const LIVE_FILES = [
     // child binds no port and does no network I/O, so no zone band is needed —
     // the entry is for the tripwire alone, like #3890/#5114
     "tests/integrity-worker-stderr.test.ts",
+    // Routing parity forks an isolated proxy per arm; all sockets use listen(0),
+    // state uses the test sandbox, and each child exits before the next arm.
+    "tests/dsh-llm-stream-attribution.test.ts",
     // Real npm pack/install children use mkdtemp package fixtures and the
     // preload's per-process XDG roots; they bind no listener ports.
     "tests/pack-install.test.ts",
@@ -165,6 +178,11 @@ export const LIVE_FILES = [
     // One Linux-only Node child reads fixture system CAs and exits within 10s;
     // no child ports or network I/O. In-process HTTPS fixtures use listen(0).
     "tests/upstream-ca-default-trust.test.ts",
+    // #5236: spawns one bare `node -e` dummy child purely as a live PID holder
+    // for the <db>.lock fixtures — no ports, no servers, no network I/O,
+    // mkdtemp-isolated per test; the entry is for the SPAWN_RE tripwire alone,
+    // like #4612/#5046/B
+    "tests/issue5236-rm-vacuum-writer-guard.test.ts",
     // #7156: the close-time cache-refresh gate test spawns ONE bare `node -e`
     // dummy child purely as a live PID holder for the <db>.lock fixture — no
     // ports, no servers, mkdtemp-isolated per test, SIGKILL'd in t.after, so
@@ -184,6 +202,11 @@ export const LIVE_FILES = [
     // _setSpawnForTest). Both arms reset the module-level origin plane in
     // `finally`, so rows cannot leak into each other.
     "tests/issue7176-dead-attach-origin-release.test.ts",
+    // #7680: spawns one bare `node -e` dummy child purely as a live PID holder
+    // for the <db>.lock foreign-writer fixture — no ports, no servers,
+    // mkdtemp-isolated per test, SIGTERM'd in the finally block, so the zone
+    // band is irrelevant; the entry is for the tripwire, like #5046/#4612/#7156.
+    "tests/issue7680-wal-reclaim-guard.test.ts",
     // #8167: two real `node --import tsx` store children on one mkdtemp
     // index.db (cross-process lock ownership); binds no ports, no servers,
     // children SIGKILL'd in t.after, so the zone band is irrelevant — the

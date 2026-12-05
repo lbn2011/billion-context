@@ -302,6 +302,18 @@ entries:
     desc_ja: "匿名フォークは、フォークされたリクエストにソースコンテンツが完全に存在する親の圧縮ブロックを継承します。"
     site_en: "<code>forkAdoption</code> — adopt anonymous forks into their parent session (off by default)."
     site_zh: "<code>forkAdoption</code> —— 匿名 fork 会话并入父会话（默认关）。"
+  - key: degenerateRetry
+    type: boolean
+    default: "false"
+    env: BILI_DEGENERATE_RETRY
+    group: behavior
+    id: tt.degen
+    site_group: beh
+    desc_en: "Opt-in degenerate-turn continuation retry on the agent-facing plugin/proxy lanes (#732/#821/#2303): when a turn ends with zero visible output, re-issue the agent's own request once with a neutral continuation nudge appended; a second empty retry surfaces an in-band #870 error. The compress loop's internal retry is unaffected. Enable with degenerateRetry: true or env BILI_DEGENERATE_RETRY=1."
+    desc_zh: "代理对外车道上的退化轮续传重试（#732/#821/#2303，默认关）：一轮以零可见输出结束时，把客户端自己的请求附加中性续传提示后重发一次；重试仍为空则以带内 #870 错误收尾。压缩循环内部的重试不受此开关影响。用 degenerateRetry: true 或环境变量 BILI_DEGENERATE_RETRY=1 开启。"
+    desc_ja: "エージェント向けプラグイン/プロキシレーンでの opt-in 退化ターン継続リトライ（#732/#821/#2303）：ターンがゼロの可視出力で終わった場合、中立的な継続ナッジを付加してエージェント自身のリクエストを一度だけ再発行します。リトライ後も空だった場合はインバンドで #870 エラーで終了します。圧縮ループ内部のリトライは影響を受けません。degenerateRetry: true または環境変数 BILI_DEGENERATE_RETRY=1 で有効にします。"
+    site_en: "<code>degenerateRetry</code> — one-shot continuation retry for zero-output turns (off by default; BILI_DEGENERATE_RETRY=1 to enable)."
+    site_zh: "<code>degenerateRetry</code> —— 零输出轮的一次性续传重试（默认关；BILI_DEGENERATE_RETRY=1 开启）。"
   - key: autoModeForge.enabled
     type: boolean
     default: "true"
@@ -374,6 +386,13 @@ entries:
     desc_ja: "ベストエフォートのワイヤーレイヤープレフィックスキャッシュアンカー：クライアントが変更した場合でも、最初に確認されたヘッドシステムバイトを再送信します（プレーンプロキシレーンのみ）。"
     site_en: "<code>stableSystemAnchor</code> — best-effort wire-layer prefix-cache anchor (off; plain-proxy lanes)."
     site_zh: "<code>stableSystemAnchor</code> —— 线路层尽力而为的前缀缓存锚点（默认关；纯代理通道）。"
+  - key: degenerateRetry.exemptEnvelopes
+    type: "string[]"
+    default: "[\"task-notification\", \"system-reminder\"]"
+    group: behavior
+    desc_en: "Harness tag names that mark a background-event message. When the last user message of an outgoing plugin request is a pure background event — plain text made up solely of these envelopes (plus bili render tags and the harness tail line), nothing else — the degenerate-terminal empty-turn retry is skipped, because the model's empty turn IS the correct answer to a background event (#7235); whole-message match, so \"notification + human question\" still retries. Add tag names to extend the exemption (e.g. teammate-message); an empty or all-non-string list falls back to the default."
+    desc_zh: "标记后台事件消息的 harness 标签名。当出站插件请求的最后一条 user 消息是纯后台事件——仅由这些信封（外加 bili 渲染标签与 harness 尾行）组成的纯文本、别无其他——时，跳过空回合退避重试，因为模型的空回合就是对后台事件的正确答案（#7235）；整条消息匹配，所以「通知 + 人类提问」仍会重试。追加标签名可扩展豁免（如 teammate-message）；空列表或全非字符串列表回落到默认值。"
+    desc_ja: "バックグラウンドイベントメッセージをマークするハーネスタグ名。送信先プラグインリクエストの最後の user メッセージが純粋なバックグラウンドイベント（これらのエンベロープ＋bili レンダリングタグ＋ハーネスの末尾行のみで構成されるプレーンテキスト）の場合、空ターンの退避リトライをスキップします——バックグラウンドイベントに対するモデルの空ターンが正解だからです（#7235）。メッセージ全体のマッチングのため「通知＋人間の質問」は引き続きリトライします。タグ名を追加して対象を拡張可能（例: teammate-message）；空リストまたは全て非文字列のリストはデフォルトにフォールバックします。"
   - key: compat
     type: "{ roles?, dropFields?, streamErrorShape?, noCacheControl?, keepResponseId? }"
     default: "{} (disabled)"
@@ -436,9 +455,30 @@ entries:
     default: "{}"
     env: BILI_ALLOW_DSH_COMPACTION
     group: behavior
-    desc_en: "Section recognized but its former escape hatch is gone (#3666, superseding #2028): the allowDshCompaction key and the BILI_ALLOW_DSH_COMPACTION env var no longer exist — dsh native compaction is refused unconditionally by the wire guard on every lane. Leftover dsh.allowDshCompaction values are ignored with a one-time deprecation warning; apply host-side suppression instead (#3354/#2474). The live keys — dsh.authoredCompaction, dsh.contextTab, dsh.contextTabLabel — are documented in the following entries."
-    desc_zh: "段仍被识别，但其原逃生门已移除（#3666，取代 #2028）：allowDshCompaction 键与 BILI_ALLOW_DSH_COMPACTION 环境变量已不存在——dsh 原生压缩现在在所有线路上被无条件拒绝。遗留的 dsh.allowDshCompaction 取值会被忽略（一次性弃用警告）；请改用宿主侧抑制（#3354/#2474）。存活的键——dsh.authoredCompaction、dsh.contextTab、dsh.contextTabLabel——见接下来的条目。"
-    desc_ja: "セクションは認識されるが、従来のエスケープハッチは削除された（#3666、#2028 を代替）：`allowDshCompaction` キーおよび `BILI_ALLOW_DSH_COMPACTION` 環境変数はもはや存在しない — dsh ネイティブコンパクションは、すべてのレーンにおいてワイヤガードによって無条件に拒否される。残存する `dsh.allowDshCompaction` の値は、一度限りの非推奨警告とともに無視される；代わりにホスト側の抑制を適用すること（#3354/#2474）。ライブキー — `dsh.authoredCompaction`、`dsh.contextTab`、`dsh.contextTabLabel` — は以下のエントリに文書化されている。"
+    desc_en: "Section recognized but its former escape hatch is gone (#3666, superseding #2028): the allowDshCompaction key and the BILI_ALLOW_DSH_COMPACTION env var no longer exist — the wire guard refuses unmanaged native compaction. Explicit dsh.nativeCompactionModels rules coordinate host ownership and bypass that wire lane. Leftover dsh.allowDshCompaction values are ignored with a one-time deprecation warning; apply host-side suppression instead (#3354/#2474). The live keys — dsh.authoredCompaction, dsh.contextTab, dsh.contextTabLabel, dsh.settingsTab — are documented in the following entries."
+    desc_zh: "段仍被识别，但其原逃生门已移除（#3666，取代 #2028）：allowDshCompaction 键与 BILI_ALLOW_DSH_COMPACTION 环境变量已不存在——线级守卫拒绝未受管理的原生压缩。显式 dsh.nativeCompactionModels 规则协调宿主压缩归属并绕过该线路。遗留的 dsh.allowDshCompaction 取值会被忽略（一次性弃用警告）；请改用宿主侧抑制（#3354/#2474）。存活的键——dsh.authoredCompaction、dsh.contextTab、dsh.contextTabLabel、dsh.settingsTab——见接下来的条目。"
+    desc_ja: "セクションは認識されるが、従来のエスケープハッチは削除された（#3666、#2028 を代替）：`allowDshCompaction` キーおよび `BILI_ALLOW_DSH_COMPACTION` 環境変数はもはや存在しない — ワイヤガードは管理されていないネイティブコンパクションを拒否する。明示的な `dsh.nativeCompactionModels` ルールはホストの所有権を調整し、そのワイヤレーンをバイパスする。残存する `dsh.allowDshCompaction` の値は、一度限りの非推奨警告とともに無視される；代わりにホスト側の抑制を適用すること（#3354/#2474）。ライブキー — `dsh.authoredCompaction`、`dsh.contextTab`、`dsh.contextTabLabel`、`dsh.settingsTab` — は以下のエントリに文書化されている。"
+  - key: dsh.nativeCompactionModels
+    type: "{ provider?: string, model: string }[]"
+    default: "[]"
+    group: behavior
+    desc_en: "Opt selected DSH Web-preset models into native compaction (#6121). Exact provider ID is optional; model matches exactly or by a trailing * prefix, e.g. gpt-* or codex/gpt-*. Unmatched models keep bili. Requires a host restart. Native summaries bypass bili and host replacement generations isolate later bili state; see docs/dsh-native-compaction.md for supported profiles, handoff limits and update guidance."
+    desc_zh: "指定 DSH Web 预设中的模型使用原生压缩（#6121）。可选 provider 精确匹配；model 精确匹配或使用末尾 * 表示前缀，例如 gpt-*、codex/gpt-*。未匹配模型继续使用 bili，需重启宿主生效。原生摘要绕过 bili，宿主替换代数隔离后续 bili 状态；支持范围、切换边界和更新方式见 docs/dsh-native-compaction.zh-CN.md。"
+    desc_ja: "DSH Web プリセットの選択されたモデルをネイティブコンパクションに割り当てる（#6121）。正確な provider ID は任意；model は完全一致、または末尾 * の接頭辞で一致する（例：`gpt-*`、`codex/gpt-*`）。一致しないモデルは `bili` を維持する。宿主のリスタートが必要。ネイティブ要約は `bili` をバイパスし、宿主置換の世代は後続の `bili` 状態を分離する；対応プロファイル、引き渡し上限、更新ガイドは docs/dsh-native-compaction.md を参照。"
+  - key: dsh.nativeCompactionModels.model
+    type: string
+    default: "required per rule"
+    group: behavior
+    desc_en: "Each native-compaction rule's exact model ID or prefix ending in *. Display names and other wildcard forms are not accepted."
+    desc_zh: "每条原生压缩规则的模型 ID，精确匹配或末尾 * 前缀匹配，不使用显示名或其他通配形式。"
+    desc_ja: "各ネイティブコンパクションルールの正確なモデル ID、または末尾 * で終わる接頭辞。表示名やその他のワイルドカード形式は受け入れられない。"
+  - key: dsh.nativeCompactionModels.provider
+    type: string
+    default: "omitted (all providers)"
+    group: behavior
+    desc_en: "Optional exact DSH provider ID restricting one native-compaction model rule."
+    desc_zh: "可选的 DSH 供应商 ID，精确限定该条原生压缩模型规则。"
+    desc_ja: "ネイティブコンパクションのモデルルールを 1 つに制限する、任意の正確な DSH provider ID。"
   - key: dsh.authoredCompaction
     type: boolean
     default: "true (on, #3901 flip)"
@@ -452,16 +492,24 @@ entries:
     default: "true"
     env: BILI_DSH_CONTEXT_TAB
     group: behavior
-    desc_en: "Registers the DSH top-bar 「上下文」/「Context」 conversation tab at all (#3862/#4237): false removes ONLY that tab — compression, the settings section and every other surface keep working. Hiding never disables compression; the ledger stays reachable via the settings section (会话 subpage), the plugin bundle config face, the Web UI and the /acp command. Takes effect on the next page load / dsh restart (slot registration happens at page load); default true = today's behavior unchanged."
-    desc_zh: "是否注册 DSH 顶栏「上下文」会话标签页（#3862/#4237）：false 只移除该标签页——压缩、设置页一节及其余所有入口不受影响。隐藏绝不关闭压缩；账本仍可从设置页（会话子页）、插件 bundle 配置面、Web UI 与 /acp 命令查看。下次页面加载 / dsh 重启生效（槽位注册发生在页面加载时）；默认 true = 现状不变。"
-    desc_ja: "DSH トップバーの「上下文」/「Context」会話タブを登録する（#3862/#4237）：`false` にすると、そのタブのみが削除される — コンプレッション、設定セクション、その他のすべてのサーフェスは引き続き動作する。非表示にしてもコンプレッションは無効にならない；台帳は設定セクション（会话 サブページ）、プラグインバンドル設定フェイス、Web UI、および `/acp` コマンド経由で引き続きアクセス可能。次のページ読み込み / dsh リスタート時に有効になる（スロット登録はページ読み込み時に発生）；デフォルト `true` = 現在の動作は変更なし。"
+    desc_en: "Registers the DSH top-bar conversation tab at all (#3862/#4237, default name \"billion-context\"): false removes ONLY that tab — compression, the settings section and every other surface keep working. Hiding never disables compression; the ledger stays reachable via the settings section (会话 subpage), the plugin bundle config face, the Web UI and the /acp command. Takes effect on the next page load / dsh restart (slot registration happens at page load); default true = today's behavior unchanged."
+    desc_zh: "是否注册 DSH 顶栏会话标签页（#3862/#4237，默认名 \"billion-context\"）：false 只移除该标签页——压缩、设置页一节及其余所有入口不受影响。隐藏绝不关闭压缩；账本仍可从设置页（会话子页）、插件 bundle 配置面、Web UI 与 /acp 命令查看。下次页面加载 / dsh 重启生效（槽位注册发生在页面加载时）；默认 true = 现状不变。"
+    desc_ja: "DSH トップバーの会話タブ（デフォルト名 \"billion-context\"）を登録する（#3862/#4237）：`false` にすると、そのタブのみが削除される — コンプレッション、設定セクション、その他のすべてのサーフェスは引き続き動作する。非表示にしてもコンプレッションは無効にならない；台帳は設定セクション（会话 サブページ）、プラグインバンドル設定フェイス、Web UI、および `/acp` コマンド経由で引き続きアクセス可能。次のページ読み込み / dsh リスタート時に有効になる（スロット登録はページ読み込み時に発生）；デフォルト `true` = 現在の動作は変更なし。"
   - key: dsh.contextTabLabel
     type: string
-    default: "unset (built-in 「上下文」/「Context」)"
+    default: "unset (shows \"billion-context\")"
+    default_zh: "未设置（显示 \"billion-context\"）"
     group: behavior
-    desc_en: "Custom display name for the DSH top-bar Context tab (#4237), e.g. \"压缩账本\" when another plugin (dsh-context) owns the name 「上下文」. Trimmed non-empty string wins over the built-in label; blank or absent falls back to the built-in. File-only tier (display preference, no env knob per #2030). Default unset = built-in label unchanged."
-    desc_zh: "DSH 顶栏上下文标签页的自定义显示名（#4237），例如另一插件（dsh-context）已占用「上下文」时改为\"压缩账本\"。去空白后的非空字符串优先于内置名；留空或缺省回退内置名。仅文件层（显示偏好，按 #2030 不设 env 开关）。默认缺省 = 内置名不变。"
-    desc_ja: "DSH トップバーの Context タブのカスタム表示名（#4237）、例：別のプラグイン（dsh-context）が「上下文」の名前を所有している場合の \"压缩账本\"。トリムされた空でない文字列が組み込みラベルに優先される；空白または未設定の場合は組み込みにフォールバック。ファイル専用ティア（表示設定、#2030 に従い環境変数なし）。デフォルト未設定 = 組み込みラベルは変更なし。"
+    desc_en: "Custom display name for the DSH top-bar conversation tab (#4237), e.g. \"压缩账本\" when another plugin occupies the name. Trimmed non-empty string wins over the default display name \"billion-context\"; blank or absent shows the default. File-only tier (display preference, no env knob per #2030)."
+    desc_zh: "DSH 顶栏会话标签页的自定义显示名（#4237），例如另一插件已占用「上下文」时改为\"压缩账本\"。去空白后的非空字符串优先于默认显示名 \"billion-context\"；留空或缺省显示默认名。仅文件层（显示偏好，按 #2030 不设 env 开关）。"
+    desc_ja: "DSH トップバーの会話タブのカスタム表示名（#4237）、例：別のプラグインが名前を占有している場合の \"压缩账本\"。トリムされた空でない文字列がデフォルト表示名 \"billion-context\" に優先される；空白または未設定の場合はデフォルト名を表示。ファイル専用ティア（表示設定、#2030 に従い環境変数なし）。"
+  - key: dsh.settingsTab
+    type: boolean
+    default: "true"
+    group: behavior
+    desc_en: "Registers the bili section on the DSH settings page (#6436): false removes ONLY that navigation entry — compression, the Context tab, the plugin bundle config face and the Web UI keep working, so the panel stays reachable from the plugin detail page and the bili Web UI. Takes effect on the next page load / dsh restart (slot registration happens at page load). File-only tier (display preference, no env knob per #2030). Default true = today's behavior unchanged."
+    desc_zh: "是否在 DSH 设置页注册 bili 一节（#6436）：false 只移除该导航入口——压缩、上下文标签页、插件 bundle 配置面与 Web UI 均不受影响，设置面板仍可从插件详情页与 bili Web UI 打开。下次页面加载 / dsh 重启生效（槽位注册发生在页面加载时）。仅文件层（显示偏好，按 #2030 不设 env 开关）。默认 true = 现状不变。"
+    desc_ja: "DSH 設定ページの bili セクションを登録する（#6436）：`false` にすると、そのナビゲーションエントリのみが削除される — コンプレッション、Context タブ、プラグインバンドル設定フェイス、Web UI は引き続き動作し、パネルはプラグイン詳細ページと bili Web UI から引き続きアクセス可能。次のページ読み込み / dsh リスタート時に有効になる（スロット登録はページ読み込み時に発生）。ファイル専用ティア（表示設定、#2030 に従い環境変数なし）。デフォルト `true` = 現在の動作は変更なし。"
   - key: resign
     type: "scheme → { enabled?, passthrough?, credentialRef? }"
     default: "{} (armed; built-in scheme sdk-hmac-sha256)"

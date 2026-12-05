@@ -521,3 +521,94 @@ for (const mode of ["legacy", "full"] as const) {
         });
     }
 }
+
+
+test("S20: deferred alignment keeps legacy refs when mapped ids own no rows (#5599 folded-tail import)", async () => {
+    const refOf = (i: number): string => `m${String(i).padStart(5, "0")}`;
+    const idOf = (i: number): string => (i <= 6 ? `o${i}` : `t${i - 6}`);
+
+    const dir = join(testRoot, `s16-${Math.random().toString(36).slice(2)}`);
+    const { SessionStore, _setStoreForTest } = await import("../src/persist.ts");
+    try {
+        // Imported collapsed ledger: o1..o6 are folded (bindings live in the
+        // ref ledger, NO message rows), t1..t3 are the resident tail re-based
+        // at seq 0..2, and the saved summary cites m00001. Seeded exactly like
+        // an import does — one ingest of the record as-is.
+        const legacy = legacyLike("pr3-folded-tail", [msg("t1", "assistant"), msg("t2"), msg("t3")]);
+        const byRaw: Record<string, string> = {};
+        const byRef: Record<string, string> = {};
+        for (let i = 1; i <= 9; i++) {
+            byRaw[idOf(i)] = refOf(i);
+            byRef[refOf(i)] = idOf(i);
+        }
+        legacy.state.messageRefs = { byRaw, byRef };
+        legacy.state.blocks = [{
+            blockId: "b1",
+            runId: "r1",
+            tier: 1,
+            summary: "Earlier evidence: m00001.",
+            directMessageIds: ["o1", "o2", "o3", "o4", "o5", "o6"],
+            effectiveMessageIds: ["o1", "o2", "o3", "o4", "o5", "o6"],
+            directBlockIds: [],
+            compressedTokens: 60,
+            createdAt: Date.now(),
+            survivedCount: 0,
+            generation: "young",
+            active: true,
+            startRef: "m00001",
+            endRef: "m00006",
+        }];
+        legacy.state.deadRefs = ["m00001", "m00002", "m00003", "m00004", "m00005", "m00006"];
+        const st = UnifiedStore.open(join(dir, "index.db"), undefined as never) as unknown as UnifiedStore;
+        st.ingestSession(planIngest(legacy));
+        st.close();
+
+        // Cold load from the index alone (fresh store over the same dir).
+        const store = new SessionStore({ enabled: true, dir, debounceMs: 0 });
+        _setStoreForTest(store);
+        const reloaded = store.loadSync("pr3-folded-tail");
+        assert.ok(reloaded, "session loads from the index");
+        // #5608-D: alignment runs from the post-fold save, not at cold load.
+        (reloaded as { pendingLedgerAlign?: boolean }).pendingLedgerAlign = true;
+        assert.ok(store.flushSync(reloaded!), "post-fold save commits");
+        for (let i = 1; i <= 9; i++) {
+            assert.equal(reloaded!.state.messageRefs.byRaw[idOf(i)], refOf(i), `${idOf(i)} keeps its legacy ref`);
+        }
+        assert.notEqual((reloaded!.state as { refLedgerAligned?: boolean }).refLedgerAligned, true, "incomplete ledger: alignment skipped");
+        assert.equal(reloaded!.restampSuperseded, undefined);
+        // Stable citation ownership survives without any live CCR store.
+        assert.equal(reloaded!.state.messageRefs.byRef["m00001"], "o1");
+        assert.equal(reloaded!.state.messageRefs.byRef["m00007"], "t1");
+        assert.match(reloaded!.state.blocks[0]!.summary, /m00001/);
+        store.closeQuietly();
+
+        // Control: the SAME ref map over a COMPLETE ledger (every mapped id
+        // owns a live row) must still align — here it converges to a no-op,
+        // proving the guard discriminates on row coverage, not on folds.
+        const dir2 = join(testRoot, `s16c-${Math.random().toString(36).slice(2)}`);
+        try {
+            const complete = legacyLike("pr3-complete", Array.from({ length: 9 }, (_, k) => msg(idOf(k + 1))));
+            complete.state.messageRefs = { byRaw, byRef };
+            const st2 = UnifiedStore.open(join(dir2, "index.db"), undefined as never) as unknown as UnifiedStore;
+            st2.ingestSession(planIngest(complete));
+            st2.close();
+            const store2 = new SessionStore({ enabled: true, dir: dir2, debounceMs: 0 });
+            _setStoreForTest(store2);
+            const aligned = store2.loadSync("pr3-complete");
+            assert.ok(aligned, "complete-ledger session loads");
+            (aligned as { pendingLedgerAlign?: boolean }).pendingLedgerAlign = true;
+            assert.ok(store2.flushSync(aligned!), "post-fold save commits");
+            assert.equal((aligned!.state as { refLedgerAligned?: boolean }).refLedgerAligned, true, "complete ledger still aligns");
+            for (let i = 1; i <= 9; i++) {
+                assert.equal(aligned!.state.messageRefs.byRaw[idOf(i)], refOf(i), `${idOf(i)} already at seq+1 — no-op alignment`);
+            }
+            store2.closeQuietly();
+        } finally {
+            _setStoreForTest({} as never);
+            rmSync(dir2, { recursive: true, force: true });
+        }
+    } finally {
+        _setStoreForTest({} as never);
+    }
+    rmSync(dir, { recursive: true, force: true });
+});

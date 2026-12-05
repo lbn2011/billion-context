@@ -1,10 +1,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { SessionStore, storageStatusLabel } from "../src/persist.ts";
 import { UnifiedStore } from "../src/storage/store.ts";
+// Strict SQL reads verify every original against its sha256 key, so the
+// grafted stores use real content hashes.
+const sha256 = (text: string): string => createHash("sha256").update(text, "utf8").digest("hex");
+const H1 = sha256("THE ORIGINAL LONG TEXT");
+const H2 = sha256("SHADOW WRITE");
 
 
 /**

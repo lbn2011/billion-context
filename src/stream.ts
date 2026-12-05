@@ -292,8 +292,13 @@ function substrateDestructionPauseParagraph(n: number): string {
 // parse are never refused here (see applyRanges), so the #2432 substrate
 // recovery step — acp_status once, then ONE live range — still goes through
 // and can clear the breaker.
-function armedRefusalReceipt(n: number, decayMinutes: number): string {
-    return `[Compression refused: this call carried no usable ranges and the compress circuit breaker is still armed (${n} consecutive failures) — while it stays armed, repeat parse-failure lectures are withheld. Format reminder: 'content' is ONE string holding every range — each block starts with its 'mNNNNN–mNNNNN optional topic' header line followed by its summary markdown, using refs from your visible history. The breaker disarms on one substantial fold (a trivial one that saves almost nothing does not count) or ${decayMinutes} minutes without a failing call. Continue your task without compressing.]`;
+function armedRefusalReceipt(n: number, decayMinutes: number, cause?: string): string {
+    // #7821: the specific cause (invalidReasons[0]) was withheld while armed, so
+    // the model never saw WHY the call failed and kept retrying the same shape.
+    // Include the first reason (already truncated to 160 chars by the caller) so
+    // the model can self-correct even while the breaker is armed.
+    const causeNote = cause ? ` Last failure: ${cause}.` : "";
+    return `[Compression refused: this call carried no usable ranges and the compress circuit breaker is still armed (${n} consecutive failures)${causeNote} — while it stays armed, repeat parse-failure lectures are withheld. Format reminder: 'content' is ONE string holding every range — each block starts with its 'mNNNNN–mNNNNN optional topic' header line followed by its summary markdown, using refs from your visible history. The breaker disarms on one substantial fold (a trivial one that saves almost nothing does not count) or ${decayMinutes} minutes without a failing call. Continue your task without compressing.]`;
 }
 
 // #8193: short refusal for GATE-REJECTED receipts (the ranges parsed, the
@@ -517,6 +522,9 @@ function scrubKernelRetryGuidance(errs: string): string {
     return out;
 }
 
+// The published kernel used "every ref" for the same range-level rejection.
+const UNKNOWN_ENDPOINT_DIAGNOSTIC = /(?:at least one endpoint|every ref) is unknown to this session/;
+
 /** #2360 §2.4: name the failure class so model and user can tell at a glance
  *  who owns the fix — stale refs (transient), an already-covered range
  *  (nothing to do), or a destroyed substrate (host-native compaction landed
@@ -533,7 +541,7 @@ function compressFailureCause(errs: string, session: Session): string {
     // #3302: "unknown" now covers three sub-cases (earlier generation, typo,
     // sparse-space gap) — name the class honestly; the prefix stays stable for
     // downstream startsWith matching (acp_status verdict sections).
-    if (errs.includes("every ref is unknown to this session")) return "stale-ref — the refs do not exist in this session's ref space (another generation, a typo, or pruned gaps)";
+    if (UNKNOWN_ENDPOINT_DIAGNOSTIC.test(errs)) return "stale-ref — the failing endpoints do not exist in this session's ref space (another generation, a typo, or pruned gaps)";
     if (errs.includes("covered by active block")) return "covered-by-block — nothing new to fold in that window";
     return "";
 }
@@ -652,7 +660,7 @@ export function effectiveCompressedDetail(
  *  every requested ref sits above the frontier, #2146's note already names
  *  the earlier-generation cause. */
 export function rebaseNote(session: Session, errs: string, beyond: string): string {
-    if (beyond !== "" || !errs.includes("every ref is unknown to this session")) return "";
+    if (beyond !== "" || !UNKNOWN_ENDPOINT_DIAGNOSTIC.test(errs)) return "";
     if (typeof session.metadata.nativeCompactionAt !== "number") return "";
     return ` This session was rebased (host-native compaction) — refs minted before the rebase no longer resolve and no retry can revive them.`;
 }
@@ -789,7 +797,11 @@ function droppedEntriesNote(diagnostics: CompressParseDiagnostics): string {
 // Silence after success is not a stop signal — models extrapolate ghost endIds
 // past the session tail and burn a round on kernel rejection. Wording is
 // verbatim pi-side so both hosts speak the same contract.
-const NO_RANGES_REMAIN_TEXT = "No compressible ranges remain — the context is already at its minimum; continue the task without compressing.";
+// #4228 SD2: this stop signal fires when the prepare-time OFFER list is exhausted
+// (#2404 pins it to the pre-fold offer, never a live recompute), so it may only
+// assert that local fact — claiming the whole context is "at its minimum" contradicts
+// preflight's fresh viable-range count whenever unoffered foldable ranges remain.
+const NO_RANGES_REMAIN_TEXT = "All compressible ranges offered this turn are folded — continue the task and do not re-issue compress(). This covers only the ranges you were offered, not a verdict that the session is at its minimum: the proxy's preflight pass keeps auto-compressing any residual overflow.";
 // #4331 / pi #521 anti-nag rule: below this TOTAL uncovered mass the receipt
 // keeps the legacy wording — small leftovers outside the offer must not re-nag
 // on every fold. Material leaks (the #4331 class: tens of K tokens raw) override it.
@@ -1424,7 +1436,7 @@ export function refLedgerConflictRefusal(ctx: RewriteCtx): ProxyToolResult | und
     return undefined;
 }
 
-export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: RewriteCtx, opts?: { loopTracking?: boolean }): ProxyToolResult {
+export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: RewriteCtx, opts?: { loopTracking?: boolean; roundBefore?: number }): ProxyToolResult {
     // #2146: preflight overflow-compress is bili's OWN internal lane — its
     // failures have separate reporting (noteSkip) and must not arm the
     // model-facing circuit breaker on attempts the model never made.
@@ -1541,6 +1553,15 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                     ? "Do not retry the same corrupt byte string — re-issue the call as one well-formed JSON object."
                     : "Fix the argument shape against the format below instead of re-issuing the same malformed call.",
         );
+        // #7821: if the breaker is already armed, this is a refusal, not a new
+        // failure — don't count it toward the streak (it would re-arm the decay
+        // timer and hide the cause). Return the armed refusal with the specific
+        // cause instead.
+        if (trackLoop && compressBreakerArmed(ctx.session)) {
+            const armedDetail = compressBreakerDetail(ctx.session)!;
+            ctx.log(`[acp-proxy: parse-failure receipt collapsed to short refusal (breaker already armed, n=${armedDetail.n}, kind=${diagnostics.kind})`);
+            return compressResult(armedRefusalReceipt(armedDetail.n, armedDetail.decayMinutes, reasons[0]), "refused", 0, `parse:${diagnostics.kind}`);
+        }
         const loopGuard = trackLoop ? noteCompressLoopFailure(ctx, parseKey) : "";
         // #4812: enforce the armed breaker on parse-failure receipts — see
         // armedRefusalReceipt for the invariants (arm-moment receipt unchanged;
@@ -1549,7 +1570,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         const armedDetail = trackLoop ? compressBreakerDetail(ctx.session) : undefined;
         if (armedDetail !== undefined && armedDetail.n > COMPRESS_LOOP_THRESHOLD) {
             ctx.log(`[acp-proxy: parse-failure receipt collapsed to short refusal (breaker armed, n=${armedDetail.n}, kind=${diagnostics.kind})`);
-            return compressResult(armedRefusalReceipt(armedDetail.n, armedDetail.decayMinutes), "refused", 0, `parse:${diagnostics.kind}`);
+            return compressResult(armedRefusalReceipt(armedDetail.n, armedDetail.decayMinutes, reasons[0]), "refused", 0, `parse:${diagnostics.kind}`);
         }
         // Repeat-parse-failure collapse: from the 2nd identical parse failure
         // on, the full format lecture + eligibility list re-appends ~200 words
@@ -1937,7 +1958,21 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             const dropped = droppedEntriesNote(diagnostics);
             const specKey = normalizedSpecKey(ranges);
             const repeatGuard = recordCompressFailure(ctx.session, specKey);
-            const loopGuard = trackLoop ? noteCompressLoopFailure(ctx, specKey, errs) : "";
+            // #7821: if the breaker is already armed, this is a refusal, not a
+            // new failure — don't count it toward the streak (it would re-arm the
+            // decay timer). Return the full receipt with the pause paragraph
+            // (same as before) but don't increment n or refresh lastAt, so the
+            // decay can actually elapse.
+            let loopGuard: string;
+            if (trackLoop && compressBreakerArmed(ctx.session)) {
+                const armedDetail = compressBreakerDetail(ctx.session)!;
+                const cause = compressFailureCause(errs, ctx.session);
+                loopGuard = cause.startsWith("substrate-destruction")
+                    ? substrateDestructionPauseParagraph(armedDetail.n)
+                    : loopNoisePauseParagraph(armedDetail.n);
+            } else {
+                loopGuard = trackLoop ? noteCompressLoopFailure(ctx, specKey, errs) : "";
+            }
             const beyond = beyondFrontierNote(ctx.session.state, ranges);
             const clamp = frontierClampNote(ctx.session.state, ranges, beyond);
             // #2146: once the breaker arms, the diagnostic hint cluster it used
@@ -2056,7 +2091,20 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // from the residual chars/4-vs-BPE estimator factor without a second trip.
         let rawViewTokens = 0;
         for (const m of ctx.compressMessages ?? ctx.messages) rawViewTokens += countMessageTokens(m);
-        const shrinkRatio = viewTokens > 0 ? Math.min(1, r.tokensCompressed / viewTokens) : 0;
+        // #4228 SD1: a multi-fold round (preflight commitFold) calls this once per
+        // range against the SAME stale ctx.messages, so the single-fold delta below
+        // understates the running payload on every line after the first (the #4224
+        // "shrink 0% … postCtx≈14.5M" lines). Preflight passes its own maintained
+        // currentTokens (token scale only — the caller gates on baselineKnown) as
+        // roundBefore; netting this fold against it yields each line's honest running
+        // remainder. The model-tool lane never passes it (one call already sums every
+        // range into r.tokensCompressed), so its #1911 same-space gross-over-view
+        // ratio stays byte-identical.
+        const roundBefore = typeof opts?.roundBefore === "number" && opts.roundBefore > 0 ? opts.roundBefore : null;
+        const newSummaryTok = res.state.blocks.reduce((n, b) => n + (!beforeIds.has(b.blockId) && b.active ? defaultCountTokens(b.summary) : 0), 0);
+        const baseTokens = roundBefore ?? viewTokens;
+        const removed = roundBefore !== null ? Math.max(0, r.tokensCompressed - newSummaryTok) : r.tokensCompressed;
+        const shrinkRatio = baseTokens > 0 ? Math.min(1, removed / baseTokens) : 0;
         const foldPoint = [...ranges].sort((a, b) => refNum(a.startRef) - refNum(b.startRef))[0]?.startRef ?? "unknown";
         ctx.session.lastCompress = { at: Date.now(), shrinkRatio, foldPoint, blocks: r.blocksCreated, tokensCompressed: r.tokensCompressed };
         ctx.session.stats.pendingFoldUsage = true;
@@ -2088,8 +2136,9 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             if (t !== undefined) coveredTok += t;
             else clientPruned++;
         }
-        const postCtx = Math.max(0, viewTokens - coveredTok);
-        const cumSaved = Math.max(0, viewTokens - postCtx);
+        const coveredPostCtx = Math.max(0, viewTokens - coveredTok);
+        const postCtx = roundBefore !== null ? Math.max(0, baseTokens - removed) : coveredPostCtx;
+        const cumSaved = Math.max(0, viewTokens - coveredPostCtx);
         const cumShrinkRatio = viewTokens > 0 ? Math.min(1, cumSaved / viewTokens) : 0;
         const ceiling = postCtx > 0 ? Math.floor((100 * anchorTok) / postCtx) : 0;
         // #8219: in the client-native-fold lane (#1685) the client deletes the
@@ -2100,14 +2149,15 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // covered tokens (the two rows answer "how much is on the wire vs how
         // much the client already pruned").
         const prunedNote = clientPruned > 0 ? ` · client-pruned ${clientPruned} covered id(s) off the wire (native-fold lane, cumulative ratio reads on-wire only)` : "";
-        ctx.log(`[acp-compress-obs] shrink ${Math.round(shrinkRatio * 100)}% this-fold (~${r.tokensCompressed}/${viewTokens} tok) · cumulative ${Math.round(cumShrinkRatio * 100)}% (~${cumSaved}/${viewTokens} tok on-wire covered)${prunedNote} foldPoint=${foldPoint} blocks=${r.blocksCreated} anchor≈${anchorTok} tok (${activeBlockCount} active blocks, sys excluded) postCtx≈${postCtx} → next-request cache ceiling ≥${ceiling}%`);
+        const ratioDetail = roundBefore !== null ? `~${removed}/${baseTokens} tok (round)` : `~${r.tokensCompressed}/${viewTokens} tok`;
+        ctx.log(`[acp-compress-obs] shrink ${Math.round(shrinkRatio * 100)}% this-fold (${ratioDetail}) · cumulative ${Math.round(cumShrinkRatio * 100)}% (~${cumSaved}/${viewTokens} tok on-wire covered)${prunedNote} foldPoint=${foldPoint} blocks=${r.blocksCreated} anchor≈${anchorTok} tok (${activeBlockCount} active blocks, sys excluded) postCtx≈${postCtx} → next-request cache ceiling ≥${ceiling}%`);
         // #1911: a fold covering most of the live context is a degenerate reset —
         // legitimate as a marathon-session strategy, but it rewrites the whole
         // prefix and leaves only the anchor summaries. Hosts need a
         // machine-greppable marker to audit/penalize it (the obs line alone is
         // indistinguishable from a normal fold's).
         if (shrinkRatio >= DEGENERATE_FOLD_COVERAGE) {
-            ctx.log(`[warn: degenerate-fold] [acp-compress-obs] covers ${Math.round(shrinkRatio * 100)}% of the live context (~${r.tokensCompressed}/${viewTokens} tok) leaving ${activeBlockCount} active block(s), anchor≈${anchorTok} tok — the whole prefix rewrites and the prefix cache restarts from scratch on the next request`);
+            ctx.log(`[warn: degenerate-fold] [acp-compress-obs] covers ${Math.round(shrinkRatio * 100)}% of the live context (${ratioDetail}) leaving ${activeBlockCount} active block(s), anchor≈${anchorTok} tok — the whole prefix rewrites and the prefix cache restarts from scratch on the next request`);
         }
         // #800: feed the cache ledger — the next request's usage report will
         // attribute its re-pay cliff to these folds via decomposeSample.
@@ -2119,9 +2169,9 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // identity as the inflation source.
         if (newFoldBlocks.length > 0) {
             const xs = newFoldBlocks.map((b) => (b.startRef ? `${b.startRef}=${prefixTokensBeforeRef(ctx.session, b.startRef)}` : `${b.blockId}=none`)).join(" ");
-            ctx.log(`[acp-compress-obs] fold-attribution X(firstFoldStartTokens)=${xs} · V=${viewTokens} Vraw=${rawViewTokens} Vp=${postCtx} (#3307)`);
+            ctx.log(`[acp-compress-obs] fold-attribution X(firstFoldStartTokens)=${xs} · V=${baseTokens} Vraw=${rawViewTokens} Vp=${postCtx} (#3307)`);
         }
-        recordCacheFoldsFromBlocks(ctx.session, newFoldBlocks, { V: viewTokens, Vp: postCtx });
+        recordCacheFoldsFromBlocks(ctx.session, newFoldBlocks, { V: baseTokens, Vp: postCtx });
 
         const warn = r.warnings.length > 0 ? ` ${r.warnings.join("; ")}` : "";
         // #1495: apply-layer per-range errors (unknown refs, …) were invisible

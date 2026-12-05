@@ -29,7 +29,7 @@ test("openai lane: a Responses-shaped `input` copy is not metered (#6828)", () =
     assert.equal(bd.system, t("be helpful"));
     assert.equal(bd.tools, t("function") + t("compress") + t("fold"), "tools still counted");
     assert.equal(bd.other, t("deepseek-flash"), "other holds only the envelope strings, not input/instructions");
-    assert.equal(bd.total, bd.messages + bd.tools + bd.system + bd.other);
+    assert.equal(bd.total, bd.messages + bd.tools + bd.system + bd.input + bd.other);
     assert.equal(bd.total, estimateRawBodyTokens(body, "openai"), "total invariant holds with a protocol");
 });
 
@@ -45,7 +45,8 @@ test("responses lane: stray `messages`/`system` copies are not metered (#6828)",
     const bd = estimateRawBodyBreakdown(body, "responses");
     assert.equal(bd.messages, 0, "foreign messages[] excluded on the responses lane");
     assert.equal(bd.system, 0, "foreign system excluded on the responses lane");
-    assert.equal(bd.other, t("deepseek-flash") + t("message") + t("user") + t("the conversation") + t("be helpful"));
+    assert.equal(bd.input, t("message") + t("user") + t("the conversation"));
+    assert.equal(bd.other, t("deepseek-flash") + t("be helpful"));
     assert.equal(bd.total, estimateRawBodyTokens(body, "responses"), "total invariant holds with a protocol");
 });
 
@@ -56,7 +57,7 @@ test("no protocol: the meter keeps its fail-closed count-everything behavior (#6
     };
     const bd = estimateRawBodyBreakdown(body);
     assert.equal(bd.messages, t("user") + t("hello"));
-    assert.equal(bd.other, t("message") + t("user") + t("the whole raw history, again"), "without a protocol nothing is excluded");
+    assert.equal(bd.input, t("message") + t("user") + t("the whole raw history, again"), "without a protocol nothing is excluded");
     assert.equal(bd.total, estimateRawBodyTokens(body));
 });
 

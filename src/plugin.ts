@@ -31,6 +31,7 @@ import { recordAttributionReport } from "./server/attribution-status.js";
 import type { HandoffReply } from "./server/handoff-response.js";
 import { captureHandoffJson, HANDOFF_REPLY_MAX_BYTES } from "./server/handoff-response.js";
 import { recordUnroutedReport, unroutedPathsUnion } from "./server/unrouted-status.js";
+import { recordServerSideFold } from "./server/fastpath-v6-render.js";
 
 /** #2328 Q2: what the pipes know about the upstream HTTP response whose body
  *  they are piping — threaded in by server.ts so the truncation diag can cite
@@ -65,6 +66,7 @@ function tailLooksTerminal(tail: string, protocol: WireProtocol | "responses"): 
         /"type"\s*:\s*"response\.(?:completed|failed|incomplete)"/.test(tail);
 }
 import { degenerateTurnWarning, endsWithAnnouncement, endsWithDraftClose, requestExpectsProseSummary } from "./degenerate-turn.js";
+import type { ContinuationRefetch } from "./degenerate-retry.js";
 import { getChangelog, latestChangelog, warmChangelogOnce } from "./web/changelog.js";
 import { warmBlogRefreshOnce } from "./web/blog-refresh.js";
 import { PANEL_BOX_FOOTER } from "./acp-panel.js";
@@ -834,7 +836,7 @@ export function pluginRuntimeInfoFor(agent: string | undefined, model: string | 
 const CHILD_CONVERSATION_SUFFIX = /:(?:side(?::conversation)?|sub):[^:]+$/;
 const MAX_CHILD_CONVERSATION_DEPTH = 4;
 
-function parentConversationId(conversationId: string): string | undefined {
+export function parentConversationId(conversationId: string): string | undefined {
     const parent = conversationId.replace(CHILD_CONVERSATION_SUFFIX, "");
     return parent !== conversationId && parent.length > 0 ? parent : undefined;
 }
@@ -1999,7 +2001,8 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             child.state.stats.compressionCount = blocks.length;
             if (prefix.length === snapshot.orderedMessages.length) child.state.nudge = structuredClone(parent.state.nudge);
             child.pluginSnapshot = structuredClone(source!.slice(0, request.branchPoint.messageCount));
-            const forkView = prune(child.pluginSnapshot, child.state);
+            const parentEffective = parent.metadata["effectiveConfig"] as { preserveFirstUser?: boolean } | undefined;
+            const forkView = prune(child.pluginSnapshot, child.state, { preserveFirstUser: parentEffective?.preserveFirstUser });
             // Hiding the original pair is safe only if its summary survives the fork.
             child.state.absorbed = structuredClone(parent.state.absorbed?.filter((a) =>
                 rawIds.has(a.callMessageId) && rawIds.has(a.resultMessageId) && (
@@ -2013,7 +2016,7 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             for (const key of ["pluginAgent", "lastModel", "effectiveConfig", "effectiveConfigEpoch", "effectiveContextLimit", "reservedContextLimit", "lastWindowSource", "systemPromptTokens", "egressAuthority"]) if (parent.metadata[key] !== undefined) child.metadata[key] = structuredClone(parent.metadata[key]);
             child.metadata.parentConversationId = request.parentConversationId;
             child.metadata.parentRevision = request.parentRevision;
-            child.stats.contextTokens = prune(child.pluginSnapshot, child.state).reduce((sum, m) => sum + countMessageTokens(m), 0) + (typeof child.metadata.systemPromptTokens === "number" ? child.metadata.systemPromptTokens : 0);
+            child.stats.contextTokens = prune(child.pluginSnapshot, child.state, { preserveFirstUser: parentEffective?.preserveFirstUser }).reduce((sum, m) => sum + countMessageTokens(m), 0) + (typeof child.metadata.systemPromptTokens === "number" ? child.metadata.systemPromptTokens : 0);
             child.stats.contextTokensSource = "estimate";
             recordContextObservation(child, child.stats.contextTokens, "estimate");
             // Seed the nudge sizing fallback (#728 lane). The receipt starts
@@ -2790,6 +2793,18 @@ export async function handlePluginTool(
     }
     releaseInFlight(session);
     if (result === undefined) return;
+    // #5643 附录二：the compression request IS the first scene — journal its
+    // fold coverage into the v6 render snapshot SYNCHRONOUSLY (one tx DML;
+    // the next model turn materializes/verifies as ONE forced red round,
+    // never by guesswork). No-op unless the plane is engaged AND something
+    // structural moved; fail-soft — the tool response never depends on it.
+    if (tool === "compress") {
+        try {
+            recordServerSideFold(session.id, session, getStore(), deps.log);
+        } catch (err) {
+            deps.log("warn", `[${session.id}] [plugin] render first-scene journal failed: ${String(err)}`);
+        }
+    }
     // #760b: evidence-based plugin-mode flip. A successful MCP tool execution proves
     // this session's host owns the bili compression tools, so bind it to plugin mode
     // (sticky) — the next model request stops injecting the duplicate ephemeral wire
@@ -3036,7 +3051,7 @@ export async function pipePluginChatWithStrip(
     protocol: WireProtocol,
     session?: Session,
     log?: (msg: string) => void,
-    refetch?: () => Promise<ReadableStream<Uint8Array> | null>,
+    refetch?: ContinuationRefetch,
     upstreamOrigin?: string,
     // True when the outbound request carried the [ACP absorb] instruction:
     // the model may then answer with a tool call written as prose, and the
@@ -3273,7 +3288,7 @@ export async function pipePluginChatWithStrip(
      *  (#2171) no longer shares this budget — each retry kind keeps its own
      *  one-shot, so a turn may spend one of each. */
     const retryEmptyTurn = async (reason: string | undefined): Promise<boolean> => {
-        if (refetch === undefined || maxDegenerateRetries === 0) return false;
+        if (maxDegenerateRetries === 0) return false;
         // #2303: a terminal turn whose visible prose ends with a compression-draft
         // closing tag and no tool call is non-converged even though it has visible
         // text — the model wrote a handoff/compression draft in prose instead of
@@ -3303,11 +3318,30 @@ export async function pipePluginChatWithStrip(
         // retry byte-for-byte, so a delivered answer is never duplicated.
         const answerChars = answerProse.trim().length;
         if (!stalledTail && (answerChars > 0 || sawToolUse)) return false;
+        if (refetch === undefined) {
+            // The continuation retry is not armed on this lane (degenerateRetry
+            // default-off, or a plain pass-through caller): the empty turn passes
+            // through unchanged. Leave a trace so "the model replied nothing" is
+            // diagnosable from the log instead of reading as an idle session.
+            if (reason !== undefined && CLEAN_TURN_REASONS.has(reason)) {
+                log?.("[plugin] degenerate terminal turn (no visible output); continuation retry not armed on this lane — pass through unchanged (enable with degenerateRetry: true / BILI_DEGENERATE_RETRY=1)");
+            }
+            return false;
+        }
         if (reason === undefined || !CLEAN_TURN_REASONS.has(reason)) {
             if (!sawToolUse && !stalledTail && answerChars === 0) log?.(`[plugin] degenerate terminal turn not retried (finish ${reason ?? "none"} is not a clean stop): visibleTextChars=${visibleTextChars}, releasedMarkupChars=${releasedMarkupChars} (#2756)`);
             return false;
         }
         if (res.destroyed || res.writableEnded) return false;
+        // #7235: a background-event request (last user message is a pure
+        // task-notification / system-reminder) is an intentional no-op — the
+        // model's empty turn is the correct answer. Pass it through instead of
+        // nudging. Stalled-tail turns (the model produced a draft/announcement)
+        // are NOT exempt: the model is not being silent there.
+        if (!stalledTail && refetch.isBackgroundEvent?.() === true) {
+            log?.("[plugin] degenerate terminal turn on a background-event request; the empty turn is the correct answer, passing through (#7235)");
+            return false;
+        }
         // A turn the model left genuinely bare — no thought, no stripped echo,
         // no released markup — is the upstream's own empty answer, not a stall:
         // re-issuing it double-bills an empty completion (#732/#821 keep the
@@ -3328,6 +3362,19 @@ export async function pipePluginChatWithStrip(
             return false;
         }
         if (degenerateRetries >= maxDegenerateRetries) {
+            // #7235: the retry degenerated too. The old behavior (#870) emitted an
+            // in-band stream error, which the host records as an assistant message
+            // in the persisted session record — every subsequent turn re-feeds it
+            // to the model, and the model believes its previous turn crashed. For
+            // the Anthropic protocol (Claude Code) the empty end_turn is
+            // protocol-legal: the acp-loop path already passes it through, and the
+            // Responses path silently stops. Downgrade to log + pass through for
+            // Anthropic; keep the in-band error for the other protocols (OpenAI,
+            // Responses, Google) whose wires require a non-empty completion.
+            if (protocol === "anthropic") {
+                log?.(`[plugin] degenerate terminal turn again after ${degenerateRetries} continuation nudge(s); passing the empty turn through (anthropic, no in-band error) (#7235)`);
+                return false;
+            }
             // The retry budget is spent and the last attempt was NOT bare (the
             // gate above): it really did produce thinking or stripped output
             // and still ended with nothing the host can act on. Default
@@ -3364,12 +3411,13 @@ export async function pipePluginChatWithStrip(
             return true;
         }
         degenerateRetries += 1;
+        const userCat = refetch.lastUserMessageCategory?.() ?? "unknown";
         const attemptNote = maxDegenerateRetries > 1 ? ` (attempt ${degenerateRetries}/${maxDegenerateRetries})` : " once";
         log?.(announceTail
-            ? `[plugin] terminal turn is a bare announcement (ends mid-promise, no tool call); retrying${attemptNote} with a continuation nudge (#3905)`
+            ? `[plugin] terminal turn is a bare announcement (ends mid-promise, no tool call); retrying${attemptNote} with a continuation nudge (last-user-msg=${userCat}) (#3905)`
             : draftTail
-              ? `[plugin] terminal turn ends with a compression-draft closing tag and no tool call; retrying${attemptNote} with a continuation nudge (#2303)`
-              : `[plugin] degenerate terminal turn (no usable output); retrying${attemptNote} with a continuation nudge (#732/#821)`);
+              ? `[plugin] terminal turn ends with a compression-draft closing tag and no tool call; retrying${attemptNote} with a continuation nudge (last-user-msg=${userCat}) (#2303)`
+              : `[plugin] degenerate terminal turn (no usable output); retrying${attemptNote} with a continuation nudge (last-user-msg=${userCat}) (#732/#821)`);
         let next: ReadableStream<Uint8Array> | null = null;
         try {
             next = await refetch();
@@ -4707,7 +4755,7 @@ export async function pipePluginResponsesWithStrip(
     res: ServerResponse,
     session?: Session,
     log?: (msg: string) => void,
-    refetch?: () => Promise<ReadableStream<Uint8Array> | null>,
+    refetch?: ContinuationRefetch,
     upstreamOrigin?: string,
     // See pipePluginChatWithStrip: whole-field tool-call emission drop,
     // gated on the request carrying the [ACP absorb] instruction (m00885).
@@ -5093,8 +5141,7 @@ export async function pipePluginResponsesWithStrip(
         // #7666: budget is the configured degenerate count, NOT a shared
         // stream-level one-shot — the truncation re-issues keep their own
         // budget (see the chat-pipe twin).
-        if (refetch === undefined || maxDegenerateRetries === 0) return false;
-        if (degenerateRetries >= maxDegenerateRetries) return false;
+        if (maxDegenerateRetries === 0 || degenerateRetries >= maxDegenerateRetries) return false;
         // #2303: same shape as the chat-pipe twin — visible prose ending in a
         // compression-draft closing tag with no function call is non-converged.
         // #2612: except when the request itself demands that shape (client
@@ -5112,11 +5159,27 @@ export async function pipePluginResponsesWithStrip(
         // Real answer text still refuses the retry byte-for-byte.
         const answerChars = answerProse.trim().length;
         if (!stalledTail && (answerChars > 0 || sawFunctionCall)) return false;
+        if (refetch === undefined) {
+            // Same as the chat-pipe twin: retry not armed on this lane — leave
+            // a trace, then pass the empty turn through unchanged.
+            if (status === "completed") {
+                log?.("[plugin] degenerate terminal turn (no visible output); continuation retry not armed on this lane — pass through unchanged (enable with degenerateRetry: true / BILI_DEGENERATE_RETRY=1)");
+            }
+            return false;
+        }
         if (status !== "completed") {
             if (!sawFunctionCall && !stalledTail && answerChars === 0) log?.(`[plugin] degenerate terminal turn not retried (status ${status ?? "none"} is not completed): visibleTextChars=${visibleTextChars}, heldVisibleChars=${heldVisibleChars} (#2756)`);
             return false;
         }
         if (res.destroyed || res.writableEnded) return false;
+        // #7235: background-event exemption — see the chat-pipe twin. A pure
+        // background-event request (last input item is a task-notification /
+        // system-reminder) is an intentional no-op; the empty turn is the
+        // correct answer. Stalled-tail turns are NOT exempt.
+        if (!stalledTail && refetch.isBackgroundEvent?.() === true) {
+            log?.("[plugin] degenerate terminal turn on a background-event request (responses); the empty turn is the correct answer, passing through (#7235)");
+            return false;
+        }
         // A turn the model left genuinely bare — no reasoning, no stripped
         // echo — is the upstream's own empty answer, not a stall: re-issuing it
         // double-bills an empty completion (#732/#821 keep the same boundary in
@@ -5127,12 +5190,13 @@ export async function pipePluginResponsesWithStrip(
             return false;
         }
         degenerateRetries += 1;
+        const userCat = refetch.lastUserMessageCategory?.() ?? "unknown";
         const attemptNote = maxDegenerateRetries > 1 ? ` (attempt ${degenerateRetries}/${maxDegenerateRetries})` : " once";
         log?.(announceTail
-            ? `[plugin] terminal turn is a bare announcement (ends mid-promise, no function call); retrying${attemptNote} with a continuation nudge (#3905)`
+            ? `[plugin] terminal turn is a bare announcement (ends mid-promise, no function call); retrying${attemptNote} with a continuation nudge (last-user-msg=${userCat}) (#3905)`
             : draftTail
-              ? `[plugin] terminal turn ends with a compression-draft closing tag and no function call; retrying${attemptNote} with a continuation nudge (#2303)`
-              : `[plugin] degenerate terminal turn (no visible output); retrying${attemptNote} with a continuation nudge (#732/#821)`);
+              ? `[plugin] terminal turn ends with a compression-draft closing tag and no function call); retrying${attemptNote} with a continuation nudge (last-user-msg=${userCat}) (#2303)`
+              : `[plugin] degenerate terminal turn (no visible output); retrying${attemptNote} with a continuation nudge (last-user-msg=${userCat}) (#732/#821)`);
         let next: ReadableStream<Uint8Array> | null = null;
         try {
             next = await refetch();

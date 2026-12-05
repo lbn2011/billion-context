@@ -25,7 +25,7 @@ function filler(chars: number, tag: string): string {
     return unit.repeat(Math.ceil(chars / unit.length)).slice(0, chars);
 }
 
-interface FixtureOpts { limit: number; blockCount: number; blockChars: number; tailChars: number; }
+interface FixtureOpts { limit: number; blockCount: number; blockChars: number; sourceChars?: number; tailChars: number; }
 
 // Builds a session whose history is already folded into `blockCount` tier-1
 // blocks (large summaries) plus a small foldable early message (so raw
@@ -41,7 +41,7 @@ function buildFixture(o: FixtureOpts) {
         { id: "early", role: "user", contentType: "text", text: filler(500, "EARLY") },
     ];
     for (let i = 0; i < o.blockCount; i++) {
-        messages.push({ id: `u${i}`, role: "user", contentType: "text", text: filler(o.blockChars, `HISTU${i}`) });
+        messages.push({ id: `u${i}`, role: "user", contentType: "text", text: filler(o.sourceChars ?? o.blockChars, `HISTU${i}`) });
         messages.push({ id: `a${i}`, role: "assistant", contentType: "text", text: filler(120, `HISTA${i}`) });
     }
     messages.push({ id: "tail", role: "user", contentType: "text", text: filler(o.tailChars, "TAIL") });
@@ -99,6 +99,61 @@ test("#2952: tier-enabled overflow recovers by distilling T1 blocks when the raw
         assert.ok(logs.some((l) => l.includes("#2952")), `must log the deferred tier-distillation recovery (logs: ${logs.join(" | ")})`);
     } finally {
         server.close();
+    }
+});
+
+test("#6440: the coverage bound counts the visible folds and keeps charging uncovered history", async (t) => {
+    const { server, url } = await startSummaryUpstream(openAiBody(filler(300, "CONDENSED")));
+    let calls = 0;
+    server.on("request", () => calls++);
+    t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+
+    for (const scenario of ["distill", "already fits", "oversized current turn", "lost coverage", "large pinned opener"] as const) {
+        await t.test(scenario, async () => {
+            const limit = 12_000;
+            const { core, config, messages, session, activeBlocks } = buildFixture({
+                limit, blockCount: 6, sourceChars: scenario === "large pinned opener" ? 1_200_000 : 200_000,
+                blockChars: scenario === "distill" ? 18_000 : 600,
+                tailChars: scenario === "oversized current turn" ? 56_000 : 200,
+            });
+            assert.equal(activeBlocks.length, 6);
+            if (scenario === "oversized current turn") {
+                config.preserveRecentMessages = 5;
+            } else if (scenario === "lost coverage") {
+                // Same amount of incoming text, but none of it belongs to the saved blocks.
+                for (const m of messages) m.id = `replacement-${m.id}`;
+            } else if (scenario === "large pinned opener") {
+                // Even a covered opening user message survives the kernel's wire pin.
+                messages.shift();
+            }
+            const before = calls;
+            const result = await preflightCompress({
+                core, session, config, prompts: defaultPrompts, protocol: "responses",
+                url, headers: {}, model: "test", externalSummary: makePlan(url), log: () => {},
+                unknownBaseline: scenario === "already fits",
+            }, messages);
+            if (scenario === "distill") {
+                assert.equal(result.failure, undefined, result.failure?.detail);
+                assert.equal(result.fitsWindow, true);
+                assert.ok(session.state.blocks.some((b) => b.active && b.tier >= 2));
+                assert.ok(calls > before && calls - before <= CAP);
+            } else if (scenario === "oversized current turn") {
+                assert.equal(result.failure, undefined, result.failure?.detail);
+                assert.equal(result.fitsWindow, true);
+                assert.ok(calls > before);
+                assert.ok(session.state.blocks.some((block) => block.active && block.effectiveMessageIds.includes("tail")),
+                    "a current turn that alone exceeds the window remains foldable under overflow (#330)");
+            } else if (scenario === "already fits") {
+                assert.equal(result.failure, undefined, result.failure?.detail);
+                assert.equal(result.fitsWindow, true);
+                assert.equal(calls, before);
+            } else {
+                assert.equal(result.failure?.kind, "exhausted");
+                assert.equal(result.failure?.deterministic, true);
+                assert.equal(result.fitsWindow, false);
+                assert.equal(calls, before);
+            }
+        });
     }
 });
 
@@ -173,4 +228,50 @@ test("#2952: tiers=false keeps the existing behavior — no distillation, old fu
     assert.match(result.failure?.detail ?? "", /maximum possible saving|no combination of folds/i, `must keep the OLD futility wording (got: ${result.failure?.detail})`);
     assert.ok(!logs.some((l) => l.includes("#2952")), `tiers=false must not enter tier recovery (logs: ${logs.join(" | ")})`);
     assert.equal(session.state.blocks.filter((b) => b.active).length, activeBlocks.length, "no blocks may be created or destroyed when tiers=false");
+});
+
+test("#4563: a structurally exhausted tier-recovery round is deterministic (→ 413/non-retryable, not a 502 spin)", async () => {
+    // Same structurally-exhausted fixture as the all-tier-exhaustion test above:
+    // a protected tail whose mass alone exceeds the window is an invariant floor,
+    // so recovery distills down to "no tier held two or more active blocks" and the
+    // payload is still over. Before #4563 this verdict omitted the deterministic
+    // flag (→ undefined → 502, and status-code-driven hosts spun on a payload that
+    // can never fit). It must now be deterministic.
+    const { core, config, messages, session } = buildFixture({ limit: 4000, blockCount: 6, blockChars: 18000, tailChars: 24000 });
+    const { server, url } = await startSummaryUpstream(openAiBody(filler(300, "CONDENSED")));
+    try {
+        const deps: PreflightDeps = {
+            core, session, config, prompts: defaultPrompts, protocol: "responses",
+            url: "http://127.0.0.1:9/v1/chat/completions", headers: {}, model: "test",
+            externalSummary: makePlan(url), log: (_l, _m) => { /* ignore */ },
+        };
+        const result = await preflightCompress(deps, messages);
+        assert.equal(result.failure?.kind, "exhausted", `expected exhaustion, got: ${JSON.stringify(result.failure)}`);
+        assert.equal(result.failure?.deterministic, true, `a structurally exhausted tier-recovery round must be deterministic (got ${JSON.stringify(result.failure?.deterministic)})`);
+        assert.equal(result.fitsWindow, false, "the doomed payload must not be marked fit-to-forward");
+    } finally {
+        server.close();
+    }
+});
+
+test("#4563: a relay-dependent tier-recovery failure (summary call errors) stays non-deterministic (→ 502/retryable)", async () => {
+    // The summary upstream errors on the distillation call. This is relay-dependent
+    // (a recovered relay can complete the distill), so the verdict must NOT be marked
+    // deterministic — it stays 502/retryable, never a premature 413.
+    const { core, config, messages, session } = buildFixture({ limit: 12000, blockCount: 6, blockChars: 18000, tailChars: 200 });
+    const server = http.createServer((_req, res) => { res.writeHead(500, { "content-type": "application/json" }); res.end(JSON.stringify({ error: "summary upstream down" })); });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    const addr = server.address() as { port: number };
+    try {
+        const deps: PreflightDeps = {
+            core, session, config, prompts: defaultPrompts, protocol: "responses",
+            url: "http://127.0.0.1:9/v1/chat/completions", headers: {}, model: "test",
+            externalSummary: makePlan(`http://127.0.0.1:${addr.port}`), log: (_l, _m) => { /* ignore */ },
+        };
+        const result = await preflightCompress(deps, messages);
+        assert.equal(result.failure?.kind, "exhausted", `expected exhaustion, got: ${JSON.stringify(result.failure)}`);
+        assert.equal(result.failure?.deterministic, false, `a relay-dependent tier-recovery failure must NOT be deterministic (got ${JSON.stringify(result.failure?.deterministic)})`);
+    } finally {
+        server.close();
+    }
 });

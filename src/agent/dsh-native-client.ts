@@ -512,6 +512,7 @@ function detectHostTheme(): "light" | "dark" | undefined {
 }
 
 const zh: Dict = {
+    "native_compaction": "当前模型使用 DSH 原生压缩，bili 未参与本轮上下文处理。",
     "nav": "bili设置",
     "title": "billion-context 压缩代理",
     "open": "打开 Web UI",
@@ -527,7 +528,6 @@ const zh: Dict = {
     "tab_logs": "日志",
     "tab_updates": "版本",
     "tab_blog": "博客",
-    "tab_ctx": "上下文",
     "ctx_waiting": "等待首个模型请求…",
     "ctx_nodata": "暂无上下文数据——完成一次模型请求后自动刷新。",
     "ctx_refresh": "刷新",
@@ -541,6 +541,7 @@ const zh: Dict = {
 };
 
 const en: Dict = {
+    "native_compaction": "This model uses DSH native compaction. bili is inactive for its current requests.",
     "nav": "bili",
     "title": "billion-context compression proxy",
     "open": "Open Web UI",
@@ -556,7 +557,6 @@ const en: Dict = {
     "tab_logs": "Logs",
     "tab_updates": "Versions",
     "tab_blog": "Blog",
-    "tab_ctx": "Context",
     "ctx_waiting": "Waiting for the first model request…",
     "ctx_nodata": "No context data yet — refreshes automatically after the first model request.",
     "ctx_refresh": "Refresh",
@@ -583,8 +583,8 @@ function readOrigin(): string | undefined {
 /** #4237: Context-tab face flags from the __BILI__ snapshot (host half,
  *  dsh.contextTab / dsh.contextTabLabel): `hidden` drops the conversation.view
  *  registration entirely (the top-bar entry only — compression is untouched),
- *  `label` overrides the built-in "上下文"/"Context" for machines where another
- *  plugin occupies the same name. Both fail open: absent fields (legacy host,
+ *  `label` overrides the default name "billion-context" for machines where
+ *  another plugin occupies the same name. Both fail open: absent fields (legacy host,
  *  pre-bootstrap page load) keep today's behavior byte-identical. */
 function readCtxTabFace(): { hidden: boolean; label: string | undefined } {
     const g = globalThis as { __BILI__?: { contextTab?: unknown; contextTabLabel?: unknown } };
@@ -593,6 +593,18 @@ function readCtxTabFace(): { hidden: boolean; label: string | undefined } {
     const raw = snap?.contextTabLabel;
     const label = typeof raw === "string" && raw.trim().length > 0 ? raw : undefined;
     return { hidden, label };
+}
+
+/** #6436: settings-section face flag from the __BILI__ snapshot (host half,
+ *  dsh.settingsTab). `hidden` skips the settings.section registration — only
+ *  the DSH settings navigation entry goes away; the panel stays mounted at
+ *  plugins.bundle.config and reachable through the Web UI. Fails open: an
+ *  absent field (legacy host, pre-bootstrap page load) keeps today's
+ *  registration byte-identical. */
+function readSettingsTabFace(): { hidden: boolean } {
+    const g = globalThis as { __BILI__?: { settingsTab?: unknown } };
+    const snap = g.__BILI__;
+    return { hidden: snap !== undefined && snap.settingsTab === false };
 }
 
 function openExternal(url: string): void {
@@ -822,7 +834,17 @@ export function apply(ctx: ClientContext): void {
             if (origin === undefined) return;
             let cancelled = false;
             const load = (): void => {
-                void fetch(`${origin}${statusPath}`)
+                const loadStatus = async (): Promise<Response> => {
+                    const selective = (globalThis as { __BILI__?: { selectiveCompaction?: boolean } }).__BILI__?.selectiveCompaction;
+                    if (!selective || hostSessionId === undefined) return fetch(`${origin}${statusPath}`);
+                    const response = await fetch(`${winningProbeForm ?? ORIGIN_PATH}?sessionId=${encodeURIComponent(hostSessionId)}`);
+                    if (!response.ok) throw new Error(`Policy HTTP ${response.status}`);
+                    const policy = await response.json() as { conversationId?: string; nativeCompaction?: boolean };
+                    if (policy.nativeCompaction) return new Response(JSON.stringify({ ok: true, phase: "native-compaction", conversationId: hostSessionId }));
+                    if (!policy.conversationId) throw new Error("Session compaction policy is not available yet");
+                    return fetch(`${origin}/__bili/plugin/status?conversationId=${encodeURIComponent(policy.conversationId)}`);
+                };
+                void loadStatus()
                     .then((res) => {
                         // #3693: a non-ok answer carries no contract body —
                         // surface its status code instead of parsing it blind.
@@ -891,7 +913,9 @@ export function apply(ctx: ClientContext): void {
                 ? null
                 : renderProbeError(t, error, copied, () => startCopy(error));
         let middle: unknown;
-        if (origin === undefined) {
+        if (status?.phase === "native-compaction") {
+            middle = hintP("native_compaction");
+        } else if (origin === undefined) {
             middle = hintP("degraded");
         } else if (remoteBlocked) {
             middle = renderRemoteBlock(t, origin, errorBox(liveEmbedError));
@@ -1147,10 +1171,17 @@ export function apply(ctx: ClientContext): void {
             }),
         );
     };
-    ctx.slots.inject(
-        "settings.section",
-        () => ctx.slots.register({ name: "settings.section", id: "bili", order: 100, label: t("nav"), locale: NS }, panel(true)),
-    );
+    // #6436: dsh.settingsTab=false (config file / web settings) skips the
+    // settings.section registration — only the DSH settings navigation entry
+    // goes away; the ledger stays reachable through the plugin bundle config
+    // face and the Web UI. Fail-open on an absent flag.
+    const settingsGate = readSettingsTabFace();
+    if (!settingsGate.hidden) {
+        ctx.slots.inject(
+            "settings.section",
+            () => ctx.slots.register({ name: "settings.section", id: "bili", order: 100, label: t("nav"), locale: NS }, panel(true)),
+        );
+    }
     ctx.slots.inject(
         "plugins.bundle.config",
         () => ctx.slots.register({ name: "plugins.bundle.config", key: "billion-context", locale: NS }, panel(false)),
@@ -1161,14 +1192,15 @@ export function apply(ctx: ClientContext): void {
     // build lacks the slot. #4237: dsh.contextTab=false (web settings / config
     // file / BILI_DSH_CONTEXT_TAB=0) skips this slot entirely — hiding removes
     // only the top-bar entry; the ledger stays reachable through the settings
-    // section, the plugin bundle config face, the Web UI and /acp. A custom
-    // label (dsh.contextTabLabel) replaces the built-in name where another
-    // plugin occupies it.
+    // section, the plugin bundle config face, the Web UI and /acp. The tab's
+    // default name is the product name "billion-context" (deliberately not
+    // localized — a name, not a word); a custom label (dsh.contextTabLabel)
+    // replaces it where another plugin occupies the preferred name.
     const ctxGate = readCtxTabFace();
     if (!ctxGate.hidden) {
         ctx.slots.inject(
             "conversation.view",
-            () => ctx.slots.register({ name: "conversation.view", id: "bili-context", order: 30, label: ctxGate.label ?? t("tab_ctx"), locale: NS }, contextPanel()),
+            () => ctx.slots.register({ name: "conversation.view", id: "bili-context", order: 30, label: ctxGate.label ?? "billion-context", locale: NS }, contextPanel()),
         );
     }
     // #4254 defect ②: frame-level upstream-unavailable pill. Deferred injection

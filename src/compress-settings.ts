@@ -6,30 +6,10 @@ import { configDir } from "./paths.js";
 import { log as loggerLog } from "./logger.js";
 import { expandExternalSummaryChainTolerant, type ExternalSummarySettings } from "./external-summary-settings.js";
 import { shippedPacksSource } from "./chat-pack.js";
+import { resolveContextLimitValue } from "./util.js"; // #5937: shared with the dsh-native gate; re-exported below for existing importers
 
 export type { CompressSettings } from "./config.js";
-
-/** Resolve a raw `contextLimit` value to an absolute token count.
- *  - `number` → used as-is (absolute window).
- *  - `string` ending in `%` (e.g. `"70%"`) → that fraction of `nativeLimit`.
- *  - any other `string` → parsed as a number (absolute window).
- *  - `undefined` → `nativeLimit` (the model's full window).
- *
- *  `contextLimit` is the **window size** the kernel uses as the denominator for
- *  its usage ratio (`usage = tokens / contextLimit`) — it is NOT a truncation
- *  cap. All ratio-based thresholds (`emergencyThreshold`, truncate) scale off
- *  it, so shrinking it pulls every threshold down proportionally. To leave
- *  headroom, raise/lower `emergencyThreshold` instead. Always returns int ≥ 1. */
-export function resolveContextLimitValue(raw: number | string | undefined, nativeLimit: number): number {
-    if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) return Math.max(1, Math.floor(raw));
-    if (typeof raw === "string") {
-        const pct = /^(\d+(?:\.\d+)?)\s*%$/.exec(raw.trim());
-        if (pct) return Math.max(1, Math.floor((nativeLimit * Number(pct[1])) / 100));
-        const n = Number(raw);
-        if (Number.isFinite(n) && n > 0) return Math.floor(n);
-    }
-    return Math.max(1, Math.floor(nativeLimit));
-}
+export { resolveContextLimitValue };
 
 /** Per-field deepest-wins merge of the three compression config levels. An
  *  `undefined` field at a deeper level does NOT clear a value set at a shallower
@@ -59,6 +39,7 @@ export function mergeCompress(
     // provider-level excludeTools.
     const absorbLevels = [global?.absorb, provider?.absorb, model?.absorb].filter(Boolean) as NonNullable<CompressSettings["absorb"]>[];
     const blockOpsLevels = [global?.blockOps, provider?.blockOps, model?.blockOps].filter(Boolean) as NonNullable<CompressSettings["blockOps"]>[];
+    const anchorSidecarLevels = [global?.anchorSidecar, provider?.anchorSidecar, model?.anchorSidecar].filter(Boolean) as NonNullable<CompressSettings["anchorSidecar"]>[];
     const searchLevels = [global?.search, provider?.search, model?.search].filter(Boolean) as NonNullable<CompressSettings["search"]>[];
     const reasoningLevels = [global?.reasoning, provider?.reasoning, model?.reasoning].filter(Boolean) as NonNullable<CompressSettings["reasoning"]>[];
     const reasoningGuardLevels = [global?.reasoningGuard, provider?.reasoningGuard, model?.reasoningGuard].filter(Boolean) as NonNullable<CompressSettings["reasoningGuard"]>[];
@@ -93,6 +74,7 @@ export function mergeCompress(
         preserveRecentTokens: pick("preserveRecentTokens"),
         preserveRecentTurns: pick("preserveRecentTurns"),
         protectUserMessages: pick("protectUserMessages"),
+        preserveFirstUser: pick("preserveFirstUser"),
         minCompressRangeChars: rangeOf(model) ?? rangeOf(provider) ?? rangeOf(global),
         maxSummaryLength: pick("maxSummaryLength"),
         minSummaryLength: pick("minSummaryLength"),
@@ -106,10 +88,13 @@ export function mergeCompress(
         acknowledgePromptsRisk: pick("acknowledgePromptsRisk"),
         absorb: absorbLevels.length > 0 ? Object.assign({}, ...absorbLevels) : undefined,
         blockOps: blockOpsLevels.length > 0 ? Object.assign({}, ...blockOpsLevels) : undefined,
+        anchorSidecar: anchorSidecarLevels.length > 0 ? Object.assign({}, ...anchorSidecarLevels) : undefined,
         search: searchLevels.length > 0 ? Object.assign({}, ...searchLevels) : undefined,
         rules: pick("rules"),
 
         visibilityMarkers: pick("visibilityMarkers"),
+        memoryToc: pick("memoryToc"),
+        memoryTocWindow: pick("memoryTocWindow"),
         // #4313 (PR #5236): display gate — global level only; provider/model
         // values are merged here but the consumer (resolveMessageTimestamps)
         // reads the GLOBAL setting, mirroring the single shared core.
@@ -303,7 +288,7 @@ export function hasCompressSettings(s: CompressSettings): boolean {
 // clone-safe DATA half of the isMessageProtected predicate: the stamp
 // (storeEffectiveConfig) strips function fields, and effectiveConfig rebuilds
 // the predicate from this list on the session-stamp read path.
-export type ResolvedKernelConfig = Config & { preserveRecentTools?: string[]; externalSummary?: ExternalSummarySettings; protectedUserPatterns?: string[]; minFoldBenefitTokens?: number };
+export type ResolvedKernelConfig = Config & { compress: Config["compress"] & Pick<CompressSettings, "memoryToc" | "memoryTocWindow">; preserveRecentTools?: string[]; externalSummary?: ExternalSummarySettings; protectedUserPatterns?: string[]; minFoldBenefitTokens?: number };
 
 /** User-text half of the host predicate: literal substring match on
  *  user-role text messages only. Both the resolve-time builder
@@ -406,6 +391,11 @@ export function applyCompressSettings(base: Config, limit: number, s: CompressSe
         // meaningful (off) and must override an enabled shallower level.
         preserveRecentTurns: s.preserveRecentTurns ?? base.preserveRecentTurns,
         protectUserMessages: s.protectUserMessages ?? base.protectUserMessages,
+        ...(s.preserveFirstUser !== undefined
+            ? { preserveFirstUser: s.preserveFirstUser }
+            : (base as ResolvedKernelConfig).preserveFirstUser !== undefined
+              ? { preserveFirstUser: (base as ResolvedKernelConfig).preserveFirstUser }
+              : {}),
         compress: {
             ...base.compress,
             minCompressRange: s.minCompressRangeChars ?? s.minCompressRange ?? base.compress.minCompressRange,
@@ -413,6 +403,9 @@ export function applyCompressSettings(base: Config, limit: number, s: CompressSe
             // resolved kernel config (panel PUT and file edits were both inert).
             maxSummaryLength: s.maxSummaryLength ?? base.compress.maxSummaryLength,
             minSummaryLength: s.minSummaryLength ?? base.compress.minSummaryLength,
+            // Host-only memory index knobs follow the same per-request cascade.
+            memoryToc: s.memoryToc ?? (base as ResolvedKernelConfig).compress.memoryToc,
+            memoryTocWindow: s.memoryTocWindow ?? (base as ResolvedKernelConfig).compress.memoryTocWindow,
         },
         protectedLatestTools: s.protectedLatestTools ?? base.protectedLatestTools,
         protectedTools: s.protectedTools ?? base.protectedTools,
@@ -439,6 +432,15 @@ export function applyCompressSettings(base: Config, limit: number, s: CompressSe
         // #5765: one-switch opt-in — absent `s.blockOps` leaves base untouched
         // (off); a present block normalizes enabled (absent/false = off).
         ...(s.blockOps !== undefined ? { blockOps: { enabled: s.blockOps.enabled === true } } : {}),
+        ...(s.anchorSidecar !== undefined
+            ? {
+                  anchorSidecar: {
+                      enabled: s.anchorSidecar.enabled === true,
+                      ...(s.anchorSidecar.maxAnchors !== undefined ? { maxAnchors: s.anchorSidecar.maxAnchors } : {}),
+                      ...(s.anchorSidecar.maxSectionChars !== undefined ? { maxSectionChars: s.anchorSidecar.maxSectionChars } : {}),
+                  },
+              }
+            : {}),
         ...(s.rules !== undefined ? { rules: { enabled: s.rules === true } } : {}),
     };
     return resolved;

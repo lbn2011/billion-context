@@ -1,3 +1,5 @@
+import { compactionConversationId, compactionGenerationIsolation, nativeAgent, nativeModel, nativeSummaryActive, requireNativeCompactionReady } from "./dsh-native-compaction.js";
+
 // Native dsh (deepseek-harness) cordis plugin (#941): full plugin-mode
 // compression for dsh WITHOUT a launcher — bare `dsh` with this plugin
 // installed via `bili plugin install dsh` (cordis.patch.yml entry) or
@@ -58,10 +60,10 @@ import { ensureProxyRunning, LAUNCHER_DEFAULT_HOST, requestInstanceShutdown } fr
 import { isVersionNewer } from "../update.js";
 import { VERSION } from "../version.js";
 import { APIG_RESIGN_SCHEME, KNOWN_SIGNATURE_SCHEMES, unresolvedRefusals } from "../apig-resign.js";
-import { adminRelayEnabled, resolveResignSettings } from "../config.js";
+import { adminRelayEnabled, loadConfigFile, resolveResignSettings } from "../config.js";
 import { decodeRequestBody } from "../content-encoding.js";
-import { dshContextTabEnabled, dshContextTabLabel, limitsDecodedBytes } from "../knobs.js";
-import { MIN_ASSUMED_WINDOW_TOKENS } from "../util.js";
+import { dshContextTabEnabled, dshContextTabLabel, dshSettingsTabEnabled, limitsDecodedBytes } from "../knobs.js";
+import { MIN_ASSUMED_WINDOW_TOKENS, resolveContextLimitValue } from "../util.js";
 import { markNativeHost, nativeAttachOrigin, nativeBootstrapGate, nativeProxyScriptPath, proxyEnvOrigin, singleFlight } from "./native-bootstrap.js";
 import { bodyOverWindowDetail as sharedBodyOverWindowDetail, getDeclaredModelEndpoints, installNativeFetchIntercept, liveStateSlotEffect, noteRoutedOrigin, observeRoutedOrigin, routedBiliModelUrl, setDeclaredModelEndpoints, type GateVerdict, type NativeInterceptState } from "./native-intercept.js";
 import { matchModelEndpoint, loadDeclaredModelEndpoints } from "../model-endpoints.js";
@@ -108,8 +110,10 @@ function regBackoffMs(failStreak: number): number {
 }
 
 type AgentLike = {
+    model?: { current: () => { provider?: unknown; model?: unknown } | undefined };
     session?: {
         id?: unknown;
+        surface?: { replaceGeneration: number };
         // #2381: dsh-session Session surface — the EpochHeader the NEXT request
         // is compared against ({config:{provider,model,...}}). dsh-agent-loop
         // writes each step's header into the session log BEFORE its fetch, so
@@ -156,7 +160,7 @@ type ToolDefinition = {
 type CommandOutcome = { kind: "success" | "error"; text: string };
 
 export type PluginContext = {
-    tools: { register: (definition: ToolDefinition) => unknown; get?: (name: string) => unknown };
+    tools: { register: (definition: ToolDefinition, options?: { when: (context: { agent?: AgentLike; modelSelection?: { provider?: unknown; model?: unknown } }) => boolean }) => unknown; get?: (name: string) => unknown };
     commands: { register: (command: { name: string; description: string; handler: (invocation?: CommandInvocation) => Promise<CommandOutcome> }) => unknown };
     agents: { currentInitiator?: () => AgentLike | undefined; get?: (id: string) => AgentLike | undefined };
     // Runtime-info sources (#955), resolved via dynamic ctx.inject when the
@@ -593,11 +597,38 @@ function globalModelTarget(svc: { agentDefaultModel?: PluginContext["agentDefaul
 // SAME resolution headersFor stamps (#2381: the session's live model first,
 // the host's global default as fallback, cached model info only). A miss
 // anywhere disables the size arm; it must never yield a wrong model's window.
+// #5937: an explicit GLOBAL-level compress.modelContextLimit overrides the
+// cached model info — it is the operator's deliberate wall, and the oversize
+// arm and the x-bili-plugin-context-window stamp (#2924) must both size off it
+// together. Route/model-level compress overrides stay proxy-side only: the
+// host bundle deliberately does not replicate route resolution. "N%" resolves
+// against the cached info window; with no info window a percentage has no
+// base, so only an ABSOLUTE declaration is trusted there (never guess).
+function operatorContextLimit(infoWindow: number | undefined): number | undefined {
+    let configured: number | string | undefined;
+    try {
+        configured = loadConfigFile().compress?.modelContextLimit;
+    } catch {
+        return undefined;
+    }
+    if (configured === undefined) return undefined;
+    if (typeof infoWindow === "number" && infoWindow > 0) {
+        // With a base, even unparseable values degrade harmlessly to
+        // floor(base) == the info window itself (== no config set).
+        return resolveContextLimitValue(configured, infoWindow);
+    }
+    const n = typeof configured === "number" ? configured : Number(configured.trim());
+    return Number.isFinite(n) && n >= 1 ? Math.floor(n) : undefined;
+}
+
 function effectiveContextWindow(ctx: PluginContext): number | undefined {
     const target = sessionModelTargetOf(ctx) ?? globalModelTarget(modelInfo.services);
     if (target === undefined) return undefined;
-    return modelInfo.byKey.get(modelInfoKey(target.provider, target.model))?.contextWindow;
+    const infoWindow = modelInfo.byKey.get(modelInfoKey(target.provider, target.model))?.contextWindow;
+    return operatorContextLimit(infoWindow) ?? infoWindow;
 }
+
+export const _effectiveContextWindowForTest = effectiveContextWindow;
 
 // Gate face of the shared doom math (#4111/#4516): keeps the gate's
 // init-body signature for its call sites and tests, decoding init.body into
@@ -956,6 +987,7 @@ function toolDefinition(tool: ManifestTool): ToolDefinition {
             render: (_args, value) => [{ type: "text", text: typeof value === "string" ? value : String(value ?? "") }],
         },
         execute: async (args, exec) => {
+            if (nativeAgent(exec.agent)) throw new Error("bili compression tools are unavailable for a native-compaction model");
             // #983: read the LIVE base — a respawn after a proxy death moves
             // the origin, and a captured base would keep firing at a dead port.
             const base = register.base;
@@ -966,7 +998,7 @@ function toolDefinition(tool: ManifestTool): ToolDefinition {
             if (typeof sid !== "string" || sid.length === 0) {
                 throw new Error(`bili tool ${tool.name} requires an owning agent session`);
             }
-            const out = await forwardTool(base, sid, tool.name, args, exec.signal, true, exec.callId);
+            const out = await forwardTool(base, compactionConversationId(exec.agent, sid), tool.name, args, exec.signal, true, exec.callId);
             // #2204: dsh tool results are plain strings — a business failure
             // throws so the host renders an error, not success text.
             if (out.failed) throw new Error(out.text);
@@ -1060,7 +1092,7 @@ function restoreTools(owner: ToolsOwner): void {
                 // a restart or dispose removes it and tools/change lets the next
                 // activation restore (#6702). Proxy death runs no effect — the
                 // registration survives it (#3380).
-                owner.ctx.tools.register(definition);
+                owner.ctx.tools.register(definition, { when: ({ agent, modelSelection }) => !compactionGenerationIsolation() || !nativeModel(modelSelection ?? agent?.model?.current() ?? agent?.session?.requestHeader?.()?.config) });
                 registeredAny = true;
             } catch (err) {
                 if (!errMessage(err).includes("already registered")) throw err;
@@ -1340,6 +1372,9 @@ type GateAttribution =
 interface LlmDispatchScope {
     sid: string;
     msgIds: string[] | undefined;
+    nativeCompaction?: boolean;
+    conversationId?: string;
+    auxiliary?: boolean;
     // #6525: the raw host message list (pi-ai shape: {id, role, content,
     // toolCallId}) — the full-resend envelope stamps biliMsgIds from these
     // by lockstep fingerprint walk, not from the id array alone (pairing
@@ -1351,6 +1386,13 @@ interface LlmDispatchScope {
     modelTarget?: { provider: string; model: string };
 }
 const dispatchScope = new AsyncLocalStorage<LlmDispatchScope>();
+
+function compactionAgentOf(ctx: PluginContext, sid: string): AgentLike | undefined {
+    const direct = ctx.agents.get?.(sid);
+    if (direct?.session?.id === sid) return direct;
+    const ambient = ctx.agents.currentInitiator?.();
+    return ambient?.session?.id === sid ? ambient : undefined;
+}
 
 let noticedScopedAttribution = false;
 // #6770: the #3962 coverage readout only ever rode the profile-bundle note,
@@ -1386,20 +1428,22 @@ function hostMsgIdsOf(messages: unknown): string[] | undefined {
     return ids;
 }
 
-/** #5418 v3 watermark-capture variant of hostMsgIdsOf: per-slot instead of
- *  all-or-nothing. Hosts compress/rewrite histories, so one id-less element
- *  (native-compaction summary, persona sidecar) must NOT poison its
- *  neighbours' ids — unknown slots ride the "?" placeholder and stay in
- *  position (order is the binding carrier, #11). */
+/** #5418 v3 watermark-capture variant of hostMsgIdsOf (F2 ruling,
+ *  owner 2026-11-04): the list rides only when EVERY element resolves a
+ *  real, unique id — one hole anywhere returns undefined and the whole
+ *  capture degrades to count-only. "?" placeholders never travel: the v6
+ *  hard gate treats them as malformed, and hosts are assumed id-complete
+ *  post-compaction (source-analysis issue filed), so a hole means drift.
+ */
 function pfSlotIdsOf(messages: unknown): string[] | undefined {
     if (!Array.isArray(messages) || messages.length === 0) return undefined;
     const out: string[] = [];
     for (const m of messages) {
         let id: unknown = m === null || typeof m !== "object" ? undefined : (m as { id?: unknown }).id;
         if (typeof id !== "string" || id.length === 0 || id.length > 512 || id.startsWith("acp_summary_") || /[\s\p{C}]/u.test(id)) {
-            id = undefined;
+            return undefined; // F2: any hole ⇒ whole table absent, never a "?" slice
         }
-        out.push(typeof id === "string" ? id : pfChannel.PF_SLOT_UNKNOWN);
+        out.push(id);
     }
     return out;
 }
@@ -1947,6 +1991,7 @@ async function readStatusPanel(base: string, sid: string | undefined, wireNote: 
 }
 
 async function statusOutcome(ctx: PluginContext, invocation?: CommandInvocation): Promise<CommandOutcome> {
+    if (compactionGenerationIsolation() && nativeAgent(invocation?.agent ?? ctx.agents.currentInitiator?.())) return { kind: "success", text: "This model uses DSH native compaction. bili compression is inactive for this session's current model." };
     const base = register.base;
     if (!base) return missingProxyOutcome();
     maybeRetry(ctx);
@@ -1957,7 +2002,8 @@ async function statusOutcome(ctx: PluginContext, invocation?: CommandInvocation)
     const wireNote = !register.toolsReady && !register.dead
         ? `⚠️ bili tools NOT registered — model requests ride bili WITHOUT identity headers (wire mode: no compression, anonymous sessions). Last error: ${register.lastRegistrationError ?? "unknown"}. Restart dsh to restore; retries continue in the background.\n\n`
         : "";
-    const sid = invocationSidOf(invocation) ?? sessionIdOf(ctx);
+    const sourceSid = invocationSidOf(invocation) ?? sessionIdOf(ctx);
+    const sid = sourceSid === undefined || !compactionGenerationIsolation() ? sourceSid : compactionConversationId(invocation?.agent ?? ctx.agents.get?.(sourceSid) ?? ctx.agents.currentInitiator?.(), sourceSid);
     // #7758: a fast proxy respawn opens a ~1.4s window where the port is momentarily dead —
     // retry the read briefly, then show the friendly "temporarily unreachable" notice instead
     // of a bare `fetch failed`.
@@ -2028,12 +2074,14 @@ async function readCacheReport(base: string, sid: string | undefined): Promise<C
 }
 
 async function cacheOutcome(ctx: PluginContext, invocation?: CommandInvocation): Promise<CommandOutcome> {
+    if (compactionGenerationIsolation() && nativeAgent(invocation?.agent ?? ctx.agents.currentInitiator?.())) return { kind: "success", text: 'This model uses DSH native compaction; bili has no cache statistics for its direct requests.' };
     const base = register.base;
     if (!base) return missingProxyOutcome();
     maybeRetry(ctx);
     // #1677: same session-resolution fix as /acp — the command path carries no ALS
     // attribution, so prefer the invocation's agent session id over currentInitiator().
-    const sid = invocationSidOf(invocation) ?? sessionIdOf(ctx);
+    const sourceSid = invocationSidOf(invocation) ?? sessionIdOf(ctx);
+    const sid = sourceSid === undefined || !compactionGenerationIsolation() ? sourceSid : compactionConversationId(invocation?.agent ?? ctx.agents.get?.(sourceSid) ?? ctx.agents.currentInitiator?.(), sourceSid);
     // #7758: a fast proxy respawn opens a ~1.4s window where the port is momentarily dead —
     // retry the read briefly, then show the friendly "temporarily unreachable" notice instead
     // of a bare `fetch failed`.
@@ -2243,11 +2291,15 @@ export async function apply(ctx: PluginContext): Promise<void> {
     // a stale link.
     // #4237: the payload also carries the Context-tab face flags (register
     // gate + optional custom label), read live on every call so a web-settings
-    // edit lands on the next page load without a proxy restart.
-    const withCtxTabFace = (base: Record<string, unknown>): Record<string, unknown> => {
+    // edit lands on the next page load without a proxy restart. #6436 adds the
+    // settings-section gate; it is emitted only when OFF so a default-config
+    // payload stays byte-identical and an older host half keeps failing open.
+    const withDshFace = (base: Record<string, unknown>): Record<string, unknown> => {
+        if (compactionGenerationIsolation()) base.selectiveCompaction = true;
         base.contextTab = dshContextTabEnabled();
         const label = dshContextTabLabel();
         if (label !== undefined) base.contextTabLabel = label;
+        if (!dshSettingsTabEnabled()) base.settingsTab = false;
         return base;
     };
     ctx.on?.("webserver/index-inject", (table: Array<{ kind: string; name?: string; value?: unknown }>) => {
@@ -2257,11 +2309,12 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // must therefore ride the row even before the origin is bound (spawn mode
         // reads register.base only after bootstrap), or dsh.contextTab=false fails
         // open on desktop forever. A null origin is safe: readOrigin() treats a
-        // non-string origin as unresolved and keeps polling /bili/origin, and
-        // readCtxTabFace() only needs contextTab/contextTabLabel. Mirrors the
+        // non-string origin as unresolved and keeps polling /bili/origin, and the
+        // browser half reads only the face flags it knows (contextTab,
+        // contextTabLabel, settingsTab). Mirrors the
         // /bili/origin route expression below so snapshot ≡ route at any instant.
         const origin = currentOrigin();
-        table.push({ kind: "global", name: "__BILI__", value: withCtxTabFace(origin !== undefined && adminRelayEnabled() ? { origin: null, relay: true } : { origin: origin ?? null }) });
+        table.push({ kind: "global", name: "__BILI__", value: withDshFace(origin !== undefined && adminRelayEnabled() ? { origin: null, relay: true } : { origin: origin ?? null }) });
     });
 
     // #2604: follow the host session name (dsh-session-title service). Every
@@ -2292,13 +2345,25 @@ export async function apply(ctx: PluginContext): Promise<void> {
     const originRoute = {
         kind: "exact" as const,
         path: "/bili/origin",
-        handler: (_req: unknown, res: { writeHead: (status: number, headers?: Record<string, string>) => void; end: (body?: string) => void }): void => {
+        handler: (req: unknown, res: { writeHead: (status: number, headers?: Record<string, string>) => void; end: (body?: string) => void }): void => {
             const origin = currentOrigin();
             // #3373: relay mode ⇒ the client derives its base from the probe
             // response URL itself; the loopback origin is useless (and leaky)
-            // to a remote browser. #4237: same Context-tab face flags as the
+            // to a remote browser. #4237/#6436: same DSH face flags as the
             // snapshot row.
-            const body = JSON.stringify(withCtxTabFace(origin !== undefined && adminRelayEnabled() ? { origin: null, relay: true } : { origin: origin ?? null }));
+            const face = withDshFace(origin !== undefined && adminRelayEnabled() ? { origin: null, relay: true } : { origin: origin ?? null });
+            if (compactionGenerationIsolation()) {
+                const raw = (req as { url?: unknown })?.url;
+                const sid = typeof raw === "string" ? new URL(raw, "http://localhost").searchParams.get("sessionId") : null;
+                if (sid) {
+                    const agent = ctx.agents.get?.(sid);
+                    if (agent) {
+                        face.conversationId = compactionConversationId(agent, sid);
+                        face.nativeCompaction = nativeAgent(agent);
+                    }
+                }
+            }
+            const body = JSON.stringify(face);
             res.writeHead(200, { "content-type": "application/json" });
             res.end(body);
         },
@@ -2330,6 +2395,11 @@ export async function apply(ctx: PluginContext): Promise<void> {
                 // #4491: capture the host message ids riding the same options
                 // — undefined (all-or-nothing) when any message lacks a usable
                 // id, so sidecar shapes degrade to id-less turns.
+                const agent = compactionGenerationIsolation() ? compactionAgentOf(ctx, sid) : undefined;
+                const native = nativeSummaryActive() || (options.purpose === "compaction" ? nativeAgent(agent) : nativeModel(options));
+                const auxiliary = typeof options.purpose === "string" && options.purpose.length > 0 && options.purpose !== "conversation" && options.purpose !== "compaction";
+                if (native && !nativeSummaryActive() && !auxiliary) requireNativeCompactionReady(agent);
+                const conversationId = native || auxiliary ? sid : compactionConversationId(agent, sid);
                 // #6880: capture the dispatch's declared purpose the same way
                 // (dsh sets it on every auxiliary call; conversation leaves it
                 // unset). Absent/odd values simply stay off the turn.
@@ -2339,14 +2409,15 @@ export async function apply(ctx: PluginContext): Promise<void> {
                 // GenerateOptions declares provider + model at the top level.
                 const modelTarget = normalizeModelTarget(options?.provider, options?.model)
                     ?? sessionModelTargetOf(ctx) ?? globalModelTarget(modelInfo.services);
-                const scope: LlmDispatchScope = { sid, msgIds: hostMsgIdsOf(options?.messages), messages: options?.messages, purpose, modelTarget };
+                const scope: LlmDispatchScope = { sid, msgIds: hostMsgIdsOf(options?.messages), nativeCompaction: native, conversationId, auxiliary, messages: options?.messages, purpose, modelTarget };
                 // #5403/#5418 v3: feed the per-slot id sequence into the
                 // watermark channel (the fetch chokepoint emits count +
-                // tail-ids; core = pf-channel.ts) — "?" slots ride id-less
-                // elements without poisoning the rest. A failed resolution
-                // (no usable message list at all) CLEARS like every other
-                // adapter — never ride a stale one.
-                pfChannel.pfCaptureIds(sid, pfSlotIdsOf(options?.messages));
+                // tail-ids; core = pf-channel.ts) — F2 ruling: ONE id-less
+                // element anywhere degrades the whole list to absent (no "?"
+                // ever travels). A failed resolution (no usable message list
+                // at all) CLEARS like every other adapter — never ride a
+                // stale one.
+                if (!native) pfChannel.pfCaptureIds(conversationId, pfSlotIdsOf(options?.messages));
                 // next() may start the adapter's fetch eagerly (inside this
                 // call), and lazy continuations resume on each advance —
                 // runLlmDispatch covers the former, wrapScopedIterable the
@@ -2662,6 +2733,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
         }
         return refuse(url, attr, body);
     };
+    state.nativeCompactionBypass = () => dispatchScope.getStore()?.nativeCompaction === true || nativeSummaryActive();
     state.takeoverGate = (url, body, init) => {
         // #1295: an operator-declared endpoint is explicitly "this URL IS my
         // model API" — declaration outranks heuristic attribution (a provider
@@ -2895,7 +2967,9 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // sent (the proxy-side exact-match gate stays as defense in depth).
         const target = sessionModelTargetOf(ctx) ?? globalModelTarget(modelInfo.services);
         refreshModelInfo(register.base, target);
-        const headers: Record<string, string> = { "x-bili-plugin": "dsh", "x-bili-plugin-conversation": sid };
+        const scopedId = dispatchScope.getStore()?.conversationId;
+        const agent = compactionGenerationIsolation() && scopedId === undefined ? compactionAgentOf(ctx, sid) : undefined;
+        const headers: Record<string, string> = { "x-bili-plugin": "dsh", "x-bili-plugin-conversation": scopedId ?? compactionConversationId(agent, sid) };
         // #6880: the declared purpose rides its own header (ASCII-gated like
         // the model header below — an odd value degrades to no header, and
         // the server falls back to its content heuristics). Post-#6883 this is
@@ -2949,6 +3023,16 @@ export async function apply(ctx: PluginContext): Promise<void> {
     // body to its incremental form when the lane advertises the feature —
     // init.body mutation propagates through withHeaders/send untouched.
     state.beforeSend = async (url, init) => {
+        // Each host replacement starts a fresh bili substrate. Do not carry a
+        // negotiated alias, fork adoption or incremental seed across that boundary.
+        if (compactionGenerationIsolation()) {
+            if (dispatchScope.getStore()?.auxiliary) return;
+            const attr = attributionOf(ctx);
+            if (attr.state === "ok") {
+                const id = dispatchScope.getStore()?.conversationId ?? compactionConversationId(compactionAgentOf(ctx, attr.sid), attr.sid);
+                if (id !== attr.sid) return;
+            }
+        }
         // #4082 review: learn + stamp run FIRST — the boundary fingerprint
         // must come from the ORIGINAL full history; fork-adopt and the
         // incremental swap both rewrite init.body afterwards (the delta form

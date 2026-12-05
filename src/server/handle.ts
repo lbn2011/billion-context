@@ -53,6 +53,7 @@ import { buildAnonymousProvenance, type AnonymousProvenance } from "../anon-prov
 import { maybeAdoptForkBlocks, maybeAdoptResume, maybeAdoptDerivedFork } from "../fork-adoption.js";
 import { executeThreadsReforge, threadsBetaToDecline } from "./threads-lane.js";
 import { resetThreadTailTracking } from "./thread-tracking.js";
+import { FastpathV6IdentityFault } from "./fastpath-v6.js";
 import { resolveClaudeTranscriptLineage } from "../claude-transcript-lineage.js";
 import { opencodeForkParent } from "../opencode-fork-lineage.js";
 import { consumePluginRegisterFor, PLUGIN_PURPOSE_CONVERSATION, pluginAgentHeader, pluginCompressionProxyHeader, pluginConversationHeader, pluginHeadersMatchModel, pluginPurposeHeader, pluginReportedContextWindow, pluginReportedMaxOutput, pluginReportedModel, pluginRequestAgentHeader, pluginRuntimeInfoFor, pluginRuntimeInfoForConversation, preparePluginWireMetadata, publicForkInputCheck, recordChainVerdict, recordPluginSession, rememberPluginMessages, resolveConversation, runtimeConversationId, takePendingPluginRegister } from "../plugin.js";
@@ -65,7 +66,7 @@ import { unwrapCommandcodeBody, type CommandcodeEnvelopeMeta } from "../commandc
 import { ZED_PROVIDER_PROTOCOL, ZED_PROVIDERS, unwrapZedEnvelope, type ZedEnvelopeMeta, type ZedProvider } from "../zed-wire.js";
 import { DecompressedTooLargeError, decodeRequestBody, IngestBodyTooLargeError } from "../content-encoding.js";
 import { matchModelEndpoint } from "../model-endpoints.js";
-import { autoModeForgeEnabled, dshAuthoredCompactionEnabled, egressPlaneGateOn, imageRescaleEnabled, limitsDecodedBytes as knobLimitsDecodedBytes, limitsIngestBytes as knobLimitsIngestBytes, noInjectTool as knobNoInjectTool, pluginBypassOverride, rawDumpDir as knobRawDumpDir } from "../knobs.js";
+import { autoModeForgeEnabled, dshAuthoredCompactionEnabled, egressPlaneGateOn, imageRescaleEnabled, limitsDecodedBytes as knobLimitsDecodedBytes, limitsIngestBytes as knobLimitsIngestBytes, noInjectTool as knobNoInjectTool, pluginBypassOverride, withRouteRenderNone, rawDumpDir as knobRawDumpDir } from "../knobs.js";
 import { buildForgeResponse, classifierForgeVariant, estimateCjkTokens, isAutoModeClassifier, requestText, summarizeAction } from "../auto-mode-forge.js";
 import { extractConversationId, isV1BackgroundSideRequest, isV1InternalRequest, unwrapV1Internal } from "../v1internal.js";
 import { anthropicBetaContextWindow, anthropicBetaMessageThreads, BILI_HOP_HEADER, capRegistryWindowByStandard, expandedContextSuffixWindow, launcherContextWindow, launcherMaxOutput, noteUnresolvedModelSession, noteWindowSource, UNRESOLVED_MODEL_SESSION_THRESHOLD } from "./context-window.js";
@@ -1075,6 +1076,15 @@ async function handleRequest(
     // codex's own output headroom (effective_context_window_percent) — see
     // codexWindowNetsOutputHeadroom. Gates the default output reservation below.
     let codexWindowNetsOutput = false;
+    // #5937: true when resolveCompress found an explicit compress.modelContextLimit
+    // for this request (global → provider → model merge). The pre-headroom value
+    // rides operatorWindow into preflight so metering bars judge the operator cap
+    // instead of the raw native window; proven upstream evidence still clamps
+    // lower (#5191). Tri-state on purpose: UNDEFINED until the window-resolution
+    // block ran — a no-model body never resolves a window and must not erase a
+    // stamp a prior modeled turn wrote (the egress fuse reads it across turns).
+    // Hoisted like its siblings: the capture site sits below the block.
+    let operatorWindowTuned: boolean | undefined;
     // True when the resolved native window came from a low-confidence fallback
     // (built-in table / env default) instead of an authoritative source — such
     // windows get an effective-floor after output-headroom reservation (see
@@ -1156,7 +1166,7 @@ async function handleRequest(
             const launcherWindow = launcherContextWindow(model);
             const configuredModelEntry = resolveModelEntry(opts.routes, embeddedUrl, model);
             const configuredWindow = configuredModelEntry.entry?.context && configuredModelEntry.entry.context > 0 ? configuredModelEntry.entry.context : undefined;
-            const operatorWindowTuned = resolveCompress(opts.routes, embeddedUrl, model, opts.compress).modelContextLimit !== undefined;
+            operatorWindowTuned = resolveCompress(opts.routes, embeddedUrl, model, opts.compress).modelContextLimit !== undefined;
             // #2317: the providers key this request resolved against (or proof of a
             // route-miss) plus the origin/host the match ran on — surfaced by the
             // [window]/clamp lines, the once-per-upstream route-miss WARN, and the
@@ -1301,6 +1311,9 @@ async function handleRequest(
     // requests whose upstream URL matches a provider route with
     // `passthrough: true` (upstreams that fingerprint the request body).
     const routePassthrough = !opts.passthrough && findRoute(opts.routes, providerDestUrl)?.passthrough === true;
+    // #2483: route-scoped render tags (`providers[<url>].renderNone`), applied
+    // around every prepare of this request (incl. compress-loop rebuilds).
+    const routeRenderNone = findRoute(opts.routes, providerDestUrl)?.renderNone;
     if (routePassthrough && hopMarker === undefined && protocol && parsed) {
         log("info", `[route-passthrough] ${maskUrlsInText(providerDestUrl)} matches a passthrough route — forwarding verbatim, kernel bypassed`);
     }
@@ -3160,6 +3173,14 @@ async function handleRequest(
             // funnel compares the next successful report against this number.
             session.metadata.windowFallbackModels = { ...((session.metadata.windowFallbackModels ?? {}) as Record<string, number>), [ratchetableWindowModel]: nativeWindow };
         }
+        // #5937: the operator's explicit compress.modelContextLimit REPLACES the
+        // resolved native window as the effective cap for metering judgments —
+        // same substitution applyCompressSettings applies to the judging chain
+        // above. Captured post-self-heal by design: an emergency shrink armed by
+        // a real overflow is upstream evidence and beats the declaration (#5191).
+        // Undefined when no explicit setting exists — the fallback default is not
+        // an operator assertion and must never arm metering bars on its own.
+        const operatorWindow = operatorWindowTuned ? nativeWindow : undefined;
         const headroomOrigin = normalizeUpstreamOrigin(route?.rewrittenUrl ?? upstreamOrigin);
         // #3450 follow-up (#3973): a 400 that stated a completion share disproves
         // any separate-wall evidence for this origin+model — judging input against
@@ -3364,6 +3385,15 @@ async function handleRequest(
                 log("warn", `[${session.id}] model switched ${session.metadata.lastModel} -> ${reqModelId} — retired cross-model input baseline (${retired} tokens billed under ${session.metadata.lastModel}); next usage report re-anchors (#2683)`);
             }
         }
+        // #5937: provenance twin of effectiveContextLimit — the egress fuse must
+        // NOT apply its anti-guess floor when the declared window is an explicit
+        // compress.modelContextLimit (a deliberate wall, not a registry miss).
+        // Rewritten every full-pipeline request, so no fork-inheritance entry is
+        // needed (same lifecycle as effectiveContextLimit above).
+        if (operatorWindowTuned === true) session.metadata.operatorWindowTuned = true;
+        else if (operatorWindowTuned === false) delete session.metadata.operatorWindowTuned;
+        // undefined: this request never ran window resolution (no model in the
+        // body) — leave any prior stamp untouched.
         // #955 runtime-info: record the model id + window source for this
         // session so /__bili/plugin/status can show them pre-first-request and
         // post-hoc forensics can tell which source sized the window.
@@ -3645,7 +3675,7 @@ async function handleRequest(
                 // #1295: stamp the envelope meta onto every Prepared for this
                 // request (initial AND preflight re-prepares both flow through).
                 const runPrepare = async (recoverOverflow = false): Promise<Prepared> => {
-                    const p = await runPrepareInner(recoverOverflow);
+                    const p = await withRouteRenderNone(routeRenderNone, () => runPrepareInner(recoverOverflow));
                     // C5 (PR #7684): a wire-lane change for this session is an
                     // EVENT — one loud line with the explicit cross-wire loss
                     // list (the stored history re-renders on the new lane from
@@ -3835,6 +3865,7 @@ async function handleRequest(
                         requestModel,
                         resolvedNativeWindow,
                         windowShrinkReason,
+                        operatorWindow,
                         route,
                         affinity,
                         anonAffinity !== null,
@@ -3982,22 +4013,35 @@ async function handleRequest(
             if (guardScheme !== undefined && !resignArmable && !guardResign.enabled) {
                 clearSignedRefusal(guardScheme);
             }
+            // #5643 §3.2: fastpath v6 identity hard-gate refusal → structured
+            // 400 (never a 5xx, never a silent fallback). Caught HERE —
+            // outside the pipeline, because the pipeline's tail treats a null
+            // result as "forward the raw body", which would leak an already-
+            // refused request to the model endpoint. The evaluate path wrote
+            // zero data-plane state before throwing, so a fixed retry lands
+            // clean. `forwarded = true` suppresses that tail pass-through.
             // #5403 family delta arm: a prefix-less tail-slice body cannot be
             // processed by the legacy path — the re-anchor is a 400 the client
             // answers by resending THIS turn in full form (one-round
             // convergence, the same contract as every pf miss). No pf-seq
             // stamp; mode relearned as "full" via the header.
-            let pendingForward;
+            let pendingForward: { body: string | Buffer; prepared: Prepared | null } | null = null;
             try {
                 pendingForward = await withSessionLock(session, () => runPreparedPipeline!(true));
             } catch (err) {
-                if (err instanceof DeltaReanchorError && !res.destroyed && !res.writableEnded) {
+                if (err instanceof FastpathV6IdentityFault && !res.headersSent && res.writable !== false) {
+                    loggerLog("error", `[${sessionId}] fastpath v6 identity fault refused: ${err.detail}`);
+                    res.writeHead(400, { "content-type": "application/json" });
+                    res.end(JSON.stringify(err.toJSON()));
+                    forwarded = true;
+                } else if (err instanceof DeltaReanchorError && !res.destroyed && !res.writableEnded) {
                     log("warn", `[${session.id}] watermark delta re-anchor 400 (${err.reason}) — client resends in full form`);
                     res.writeHead(400, { "content-type": "application/json", [MSGID_MODE_HEADER]: "full" });
                     res.end(JSON.stringify({ error: { type: "pf_delta_reanchor", message: err.reason } }));
                     return;
+                } else {
+                    throw err;
                 }
-                throw err;
             }
             if (pendingForward) {
                 forwarded = true;
@@ -4023,7 +4067,19 @@ async function handleRequest(
                 // original 400 through verbatim.
                 const overflowRefold = pendingForward.prepared
                     ? async (realWindow: number | undefined): Promise<{ body: string | Buffer; prepared: Prepared | null } | null> => {
-                          const next = await withSessionLock(session, () => runPreparedPipeline!(false, realWindow));
+                          const next = await withSessionLock(session, () => runPreparedPipeline!(false, realWindow)).catch((e): { body: string | Buffer; prepared: Prepared | null } | null => {
+                              // Refold re-runs prepare → the v6 hard gate can
+                              // fire a SECOND time mid-request. Fail open: hand
+                              // back the original overflow 400 untouched rather
+                              // than turning a fold attempt into a new error
+                              // shape (the first turn's rejection already told
+                              // the client what to fix).
+                              if (e instanceof FastpathV6IdentityFault) {
+                                  loggerLog("error", `[${sessionId}] fastpath v6 identity fault during overflow refold — original 400 passes through: ${e.detail}`);
+                                  return null;
+                              }
+                              throw e;
+                          });
                           if (!next || String(next.body) === String(pendingForward.body)) return null;
                           pendingForward.body = next.body;
                           pendingForward.prepared = next.prepared;

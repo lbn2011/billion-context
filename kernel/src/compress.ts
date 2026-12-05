@@ -36,6 +36,11 @@ import {
   collectFoldMediaRefs,
   parseMediaRefsSection,
 } from "./media-refs.js";
+import {
+  appendAnchorSidecarSection,
+  collectFoldAnchors,
+  parseAnchorSidecarSection,
+} from "./anchor-sidecar.js";
 import { evaluateRefold, type RefoldDecision } from "./refold.js";
 import {
   computeProtectedRefs,
@@ -337,9 +342,17 @@ function applyRefolds(input: {
     const carriedRefs = parseMediaRefsSection(block.summary).map(
       scrubLoneSurrogates,
     );
+    const withMedia = appendMediaRefsSection(input.spec.summary, carriedRefs);
+    const summary = input.config.anchorSidecar?.enabled
+      ? appendAnchorSidecarSection(
+          withMedia,
+          parseAnchorSidecarSection(block.summary),
+          input.config.anchorSidecar,
+        )
+      : withMedia;
     return {
       ...block,
-      summary: appendMediaRefsSection(input.spec.summary, carriedRefs),
+      summary,
       topic: input.spec.topic ?? block.topic,
       runId: input.runId,
       restoredInline: false,
@@ -664,7 +677,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
           resolvableCount === 0 &&
           consumedRanges.length === 0 &&
           unknownCount > 0
-            ? `None of the ${input.ranges.length} requested range(s) resolved — every ref is unknown to this session${unknownEndpoints.size > 0 ? `, failing endpoints: ${[...unknownEndpoints].join(", ")}` : ""}. Refs are per-session snapshots, assigned once when a message is first rendered; no compress reassigns them. An unknown ref is usually a stale artifact from an earlier generation (switching model or upstream mid-conversation starts a fresh session whose refs restart at m00001, and a native-compaction rebase resets them the same way) or a typo — but a number at or below the highest allocated ref may also simply be an unallocated gap: the ref space is sparse. ${diagnostics} Do not probe for valid numbers. Run acp_status, then call the compress tool again using only the refs it reports.`
+            ? `None of the ${input.ranges.length} requested range(s) resolved — at least one endpoint is unknown to this session${unknownEndpoints.size > 0 ? `, failing endpoints: ${[...unknownEndpoints].join(", ")}` : ""}. Refs are per-session snapshots, assigned once when a message is first rendered; no compress reassigns them. An unknown ref is usually a stale artifact from an earlier generation (switching model or upstream mid-conversation starts a fresh session whose refs restart at m00001, and a native-compaction rebase resets them the same way) or a typo — but a number at or below the highest allocated ref may also simply be an unallocated gap: the ref space is sparse. ${diagnostics} Do not probe for valid numbers. Run acp_status, then call the compress tool again using only the refs it reports.`
             : consumedRanges.length > 0
               ? danglingRefs.length > 0
                 ? `Requested range(s) cannot be anchored (e.g. ${firstConsumed!.startRef}..${firstConsumed!.endRef}): refs ${danglingRefs.join(", ")} are known to this session but no longer back any visible or folded message — the client rewrote or dropped those messages (an edit reissues a new ref; host-native compaction or a bulk history rewrite drops them outright), and no active block covers them. These refs are now recorded as DEAD: no range that includes them can compress now or later, whatever the neighbors. Do not retry this range in any form — run acp_status and target only the live refs it reports. ${diagnostics}`
@@ -1400,6 +1413,7 @@ const pruneNode: PipelineNode = {
       messages: prune(io.messages, io.state, {
         rememberFallbackAnchors: true,
         isCompressTool: ctx.config.isCompressTool,
+        preserveFirstUser: ctx.config.preserveFirstUser,
       }),
       // #2663: keep the pre-prune resent array reachable so recommend can
       // judge foldability on the same input class applyCompression sees.
@@ -1774,6 +1788,7 @@ const emergencyTruncateNode: PipelineNode = {
         protectedIds.add(message.id);
       }
     }
+    const isProtected = (message: CoreMessage) => hasUnrecoverableMediaPayload(message) || protectedIds.has(message.id);
     const trunc = truncateLargeToolOutputs(
       messages,
       // Account for replayed clips: they already shrank the real request;
@@ -1785,6 +1800,7 @@ const emergencyTruncateNode: PipelineNode = {
         protectRecentMessages: ctx.config.preserveRecentMessages,
         includeTextMessages: true,
         protectedIds,
+        isProtected,
       },
     );
 
@@ -1810,10 +1826,16 @@ const emergencyTruncateNode: PipelineNode = {
       truncatedCount: trunc.truncatedCount,
     };
     if (trunc.savedTokens <= 0) {
+      // #7771: a no-op caused by protection is NOT "no truncatable content" —
+      // the content exists but is protected and never clipped. Say so.
+      const protectedNote =
+        trunc.protectedExcluded && trunc.protectedExcluded > 0
+          ? `; ${trunc.protectedExcluded} protected message(s) excluded (never clipped)`
+          : "";
       effects.truncationSkipped =
         trunc.candidatesFound === 0
-          ? `emergency-truncate ran at ${Math.round(usage * 100)}% usage but found no truncatable content (no oversized tool-result or text message outside the last ${ctx.config.preserveRecentMessages} messages)`
-          : `emergency-truncate found ${trunc.candidatesFound} candidate(s) at ${Math.round(usage * 100)}% usage but none were large enough to save tokens`;
+          ? `emergency-truncate ran at ${Math.round(usage * 100)}% usage but found no truncatable content (no oversized tool-result or text message outside the last ${ctx.config.preserveRecentMessages} messages${protectedNote})`
+          : `emergency-truncate found ${trunc.candidatesFound} candidate(s) at ${Math.round(usage * 100)}% usage but none were large enough to save tokens${protectedNote}`;
     }
     if (triggered) {
       effects.terminalEscape = {
@@ -2082,9 +2104,15 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
   // the stored summary — appended mechanically (never model discretion; on
   // the wire a URL part is often invisible to the summarizer), and carried
   // forward from consumed blocks so merges/distillations drop none.
+  const directMessagesForFold = filteredIds.map((id) =>
+    input.messages.find((entry) => entry.id === id),
+  );
+  const consumedBlocksForFold = consumedBlockIds.map((id) =>
+    blockById(input.state, id),
+  );
   const foldMediaRefs = collectFoldMediaRefs(
-    filteredIds.map((id) => input.messages.find((entry) => entry.id === id)),
-    consumedBlockIds.map((id) => blockById(input.state, id)),
+    directMessagesForFold,
+    consumedBlocksForFold,
   ).map(scrubLoneSurrogates);
 
   const blockId = allocateBlockId(input.state);
@@ -2092,9 +2120,24 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
   // block. The claim is recorded only when it is EXACT — see
   // resolveCoverageInterval.
   const interval = resolveCoverageInterval(
-    filteredIds.map((id) => input.messages.find((entry) => entry.id === id)),
-    consumedBlockIds.map((id) => blockById(input.state, id)),
+    directMessagesForFold,
+    consumedBlocksForFold,
   );
+  const summaryWithMedia = appendMediaRefsSection(
+    input.spec.summary,
+    foldMediaRefs,
+  );
+  const summary = input.config.anchorSidecar?.enabled
+    ? appendAnchorSidecarSection(
+        summaryWithMedia,
+        collectFoldAnchors(
+          directMessagesForFold,
+          consumedBlocksForFold,
+          input.config.anchorSidecar,
+        ),
+        input.config.anchorSidecar,
+      )
+    : summaryWithMedia;
   // #8015: an auto-split stripped the kept higher-tier block's ids from the
   // coverage but the requested refs still span them — persisting them would
   // claim ownership the block does not have (two active blocks with overlapping
@@ -2118,7 +2161,7 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
     runId: input.runId,
     tier: outputTier,
     topic: input.spec.topic,
-    summary: appendMediaRefsSection(input.spec.summary, foldMediaRefs),
+    summary,
     directMessageIds: filteredIds,
     effectiveMessageIds: [...effectiveMessageIds],
     directBlockIds: [...consumedBlockIds],

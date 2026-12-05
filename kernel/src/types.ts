@@ -550,7 +550,7 @@ export interface CompressValidationConfig {
 export interface Config {
   tiers: TierConfig;
   nudge: NudgeConfig;
-  // young→old promotion after N survivals (drives merge-blocks). Age-based
+  // young→old promotion after N survivals (display-only generation label). Age-based
   // deactivation is GONE — blocks are never dropped for being old.
   promotionThreshold: number;
   truncate: TruncateConfig;
@@ -645,6 +645,10 @@ export interface Config {
   protectUserMessages?: boolean;
   preserveRecentMessages: number;
   preserveRecentTokens: number;
+  /** Pin the very first user message unconditionally as the prefix-cache head
+   *  anchor (`true`, default) or dynamically allow pruning it once covered as
+   *  long as another uncovered user message survives (`false`). */
+  preserveFirstUser?: boolean;
   modelContextLimit: number;
   /** #8153: denominator for the nudge percentage bands (usage, pressure,
    *  escalation) — the UNRESERVED window the host declares, while
@@ -658,7 +662,20 @@ export interface Config {
   blockOps?: BlockOpsConfig;
   /** Persistent acp_rule reminders (see rules.ts). Absent/disabled = feature off. */
   rules?: RulesConfig;
+  /** Deterministic Anchor Sidecar (see anchor-sidecar.ts): mechanically
+   *  appends a compact verbatim index of file paths, error signatures, and
+   *  durable identifiers to folded summaries and carries them across T2/T3
+   *  distillation. Absent/disabled = feature off (byte-identical summaries). */
+  anchorSidecar?: AnchorSidecarConfig;
   messageFilters?: import("./filter/types.js").MessageFiltersConfig;
+}
+
+export interface AnchorSidecarConfig {
+  enabled: boolean;
+  /** Maximum anchors emitted per block (default 16). */
+  maxAnchors?: number;
+  /** Maximum characters for the appended ANCHORS section (default 1200). */
+  maxSectionChars?: number;
 }
 
 export type CompressMode = "range" | "message";

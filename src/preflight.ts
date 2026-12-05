@@ -2,6 +2,8 @@ import {
     BLOCKED_REF,
     countMessageTokens,
     defaultCountTokens,
+    prune,
+    syncBlocks,
     viableRanges,
     type CompressionCore,
     type Config,
@@ -9,6 +11,7 @@ import {
     type Prompts,
     type PackSurface,
     type NudgeDecision,
+    type RenderStrategy,
 } from "acp-kernel";
 import { createHash } from "node:crypto";
 import { yieldToEventLoop } from "./yield-loop.js";
@@ -27,6 +30,7 @@ import { deadSkipKeys, filterDeadRanges, parseStructuralEmptyVerdict, recordDead
 import { peekRegistryOutputLimit } from "./registry.js";
 import { safePrefix } from "./text-safe.js";
 import { applyEstimateCalibration, currentCalibrationFactor, type WireProtocol } from "./util.js";
+import { formatBytes } from "./server/request-cost.js";
 import { configuredSummaryPlan, type ConfiguredSummaryPlan } from "./external-summary-runtime.js";
 import { preflightEmergencyDigestEnabled } from "./knobs.js";
 import { messageTimestampSections } from "./external-summary-surface.js";
@@ -80,6 +84,9 @@ export const MAX_SUMMARY_CALLS_PER_PREFLIGHT = 16;
 // only queue inside the same pass. Ranges past the cap fold through the
 // serial walk in later rounds exactly as before.
 const MAX_PREFLIGHT_SUMMARY_BATCH = 4;
+// #5022: material-caliber divergence threshold for the escalation banner's
+// second-caliber note (display-only — budget math never reads it).
+const CALIBER_NOTE_DIVERGENCE = 1.25;
 // #2952 Design A: bounded tier-distillation recovery. When raw-range folding
 // alone cannot close the window gap but distilling existing lower-tier BLOCKS
 // (T1->T2, T2->T3) can, preflight performs the distillation ITSELF — the model
@@ -190,6 +197,22 @@ let preflightWallBudgetOverrideMs: number | null = null;
 export function _setPreflightWallBudgetForTest(ms: number | null): void {
     preflightWallBudgetOverrideMs = ms;
 }
+// #5671: slack on the budget-aware achievability bound (the adaptive trigger
+// of the digest regime, checked per round below). The static coverage bound
+// above prices an IDEAL fold (CHUNK_FRACTION x window each); a fragmented
+// pool saves far less per fold, so payloads well below EMERGENCY_FOLD_COVERAGE
+// can still be unreachable for the LLM path within its raised call budget
+// (field evidence: 7.3x overshoot, 1312 viable ranges, largest ~18K tok vs a
+// ~590K chunk budget — 32 LLM folds removed <10% of the deficit, then the
+// fail-fast 413 killed an already-unrecoverable session). That bound prices
+// the pool ACTUALLY in front of the walker: the summaryBudget largest ranges
+// are all this invocation can touch (one summarization call per fold
+// minimum). Slack absorbs re-fold amplification (a folded head regrows as a
+// bigger range, #2682) and estimator noise; a false positive costs
+// digest-quality summaries instead of LLM-quality ones (originals stay
+// restorable via decompress), a false negative costs the whole session — err
+// toward switching.
+const ADAPTIVE_EMERGENCY_SLACK = 1.5;
 // Per-entry head-fragment length in digest form A (form B strips heads when
 // even that does not fit the bounds).
 const DIGEST_HEAD_CHARS = 120;
@@ -278,6 +301,14 @@ export interface PreflightDeps {
     prompts: Prompts;
     surface?: PackSurface;
     protocol: PreflightProtocol;
+    /** The render strategy the lane's prepare actually used for the outbound
+     *  processTurn (Prepared.renderTags). The CPU-only size probes must render
+     *  with the SAME strategy as the outbound so the estimate's tag-byte caliber
+     *  matches what is really forwarded — a hardcoded "text-only" under-counts
+     *  tool-result tags once a lane renders "text-plus-tool-result" (#8260) and
+     *  over-counts text tags under "none" (ACP_RENDER_NONE). Absent → "text-only"
+     *  (legacy behavior, byte-identical). */
+    renderTags?: RenderStrategy;
     url: string;
     headers: Record<string, string>;
     /** #3226: re-sign hook for body-covering signature lanes (CodeArts APIG
@@ -548,23 +579,31 @@ function formatBodySize(bytes: number): string {
     return `${bytes}B`;
 }
 
-/**
- * #7587: one-line breakdown of the outbound top-level fields, so a body
- * bloated by transport-only telemetry (DSH's `dsh_session_log` is the
- * motivating case) is visible without reverse-engineering the inbound log.
- * `JSON.stringify` is used because it measures the bytes that actually go on
- * the wire; non-model fields are marked so they are not mistaken for prompt.
- */
-export function formatForwardFieldSizes(parsed: unknown): string | undefined {
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-    const entries = Object.entries(parsed as Record<string, unknown>);
-    if (entries.length === 0) return undefined;
-    return entries.map(([key, value]) => {
-        const text = JSON.stringify(value) ?? "";
-        const bytes = Buffer.byteLength(text, "utf8");
-        return `${key}=${formatBodySize(bytes)}${isNonModelTopLevelKey(key) ? " (non-prompt)" : ""}`;
-    }).join(", ");
-}
+// #6828: a dual-shape body carries the conversation under TWO top-level keys —
+// the lane's native field (messages[] on openai/anthropic, input[] on
+// responses, contents[] on google) plus another protocol's field (a
+// Responses-native host such as dsh sends `input` alongside `messages`). The
+// upstream bills only the native field, so counting the foreign copy double-
+// counts the conversation and the egress fuse false-trips on the phantom total
+// (1,815,699 measured vs ~380K billed, 4.77x). Skip the foreign conversation
+// fields for the lane's protocol, TOP LEVEL ONLY — a nested key with the same
+// name (a message's own `input` content) is real content and stays counted.
+// Without a protocol the meter keeps its fail-closed count-everything behavior.
+const FOREIGN_CONVERSATION_FIELDS: Record<WireProtocol, ReadonlySet<string>> = {
+    responses: new Set(["messages", "system"]),
+    openai: new Set(["input", "instructions"]),
+    anthropic: new Set(["input", "instructions"]),
+    google: new Set(["input", "instructions", "messages", "system"]),
+};
+
+// #6844: DSH attaches model-hidden provider metadata as top-level body fields
+// (`dsh_session_log` diagnostics, `dsh_plugin_packages` inventory) — documented
+// as staying outside model input — but the measured-body walks priced every
+// top-level field, so an ordinary request 413'd at the egress fuse with the
+// hidden field dominating the `other` bucket (88% of the measured body, #6844).
+// Excluded at the top level only: the same key nested inside messages[] is
+// model-visible content and still counts.
+const MODEL_HIDDEN_BODY_KEYS = new Set(["dsh_session_log", "dsh_plugin_packages"]);
 
 export function estimateRawBodyTokens(parsed: unknown, protocol?: WireProtocol): number {
     let tokens = 0;
@@ -572,8 +611,9 @@ export function estimateRawBodyTokens(parsed: unknown, protocol?: WireProtocol):
     const pending: [unknown, string | undefined][] = [];
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-            if (foreign?.has(k)) continue; // #6828: the other protocol's conversation field
-            if (isNonModelTopLevelKey(k)) continue; // #6844: DSH-internal fields the model never sees
+            if (foreign?.has(k)) continue;
+            if (MODEL_HIDDEN_BODY_KEYS.has(k)) continue;
+            if (isNonModelTopLevelKey(k)) continue;
             pending.push([v, k]);
         }
     } else {
@@ -602,34 +642,47 @@ export function estimateRawBodyTokens(parsed: unknown, protocol?: WireProtocol):
  *  oversized content" is actively misleading for a 55.2 MiB body whose
  *  messages[] is only 1.44 MiB. Same walk + same exclusions as
  *  estimateRawBodyTokens, split on the TOP-LEVEL field, so `total` always
- *  equals estimateRawBodyTokens(parsed, protocol) exactly for the same protocol. */
+ *  equals estimateRawBodyTokens(parsed, protocol) exactly for the same protocol.
+ *
+ *  #6876: the Responses lane carries the conversation in a top-level `input`
+ *  field (not `messages`), so it previously landed in the opaque `other`
+ *  bucket — the fuse refused a 1.07M-token Responses body as "other ~1,045,895"
+ *  with no way to see that the mass was the conversation + accumulated
+ *  `encrypted_content` (reasoning/compaction state blobs). `input` is now a
+ *  named bucket, and `encryptedContent` reports the `encrypted_content` leaves
+ *  inside it (a subset of `input`, diagnostics only — never part of `total`).
+ *  Privacy-safe: sizes only, no field contents. */
 export interface RawBodyBreakdown {
     total: number;
     messages: number;
     tools: number;
     system: number;
+    input: number;
     other: number;
-    /** #6844: per-top-level-field token counts inside the `other` bucket,
+    /** #6844/#6957: per-top-level-field token counts inside the `other` bucket,
      *  descending by tokens — the field dominating `other` is the actionable
      *  signal in a measured-doom 413 (which host-attached field is metered).
      *  Empty when `other` is empty. */
     otherTop: Array<{ field: string; tokens: number }>;
+    encryptedContent: number;
 }
 
 export function estimateRawBodyBreakdown(parsed: unknown, protocol?: WireProtocol): RawBodyBreakdown {
-    const buckets: [number, number, number, number] = [0, 0, 0, 0]; // messages, tools, system, other
+    const buckets: [number, number, number, number, number] = [0, 0, 0, 0, 0]; // messages, tools, system, input, other
     const foreign = protocol === undefined ? undefined : FOREIGN_CONVERSATION_FIELDS[protocol];
     const otherByField = new Map<string, number>();
+    let encryptedContent = 0;
     const pending: [unknown, string | undefined, number, string | undefined][] = [];
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
             if (foreign?.has(k)) continue; // #6828: the other protocol's conversation field
-            if (isNonModelTopLevelKey(k)) continue; // #6844: DSH-internal fields the model never sees
-            const bucket = k === "messages" ? 0 : k === "tools" ? 1 : k === "system" ? 2 : 3;
-            pending.push([v, k, bucket, bucket === 3 ? k : undefined]);
+            if (MODEL_HIDDEN_BODY_KEYS.has(k)) continue;
+            if (isNonModelTopLevelKey(k)) continue;
+            const bucket = k === "messages" ? 0 : k === "tools" ? 1 : k === "system" ? 2 : k === "input" ? 3 : 4;
+            pending.push([v, k, bucket, bucket === 4 ? k : undefined]);
         }
     } else {
-        pending.push([parsed, undefined, 3, undefined]);
+        pending.push([parsed, undefined, 4, undefined]);
     }
     while (pending.length > 0) {
         const [value, key, bucket, field] = pending.pop()!;
@@ -637,7 +690,8 @@ export function estimateRawBodyBreakdown(parsed: unknown, protocol?: WireProtoco
             if (!key || !NON_TEXT_BODY_KEYS.has(key)) {
                 const tokens = defaultCountTokens(value);
                 buckets[bucket] += tokens;
-                if (bucket === 3 && field !== undefined) otherByField.set(field, (otherByField.get(field) ?? 0) + tokens);
+                if (key === "encrypted_content" && bucket === 3) encryptedContent += tokens;
+                if (bucket === 4 && field !== undefined) otherByField.set(field, (otherByField.get(field) ?? 0) + tokens);
             }
             continue;
         }
@@ -649,14 +703,119 @@ export function estimateRawBodyBreakdown(parsed: unknown, protocol?: WireProtoco
             for (const [k, v] of Object.entries(value as Record<string, unknown>)) pending.push([v, k, bucket, field]);
         }
     }
+    const otherTopArr = [...otherByField.entries()]
+        .filter(([, t]) => t > 0)
+        .sort((a, b) => b[1] - a[1])
+        .map(([field, tokens]) => ({ field, tokens }));
     return {
-        total: buckets[0] + buckets[1] + buckets[2] + buckets[3],
+        total: buckets[0] + buckets[1] + buckets[2] + buckets[3] + buckets[4],
         messages: buckets[0],
         tools: buckets[1],
         system: buckets[2],
-        other: buckets[3],
-        otherTop: [...otherByField.entries()].map(([field, tokens]) => ({ field, tokens })).sort((a, b) => b.tokens - a.tokens),
+        input: buckets[3],
+        other: buckets[4],
+        encryptedContent,
+        otherTop: otherTopArr,
     };
+}
+
+// #7273: per-TOP-LEVEL-KEY breakdown of the raw body. The four-bucket split
+// above lumps every non-messages/tools/system field into "other", so a body
+// whose mass rides a single DSH-side top-level field (the #7273 report: ~1.7M
+// tokens in "other" that the contextView never counts — the field is invisible
+// in the four-bucket clause) cannot be localized. This walk tracks each
+// top-level key's own token count (same CJK-aware meter, same
+// NON_TEXT_BODY_KEYS + top-level dsh_* exclusions as estimateRawBodyTokens — so
+// the sum of every key's tokens equals estimateRawBodyTokens(parsed) exactly)
+// plus its UTF-8
+// byte size, so the egress fuse can NAME the offending field instead of just
+// "other". topN caps the log line; the full per-key map is returned when
+// topN <= 0.
+export interface RawBodyTopKey {
+    key: string;
+    tokens: number;
+    bytes: number;
+}
+
+export function estimateRawBodyTopKeys(parsed: unknown, topN = 8): RawBodyTopKey[] {
+    const perKey = new Map<string, { tokens: number; bytes: number }>();
+    const pending: [unknown, string | undefined, string][] = [];
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+            if (isNonModelTopLevelKey(k)) continue;
+            pending.push([v, k, k]);
+        }
+    } else {
+        pending.push([parsed, undefined, "<root>"]);
+    }
+    while (pending.length > 0) {
+        const [value, key, topKey] = pending.pop()!;
+        if (typeof value === "string") {
+            if (!key || !NON_TEXT_BODY_KEYS.has(key)) {
+                const tokens = defaultCountTokens(value);
+                const bytes = Buffer.byteLength(value, "utf8");
+                const entry = perKey.get(topKey);
+                if (entry) {
+                    entry.tokens += tokens;
+                    entry.bytes += bytes;
+                } else {
+                    perKey.set(topKey, { tokens, bytes });
+                }
+            }
+            continue;
+        }
+        if (Array.isArray(value)) {
+            for (const item of value) pending.push([item, key, topKey]);
+            continue;
+        }
+        if (value && typeof value === "object") {
+            for (const [k, v] of Object.entries(value as Record<string, unknown>)) pending.push([v, k, topKey]);
+        }
+    }
+    const all = [...perKey.entries()]
+        .map(([key, { tokens, bytes }]) => ({ key, tokens, bytes }))
+        .sort((a, b) => b.tokens - a.tokens || b.bytes - a.bytes);
+    return topN > 0 ? all.slice(0, topN) : all;
+}
+
+// #7589: top-level fields the MODEL reads as its prompt/context, per wire
+// protocol. The forward field-size log marks every other top-level field
+// "(non-prompt)" so a bloated body can be attributed to telemetry the model
+// never reads (DSH's dsh_session_log) vs real model context. A field absent
+// from its protocol's set is reported non-prompt; the sets are intentionally
+// conservative — an unlisted prompt-carrying field is mislabeled non-prompt
+// (a cosmetic diagnostic inaccuracy), never the reverse.
+export const PROMPT_BODY_KEYS: Record<WireProtocol, ReadonlySet<string>> = {
+    openai: new Set(["messages", "tools"]),
+    anthropic: new Set(["messages", "system", "tools"]),
+    responses: new Set(["input", "instructions", "tools"]),
+    google: new Set(["contents", "systemInstruction", "tools"]),
+};
+
+/** #7587/#7589: one-line per-top-level-field byte sizes for the forward log.
+ *  With a protocol, use its prompt-field table and formatBytes units; without
+ *  one, preserve the legacy DSH-only markers, KB/MB units and undefined result.
+ *  Sizes measure JSON wire bytes, never field contents. */
+export function formatForwardFieldSizes(parsed: unknown): string | undefined;
+export function formatForwardFieldSizes(parsed: unknown, protocol: WireProtocol): string | null;
+export function formatForwardFieldSizes(parsed: unknown, protocol?: WireProtocol): string | null | undefined;
+export function formatForwardFieldSizes(parsed: unknown, protocol?: WireProtocol): string | null | undefined {
+    const empty = protocol === undefined ? undefined : null;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return empty;
+    const promptKeys = protocol === undefined ? undefined : PROMPT_BODY_KEYS[protocol];
+    const parts: string[] = [];
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+        let bytes: number;
+        try {
+            bytes = Buffer.byteLength(JSON.stringify(value) ?? (protocol === undefined ? "" : "null"), "utf8");
+        } catch {
+            bytes = -1; // defensive — never throw from a log line
+        }
+        const nonPrompt = promptKeys ? !promptKeys.has(key) : isNonModelTopLevelKey(key);
+        const size = bytes < 0 ? "n/a" : protocol === undefined ? formatBodySize(bytes) : formatBytes(bytes);
+        parts.push(`${key}=${size}${nonPrompt ? " (non-prompt)" : ""}`);
+    }
+    return parts.length > 0 ? parts.join(", ") : empty;
 }
 
 // #553: upper-bound variant of estimateCoreMessages — every character counts
@@ -812,15 +971,20 @@ export function splitSummaryContent(content: string, budget: number, countTokens
 // still shorter than the folded content — truncating to the cap nets savings,
 // so keep the summary instead of discarding the whole range (the halving retry
 // cannot help: on tool-dense spans summary length does not scale with input
-// size, so every half fails identically). Cuts at a line boundary with a
-// marker, only if the result still passes the kernel's minSummaryLength gate;
-// null when the cap cannot carry a usable result (caller keeps the discard).
-function truncateSummaryToLimit(text: string, maxChars: number, minChars: number): string | null {
+// size, so every half fails identically). Cuts at a paragraph boundary with a
+// marker (falling back to a line boundary, then the raw cap), only if the
+// result still passes the kernel's minSummaryLength gate; null when the cap
+// cannot carry a usable result (caller keeps the discard).
+// #8030: the boundary is a paragraph (\n\n) first because a part — e.g. a
+// tool-call's multi-line JSON — is one \n\n-delimited section, so a paragraph
+// cut keeps it intact; the old bare-\n cut could split that JSON mid-brace.
+export function truncateSummaryToLimit(text: string, maxChars: number, minChars: number): string | null {
     if (text.length <= maxChars) return text;
     const marker = "\n[truncated]";
     const room = maxChars - marker.length;
     if (room < minChars) return null;
-    let cut = text.lastIndexOf("\n", room);
+    let cut = text.lastIndexOf("\n\n", room);
+    if (cut < minChars) cut = text.lastIndexOf("\n", room);
     if (cut < minChars) cut = room;
     const out = `${text.slice(0, cut)}${marker}`;
     return out.length <= maxChars && out.trim().length >= minChars ? out : null;
@@ -868,6 +1032,61 @@ function mergeSubMinimumFragments(
         fragStart = -1;
     }
     return out;
+}
+
+// #8002: coalesce CONSECUTIVE nominations into ONE summarization span.
+//
+// The fold budget is denominated in calls (MAX_SUMMARY_CALLS_PER_PREFLIGHT,
+// scaled by the overshoot ratio, capped at 2x), which implicitly assumes each
+// call reclaims ~window/16 tokens. A summary call costs roughly the same wall
+// clock whether it folds 3K or 64K tokens (#2682), so on a history made of many
+// SHORT messages — every tool loop with small outputs — the walk spends the
+// whole budget on ~2-3K ranges and reclaims a fraction of the deficit:
+// measured 3 MB / 1600 messages against a 384K window, 32 calls, 81.8K of a
+// 394K deficit (10.4%), 2.0-2.5 s with a 1 ms upstream, then "payload still
+// over window" and the session's one-shot fold is spent.
+//
+// Merging adjacent nominations makes the per-call reclaim match what the budget
+// already assumes, without touching the call cap, the one-shot gate, the
+// deadline or the futility math: everything downstream (splitChunks,
+// snapToUsableBounds, the applyCompression preview) sees one ordinary range.
+//
+// Adjacency is by ref number — deliberately NOT the kernel's
+// startIndex/endIndex. Ref order is monotonic vs array order in the common
+// case, and the ref check stays conservative across dead-ref holes: a
+// dropped message leaves no array slot, so a positional check alone would
+// bridge the hole (the kernel's #3192/#3205 blind spot, which it patches
+// with noMergeBefore). The one over-merge case is non-monotonic ref order
+// (subagent interleaving, mid-array summary nodes — kernel #887): a
+// positional gap between two ref-adjacent nominations. Bounded three ways:
+// the walk only merges ranges also array-adjacent in the size-sorted list,
+// the caller's `mergedEndIdx > endIdx` guard rejects a collapsed span, and
+// the kernel excludes protected messages from the fold block. Plus the same
+// dispatch tier (#2682: a zone range must never be pulled into an old fold),
+// not skipped, and the accumulated mass staying under capTokens.
+export function coalesceAdjacentRanges<T extends { startRef: string; endRef: string; tokens?: number }>(
+    ordered: readonly T[],
+    startIndex: number,
+    capTokens: number,
+    opts: { sameTier?: (a: T, b: T) => boolean; skip?: (r: T) => boolean } = {},
+): { endIndex: number; tokens: number } {
+    const first = ordered[startIndex];
+    if (first === undefined) return { endIndex: startIndex, tokens: 0 };
+    let tokens = first.tokens ?? 0;
+    let endIndex = startIndex;
+    if (capTokens <= 0) return { endIndex, tokens };
+    while (endIndex + 1 < ordered.length) {
+        const cur = ordered[endIndex]!;
+        const next = ordered[endIndex + 1]!;
+        if (refNum(next.startRef) !== refNum(cur.endRef) + 1) break;
+        if (opts.skip?.(next)) break;
+        if (opts.sameTier && !opts.sameTier(first, next)) break;
+        const add = next.tokens ?? 0;
+        if (tokens + add > capTokens) break;
+        tokens += add;
+        endIndex += 1;
+    }
+    return { endIndex, tokens };
 }
 
 // minUnits: never close a chunk below this many countText units while more
@@ -1494,6 +1713,22 @@ function emptyCompletionDetail(json: Record<string, unknown>): string | null {
     return parts.length > 0 ? ` (${parts.join(", ")})` : "";
 }
 
+// #8030: the tier-1 fold TASK gains an explicit faithfulness clause. The
+// segment is the ACTUAL transcript, and a line labeled [assistant tool-call X]
+// is a command that was executed — so the model must not invent, reorder, or
+// "complete" a call the segment does not contain. Previously the labels were
+// flat (no provenance) and the default prompt carried no anti-fabrication
+// rule, so a tool-dense span's shortest path to a "plausible" summary was
+// narrating the probes the agent would have run. This is the host-side interim
+// fix; the permanent doctrine line in the kernel default prompt is gated on
+// owner approval (issue decision request). Shared by the serial walk /
+// fresh-session path (summarizeRange) and the external batch lane below so the
+// clause lives in exactly one place.
+export function preflightTier1Task(startRef: string, endRef: string, lengthBudget?: number): string {
+    return `\n\nTASK: The conversation segment below (messages ${startRef}–${endRef}) must be compressed because the session context exceeds the current model's window. Write a tier-1 compression summary of the segment following every rule above. Output ONLY the summary text — no preamble, no closing remarks, no tool calls.\n\nFAITHFULNESS: The segment is the actual transcript, not a plan. Lines labeled [assistant tool-call X] are commands that were executed (their output, if any, follows as [tool result X]). Reference only what the segment contains — never invent, reorder, or "complete" a tool call, command, or output that is absent.` +
+        summaryLengthBudgetClause(lengthBudget, MIN_SUMMARY_CHARS);
+}
+
 async function summarizeRange(deps: PreflightDeps, content: string, startRef: string, endRef: string, lengthBudget?: number, systemOverride?: string): Promise<SummaryOutcome> {
     // #1775: the cap used to be enforced only after the fact — an over-cap
     // assembly was discarded wholesale (the #1775 incident). Tell the model the
@@ -1503,8 +1738,7 @@ async function summarizeRange(deps: PreflightDeps, content: string, startRef: st
     // #2952: systemOverride carries a tier-distillation TASK (T2/T3 rules) in
     // place of the default tier-1 TASK; absent → byte-identical default below.
     const system = systemOverride ?? buildCompressSystemPrompt(deps.prompts, messageTimestampSections(deps.surface?.promptSections)) +
-        `\n\nTASK: The conversation segment below (messages ${startRef}–${endRef}) must be compressed because the session context exceeds the current model's window. Write a tier-1 compression summary of the segment following every rule above. Output ONLY the summary text — no preamble, no closing remarks, no tool calls.` +
-        summaryLengthBudgetClause(lengthBudget, MIN_SUMMARY_CHARS);
+        preflightTier1Task(startRef, endRef, lengthBudget);
     if (deps.externalSummary) {
         const batch = await deps.externalSummary.summarize([{ instructions: system, content, minSummaryChars: MIN_SUMMARY_CHARS,
             maxSummaryChars: deps.config.compress.maxSummaryLength }], deps.signal);
@@ -1815,7 +2049,7 @@ function recentZoneBoundaryRef(deps: PreflightDeps, messages: CoreMessage[], tok
         state: deps.session.state,
         config: noEmergencyTruncate(deps.config),
         tokenCount,
-        renderTags: "text-only",
+        renderTags: deps.renderTags ?? "text-only",
     });
     let boundary = -1;
     for (const r of probe.nudge?.compressibleRanges ?? []) {
@@ -1986,7 +2220,8 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             deps.measureWireTokens ? deps.measureWireTokens(view) - deps.measureWireTokens(remaining) : 0,
         );
     };
-    const result: PreflightResult = { compressedRanges: 0, savedTokens: 0, payloadEstimate: applyEstimateCalibration(estimateCoreMessages(messages) + wireOverhead, kFactor, kOrigin, deps.upstreamOrigin) + imageReserve, rangesRemaining: 0, fitsWindow: true, hadFoldableCandidates: false };
+    const rawTextTokens = estimateCoreMessages(messages);
+    const result: PreflightResult = { compressedRanges: 0, savedTokens: 0, payloadEstimate: applyEstimateCalibration(rawTextTokens + wireOverhead, kFactor, kOrigin, deps.upstreamOrigin) + imageReserve, rangesRemaining: 0, fitsWindow: true, hadFoldableCandidates: false };
     const adoptMeasuredTurn = (turn: ReturnType<CompressionCore["processTurn"]>): void => {
         turn.state.nudge.estimateHoldStreak = deps.session.state.nudge.estimateHoldStreak;
         deps.session.state = turn.state;
@@ -2056,8 +2291,9 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
     let lastUnusableDetail: string | undefined;
     let activeConfig = deps.config;
     let relaxed = false;
-    const relaxedExhaustedDetail =
-        `the payload still exceeds the window after folding everything compressible, including the soft-protected recent zone ` +
+    const relaxedExhaustedDetail = (): string => activeConfig.preserveRecentMessages > 0
+        ? "the payload still exceeds the window after folding older content with the latest user message protected. Raise the model context window or restart the session to recover."
+        : `the payload still exceeds the window after folding everything compressible, including the soft-protected recent zone ` +
         `(last ${deps.config.preserveRecentMessages} messages + most recent user message), which was relaxed under overflow; hard protectedTools remain excluded. ` +
         `Raise the model context window or restart the session to recover.`;
     // #574/#569: walk every viable range oldest-first until one folds; declare
@@ -2152,16 +2388,39 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
     // note atop the file). A raised budget is only a ceiling — well-behaved
     // payloads exit early exactly as before; only genuinely huge payloads burn
     // toward it before the fail-fast reports how far it ran out.
-    const entryLocal = (baselineKnown ? estimateCoreMessages(messages) : estimateCoreMessagesUpper(messages)) + imageReserve + wireOverhead;
+    // A resumed session can inherit folds before its first preflight (#6440).
+    // Price their visible summaries and the uncovered input. Use only the
+    // kernel's fold projection here: emergency truncation would hide real overflow.
+    const entryView = deps.session.state.blocks.length > 0
+        ? prune(messages, syncBlocks(messages, deps.session.state).state, { isCompressTool: deps.config.isCompressTool })
+        : messages;
+    const entryLocal = (baselineKnown ? estimateCoreMessages(entryView) : estimateCoreMessagesUpper(entryView)) + imageReserve + wireOverhead;
     const entryTokens = Math.max(baselineKnown ? deps.session.stats.lastInputTokens : 0, entryLocal);
     const overshootRatio = limit > 0 && entryTokens > 0 ? entryTokens / limit : 1;
     const summaryBudget = Math.min(MAX_SUMMARY_CALLS_PER_PREFLIGHT * 2, Math.max(MAX_SUMMARY_CALLS_PER_PREFLIGHT, Math.ceil(MAX_SUMMARY_CALLS_PER_PREFLIGHT * overshootRatio)));
     const roundBudget = Math.min(MAX_PREFLIGHT_ROUNDS * 2, Math.max(MAX_PREFLIGHT_ROUNDS, Math.ceil(MAX_PREFLIGHT_ROUNDS * overshootRatio)));
     if (summaryBudget > MAX_SUMMARY_CALLS_PER_PREFLIGHT) {
-        deps.log("warn", `[preflight] payload ~${entryTokens} tok vs window ${limit} (~${overshootRatio.toFixed(1)}x) — raising summarization budget ${MAX_SUMMARY_CALLS_PER_PREFLIGHT} -> ${summaryBudget}, rounds ${MAX_PREFLIGHT_ROUNDS} -> ${roundBudget}`);
+        // #5022: entryTokens mixes two calibers (last-measured context vs raw-resend
+        // estimate); when they diverge materially the very next round line reads as
+        // fold loss (1.81M banner vs 1.14M round in the incident log). Name the
+        // second caliber — display only; budgets keep judging entryTokens exactly
+        // as before (#2383 once-per-invocation discipline).
+        const measured = baselineKnown ? deps.session.stats.lastInputTokens : 0;
+        let caliberNote = "";
+        if (measured > 0 && entryLocal > measured * CALIBER_NOTE_DIVERGENCE) {
+            caliberNote = ` (entry estimate from raw resend; last-measured context ~${measured} tok)`;
+        } else if (measured > entryLocal * CALIBER_NOTE_DIVERGENCE) {
+            caliberNote = ` (entry estimate from measured baseline; raw-resend estimate ~${entryLocal} tok)`;
+        }
+        deps.log("warn", `[preflight] payload ~${entryTokens} tok${caliberNote} vs window ${limit} (~${overshootRatio.toFixed(1)}x) — raising summarization budget ${MAX_SUMMARY_CALLS_PER_PREFLIGHT} -> ${summaryBudget}, rounds ${MAX_PREFLIGHT_ROUNDS} -> ${roundBudget}`);
     }
-    // #2383: the fold MECHANISM is decided once per invocation from the entry
-    // overshoot (same discipline as baselineKnown — no mid-loop regime flips).
+    // #2383: the fold MECHANISM is decided per invocation from the entry
+    // overshoot; #5671 adds one further trigger point mid-loop — when the
+    // budget-aware achievability bound below proves the LLM path cannot close
+    // the gap within its raised call budget, the remainder of THIS invocation
+    // switches to digests. The flip is monotonic by construction: it only ever
+    // fires in the direction "LLM proven hopeless for exactly this payload",
+    // so no session that would have converged on the LLM path loses quality.
     // Beyond EMERGENCY_FOLD_COVERAGE the LLM path cannot converge here, so
     // every fold becomes a deterministic digest: zero upstream calls, no
     // failure modes, originals restorable via decompress.
@@ -2172,9 +2431,31 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
     // digest-fold ordinary payloads (caught by the model-switch e2e: its
     // summarization calls vanished under a 300k foreign-model baseline).
     const entryOvershoot = limit > 0 && entryLocal > 0 ? entryLocal / limit : 1;
+
     const emergencyOvershoot = entryOvershoot > EMERGENCY_FOLD_COVERAGE;
-    const emergencyFold = emergencyOvershoot && preflightEmergencyDigestEnabled();
-    const effectiveRoundCap = emergencyFold ? EMERGENCY_ROUND_CAP : roundBudget;
+    let emergencyFold = emergencyOvershoot && preflightEmergencyDigestEnabled();
+    // #6440: when surviving folds bring an otherwise oversized replay back
+    // within coverage, try folding older recent messages before the kernel's
+    // last-user anchor. The final zero step retains #330's oversized-turn escape.
+    const rawEntry = (baselineKnown ? rawTextTokens : finalUpper) + imageReserve + wireOverhead;
+    const fullyRelaxed = { ...deps.config, preserveRecentMessages: 0, preserveRecentTokens: 0 };
+    const relaxations = [fullyRelaxed];
+    if (entryView !== messages && !emergencyOvershoot && rawEntry / limit > EMERGENCY_FOLD_COVERAGE
+        && deps.config.preserveRecentMessages > 0
+        && (deps.config.preserveRecentMessages > 1 || deps.config.preserveRecentTokens > 0)) {
+        relaxations.unshift({ ...fullyRelaxed, preserveRecentMessages: 1 });
+    }
+    const useRelaxedConfig = (config: Config): void => {
+        // #575: share the existing relaxed budget across both steps.
+        if (!relaxed) {
+            summaryCalls = 0;
+            budgetHit = false;
+            transientRetryBudget = TRANSIENT_EMPTY_RETRY_BUDGET;
+        }
+        activeConfig = config;
+        relaxed = true;
+    };
+    let effectiveRoundCap = emergencyFold ? EMERGENCY_ROUND_CAP : roundBudget;
     // Fresh-session parallel fold gate (owner decision 2026-11-22): a session
     // that has NEVER been forwarded (no usage sample ever landed —
     // lastInputTokens <= 0; stats.requests is already 1 here because the
@@ -2225,6 +2506,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             failure: { kind: "exhausted", deterministic: true, detail: `the payload is ~${entryOvershoot.toFixed(1)}x the model window (~${entryLocal} vs ${limit} tokens) — beyond the preflight fold path's coverage bound (${EMERGENCY_FOLD_COVERAGE}x) with the deterministic digest regime disabled (default off, #2383): no combination of folds brings it under the window within this pass. Raise the model context window, restart the session, or set BILI_PREFLIGHT_EMERGENCY_DIGEST=1 to restore digest folding.` },
         };
     }
+
     if (emergencyFold) {
         deps.log("warn", `[preflight] payload ~${entryLocal} tok vs window ${limit} (~${entryOvershoot.toFixed(1)}x) exceeds the LLM fold path's coverage bound (${EMERGENCY_FOLD_COVERAGE}x) — folding with deterministic digests instead of summarization calls; originals stay restorable via decompress (#2383)`);
     }
@@ -2243,9 +2525,14 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
         const active = deps.session.state.blocks.filter((b) => b.active);
         return active.filter((b) => b.tier === 1).length >= 2 || active.filter((b) => b.tier === 2).length >= 2;
     };
-    type TierRecoveryResult = { recovered: boolean; callsUsed: number; netSaved: number; honestDetail: string; stopReason: "fit" | "exhausted" | "cap" | "unavailable" | "no-shrink" };
+    type TierRecoveryResult = { recovered: boolean; callsUsed: number; attemptsUsed: number; netSaved: number; honestDetail: string; structural: boolean; stopReason: "fit" | "exhausted" | "cap" | "unavailable" | "no-shrink" };
     const attemptTierRecovery = async (): Promise<TierRecoveryResult> => {
         let callsUsed = 0;
+        // #3663: distillation dispatches committed, INCLUDING the ones that threw /
+        // timed out / came back unusable — callsUsed alone counts only completed
+        // folds, so a fully-failed recovery read as "0 summary call(s)" and hid
+        // the attempts the operator's logs show did happen.
+        let attemptsUsed = 0;
         let netSaved = 0;
         // #4227: the most recent measurement's nudge offer — pinned into the
         // distill fold's ctx so its receipt tail judges from the same
@@ -2254,7 +2541,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
         const measureEst = (): number => {
             const turn = deps.core.processTurn({
                 messages, state: deps.session.state, config: noEmergencyTruncate(activeConfig),
-                tokenCount: currentTokens, renderTags: "text-only",
+                tokenCount: currentTokens, renderTags: deps.renderTags ?? "text-only",
             });
             measuredNudge = turn.nudge;
             adoptMeasuredTurn(turn);
@@ -2308,10 +2595,21 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             return parts.join("\n\n");
         };
         let stopReason: "fit" | "exhausted" | "cap" | "unavailable" | "no-shrink" = "fit";
+        // #4563: track the structural termination cause separately from the
+        // human-facing why — a round that ends because NO foldable target remains
+        // (or distilling nets nothing) is doomed for the identical payload and must
+        // not be advertised as a relay-dependent retry; a round that ends on a relay
+        // error, a racy target change, or a budget cap may still recover. This drives
+        // the deterministic flag on the exhaustion verdict (server.ts maps it to 413).
+        let structural = false;
         // #3646: name WHY the candidate search ended — "no eligible blocks",
         // "unpositionable", and "source-budget-blocked" are three different truths
         // the old blanket "every compression tier is exhausted" conflated.
         let exhaustedWhy: string | undefined;
+        // #4563: name WHY an "unavailable" stop happened — the old blanket
+        // "the distillation summary was unavailable" hid the real cause (a
+        // projection that resolved to no target is NOT a summarizer outage).
+        let unavailableWhy: string | undefined;
         let est = measureEst();
         // #5974: judge recovery on the corrected scale too — a blind-view est under the window can still leave the true body over.
         while (callsUsed < MAX_TIER_DISTILL_CALLS && summaryCalls < summaryBudget && est + viewDeltaCorrection >= limit && !deps.signal?.aborted) {
@@ -2366,6 +2664,9 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             }
             if (!chosen) {
                 stopReason = "exhausted";
+                // #4563: no candidate span survived the position/budget gates —
+                // nothing left to distill for the identical payload.
+                structural = true;
                 exhaustedWhy = pools.length === 0
                     ? "no tier held two or more active blocks to distill"
                     : poolProblems.join("; ");
@@ -2378,10 +2679,16 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             const content = spanContent(lo, hi);
             const targetKey = previewFoldTargetKey(deps.core, messages, deps.session.state, activeConfig, first.blockId, last.blockId);
             if (targetKey === undefined) {
+                // #4563: the projection resolved the chosen span to no foldable
+                // target — a structural "nothing left to distill", not a relay
+                // outage. Name it as such and mark the round doomed.
                 stopReason = "unavailable";
+                structural = true;
+                unavailableWhy = "no foldable target block remained to distill (the fold projection resolved the span to nothing)";
                 break;
             }
             let outcome;
+            attemptsUsed += 1; // #3663: the dispatch is committed here — every post-dispatch exit (throw/unusable/drift/refuse/success) counts as an attempt
             try {
                 outcome = await summarizeRange(deps, content, first.blockId, last.blockId, undefined, system);
             } catch (error) {
@@ -2397,16 +2704,19 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                     : safePrefix(error instanceof Error ? error.message : String(error), 200);
                 deps.log("warn", `[preflight] tier-${sourceTier}->${sourceTier + 1} distillation summary call failed (${distillDetail}); stopping recovery (#2952)`);
                 stopReason = "unavailable";
+                unavailableWhy = `the distillation summary call failed (${distillDetail})`;
                 break;
             }
             if ("unusable" in outcome) {
                 deps.log("warn", `[preflight] tier-${sourceTier}->${sourceTier + 1} distillation produced no usable summary (${outcome.unusable}); stopping recovery (#2952)`);
                 stopReason = "unavailable";
+                unavailableWhy = `the distillation produced no usable summary (${outcome.unusable})`;
                 break;
             }
             if (previewFoldTargetKey(deps.core, messages, deps.session.state, activeConfig, first.blockId, last.blockId) !== targetKey) {
                 deps.log("warn", `[preflight] discarded tier-distillation summary: fold targets changed while awaiting the summary`);
                 stopReason = "unavailable";
+                unavailableWhy = "the fold targets changed while awaiting the summary";
                 break;
             }
             const ctx: RewriteCtx = { core: deps.core, config: activeConfig, messages, session: deps.session, lastNudge: measuredNudge, log: (m) => deps.log("info", m) };
@@ -2415,6 +2725,10 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             if (applied.outcome === "refused") {
                 deps.log("warn", `[preflight] tier distillation apply refused: ${safePrefix(applied.text, 200)}; stopping recovery (#2952)`);
                 stopReason = "unavailable";
+                // #4563: a projection refusal is deterministic for the identical
+                // payload — the fold cannot be applied, retrying cannot change it.
+                structural = true;
+                unavailableWhy = `the distillation fold was refused by the projection (${safePrefix(applied.text, 200)})`;
                 break;
             }
             deps.session.stats.lastInputTokens += defaultCountTokens(outcome.summary);
@@ -2430,6 +2744,9 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             if (gained <= 0) {
                 deps.log("warn", `[preflight] tier-${sourceTier}->${sourceTier + 1} distillation netted ${gained} tokens (no shrink); stopping recovery (#2952)`);
                 stopReason = "no-shrink";
+                // #4563: a distill that nets nothing — and nothing saved before it —
+                // means distillation cannot close this gap; doomed for the payload.
+                if (netSaved <= 0) structural = true;
                 break;
             }
             netSaved += gained;
@@ -2448,15 +2765,24 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
         // found no candidate, say WHICH gate blocked it instead of the blanket claim.
         const why = stopReason === "exhausted" ? (exhaustedWhy ?? "every compression tier is exhausted")
             : stopReason === "cap" ? `the bounded distillation call budget was reached after ${callsUsed} call(s)`
-            : stopReason === "unavailable" ? "the distillation summary was unavailable"
+            : stopReason === "unavailable" ? (unavailableWhy ?? "the distillation summary was unavailable")
             : "a distillation pass produced no further shrink";
+        // #3663: state attempted-vs-completed when some dispatch failed — "0 summary
+        // call(s)" read as "nothing was tried" although the logs show calls that
+        // threw/timed out. Byte-identical to the historical phrasing when every
+        // dispatched call completed.
+        const callCountPhrase = attemptsUsed > callsUsed
+            ? `${callsUsed} of ${attemptsUsed} attempted summary call(s) completed`
+            : `${callsUsed} summary call(s)`;
         const honestDetail =
-            `futile round: folding compressible raw messages plus tier distillation (${callsUsed} summary call(s), net ~${netSaved} tokens saved) still leaves the payload ~${overBy} tokens over the window — ${why}. ` +
+            `futile round: folding compressible raw messages plus tier distillation (${callCountPhrase}, net ~${netSaved} tokens saved) still leaves the payload ~${overBy} tokens over the window — ${why}. ` +
             `These figures are measured on the post-fold wire view; the separately displayed context total additionally floors on the upstream usage baseline, which also bills the system prompt and tool definitions. ` +
             `Raise the model context window or restart the session.`;
-        return { recovered, callsUsed, netSaved, honestDetail, stopReason };
+        return { recovered, callsUsed, attemptsUsed, netSaved, honestDetail, structural, stopReason };
     };
-    for (let round = 0; round < effectiveRoundCap; round++) {
+    let roundStartTokens = -1;
+    const netSavingsHistory: number[] = [];
+    rounds: for (let round = 0; round < effectiveRoundCap; round++) {
         if (deps.signal?.aborted) {
             failure = ABORTED_FAILURE;
             break;
@@ -2495,8 +2821,8 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             state: deps.session.state,
             config: noEmergencyTruncate(activeConfig),
             tokenCount: currentTokens,
-            renderTags: "text-only",
-        });
+            renderTags: deps.renderTags ?? "text-only",
+            });
         adoptMeasuredTurn(turn);
         // Absorbed pairs are hidden on the wire, so the fit check must see the
         // same reduced payload prepare* will actually forward.
@@ -2523,6 +2849,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
         // the trigger that started the invocation (no mid-loop scale drift).
         const roundText = applyEstimateCalibration(rawRoundText, kFactor, kOrigin, deps.upstreamOrigin);
         currentTokens = Math.max(baselineFloor, roundText + imageReserve);
+        roundStartTokens = currentTokens;
         // #1843: the TEXT-channel judgment quantity — the usage-grade baseline
         // bills images too, so project it onto the text channel by subtracting
         // the reserve (floored at zero).
@@ -2662,7 +2989,8 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             // #5974: corrected scale — the blind view understates the outbound body by viewDeltaCorrection.
             const deficit = result.payloadEstimate + viewDeltaCorrection - limit;
             if (potential > 0 && deficit > 0 && imageSavingBound(ranges, turn.messages) === 0 && calibrateFoldMass(potential) * FUTILITY_SLACK < deficit) {
-                if (!relaxed) {
+                while (relaxations.length > 0) {
+                    const next = relaxations.shift()!;
                     // The soft-protected recent zone is not in `ranges` yet; #330
                     // makes it foldable on relax. Probe the relaxed view (CPU-only,
                     // mirrors the preview convention — kernel entry points return
@@ -2673,22 +3001,18 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                         state: deps.session.state,
                         config: noEmergencyTruncate(relaxedConfig(deps.config)),
                         tokenCount: currentTokens,
-                        renderTags: "text-only",
+                        renderTags: deps.renderTags ?? "text-only",
                     });
                     // #2638: structural verdicts hold under relax too (coverage-based, zone-independent) — dead mass cannot close the gap either.
                     const relaxedRanges = filterDeadRanges(deps.session, viableRanges(probe.nudge?.compressibleRanges ?? []).filter((r) => minChars <= 0 || (r.chars ?? r.tokens * 4) >= minChars));
                     const relaxedPotential = resolvableMass(relaxedRanges);
                     if (imageSavingBound(relaxedRanges, probe.messages) > 0 || calibrateFoldMass(relaxedPotential) * FUTILITY_SLACK >= deficit) {
-                        activeConfig = relaxedConfig(deps.config);
-                        relaxed = true;
+                        useRelaxedConfig(next);
                         // #5974: keep the correction through the relax reset, or it silently drops out mid-pass.
                         foldTarget = limit;
                         textTarget = Math.max(0, foldTarget - imageReserve - viewDeltaCorrection);
-                        summaryCalls = 0;
-                        budgetHit = false;
-                        transientRetryBudget = TRANSIENT_EMPTY_RETRY_BUDGET;
-                        deps.log("warn", `[preflight] foldable mass outside the protected recent zone (~${calibrateFoldMass(potential)} tok) cannot close the ${deficit}-tok gap; relaxing soft protection up front and retrying (#1841)`);
-                        continue;
+                        deps.log("warn", `[preflight] foldable mass outside the protected recent zone (~${calibrateFoldMass(potential)} tok) cannot close the ${deficit}-tok gap; relaxing soft protection up front and retrying (preserveRecentMessages=${next.preserveRecentMessages}, #1841)`);
+                        continue rounds;
                     }
                     // The relaxed pool is the superset: quote it as the true bound.
                     potential = relaxedPotential;
@@ -2714,6 +3038,41 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                 break;
             }
         }
+        if (baselineKnown && !emergencyFold && ranges.length > 0) {
+            // #5671: budget-aware achievability — the #1841 gate above prices
+            // the WHOLE pool against the deficit, but the walker can touch at
+            // most summaryBudget folds this invocation (one summarization call
+            // per fold minimum). When even the largest N ranges cannot close
+            // the gap by more than the slack, the LLM path is structurally
+            // doomed no matter how many minutes it burns: switch the remainder
+            // of this invocation to the CPU-only deterministic-digest regime
+            // (#2383), whose EMERGENCY_ROUND_CAP converges fragment pools in
+            // seconds. Gated on baselineKnown exactly like the #1841 gate: in
+            // the unknown-baseline regime the deficit counts raw chars while
+            // range.tokens carry calibrated estimates — mixing those scales
+            // overstates the gap and would switch sessions whose LLM path can
+            // actually converge (preflight-covered-ranges unknown-baseline
+            // case). A false positive still only costs digest-quality
+            // summaries (originals restorable via decompress).
+            const deficitHere = result.payloadEstimate - limit;
+            if (deficitHere > 0) {
+                const { refToIdx: reachRefs } = refMaps(messages, deps.session.state);
+                const reachableMasses = ranges
+                    .map((r) => {
+                        const si = reachRefs.get(r.startRef);
+                        const ei = reachRefs.get(r.endRef);
+                        return si !== undefined && ei !== undefined && si <= ei ? r.tokens : 0;
+                    })
+                    .filter((t) => t > 0)
+                    .sort((a, b) => b - a);
+                const reachable = reachableMasses.slice(0, summaryBudget).reduce((s, t) => s + t, 0);
+                if (calibrateFoldMass(reachable) * ADAPTIVE_EMERGENCY_SLACK < deficitHere) {
+                    emergencyFold = true;
+                    effectiveRoundCap = EMERGENCY_ROUND_CAP;
+                    deps.log("warn", `[preflight] LLM fold path cannot close the gap within budget: the ${summaryBudget} largest viable range(s) hold ~${calibrateFoldMass(reachable)} tok vs a ~${deficitHere}-tok deficit across ${reachableMasses.length} range(s) (> ${ADAPTIVE_EMERGENCY_SLACK}x short even after re-folds) — switching to deterministic digest folds for the remainder of this invocation (#5671, extends #2383's entry-only trigger)`);
+                }
+            }
+        }
         if (ranges.length === 0) {
             // #330: nothing foldable outside the soft-protected recent zone.
             // Relax the soft zone (oldest-first within it) and retry — the hard
@@ -2722,20 +3081,12 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             // lastInputTokens from a prior model): if the real payload already
             // fits, stop instead of folding protected content.
             // #5974: corrected scale — otherwise a blind-view fit skips relaxing the recent zone while the true body still overflows.
-            if (!relaxed && result.payloadEstimate + viewDeltaCorrection >= limit) {
-                activeConfig = relaxedConfig(deps.config);
-                relaxed = true;
+            if (relaxations.length > 0 && result.payloadEstimate + viewDeltaCorrection >= limit) {
+                useRelaxedConfig(relaxations.shift()!);
                 // #5974: keep the correction through the relax reset, or it silently drops out mid-pass.
                 foldTarget = limit;
                 textTarget = Math.max(0, foldTarget - imageReserve - viewDeltaCorrection);
-                // #575-merge: the summarization budget counts per protection
-                // regime — reset it on relax, else bad summaries burned under
-                // normal protection can starve the relaxed walk entirely and
-                // reintroduce the #330 unrecoverable stall.
-                summaryCalls = 0;
-                budgetHit = false;
-                transientRetryBudget = TRANSIENT_EMPTY_RETRY_BUDGET;
-                deps.log("warn", "[preflight] no compressible ranges outside the protected recent zone; relaxing soft protection (preserveRecentMessages/Tokens -> 0) and retrying");
+                deps.log("warn", `[preflight] no compressible ranges outside the protected recent zone; relaxing soft protection (preserveRecentMessages=${activeConfig.preserveRecentMessages}, preserveRecentTokens=0) and retrying`);
                 continue;
             }
             // #3461: every subcase here is structural — nothing compressible
@@ -2751,7 +3102,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                 deps.log("info", `[preflight] no compressible ranges remain${relaxed ? " even with the soft zone relaxed" : ""}; deferring to bounded tier-distillation recovery (#2952)`);
                 break;
             }
-            failure = { kind: "exhausted", deterministic: true, detail: relaxed ? relaxedExhaustedDetail : subMinNoted
+            failure = { kind: "exhausted", deterministic: true, detail: relaxed ? relaxedExhaustedDetail() : subMinNoted
                 ? `no foldable compressible ranges remain: all ${viable.length} viable range(s) are below minCompressRange (${minChars} chars)`
                 : deadNoted
                     ? `no foldable compressible ranges remain: ${deadDroppedTotal} range(s) carry previously-dead structural verdicts (#2638)`
@@ -2826,7 +3177,10 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             // #2146: internal lane — must not arm the model-facing loop breaker.
             const fold = parseCompressInput({ content: [{ startId: startRef, endId: endRef, summary, topic: deps.compressReason === "growth" ? "preflight auto-fold (growth)" : "preflight overflow compress" }] });
             if (externalFold) for (const range of fold.ranges) range.compressCallId = newExternalCallId();
-            const applied = applyRanges(fold, ctx, { loopTracking: false });
+            // #4228 SD1: net each fold's obs against this round's running baseline so
+            // multi-fold rounds stop printing the stale full view; token scale only —
+            // unknown-baseline sessions track chars, so skip there to avoid mixing scales.
+            const applied = applyRanges(fold, ctx, { loopTracking: false, roundBefore: baselineKnown ? currentTokens : undefined });
             if (applied.outcome === "refused") {
                 deps.log("warn", `[preflight] ${applied.text}`);
                 noteSkip(`${skipKey}: apply failed — ${safePrefix(applied.text.replace(/^\[Compression (?:FAILED|refused)[:\s]*/, ""), 200)}`);
@@ -3024,8 +3378,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                     const perChunkBudget = maxSummary > 0 ? Math.floor((maxSummary - (chunks.length - 1) * SUMMARY_JOIN_GAP) / chunks.length) : undefined;
                     const instructions =
                         buildCompressSystemPrompt(deps.prompts, messageTimestampSections(deps.surface?.promptSections)) +
-                        `\n\nTASK: The conversation segment below (messages ${startRef}–${endRef}) must be compressed because the session context exceeds the current model's window. Write a tier-1 compression summary of the segment following every rule above. Output ONLY the summary text — no preamble, no closing remarks, no tool calls.` +
-                        summaryLengthBudgetClause(perChunkBudget, MIN_SUMMARY_CHARS);
+                        preflightTier1Task(startRef, endRef, perChunkBudget);
                     nominations.push({ skipKey, startRef, endRef, content, chunks, instructions, effectiveMessageIds: [...planned.effectiveMessageIds], targetKey: foldTargetKey(planned, deps.session.state), spanUnits, offset: workTotal });
                     workTotal += chunks.length;
                 }
@@ -3419,6 +3772,10 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
         // #4224: emergency digests are CPU-only (zero upstream calls), so the
         // LLM-path "one fold per round" cap wastes hundreds of rounds.
         const maxFoldsPerRound = emergencyFold ? Infinity : 1;
+        // #8002: nominations absorbed into a coalesced span — handled by that
+        // span's commit, so the walk must not spend a second call on them.
+        const mergedInto = new Set<string>();
+        let coalesceLogged = false;
         for (let oi = 0; oi < ordered.length && appliedThisRound < maxFoldsPerRound && !poolQueueDrop; oi++) {
             const range = ordered[oi];
             if (decisionTokens < textTarget) break;
@@ -3428,7 +3785,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             }
             if (budgetHit) break;
             const skipKey = `${range.startRef}:${range.endRef}`;
-            if (skipSet.has(skipKey)) continue;
+            if (skipSet.has(skipKey) || mergedInto.has(skipKey)) continue;
             // #2832: dead-probe verdict with the canary spent — no range in this
             // walk can fold (they all share the same dead model path), so stop
             // the walk with the actionable detail instead of probing again.
@@ -3488,6 +3845,29 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                 triedKeys.add(skipKey);
                 rangesTried += 1;
             }
+            // #8002: fold CONSECUTIVE nominations into this one call. On a
+            // many-short-messages history the walk otherwise spends its whole
+            // call budget on ~2-3K ranges and reclaims a fraction of the
+            // deficit (see coalesceAdjacentRanges for the measurement).
+            const mergeCap = Math.max(MIN_CHUNK_TOKENS, Math.floor(limit / MAX_SUMMARY_CALLS_PER_PREFLIGHT));
+            const merged = coalesceAdjacentRanges(ordered, oi, mergeCap, {
+                sameTier: (a, b) => tierOf(a) === tierOf(b),
+                skip: (r) => skipSet.has(`${r.startRef}:${r.endRef}`) || mergedInto.has(`${r.startRef}:${r.endRef}`),
+            });
+            const absorbed: string[] = [];
+            let spanEndIdx = endIdx;
+            if (merged.endIndex > oi) {
+                const mergedEndRef = ordered[merged.endIndex]!.endRef;
+                const mergedEndIdx = refToIdx.get(mergedEndRef);
+                if (mergedEndIdx !== undefined && mergedEndIdx > endIdx) {
+                    spanEndIdx = mergedEndIdx;
+                    for (let mi = oi + 1; mi <= merged.endIndex; mi++) absorbed.push(`${ordered[mi]!.startRef}:${ordered[mi]!.endRef}`);
+                    if (!coalesceLogged) {
+                        coalesceLogged = true;
+                        deps.log("info", `[preflight] coalesced ${absorbed.length + 1} consecutive nomination(s) into one call (${range.startRef}–${mergedEndRef}, cap ~${mergeCap} tok/span)`);
+                    }
+                }
+            }
             // minUnits only in the char regime: with the optimistic token budget a
             // sub-minimum chunk is already rare, and keeping minUnits = 0 there
             // preserves the historical packing exactly.
@@ -3499,7 +3879,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             // exactly those cases. Bounded by the per-regime call budget below.
             // #4740: floor in both regimes — see the batch nomination comment.
             // Sub-floor fragments were guaranteed-rejected previews, not packing.
-            const spans: Array<[number, number]> = mergeSubMinimumFragments(messages, splitChunks(messages, startIdx, endIdx, budget, baselineKnown ? 0 : minChars, countText), minChars, coveredIdx).slice().reverse();
+            const spans: Array<[number, number]> = mergeSubMinimumFragments(messages, splitChunks(messages, startIdx, spanEndIdx, budget, baselineKnown ? 0 : minChars, countText), minChars, coveredIdx).slice().reverse();
             while (spans.length > 0) {
                 if (decisionTokens < textTarget) break;
                 if (deps.signal?.aborted) {
@@ -3834,6 +4214,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                     break;
                 }
                 commitFold(skipKey, startRef, endRef, summary, planned.effectiveMessageIds, outcome?.external || externalFold, targetKey);
+                for (const key of absorbed) mergedInto.add(key);
                 break;
             }
             if (appliedThisRound >= maxFoldsPerRound) break;
@@ -3841,11 +4222,11 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
         }
         if (appliedThisRound === 0) {
             // #1841: the mid-walk futility bail becomes a failure here unless the
-            // #330 relax path below is still available (!relaxed AND the payload
-            // overflows the window) — in that case fall through to it; the next
+            // #330 relaxation below is still available and the payload
+            // overflows the window. In that case fall through to it; the next
             // round re-judges on the relaxed view.
             // #5974: corrected scale — the "payload already fits" escape must not trigger on the blind view when the true body still overflows.
-            if (futileBail && !budgetHit && (relaxed || result.payloadEstimate + viewDeltaCorrection < limit)) {
+            if (futileBail && !budgetHit && (relaxations.length === 0 || result.payloadEstimate + viewDeltaCorrection < limit)) {
                 const zoneNote = relaxed ? ", including the relaxed recent zone" : "";
                 // #1372 contract: per-range skip notes are the diagnosis of WHY
                 // candidates died — carry them into the bail verdict too.
@@ -3865,16 +4246,30 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                 break;
             }
             // #5974: corrected scale (mirror of the gate above).
-            if (!failure && !budgetHit && !relaxed && result.payloadEstimate + viewDeltaCorrection >= limit) {
-                activeConfig = relaxedConfig(deps.config);
-                relaxed = true;
-                summaryCalls = 0;
-                budgetHit = false;
-                transientRetryBudget = TRANSIENT_EMPTY_RETRY_BUDGET;
-                deps.log("warn", "[preflight] no usable ranges outside the protected recent zone; relaxing soft protection (preserveRecentMessages/Tokens -> 0) and retrying");
+            if (!failure && !budgetHit && relaxations.length > 0 && result.payloadEstimate + viewDeltaCorrection >= limit) {
+                useRelaxedConfig(relaxations.shift()!);
+                deps.log("warn", `[preflight] no usable ranges outside the protected recent zone; relaxing soft protection (preserveRecentMessages=${activeConfig.preserveRecentMessages}, preserveRecentTokens=0) and retrying`);
                 continue;
             }
             break;
+        }
+        if (roundStartTokens > 0) {
+            const netSavedThisRound = roundStartTokens - currentTokens;
+            if (netSavedThisRound > 0) {
+                netSavingsHistory.push(netSavedThisRound);
+                if (netSavingsHistory.length > 3) netSavingsHistory.shift();
+            }
+            const remainingRounds = effectiveRoundCap - round - 1;
+            if (netSavingsHistory.length >= 2 && remainingRounds > 0) {
+                const avgNetSaving = netSavingsHistory.reduce((a, b) => a + b, 0) / netSavingsHistory.length;
+                const currentDeficit = Math.max(0, currentTokens - limit);
+                const progressRate = avgNetSaving / limit;
+                if (currentDeficit > 0 && progressRate < 0.03 && avgNetSaving * remainingRounds * 0.5 < currentDeficit) {
+                    failure = { kind: "exhausted", detail: `progress stall: the average net saving over the last ${netSavingsHistory.length} rounds (~${Math.round(avgNetSaving)} tok/round) cannot close the ~${Math.round(currentDeficit)}-tok gap in the remaining ${remainingRounds} rounds — the fold is not converging. Raise the model context window or restart the session.` };
+                    deps.log("warn", `[preflight] progress stall: avg net saving ~${Math.round(avgNetSaving)} tok/round over last ${netSavingsHistory.length} rounds; deficit ~${Math.round(currentDeficit)} tok; remaining ${remainingRounds} rounds — failing fast (#7775)`);
+                    break;
+                }
+            }
         }
     }
     if (currentTokens >= limit && !failure) {
@@ -3889,7 +4284,8 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
         if (!tierRecoveryAttempted && eligibleForTierRecovery()) {
             tierRecoveryAttempted = true;
             const rec = await attemptTierRecovery();
-            deps.log("info", `[preflight] tier-distillation recovery finished: ${rec.recovered ? "recovered" : "not recovered"}; ${rec.callsUsed} summary call(s), net ~${rec.netSaved} tok saved (#2952)`);
+            const recCallPhrase = rec.attemptsUsed > rec.callsUsed ? `${rec.callsUsed} of ${rec.attemptsUsed} attempted summary call(s) completed` : `${rec.callsUsed} summary call(s)`;
+            deps.log("info", `[preflight] tier-distillation recovery finished: ${rec.recovered ? "recovered" : "not recovered"}; ${recCallPhrase}, net ~${rec.netSaved} tok saved (#2952, #3663)`);
             if (!rec.recovered) {
                 // #5764/#3461: only the structurally-exhausted ending (span-math proved no legal
                 // two-block span / not enough positionable blocks — e.g. oversized inline media
@@ -3926,7 +4322,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             } else if (relaxed && result.compressedRanges > 0) {
                 // #3461: "folded everything compressible" is only a structural
                 // verdict when nothing was lost to unusable draws or pool drops.
-                failure = { kind: "exhausted", deterministic: lastUnusableDetail === undefined && !poolQueueDrop, detail: `${relaxedExhaustedDetail}${skipNote}` };
+                failure = { kind: "exhausted", deterministic: lastUnusableDetail === undefined && !poolQueueDrop, detail: `${relaxedExhaustedDetail()}${skipNote}` };
             } else if (result.compressedRanges === 0) {
                 const cause = poolQueueDrop
                     ? "the shared summary pool was saturated and no summary call was ever dispatched (scheduler congestion, not a chain failure; auto-fold retries next turn)"
