@@ -12,6 +12,7 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { classifyIp, checkTunnelDestination, tunnelAllowlistFromEnv, parseIpLiteral, normalizeIpLiteral, createAdmissionResolver, createUnicastPreferringBase, type ResolveHost } from "../src/tunnel-guard.ts";
 import { rmrf } from "./tmp-rm.ts";
+import { isLoopbackHostHeader } from "../src/tunnel-guard.js";
 
 /** #409: the /bili/<absolute-url> tunnel must not reach the proxy's own
  *  management plane, link-local metadata, or (for remote clients) any

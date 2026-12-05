@@ -503,3 +503,10 @@ export function resolveRequestConfig(
     if (!hasCompressSettings(compress) && limit === base.modelContextLimit) return base;
     return applyCompressSettings(base, limit, compress, namedProviders ?? {});
 }
+
+
+// integration/final: restored from the merged branch that owned it.
+export function piProjectPacksAllowed(agent: string | undefined, trustedHeader: string | undefined): boolean {
+    if (agent !== "pi") return true;
+    return trustedHeader === "1";
+}

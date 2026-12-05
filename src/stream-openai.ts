@@ -5,6 +5,8 @@ import { applyRanges, isFailedProxyToolResult, runJsonRewrite, runJsonRewriteAsy
 import { applyConfiguredCompression } from "./external-summary-compress.js";
 import { effectiveAbsorbConfig } from "./absorb.js";
 import { containsBiliInternalText, containsDsmlCloseText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, stripAcpTags } from "./loop/tag-echo-filter.js";
+import { ProxyToolResult } from "./proxy-tool-result.js";
+import { stripAssistantProse } from "./loop/tag-echo-filter.js";
 
 export function rewriteOpenaiJsonResponse(body: unknown, ctx: RewriteCtx): unknown {
     return runJsonRewrite(rewriteOpenaiJsonSteps(body, ctx), (call) => applyRanges(parseCompressInput(call.args, call.id), ctx));

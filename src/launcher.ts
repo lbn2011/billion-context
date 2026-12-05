@@ -8025,3 +8025,7 @@ export async function runTestPi(params: RunTestPiParams, deps: LauncherDeps = {}
 
 
 export const KNOWN_LANES = [...LAUNCH_CLIENTS, "zcode"] as const;
+
+
+// integration/final: restored from the merged branch that owned it.
+export const STALE_CLIENT_RESTART_SIGNAL = "RESTART THE HOST PROCESS";

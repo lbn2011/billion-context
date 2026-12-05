@@ -6,6 +6,9 @@ import { executeProxyToolAsync } from "./loop/core.js";
 import { drainPendingRetrievals } from "./store.js";
 import { runJsonRewriteAsync, type JsonToolCall, type RewriteCtx } from "./stream.js";
 import { containsBiliInternalText, containsDsmlCloseText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, stripAcpTags } from "./loop/tag-echo-filter.js";
+import { ProxyToolResult } from "./proxy-tool-result.js";
+import { isFailedProxyToolResult } from "./stream.js";
+import { stripAssistantProse } from "./loop/tag-echo-filter.js";
 
 export async function rewriteGoogleJsonResponseAsync(body: unknown, ctx: RewriteCtx, signal?: AbortSignal): Promise<unknown> {
     return runJsonRewriteAsync(rewriteGoogleJsonSteps(body, ctx), async (call) => await executeProxyToolAsync(call.name, call.args as Record<string, unknown>, ctx, call.id, undefined, signal));

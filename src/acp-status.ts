@@ -41,6 +41,7 @@ import { storageStatusLabel } from "./persist.js";
 import { storageStatusWire } from "./storage/runtime-status.js";
 import { toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
 import { formatContextAnalysis } from "./context-analysis.js";
+import { getUnroutedModelEndpointStats } from "./server/observability.js";
 
 interface AcpStatusCtx {
     core: CompressionCore;

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { AnthropicRequestBody } from "acp-kernel/wire";
+import { calibrationModelCompatible } from "./util.js";
 
 // #920: stamped per request by the opencode thin plugin for LEGACY
 // opencode-acp sessions (acp state on disk). The proxy (server.ts) forwards
@@ -960,3 +961,55 @@ export function effectiveCalibration(
     }
     return { k: undefined, origin: undefined };
 }
+
+
+// integration/final: restored from the merged branch that owned it.
+export function calibrationModelCompatible(recorded: string | undefined, lastModel?: unknown): boolean {
+    if (recorded === undefined) return true;
+    if (typeof lastModel === "string" && lastModel !== "" && recorded !== lastModel) return false;
+    return true;
+}
+// integration/final: restored from the merged branch that owned it.
+export function classifyStructuredOverflow(fields: { code?: string; message?: string } | null): ContextOverflowInfo {
+    if (!fields) return { isOverflow: false, message: "" };
+    const message = [fields.code, fields.message].filter(Boolean).join(" ").slice(0, 300);
+    if (!message) return { isOverflow: false, message };
+    const isOverflow = CONTEXT_OVERFLOW_PATTERNS.some((p) => p.test(message));
+    if (!isOverflow) return { isOverflow: false, message };
+    const counts = parseOverflowCounts(message);
+    return {
+        isOverflow,
+        window: parseOverflowWindow(message),
+        ...(counts.total !== undefined ? { requestedTotal: counts.total } : {}),
+        ...(counts.messages !== undefined ? { requestedMessages: counts.messages } : {}),
+        ...(counts.completion !== undefined ? { requestedCompletion: counts.completion } : {}),
+        message,
+    };
+}
+// integration/final: restored from the merged branch that owned it.
+export function structuredErrorFields(ev: Record<string, unknown>): { code?: string; message?: string } | null {
+    const pick = (o: unknown): { code?: string; message?: string } | null => {
+        if (!o || typeof o !== "object") return null;
+        const r = o as Record<string, unknown>;
+        // Numeric codes (Gemini `"code": 400`) carry no vocabulary — the
+        // message alone decides; only STRING code/type join the match text.
+        const code = typeof r["code"] === "string" ? r["code"] : typeof r["type"] === "string" ? r["type"] : undefined;
+        const message = typeof r["message"] === "string" ? r["message"] : undefined;
+        return code !== undefined || message !== undefined ? { code, message } : null;
+    };
+    const nested = pick(ev["error"]);
+    if (nested) return nested;
+    const response = ev["response"];
+    if (response && typeof response === "object") {
+        const inside = pick((response as Record<string, unknown>)["error"]);
+        if (inside) return inside;
+    }
+    if (ev["type"] === "error") {
+        const code = typeof ev["code"] === "string" ? ev["code"] : undefined;
+        const message = typeof ev["message"] === "string" ? ev["message"] : undefined;
+        if (code !== undefined || message !== undefined) return { code, message };
+    }
+    return null;
+}
+// integration/final: restored from the merged branch that owned it.
+export const NON_JSON_TOOL_ARGS_PLACEHOLDER = '{"_bili":"outbound tool-call arguments were not valid JSON (poisoned by an earlier bili egress fault); replaced with this valid placeholder so strict-JSON upstreams accept the request"}';

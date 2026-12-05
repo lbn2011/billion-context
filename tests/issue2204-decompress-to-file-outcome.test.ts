@@ -30,6 +30,7 @@ import { resolveDecompress } from "../src/decompress-shared.ts";
 import { type PluginToolDeps, _resetPluginStateForTest, handlePluginTool } from "../src/plugin.ts";
 import { forwardTool } from "../src/agent/shared.ts";
 import { rmrf } from "./tmp-rm.ts";
+import { ResolvedKernelConfig } from "../src/compress-settings.js";
 
 process.env.BILI_PERSIST = "0";
 

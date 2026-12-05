@@ -22,6 +22,9 @@ import { safePrefix, safeSuffix, scrubLoneSurrogates } from "./text-safe.js";
 import { applyConfiguredCompression } from "./external-summary-compress.js";
 import { NUDGE_CREDIT_ROUNDS, unpromptedGateOf } from "./unprompted-gate.js";
 import { describeUncoveredRuns, formatProtectedMassCompact, PROTECTED_MASS_RENDER_FLOOR, shortTokenCount, uncoveredAudit } from "./uncovered.js";
+import { READ_ORIGINAL_IMAGE_TOOL_NAME } from "./compress-tool.js";
+import { executeProxyToolAsync } from "./loop/core.js";
+import { hasRefLedgerConflict } from "./session.js";
 
 export type RewriteCtx = {
     core: CompressionCore;
@@ -2314,4 +2317,18 @@ export function refLedgerConflictRefusal(ctx: RewriteCtx): ProxyToolResult | und
 
 export function isFailedProxyToolResult(result: ProxyToolResult): boolean {
     return result.outcome === "refused" || result.outcome === "failure";
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function gateRefusalDamperArmed(session: Session): boolean {
+    const s = readGateRefusalStreak(session);
+    if (!s || s.n < GATE_REFUSAL_LOOP_THRESHOLD) return false;
+    return Date.now() - s.lastAt <= GATE_REFUSAL_LOOP_DECAY_MS;
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function hasFrontierClampWarning(warnings: readonly string[]): boolean {
+    return warnings.some((w) => w.includes("is above this session's highest allocated ref"));
 }

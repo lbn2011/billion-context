@@ -3587,3 +3587,51 @@ export function _setModelInfoForTest(entry?: { provider: string; model: string; 
     }
     modelInfo.byKey.set(modelInfoKey(entry.provider, entry.model), { provider: entry.provider, model: entry.model, contextWindow: entry.contextWindow });
 }
+
+
+// integration/final: restored from the merged branch that owned it.
+export const TITLE_MEMO_MAX = 512;
+
+
+// integration/final: restored from the merged branch that owned it.
+export function forgetSessionForkNotes(noted: Set<string>, sid: string): number {
+    if (sid.length === 0) return 0;
+    const gateSuffix = `:${sid}`;
+    let dropped = 0;
+    for (const key of [...noted]) {
+        if (key !== `lineage:${sid}` && !(key.startsWith("gate:") && key.endsWith(gateSuffix))) continue;
+        noted.delete(key);
+        dropped += 1;
+    }
+    return dropped;
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function forgetSessionTitles(memo: Map<string, string>, sid: string): number {
+    if (sid.length === 0) return 0;
+    let dropped = 0;
+    for (const key of [...memo.keys()]) {
+        const sep = key.lastIndexOf("\u0000");
+        if (sep < 0 || key.slice(sep + 1) !== sid) continue;
+        memo.delete(key);
+        dropped += 1;
+    }
+    return dropped;
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function rememberTitle(memo: Map<string, string>, key: string, name: string, max: number = TITLE_MEMO_MAX): void {
+    memo.delete(key);
+    memo.set(key, name);
+    while (memo.size > Math.max(1, max)) {
+        const oldest = memo.keys().next();
+        if (oldest.done === true) return;
+        memo.delete(oldest.value);
+    }
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export const _effectiveContextWindowForTest = effectiveContextWindow;

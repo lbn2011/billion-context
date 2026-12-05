@@ -20,6 +20,7 @@
 // through the decision, by design).
 
 import { orderedRefPair, type CompressibleRange } from "acp-kernel";
+import { refNum } from "./fold-taint.js";
 
 /** Output budget for the decision call. #5030: default raised 200 → 1024 —
  *  hybrid-thinking models (glm-5.3 via z.ai) spend their hidden reasoning

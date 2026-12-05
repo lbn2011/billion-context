@@ -37,6 +37,8 @@ import { READ_ORIGINAL_IMAGE_TOOL_NAME } from "./compress-tool.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
 import type { Session } from "./session.js";
 import { log, type Logger } from "./logger.js";
+import { originalImageReceiptMatcher } from "./image-rescale.js";
+import { googleFunctionResponseTextParts } from "./image-rescale.js";
 
 /** Trigger gate: longest edge above maxDim OR decoded bytes above this. */
 const RESCALE_TRIGGER_BYTES = 100 * 1024;
@@ -764,4 +766,38 @@ export async function executeReadOriginalImage(
         ...toolOk(`Original image for ${ref} restored (${dims}, ${formatKb(buf.length)}KB${entry.mediaType ? `, ${entry.mediaType}` : ""}). Local copy: ${entry.path}. It is larger than the downscaled copy you saw — use it for fine detail (small text, colors, alignment).\nBillion original image receipt v1 sha256=${createHash("sha256").update(buf).digest("hex")}`),
         image: { base64: buf.toString("base64"), mediaType: entry.mediaType },
     };
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function originalImageReceiptMatcher(parts: unknown[]): (b64: string) => boolean {
+    let hashes: Set<string> | undefined;
+    return (b64) => {
+        if (hashes === undefined) {
+            hashes = new Set<string>();
+            for (const part of parts) {
+                const p = asPart(part);
+                if (typeof p?.text !== "string") continue;
+                for (const line of p.text.split(/\r?\n/)) {
+                    const match = /^Billion original image receipt v1 sha256=([a-f0-9]{64})$/.exec(line);
+                    if (match) hashes.add(match[1]);
+                }
+            }
+        }
+        return hashes.size > 0 && hashes.has(createHash("sha256").update(Buffer.from(b64, "base64")).digest("hex"));
+    };
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function googleFunctionResponseTextParts(response: unknown): { text: string }[] {
+    const parts: { text: string }[] = [];
+    const pending = [response];
+    while (pending.length > 0) {
+        const value = pending.pop();
+        if (typeof value === "string") parts.push({ text: value });
+        else if (Array.isArray(value)) for (const item of value) pending.push(item);
+        else if (asPart(value)) for (const item of Object.values(value as Record<string, unknown>)) pending.push(item);
+    }
+    return parts;
 }

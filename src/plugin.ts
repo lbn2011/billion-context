@@ -863,7 +863,7 @@ export function pluginRuntimeInfoFor(agent: string | undefined, model: string | 
 const CHILD_CONVERSATION_SUFFIX = /:(?:side(?::conversation)?|sub):[^:]+$/;
 const MAX_CHILD_CONVERSATION_DEPTH = 4;
 
-function parentConversationId(conversationId: string): string | undefined {
+export function parentConversationId(conversationId: string): string | undefined {
     const parent = conversationId.replace(CHILD_CONVERSATION_SUFFIX, "");
     return parent !== conversationId && parent.length > 0 ? parent : undefined;
 }
@@ -6088,4 +6088,75 @@ export function _resetPluginStateForTest(): void {
 export function _rememberedForTest(): ReadonlyMap<string, NonNullable<NonNullable<Session["transient"]>["pluginMessages"]>> {
     return new Map(listSessions().flatMap((session) => session.transient?.pluginMessages
         ? [[session.id, session.transient.pluginMessages] as const] : []));
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function hasRegisteredOmpChild(parent: unknown): boolean {
+    if (typeof parent !== "string" || !parent) return false;
+    for (const entry of registeredIds.values()) {
+        if (entry.agent === "omp" && entry.parentConversationId === parent) return true;
+    }
+    return false;
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function sanitizeClientCwd(v: unknown): string | undefined {
+    if (typeof v !== "string") return undefined;
+    const t = v.trim();
+    if (t.length === 0 || t.length > MAX_CLIENT_CWD_LENGTH) return undefined;
+    if (t.includes("\n") || t.includes("\r")) return undefined;
+    return t;
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function handlePluginUnrouted(payload: string, res: import("node:http").ServerResponse): void {
+    let parsed: unknown;
+    try {
+        parsed = JSON.parse(payload);
+    } catch {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "invalid JSON" }));
+        return;
+    }
+    const body = parsed as { agent?: unknown; paths?: unknown };
+    const str = (v: unknown, max: number) => (typeof v === "string" && v.length > 0 && v.length <= max ? v : undefined);
+    const agent = str(body.agent, 64);
+    if (agent === undefined || !Array.isArray(body.paths)) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "agent and paths[] are required" }));
+        return;
+    }
+    const cleaned: string[] = [];
+    for (const p of body.paths) {
+        if (typeof p !== "string") continue;
+        const v = p.trim();
+        if (v.length === 0 || v.length > UNROUTED_PATH_MAX || cleaned.includes(v)) continue;
+        cleaned.push(v);
+        if (cleaned.length >= UNROUTED_PATH_CAP) break;
+    }
+    recordUnroutedReport(agent, cleaned);
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function applyDshEventTimes(pinned: CoreMessage[], session: Session, headers: import("node:http").IncomingHttpHeaders): void {
+    const raw = headers[DSH_MESSAGE_TIMES_HEADER];
+    if (typeof raw !== "string" || pluginAgentHeader(headers) !== "dsh" ||
+        pluginConversationHeader(headers) !== session.id || pluginPurposeHeader(headers) !== PLUGIN_PURPOSE_CONVERSATION) return;
+    const times = readDshEventTimes(raw);
+    if (!times) return;
+    let elements = 0;
+    for (let i = pinned.length - 1; i >= 0 && elements < DSH_EVENT_TAIL; i--) {
+        const m = pinned[i]!;
+        const { element, ordinal } = elementOfCore(m.id);
+        if (ordinal === 0) elements++;
+        const ts = times.get(element);
+        if (ts !== undefined && m.ts === undefined && !Object.hasOwn(session.state.messageRefs.byRaw, m.id)
+            && !Object.hasOwn(session.state.tsStamps ?? {}, m.id)) m.ts = ts;
+    }
 }

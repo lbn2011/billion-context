@@ -4,6 +4,7 @@ import { estimateCoreMessages } from "../preflight.js";
 import { SELF_HEAL_SUPPRESS_CAP_MS, reductionKeyOf } from "../session-self-heal.js";
 import type { Session } from "../session.js";
 import { applyEstimateCalibration, currentCalibrationFactor } from "../util.js";
+import { responsesOverheadSystemText } from "./budget.js";
 
 // #6752: the output-budget field plumbing moved here from side-request.ts —
 // it is generic wire plumbing (used by the clamp, the restore path, and the
@@ -708,5 +709,33 @@ export function clampOutgoingOutput(
         const overTarget = ctx.headroomWindow !== undefined && ctx.headroomWindow < ctx.nativeWindow && inputEstimate >= ctx.headroomWindow;
         log("info", `[${sessionId}] output budget clamped ${raw} -> ${capped} (input~${inputEstimate}, window=${ctx.nativeWindow}); prevents input+output overflow (#453)${overTarget ? `; input already exceeds the headroom-adjusted target ~${ctx.headroomWindow} that nudge/preflight enforce — only compression can recover it, this clamp guarantees native-window fit only (#2096)` : ""}`);
         onClamped?.({ raw, capped, window: ctx.nativeWindow, planningInput: inputEstimate });
+    }
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function responsesOverheadSystemText(parsed: Record<string, unknown>): string {
+    try {
+        return responsesToCore(parsed as ResponsesRequestBody).systemParts.join("\n");
+    } catch {
+        const parts: string[] = [];
+        const instructions = parsed.instructions;
+        if (typeof instructions === "string" && instructions.length > 0) parts.push(instructions);
+        else if (Array.isArray(instructions)) {
+            const joined = instructions
+                .map((part) => (typeof (part as { text?: unknown })?.text === "string" ? (part as { text: string }).text : ""))
+                .join("\n");
+            if (joined.length > 0) parts.push(joined);
+        }
+        if (Array.isArray(parsed.input)) {
+            for (const raw of parsed.input as Array<unknown>) {
+                if (!raw || typeof raw !== "object") continue;
+                const item = raw as Record<string, unknown>;
+                if (item.role !== "system" && item.role !== "developer") continue;
+                const text = responsesSysDevItemText(item);
+                if (text.length > 0) parts.push(text);
+            }
+        }
+        return parts.join("\n");
     }
 }

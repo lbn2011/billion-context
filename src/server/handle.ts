@@ -4157,3 +4157,214 @@ async function handleRequest(
         await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), null, core, reqConfig, log, route, instanceId, undefined, undefined, undefined, throttleModel);
     }
 }
+
+
+// integration/final: restored from the merged branch that owned it.
+export function reserveJudgingWindow(input: {
+    reqConfig: Config;
+    /** The window BEFORE reservation (= the incoming Config's modelContextLimit).
+     *  Later logs and metadata must tell "the wall the client declared" apart
+     *  from "the wall this turn judges against". */
+    nativeWindow: number;
+    headroomCap: number;
+    nativeFromFallback: boolean;
+    codexWindowNetsOutput: boolean;
+    operatorHeadroomCap: boolean;
+    parsed: unknown;
+    req: http.IncomingMessage;
+    opts: ProxyOptions;
+    protocol: WireProtocol;
+    requestModel: string | undefined;
+    providerDestUrl: string;
+    headroomOrigin: string | undefined;
+    reqModelId: string | undefined;
+    windowSource: string | undefined;
+    session: Session;
+    log: (level: string, msg: string) => void;
+}): Config {
+    const {
+        reqConfig: incoming, nativeWindow, headroomCap, nativeFromFallback, codexWindowNetsOutput, operatorHeadroomCap, parsed, req,
+        opts, protocol, requestModel, providerDestUrl, headroomOrigin, reqModelId,
+        session, log, windowSource: wsSourceForLog,
+    } = input;
+    let reqConfig = incoming;
+    // #3450 follow-up (#3973): a 400 that stated a completion share disproves
+    // any separate-wall evidence for this origin+model — judging input against
+    // the full window would re-earn the same 400 every turn (#3738: nudge and
+    // preflight must judge on a number the upstream will accept). #4205 made
+    // the reservation the default for every wire without separate-budget
+    // evidence, so the proven share now forces the reservation where that
+    // evidence exists and clamps the resulting window below (see provenWindow).
+    const provenReserve = provenCompletionReserve(
+        session.stats,
+        headroomOrigin,
+        (parsed as { model?: string }).model,
+    );
+    // A codex live-table window already nets out codex's own output
+    // headroom; reserving bili's default share on top double-counts it and
+    // walls the session below codex's own auto-compact point. An explicit
+    // operator outputHeadroomMaxPct and a proven completion share still apply.
+    const reserveByProtocol = shouldReserveOutputHeadroom(protocol, headroomOrigin, requestModel) && !skipForCodexWindow;
+    if (skipForCodexWindow && provenReserve === 0) {
+        const skipModel = String(requestModel ?? "?");
+        if (!headroomFallbackLogged.has(`${skipModel}|codex-netted`)) {
+            headroomFallbackLogged.add(`${skipModel}|codex-netted`);
+            log("info", `[headroom] model=${skipModel}: no output reservation — the codex-aligned window ${reqConfig.modelContextLimit} already nets out codex's own output headroom (effective_context_window_percent); set compress.outputHeadroomMaxPct to reserve anyway`);
+        }
+    }
+    if (reserveByProtocol || provenReserve > 0) {
+        const p = parsed as Record<string, unknown>;
+        const rawMax = p.max_tokens ?? p.max_completion_tokens ?? p.max_output_tokens;
+        let maxOutput = typeof rawMax === "number" ? rawMax : 0;
+        // #924: harnesses that omit every output-budget field (Codex native
+        // Responses sends no max_output_tokens — openai/codex#36180) still get
+        // the upstream's own default output cap applied, so reserving nothing
+        // leaves the nudge/truncate bands able to overflow with one long
+        // reply. Fall back to the model's declared max output — per-route
+        // config first (operator-declared, outranks auto-fetched data, same
+        // order as the window resolution #344), then the models.dev registry
+        // ceiling — through the SAME capped reservation below. Unknown model
+        // → 0 → today's behavior.
+        // The registry tier reads the BUILD-TIME FLOOR, not the mutable
+        // runtime cache (#8093): loadRegistry() upgrades that cache
+        // asynchronously after the live models.dev fetch lands, and its
+        // cross-provider max output ceiling can exceed a locally configured
+        // smaller window — which trips reserveOutputHeadroom's degenerate
+        // cliff (no reservation at all) and flips the kernel's nudge
+        // denominator with fetch timing (60000 ↔ 45000 in #8093's e2e).
+        // The bundled snapshot is identical on every machine in every fetch
+        // state, so the reservation is deterministic; operators who need a
+        // fresher value have the configured / launcher / runtime-info tiers
+        // above this one.
+        if (!(maxOutput > 0)) {
+            // Runtime-info protocol (#955): the plugin reported the client's
+            // CONFIGURED max output (or the model's declared default, e.g.
+            // dsh's defaultMaxTokens) for exactly this model — outranks
+            // configured/registry because it is what the client will
+            // actually ask the upstream for. Still only a fallback: a
+            // max_tokens on the wire beat it above.
+            const fbModel0 = (parsed as { model?: string }).model;
+            // #1531: same dual lookup as the window chain above — header
+            // agent wins exclusively, header-less agents resolve by
+            // conversation signal.
+            const fbAgent = pluginAgentHeader(req.headers);
+            const runtimeMax = (pluginHeadersMatchModel(req.headers, fbModel0) ? pluginReportedMaxOutput(req.headers) : undefined)
+                ?? (fbAgent !== undefined
+                    ? pluginRuntimeInfoFor(fbAgent, fbModel0)?.maxOutput
+                    : pluginRuntimeInfoForConversation(runtimeConversationId(req.headers, parsed, opts.sessionHeader), fbModel0)?.maxOutput);
+            if (typeof runtimeMax === "number" && runtimeMax > 0) {
+                maxOutput = runtimeMax;
+                if (!headroomFallbackLogged.has(`${fbModel0 ?? "?"}|runtime-info`)) {
+                    headroomFallbackLogged.add(`${fbModel0 ?? "?"}|runtime-info`);
+                    log("info", `[headroom] model=${fbModel0 ?? "?"}: request carries no output budget; reserving against runtime-info max output ${runtimeMax} (#955)`);
+                }
+            }
+        }
+        if (!(maxOutput > 0)) {
+            // Launcher env channel (#971): the client's OWN config declares
+            // this model's output ceiling (codex model_max_output_tokens,
+            // pi/omp maxTokens, opencode limit.output, codebuddy
+            // maxOutputTokens) — handed over at launch time. Below
+            // runtime-info (per-request plugin truth) but above the
+            // generic configured/registry sources, same rank order as the
+            // window chain's launcher tier (1b).
+            const fbLauncher = (parsed as { model?: string }).model;
+            const launcherMax = fbLauncher !== undefined ? launcherMaxOutput(fbLauncher) : undefined;
+            if (typeof launcherMax === "number" && launcherMax > 0) {
+                maxOutput = launcherMax;
+                if (!headroomFallbackLogged.has(`${fbLauncher}|launcher`)) {
+                    headroomFallbackLogged.add(`${fbLauncher}|launcher`);
+                    log("info", `[headroom] model=${fbLauncher}: request carries no output budget; reserving against launcher max output ${launcherMax} (#971)`);
+                }
+            }
+        }
+        if (!(maxOutput > 0)) {
+            const fbModel = (parsed as { model?: string }).model;
+            if (fbModel) {
+                let host: string | undefined;
+                try { host = providerDestUrl ? new URL(providerDestUrl).host : undefined; } catch { host = undefined; }
+                const cfgOut = resolveConfiguredOutputLimit(opts.routes, providerDestUrl, fbModel);
+                const regOut = bundledSnapshotOutputLimit(fbModel, host);
+                const budget = cfgOut !== undefined ? cfgOut : regOut;
+                if (typeof budget === "number" && budget > 0) {
+                    maxOutput = budget;
+                    const source = cfgOut !== undefined ? "configured" : "registry";
+                    if (!headroomFallbackLogged.has(`${fbModel}|${source}`)) {
+                        headroomFallbackLogged.add(`${fbModel}|${source}`);
+                        log("info", `[headroom] model=${fbModel}: request carries no output budget; reserving against ${source} max output ${budget} (#924)`);
+                    }
+                }
+            }
+        }
+        if (provenReserve > 0 && !reserveByProtocol) {
+            // Proven share outranks the client-side fallbacks: it is what
+            // the upstream already counted into a rejection on this exact
+            // origin+model, so window − proven share is the input it accepts.
+            if (provenReserve > maxOutput) maxOutput = provenReserve;
+            const proofModel = (parsed as { model?: string }).model ?? "?";
+            if (!headroomFallbackLogged.has(`${proofModel}|proven-completion`)) {
+                headroomFallbackLogged.add(`${proofModel}|proven-completion`);
+                log("info", `[headroom] model=${proofModel}: reserving the PROVEN completion share ${provenReserve} although ${skipForCodexWindow ? "the codex-aligned window already nets out codex's own output headroom" : `protocol ${protocol ?? "unknown"} is exempt`} (#3450) — this origin+model billed completion inside the wall in an earlier rejection; judging input against ${nativeWindow} - ${provenReserve}`);
+            }
+        }
+        // #2283 sub-defect 1: emit [window-change] when the per-session resolution
+        // triple (model/source/base) moves mid-session. Placed pre output-headroom so
+        // #2096's per-request max_tokens reservation can't read as a base change.
+        {
+            const curRes = { m: reqModelId ?? "?", s: wsSourceForLog ?? "?", b: reqConfig.modelContextLimit };
+            const prevRes = session.metadata?.lastWindowResolution as { m: string; s: string; b: number } | undefined;
+            if (prevRes !== undefined && (prevRes.m !== curRes.m || prevRes.s !== curRes.s || prevRes.b !== curRes.b)) {
+                // #5490: landing mid-session on the ANONYMOUS DEFAULT (the new
+                // model resolved to nothing) is the dangerous shape — a long
+                // conversation suddenly judged against a guessed base, which
+                // is how a 1M-resident session reads 1567% and EMERGENCY-folds
+                // on one picker click. Operator-tuned "default" keeps info:
+                // that value is owned by the operator, not a guess.
+                const landsOnAnonymousDefault = curRes.s === "default" && nativeFromFallback;
+                log(landsOnAnonymousDefault ? "warn" : "info", `[${session.id}] [window-change] ${prevRes.m}/${prevRes.s}/${prevRes.b} -> ${curRes.m}/${curRes.s}/${curRes.b} (mid-session window resolution changed; nudge/preflight now judge against base ${curRes.b} pre-output-headroom, source=${curRes.s})${landsOnAnonymousDefault ? ` LANDING ON THE ANONYMOUS DEFAULT: model=${curRes.m} has no window evidence — the session now judges against the guessed base until it is declared (providers.<upstream>.models.${curRes.m}.context) (#5490)` : ""} (#2283)`);
+            }
+            if (session.metadata) session.metadata.lastWindowResolution = curRes;
+        }
+        let reserved = reserveOutputHeadroom(reqConfig.modelContextLimit, maxOutput, headroomCap);
+        // Fallback-derived windows are optimistic guesses: never let the
+        // output-headroom reservation push the effective window below the
+        // floor (issue #282: 128k table − 64k max_tokens → 64k effective
+        // for a 1M-window model). If the real window is smaller, the first
+        // upstream overflow self-heals it.
+        if (nativeFromFallback && reserved < FALLBACK_EFFECTIVE_WINDOW_FLOOR) {
+            log("info", `[${session.id}] fallback context window floored: ${reserved} → ${FALLBACK_EFFECTIVE_WINDOW_FLOOR} (model=${String(requestModel ?? "?")} not authoritatively identified; self-heal corrects it if the real window is smaller)`);
+            reserved = FALLBACK_EFFECTIVE_WINDOW_FLOOR;
+        }
+        // The #896 cap bounds GUESSED budgets; a proven share is measured —
+        // the upstream already counted it in a rejection on this origin+model —
+        // so the window may never stay above (declared window − proven share).
+        if (provenReserve > 0 && nativeWindow > provenReserve) {
+            const provenWindow = nativeWindow - provenReserve;
+            if (provenWindow < reserved) reserved = provenWindow;
+        }
+        if (reserved !== reqConfig.modelContextLimit) {
+            // #8153: the nudge percentage bands (usage / pressure /
+            // escalation) judge against the UNRESERVED window — a 48K
+            // output reservation must not pull the 70%/75% lines down by
+            // the same amount (measured: a 145K prompt read 67% against
+            // the reserved 212992 and tripped the 70% ESC line, while the
+            // client and the upstream both saw ~55% of the declared
+            // 262144). The kernel keeps the reserved window for its
+            // absolute token budgets (truncate thresholds); bandBaseLimit
+            // is band-only. Absent bandBaseLimit = legacy (bands judge
+            // modelContextLimit), so non-reserved paths are byte-identical.
+            reqConfig = { ...reqConfig, modelContextLimit: reserved, bandBaseLimit: reqConfig.modelContextLimit };
+            // #2096: the [window] line above already went out with the
+            // pre-reservation base — surface the value nudge/preflight
+            // actually judge against, once per model|value. The clamp's
+            // native-window guarantee is stated here so the two windows
+            // can't be read as one in an incident log.
+            const headroomModel = String(requestModel ?? "?");
+            if (!headroomEffectiveLogged.has(`${headroomModel}|${reserved}`)) {
+                headroomEffectiveLogged.add(`${headroomModel}|${reserved}`);
+                log("info", `[headroom] model=${headroomModel}: effective window ${nativeWindow} -> ${reserved} (reserved ${nativeWindow - reserved} for max output ${maxOutput}, cap ${headroomCap} via compress.outputHeadroomMaxPct) — nudge percentage bands judge against the full ${nativeWindow} (bandBaseLimit, #8153); absolute budgets/preflight judge input against ${reserved}; the outgoing max_tokens clamp still guards the full ${nativeWindow}; a session overflow arm can judge even lower ([arm-judge]) (#2096, #3837, #5191)`);
+            }
+        }
+    }
+    return reqConfig;
+}

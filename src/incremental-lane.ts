@@ -70,6 +70,9 @@ import { headerValue, readBody } from "./server.js";
 import { featureEnabled } from "./rollout.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, applyMsgIdPin, validateMsgIds } from "./msgid-pin.js";
 import { handleResponsesInputTurn, resetResponsesInputLane } from "./responses-lane.js";
+import { hasRegisteredOmpChild } from "./plugin.js";
+import { isCompressionDisabled } from "./session.js";
+import { snapshotMessages } from "./session.js";
 
 export const INCREMENTAL_TURN_PATH = "/__bili/plugin/turn";
 

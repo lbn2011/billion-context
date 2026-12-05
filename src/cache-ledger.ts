@@ -3203,3 +3203,126 @@ export function rebuildCacheLedgerFromUsageEvents(
     if (appliedS > 0) led.lastBoot = BOOT_ID;
     return { lines: led.lines.length, folds: led.folds.length };
 }
+
+
+// integration/final: restored from the merged branch that owned it.
+export type BlockLivenessView = { blockId?: unknown; active?: boolean; directBlockIds?: readonly string[] };
+// integration/final: restored from the merged branch that owned it.
+export function liveBlockIds(blocks: readonly BlockLivenessView[]): Set<string> {
+    const byId = new Map<string, BlockLivenessView>();
+    for (const b of blocks) if (typeof b.blockId === "string") byId.set(b.blockId, b);
+    const alive = new Set<string>();
+    const stack: BlockLivenessView[] = [];
+    for (const b of blocks) {
+        if (b.active !== false && typeof b.blockId === "string" && !alive.has(b.blockId)) {
+            alive.add(b.blockId);
+            stack.push(b);
+        }
+    }
+    while (stack.length > 0) {
+        const cur = stack.pop()!;
+        for (const cid of cur.directBlockIds ?? []) {
+            if (!alive.has(cid)) {
+                const child = byId.get(cid);
+                if (child !== undefined) {
+                    alive.add(cid);
+                    stack.push(child);
+                }
+            }
+        }
+    }
+    return alive;
+}
+// integration/final: restored from the merged branch that owned it.
+export function parsePriceSourceStamp(raw: unknown): PriceSourceStamp | undefined {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+    const o = raw as Record<string, unknown>;
+    if (o.kind !== "config" && o.kind !== "registry") return undefined;
+    const out: PriceSourceStamp = { kind: o.kind };
+    if (o.absolute === true) out.absolute = true;
+    if (typeof o.modelKey === "string" && o.modelKey !== "") out.modelKey = o.modelKey;
+    for (const key of ["inputPerMtok", "outputPerMtok", "cacheReadPerMtok", "cacheWritePerMtok"] as const) {
+        const n = o[key];
+        if (typeof n === "number" && Number.isFinite(n) && n >= 0) out[key] = n;
+    }
+    return out;
+}
+// integration/final: restored from the merged branch that owned it.
+export function formatPriceSourceLine(src: PriceSourceStamp): string {
+    const money = (n: number): string => `$${n < 10 ? n.toFixed(2) : n.toFixed(n >= 100 ? 0 : 1)}`;
+    if (src.kind === "registry") {
+        const parts = [`in ${money(src.inputPerMtok ?? 0)}`];
+        if (src.cacheReadPerMtok !== undefined) parts.push(`read ${money(src.cacheReadPerMtok)}`);
+        if (src.cacheWritePerMtok !== undefined) parts.push(`write ${money(src.cacheWritePerMtok)}`);
+        if (src.outputPerMtok !== undefined) parts.push(`out ${money(src.outputPerMtok)}`);
+        return `models.dev ${src.modelKey ?? "?"} @ ${parts.join(" · ")} per Mtok`;
+    }
+    if (src.absolute === true) {
+        // #2478 round 2: user-supplied $/Mtok unit prices — same part order as
+        // the registry line, but no models.dev identity (the user IS the source).
+        const parts = [`in ${money(src.inputPerMtok ?? 0)}`];
+        if (src.cacheReadPerMtok !== undefined) parts.push(`read ${money(src.cacheReadPerMtok)}`);
+        if (src.cacheWritePerMtok !== undefined) parts.push(`write ${money(src.cacheWritePerMtok)}`);
+        if (src.outputPerMtok !== undefined) parts.push(`out ${money(src.outputPerMtok)}`);
+        return `configured costPerMtok @ ${parts.join(" · ")}`;
+    }
+    const anchor = src.inputPerMtok !== undefined ? ` anchored at ${money(src.inputPerMtok)}/Mtok input${src.modelKey ? ` (models.dev ${src.modelKey})` : ""}` : "";
+    return `configured priceProfile (input-ratio)${anchor}`;
+}
+// integration/final: restored from the merged branch that owned it.
+export function toolsArrayFps(body: Record<string, unknown> | null | undefined): ToolEntry[] | undefined {
+    if (!body || typeof body !== "object") return undefined;
+    const t = body.tools;
+    if (!Array.isArray(t)) return undefined;
+    return t.map((entry) => {
+        const e = (entry ?? {}) as Record<string, unknown>;
+        const fn = e.function;
+        const nested = fn !== null && typeof fn === "object" ? (fn as Record<string, unknown>).name : undefined;
+        const rawName = typeof e.name === "string" ? e.name : typeof nested === "string" ? nested : undefined;
+        const name = rawName ?? "?";
+        const fp = "sha256:" + createHash("sha256").update(canonicalJson(entry), "utf8").digest("hex").slice(0, 16);
+        return { name, fp };
+    });
+}
+
+
+// integration/final: restored from integ/m03.
+export function summarizePricedFolds(
+    folds: readonly { S: number; sigma: number; T: number; requestsAfter: number }[],
+    profile: Required<PriceProfile>,
+    source: PriceSourceStamp | undefined,
+): PricedFoldSummary | undefined {
+    if (source === undefined) return undefined;
+    const scale = source.kind === "registry" || source.absolute === true ? 1 : source.inputPerMtok;
+    if (typeof scale !== "number" || !Number.isFinite(scale) || !(scale > 0)) return undefined;
+    const { w, r, q } = profile;
+    let grossUnits = 0;
+    let oneTimeUnits = 0;
+    let paidBack = 0;
+    let notPaidBack = 0;
+    let unobserved = 0;
+    for (const f of folds) {
+        const oneTime = (w - r) * f.T + q * f.sigma - r * f.S;
+        oneTimeUnits += oneTime;
+        const perTurn = (f.S - f.sigma) * r;
+        if (perTurn > 0) {
+            grossUnits += perTurn * f.requestsAfter;
+            const breakevenTurns = Math.max(0, oneTime) / perTurn;
+            if (f.requestsAfter >= breakevenTurns) paidBack += 1;
+            else notPaidBack += 1;
+        } else {
+            unobserved += 1;
+        }
+    }
+    const usd = (units: number): number => (units * scale) / 1_000_000;
+    return {
+        source,
+        scale,
+        grossUsd: usd(grossUnits),
+        oneTimeUsd: usd(oneTimeUnits),
+        netUsd: usd(grossUnits - oneTimeUnits),
+        paidBackCount: paidBack,
+        notPaidBackCount: notPaidBack,
+        unobservedCount: unobserved,
+    };
+}

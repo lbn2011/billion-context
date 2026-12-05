@@ -10,6 +10,7 @@ import { imagePlaceholders } from "./image-note.js";
 import { describeExternalSummaryFailure, externalSummaryFailureAdvice, summaryInputTokenEstimate, summaryLengthBudgetClause, type SummaryWork } from "./external-summary.js";
 import { newExternalCallId } from "./external-summary-marker.js";
 import { NET_SHRINK_TOLERANCE } from "./preflight.js";
+import { currentBlockView } from "./session.js";
 
 // Re-exported for callers that historically imported it here; the canonical
 // home is the leaf module (kept import-graph-light for display surfaces).

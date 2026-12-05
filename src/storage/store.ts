@@ -6505,3 +6505,22 @@ export class UnifiedStore {
 
 
 }
+
+
+// integration/final: restored from the merged branch that owned it.
+export interface CcrEntryRow {
+    ord: number;
+    key: string;
+    content: string;
+    /** #5744: sha256(content) from the planner — unchanged entries skip the
+     *  CAS bump/release round-trips entirely on steady-state ingests. */
+    contentHash: string;
+    /** #6785 step 6: the original text behind entry.hash (the byHash half
+     *  of the content store) — the slim ccr_json envelope has no bytes of
+     *  its own, the CAS behind these rows is the content home. */
+    origContent: string | null;
+    /** null with origContent null — the entry HAS a hash but its byHash
+     *  bytes are missing (the file lane stays authority); "" = hashless
+     *  entry (no original exists) or a legitimate empty original. */
+    origHash: string | null;
+}

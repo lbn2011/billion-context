@@ -9,6 +9,12 @@ import type { WebSummaryRow } from "../storage/store.js";
 import { renderHandoff } from "../export.js";
 import { buildSessionCacheReport } from "../cache-ledger.js";
 import { resolveBillingPrice, savedUsdFromFolds, validCostUsd, validUnpricedTokens } from "../billing.js";
+import { BlockLivenessView } from "../cache-ledger.js";
+import { liveBlockIds } from "../cache-ledger.js";
+import { parsePriceSourceStamp } from "../cache-ledger.js";
+import { summarizePricedFolds } from "../cache-ledger.js";
+import { formatPriceSourceLine } from "../cache-ledger.js";
+import { parentConversationId } from "../plugin.js";
 
 /** Shape of a resolved price row — taken via ReturnType so this module never
  *  couples to billing.ts's internal export surface (see #4916 unused-export

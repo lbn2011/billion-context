@@ -47,6 +47,7 @@ import { recordSidecarInstance, recordSidecarOpenFailure } from "./runtime-statu
 import type { SqliteEngineName, SqliteEngineSource } from "./driver.ts";
 import type { MessageRow, BlockRow, SessionRow, RefRow, MessageRefContentRow, MessageIdContentRow } from "./store.js";
 import type { CoreMessage, MessageContentStore } from "acp-kernel";
+import { tailGapSink } from "./shadow.js";
 
 // True once quick_check proved this process's index corrupt. such a boot is
 // alarm-only by design (files stay put; the operator repairs/moves them by
@@ -2284,3 +2285,13 @@ export async function withTailGapSummary<T>(fn: () => T | Promise<T>): Promise<T
 /** Test seam: route one tail-gap observation through the active sink (the
  *  exact path every load/verify call site uses) so the collect-vs-log switch
  *  is testable without standing up a full store. */
+
+
+// integration/final: restored from the merged branch that owned it.
+export let tailGapSink: TailGapSink = LOG_TAIL_GAP;
+
+
+// integration/final: restored from the merged branch that owned it.
+export function reportTailGapsForTests(id: string, gaps: number): void {
+    warnTailGaps(id, { tailGaps: gaps });
+}

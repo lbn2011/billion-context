@@ -368,3 +368,131 @@ export function mergeForgedSummaries(existing: string[] | undefined, blocks: rea
     }
     return merged;
 }
+
+
+// integration/final: restored from the merged branch that owned it.
+export const FORGED_TAIL_HEADER = "[Recent work since the last fold (not yet summarized)]";
+// integration/final: restored from the merged branch that owned it.
+export function normalizeForgedEntries(raw: unknown): ForgedSummaryEntry[] {
+    if (!Array.isArray(raw)) return [];
+    const out: ForgedSummaryEntry[] = [];
+    const seen = new Set<string>();
+    for (const item of raw) {
+        let text: string | undefined;
+        let blockId: string | undefined;
+        if (typeof item === "string") {
+            text = item;
+        } else if (item !== null && typeof item === "object") {
+            const rec = item as { text?: unknown; blockId?: unknown };
+            if (typeof rec.text === "string") {
+                text = rec.text;
+                if (typeof rec.blockId === "string" && rec.blockId.length > 0) blockId = rec.blockId;
+            }
+        }
+        if (text === undefined || seen.has(text)) continue;
+        seen.add(text);
+        out.push(blockId !== undefined ? { text, blockId } : { text });
+    }
+    return out;
+}
+// integration/final: restored from the merged branch that owned it.
+export function pruneForgedEntries(entries: ForgedSummaryEntry[], blocks: readonly CompressionBlock[]): ForgedSummaryEntry[] {
+    if (entries.length === 0) return entries;
+    const byBlockId = new Map(blocks.map((b) => [b.blockId, b]));
+    const represented = new Set(entries.filter((e) => e.blockId !== undefined).map((e) => e.blockId as string));
+    // Only summary ids the ledger actually references need coverage lookups.
+    const consumers = new Map<string, CompressionBlock[]>();
+    for (const e of entries) {
+        if (e.blockId === undefined) continue;
+        const self = byBlockId.get(e.blockId);
+        if (!self || self.active) continue;
+        consumers.set(summaryMessageId(e.blockId), []);
+    }
+    if (consumers.size > 0) {
+        for (const b of blocks) {
+            for (const id of b.effectiveMessageIds ?? []) {
+                const list = consumers.get(baseIdOf(id));
+                if (list) list.push(b);
+            }
+        }
+    }
+    let changed = false;
+    const kept: ForgedSummaryEntry[] = [];
+    for (const e of entries) {
+        if (e.blockId === undefined) { kept.push(e); continue; }
+        const self = byBlockId.get(e.blockId);
+        if (!self || self.active) { kept.push(e); continue; }
+        const superseded = (consumers.get(summaryMessageId(e.blockId)) ?? []).some((c) => c.active || represented.has(c.blockId));
+        if (superseded) { changed = true; continue; }
+        kept.push(e);
+    }
+    return changed ? kept : entries;
+}
+// integration/final: restored from the merged branch that owned it.
+export function carriesConversationTurns(input: unknown): boolean {
+    if (!Array.isArray(input)) return false;
+    for (const item of input) {
+        if (!item || typeof item !== "object") continue;
+        const it = item as { type?: unknown; role?: unknown };
+        // Type-less assistant roles count too (OpenAI easy-input shorthand):
+        // a false positive only wastes tokens, a false negative loses the
+        // handoff — the predicate errs toward injecting.
+        if ((it.type === "message" || it.type === undefined) && it.role === "assistant") return true;
+        if (typeof it.type === "string" && CONVERSATION_ITEM_TYPES.has(it.type)) return true;
+    }
+    return false;
+}
+// integration/final: restored from the merged branch that owned it.
+export function renderUncoveredTailText(tail: readonly ResponseInputItem[]): string {
+    const lines: string[] = [];
+    for (const item of tail) {
+        const it = item as { type?: unknown; role?: unknown; name?: unknown; call_id?: unknown; arguments?: unknown; output?: unknown; input?: unknown; summary?: unknown; content?: unknown };
+        switch (it.type) {
+            case "reasoning": {
+                const s = it.summary;
+                const text = Array.isArray(s)
+                    ? s.map((p) => (p as { text?: unknown } | null)?.text).filter((t): t is string => typeof t === "string").join("")
+                    : "";
+                if (text.trim().length > 0) lines.push(`[thinking]\n${text}`);
+                break;
+            }
+            case "message": {
+                const text = contentPartText(it.content ?? "");
+                if (text.trim().length > 0) lines.push(`[${it.role === "assistant" ? "assistant" : "user"}]\n${text}`);
+                break;
+            }
+            case "function_call":
+                lines.push(`[tool call ${String(it.call_id)}] ${String(it.name)}(${typeof it.arguments === "string" ? it.arguments : JSON.stringify(it.arguments ?? "")})`);
+                break;
+            case "function_call_output":
+                lines.push(`[tool result ${String(it.call_id)}]\n${contentPartText(it.output)}`);
+                break;
+            case "custom_tool_call":
+                lines.push(`[custom tool call ${String(it.call_id)}] ${JSON.stringify(it.input ?? "")}`);
+                break;
+            case "custom_tool_call_output":
+                lines.push(`[custom tool result ${String(it.call_id)}]\n${contentPartText(it.output)}`);
+                break;
+            default:
+                break;
+        }
+    }
+    return lines.filter((l) => l.trim().length > 0).join("\n\n");
+}
+// integration/final: restored from the merged branch that owned it.
+export const CODEX_NATIVE_CHECKPOINT_TYPE = "compaction";
+// integration/final: restored from the merged branch that owned it.
+export function findNativeCodexCheckpoint(input: unknown): string | null {
+    if (!Array.isArray(input)) return null;
+    for (let i = input.length - 1; i >= 0; i--) {
+        const fp = nativeCodexCheckpointFingerprint(input[i]);
+        if (fp !== null) return fp;
+    }
+    return null;
+}
+// integration/final: restored from the merged branch that owned it.
+export function nativeCodexCheckpointFingerprint(item: unknown): string | null {
+    if (!isNativeCodexCheckpointItem(item)) return null;
+    const blob = (item as { encrypted_content: string }).encrypted_content;
+    return createHash("sha256").update(blob, "utf8").digest("hex");
+}

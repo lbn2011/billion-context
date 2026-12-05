@@ -2493,3 +2493,31 @@ export function _resetForTest(opts: { anchor?: typeof globalThis.fetch } = {}): 
 export function _setRespawnCooldownForTest(ms: number | undefined): void {
     respawnCooldownOverrideMs = ms;
 }
+
+
+// integration/final: restored from the merged branch that owned it.
+export function formatStallDiagnostic(origin: string, waitedMs: number, verdict: LivenessVerdict): { level: "info" | "warn"; line: string } {
+    const detail = verdict.detail !== undefined && verdict.detail !== "" ? ` (${verdict.detail})` : "";
+    const cause =
+        verdict.state === "busy"
+            ? "event loop saturated — a concurrent compression/fold is in flight (#3654); the request proceeds once it drains"
+            : verdict.state === "alive"
+                ? "proxy answers its health probe, so this specific request is queued behind in-flight work"
+                : "proxy no longer answers — recovery respawns on the next failure";
+    const level: "info" | "warn" = verdict.state === "alive" ? "info" : "warn";
+    const line = `bili-native: model request to ${origin} still pending after ${Math.round(waitedMs / 1000)}s — health=${verdict.state}${detail}; ${cause}; still waiting`;
+    return { level, line };
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function _setStallTimingForTest(probeMs?: number, cooldownMs?: number): void {
+    stallProbeMsOverride = probeMs;
+    stallCooldownMsOverride = cooldownMs;
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function _setStallSinkForTest(sink?: (level: "info" | "warn", line: string) => void): void {
+    stallSinkForTest = sink;
+}

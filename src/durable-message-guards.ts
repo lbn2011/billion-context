@@ -78,6 +78,7 @@
 import { SUMMARY_HEADER, hasUnrecoverableMediaPayload } from "acp-kernel";
 import type { Config, CoreMessage } from "acp-kernel";
 import { elementOfCore } from "./msgid-pin.js";
+import { dshMnemonMemoryPath } from "./durable-message-guards.js";
 
 /** Host-declared message provenance (`x-bili-msg-provenance`): host message id
  *  → its raw source.kind. Null is the explicit no-source declaration. */
@@ -873,3 +874,11 @@ export const dshCarrierRawMarkers: readonly string[] = [
     "image omitted to fit request image limits;",
     "image omitted because this model accepts text only;",
 ];
+
+
+// integration/final: restored from the merged branch that owned it.
+export function dshMnemonMemoryPath(msg: CoreMessage): string | undefined {
+    return msg.role !== "assistant" && msg.contentType === "text" && typeof msg.text === "string" && msg.text.includes("MNEMON RUNTIME MEMORY SNAPSHOT")
+        ? "durable/mnemon-memory"
+        : undefined;
+}

@@ -3828,3 +3828,65 @@ export function rejectLegacyRoute(key: string, value: unknown): void {
         `use the upstream URL as the key, for example { \"${masked.replace(/\/+$/, "")}\": {} }`,
     );
 }
+
+
+// integration/final: restored from the merged branch that owned it.
+export function pendingCompressValidationError(): string | undefined {
+    return compressValidationError;
+}
+// integration/final: restored from the merged branch that owned it.
+export function handoffRevealEnabled(): boolean {
+    const block = loadConfigFile().handoff;
+    return Boolean(block && typeof block === "object" && !Array.isArray(block)
+        && (block as { reveal?: unknown }).reveal === true);
+}
+// integration/final: restored from the merged branch that owned it.
+export function adaptiveDeadlineMs(samples: number[] | undefined, ceilingMs: number): number | undefined {
+    if (!samples || samples.length < FC_ADAPTIVE_MIN_SAMPLES) return undefined;
+    return Math.min(Math.max(3 * fcP95(samples), FC_ADAPTIVE_FLOOR_MS), ceilingMs);
+}
+// integration/final: restored from the merged branch that owned it.
+export const FC_ADAPTIVE_MIN_SAMPLES = 8;
+// integration/final: restored from the merged branch that owned it.
+export const FC_ADAPTIVE_WINDOW = 32;
+// integration/final: restored from the merged branch that owned it.
+export function fcP95(values: number[]): number {
+    const sorted = [...values].sort((a, b) => a - b);
+    return sorted[Math.max(0, Math.min(sorted.length - 1, Math.ceil(0.95 * sorted.length) - 1))];
+}
+// integration/final: restored from the merged branch that owned it.
+export function parseDeadlineMs(fieldPath: string, value: unknown): number | undefined {
+    if (value === undefined) return undefined;
+    if (typeof value === "number" && Number.isInteger(value) && value >= 0) return value;
+    throw new Error(`[acp-config] ${fieldPath} must be a non-negative integer number of milliseconds (got ${JSON.stringify(value)})`);
+}
+// integration/final: restored from the merged branch that owned it.
+export function applyRouteTables(opts: ProxyOptions): string[] {
+    const fresh = loadRoutes();
+    for (const k of Object.keys(opts.routes)) delete opts.routes[k];
+    Object.assign(opts.routes, fresh);
+    opts.namedProviders ??= {};
+    for (const k of Object.keys(opts.namedProviders)) delete opts.namedProviders[k];
+    Object.assign(opts.namedProviders, loadNamedProviders());
+    lastAppliedRouteConfigRaw = currentConfigRawText();
+    return Object.keys(fresh);
+}
+// integration/final: restored from the merged branch that owned it.
+export function currentConfigRawText(): string {
+    try { return readFileSync(configFile(), "utf8").replace(/^\uFEFF/, ""); }
+    catch { return ""; }
+}
+// integration/final: restored from the merged branch that owned it.
+export function refreshRouteTablesIfFileChanged(opts: ProxyOptions, log: (level: string, msg: string) => void): boolean {
+    if (lastAppliedRouteConfigRaw === null) return false;
+    const raw = currentConfigRawText();
+    if (raw === lastAppliedRouteConfigRaw) return false;
+    const names = applyRouteTables(opts);
+    resetProxyCache();
+    log("info", `[acp-config] route tables applied from config file (${names.length} providers): ${names.join(", ") || "(none)"}`);
+    return true;
+}
+// integration/final: restored from the merged branch that owned it.
+export function _resetRouteRefreshTrackerForTest(): void {
+    lastAppliedRouteConfigRaw = "\u0000__bili_route_refresh_forced__\u0000";
+}

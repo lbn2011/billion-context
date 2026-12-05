@@ -4,6 +4,8 @@ import { createSummaryHttpCandidate } from "./external-summary-http.js";
 import { parseExternalSummarySettings, SUMMARY_CONCURRENCY_DEFAULT, type ExternalSummarySettings } from "./external-summary-settings.js";
 import { ExternalSummaryExecutor, targetInputBudget, type ExternalSummaryBatchResult, type SummaryCandidate, type SummaryWork } from "./external-summary.js";
 import { log as loggerLog } from "./logger.js";
+import { isQuarantined } from "./external-summary-quarantine.js";
+import { quarantineKeyFor } from "./external-summary-quarantine.js";
 
 // One shared queue across all sessions and all compression entry points; its
 // base size is the config default — a chain's `concurrency` resizes it for

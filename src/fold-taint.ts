@@ -43,7 +43,7 @@ interface TaintSpan {
     hi: number;
 }
 
-const refNum = (ref: string): number => {
+export const refNum = (ref: string): number => {
     const m = ref.match(/\d+/);
     return m ? parseInt(m[0], 10) : 0;
 };

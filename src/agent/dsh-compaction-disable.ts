@@ -484,3 +484,35 @@ export function hostPlaneOverrideLostWarning(entryIds: readonly string[]): strin
     const rows = entryIds.map((id) => JSON.stringify(id)).join(", ");
     return `bili: the host-plane compaction-basic override is GONE (entry ${rows}): a later patch layer replaced that row's whole config, so "auto" fell back to its default true and dsh native auto-compaction is ARMED again. Restate "auto: false" in the LAST patch row that touches id compaction-basic, or remove that override (a landed checkpoint destroys the fold base).`;
 }
+
+
+// integration/final: restored from the merged branch that owned it.
+export function selectiveBasicCompaction(rows: readonly unknown[]): unknown[] {
+    const adapter = "billion-context/dsh-native-compaction";
+    let attached = false;
+    function visit(group: readonly unknown[]): unknown[] {
+        let backendHere = false;
+        let adapterHere = false;
+        const result = group.map(row => {
+            if (!row || typeof row !== "object") return row;
+            const r = row as PresetRow & { disabled?: boolean };
+            if (r.disabled) return row;
+            if (r.name === adapter) adapterHere = true;
+            if (r.name === DSH_COMPACTION_BASIC_PACKAGE) backendHere = true;
+            if (r.group && Array.isArray(r.config)) return { ...r, config: visit(r.config) };
+            return row;
+        });
+        if (backendHere && !adapterHere) result.push({ name: adapter });
+        attached ||= backendHere || adapterHere;
+        return result;
+    }
+    const result = visit(rows);
+    if (!attached) result.push({ name: adapter, config: { noBackend: true } });
+    return result;
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function dshCompactionKeepCommandCompact(): boolean {
+    return readDshCompactionVerdict()?.keepCommandCompact === true;
+}

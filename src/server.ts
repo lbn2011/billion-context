@@ -5479,3 +5479,83 @@ export { getUnrecognizedPathStats, logDumpFailure, logUnrecognizedPath } from ".
 export { BILI_HOP_HEADER, parseLauncherModelWindows, anthropicBetaContextWindow, anthropicBetaMessageThreads, capRegistryWindowByStandard, expandedContextSuffixWindow } from "./server/context-window.js";
 export { BILI_TOOL_NAMES, isAudioOutputCall, isSideRequest, isStructuredOutputCall, outputBudgetField, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools, _resetNoOutputCeilingWarningsForTest, _resetDshMidBandWarningsForTest, OUTPUT_RESTORE_ABSOLUTE_FLOOR, type OutputBudgetField } from "./server/side-request.js";
 export { countSystemAndToolsTokens, estimateInputTokens, estimateWireOverhead, clampOutputBudget, emergencyNudge, projectThinkingMass, type ThinkingMassInput } from "./server/budget.js";
+
+
+// integration/final: restored from the merged branch that owned it.
+export function logUnroutedModelEndpoint(url: string): void {
+    const key = maskUrlsInText(url.split("?")[0]);
+    const n = (unroutedModelEndpointCounts.get(key) ?? 0) + 1;
+    unroutedModelEndpointCounts.set(key, n);
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function getUnroutedModelEndpointStats(): UnroutedModelEndpointStats {
+    const endpoints: Record<string, number> = {};
+    let total = 0;
+    for (const [ep, n] of unroutedModelEndpointCounts) {
+        endpoints[ep] = n;
+        total += n;
+    }
+    return { total, endpoints };
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function buildEffectiveWallClause(args: {
+    limit: number;
+    configuredLimit: number;
+    nativeWindow?: number;
+    shrinkReason: "operator" | "codex" | undefined;
+}): string {
+    const { limit, configuredLimit, nativeWindow, shrinkReason } = args;
+    const headroomShrunk = shrinkReason === undefined
+        && nativeWindow !== undefined
+        && limit === configuredLimit
+        && configuredLimit < nativeWindow;
+    return headroomShrunk
+        ? `the effective input budget ${limit} (model window ${nativeWindow}, ${nativeWindow - configuredLimit} tokens reserved for model output via compress.outputHeadroomMaxPct)`
+        : `the model window ${limit}`;
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function _disposeServedWriterForTest(): void { latestServedWriter?.dispose(); }
+
+
+
+// integration/final: restored from the merged branch that owned it.
+export function isModelTrafficOriginFormPath(path: string): boolean {
+    const p = path.split("?", 2)[0];
+    if (ORIGIN_FORM_MODEL_PATH.test(p)) return true;
+    // Anthropic /v1/messages/count_tokens: first-class model traffic per
+    // isCountTokensRequest; NOT covered by ORIGIN_FORM_MODEL_PATH above.
+    if (/^\/(?:v\d+\/)?messages\/count_tokens\/?$/.test(p)) return true;
+    if (/^\/(?:v\d+\/)?models\/?$/.test(p)) return true;
+    if (googlePathKind(p) !== null) return true;
+    return vertexAnthropicModelFromPath(p) !== undefined;
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function nudgeDiagLogLevel(tokenCount: number, n: { shouldInject: boolean; breakdown?: Record<string, number> } | null | undefined): "info" | "warn" {
+    if (tokenCount !== 0 || n === null || n === undefined || n.shouldInject) return "info";
+    const b = n.breakdown ?? {};
+    const interval = b["nudgeGrowthTokens"] ?? 0;
+    const pendingT1 = b["pendingT1"] ?? 0;
+    return interval > 0 && pendingT1 >= interval ? "warn" : "info";
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function kernelTokenCountSource(source: "usage" | "estimate" | "overflow-arm"): "usage" | "estimate" {
+    return source === "overflow-arm" ? "usage" : source;
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function measuredTopKeysClause(keys: RawBodyTopKey[]): string {
+    return keys
+        .map((k) => `${k.key} ~${k.tokens.toLocaleString("en-US")}tok/~${k.bytes.toLocaleString("en-US")}B`)
+        .join(" · ");
+}

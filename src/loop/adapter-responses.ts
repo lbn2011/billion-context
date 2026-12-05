@@ -20,6 +20,7 @@ import type {
     ParsedStreamEvent,
     ToolCallEmit,
 } from "./core.js";
+import { createBareRefHeadFilter } from "./tag-echo-filter.js";
 
 interface FunctionCallBuffer {
     itemId: string;

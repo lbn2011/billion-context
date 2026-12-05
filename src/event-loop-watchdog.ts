@@ -390,3 +390,9 @@ export function otherOwnerCount(
   for (const pid of watchers) if (pid !== ownerPid) count += 1;
   return count;
 }
+
+
+// integration/final: restored from the merged branch that owned it.
+export function ownerReapVerdict(deadStreak: number, confirmTicks: number, gapMs: number, softWarnMs: number, watcherCount: number): boolean {
+    return deadStreak >= confirmTicks && gapMs >= softWarnMs && watcherCount <= 0;
+}

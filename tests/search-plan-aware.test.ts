@@ -23,6 +23,7 @@ import {
 import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
+import { storeEffectiveCcr } from "../src/store.js";
 
 process.env.BILI_PERSIST = "0";
 

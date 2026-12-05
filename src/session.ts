@@ -14,6 +14,8 @@ import type { InboundSlot, SeamSlot } from "./cache-ledger.js";
 import { isResponsesTurnSeparatorId } from "./turn-separator.js";
 import type { FoldReconcileResult } from "./fold-reconcile.js";
 import type { UnpromptedGateState } from "./unprompted-gate.js";
+import { BlockCitation } from "./session.js";
+import { snapshotCitations } from "./session.js";
 
 export type BlockView = { text: string; count: number };
 
@@ -2412,4 +2414,111 @@ export interface RefHistoryCollision {
     refNum: number;
     oldRawId: string;
     currentRawId: string;
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function historyGenerationsOf(session: Session): HistoryGeneration[] {
+    const inMemory = memoryHistoryArchive(session.id);
+    if (inMemory) return inMemory.generations;
+    const index = historyIndex(session);
+    if (index.length === 0) {
+        // Crash between the sidecar write and the session-record write leaves
+        // the payload on disk but the index missing — recover it instead of
+        // hiding the archive. The stat is the only cost for sessions that
+        // never compacted.
+        if (!getStore().hasHistoryGenerations(session)) return [];
+        const recovered = getStore().loadHistoryGenerations(session);
+        if (!recovered) return [];
+        session.metadata[HISTORY_GENERATIONS_KEY] = recovered.generations.map(metaOf);
+        markDirty(session);
+        return recovered.generations;
+    }
+    const signature = generationSignature(session, index);
+    if (generationCache && generationCache.sessionId === session.id && generationCache.signature === signature) {
+        return generationCache.archive.generations;
+    }
+    const archive = getStore().loadHistoryGenerations(session);
+    if (!archive) return [];
+    generationCache = { sessionId: session.id, signature, archive };
+    const byNumber = new Map(archive.generations.map((g) => [g.generation, g]));
+    const out: HistoryGeneration[] = [];
+    for (const meta of index) {
+        const gen = byNumber.get(meta.generation);
+        if (gen) out.push(gen);
+    }
+    return out;
+}
+// integration/final: restored from the merged branch that owned it.
+export function isCompressionDisabled(session: Session): boolean {
+    return session.metadata.compressionDisabled === true;
+}
+// integration/final: restored from the merged branch that owned it.
+export type BlockCitation = { start: number; at: number; end: number; raw: string; ref: string };
+// integration/final: restored from the merged branch that owned it.
+export function snapshotCitations(session: Session, block: CompressionBlock, view: BlockView, full: boolean, store?: SessionStore): BlockCitation[] | null {
+    if (!blockHasRef.test(view.text)) return [];
+    const captureOrder = (full ? view : session.blockContents.get(block.blockId)?.full)?.citationOrder;
+    const ids = new Set(block.effectiveMessageIds ?? []);
+    let summaries = 0;
+    if (!full) {
+        for (const id of block.directBlockIds ?? []) {
+            const child = session.state.blocks.find(b => b.blockId === id);
+            if (!child?.active) continue;
+            summaries++;
+            for (const raw of child.effectiveMessageIds) ids.delete(raw);
+        }
+    }
+    const byId = new Map<string, BiliMessage>();
+    for (const source of [session.lastMessages, session.pluginSnapshot]) {
+        if (!source?.length) continue;
+        const members = source.filter(m => ids.has(m.id));
+        for (const m of members) byId.set(m.id, m);
+        if (members.length === ids.size && new Set(members.map(m => m.id)).size === ids.size) {
+            const result = locateBlockCitations(view, members, summaries, captureOrder);
+            if (result) return result;
+        }
+    }
+    for (const row of (store ?? getStore()).unifiedMessageContentByIds(session.id, [...ids]) ?? []) {
+        try {
+            const m: BiliMessage = JSON.parse(row.content);
+            if (m?.id === row.msgId && m.role === row.role && (m.text === undefined || typeof m.text === "string")) byId.set(m.id, m);
+        } catch { /* A corrupt historical row cannot prove a citation. */ }
+    }
+    if (byId.size !== ids.size) return null;
+    const rows = [...ids].map(id => byId.get(id)!);
+    const matches = locateBlockCitations(view, rows, summaries, captureOrder);
+    if (matches || captureOrder || !rows.every(m => Number.isSafeInteger(m.wireIndex))) return matches;
+    return locateBlockCitations(view, rows.sort((a, b) => a.wireIndex! - b.wireIndex!), summaries);
+}
+// integration/final: restored from the merged branch that owned it.
+export function applyPostRebuildBaselineAnchor(session: Session, rebuiltTextSize: number): void {
+    if (session.stats.lastInputTokensSource === "overflow-arm") return;
+    if (rebuiltTextSize > session.stats.lastInputTokens) {
+        session.stats.lastInputTokens = rebuiltTextSize;
+        session.stats.lastInputTokensSource = "estimate";
+    }
+}
+// integration/final: restored from the merged branch that owned it.
+export function applyProbeBaselineAnchor(session: Session, probeTextSize: number): void {
+    if (session.stats.lastInputTokensSource === "overflow-arm") return;
+    if (probeTextSize > session.stats.lastInputTokens) {
+        session.stats.lastInputTokens = probeTextSize;
+        session.stats.lastInputTokensSource = "estimate";
+    }
+}
+// integration/final: restored from the merged branch that owned it.
+export function removeOrphanSession(id: string): boolean {
+    const s = sessions.get(id);
+    if (!s) return false;
+    sessions.delete(id);
+    return true;
+}
+// integration/final: restored from the merged branch that owned it.
+export function calibratedLocalInputEstimate(stats: Session["stats"]): number {
+    const anchored = stats.lastInputTokensSource === "usage" || (stats.lastUsageGradeTokens ?? 0) > 0;
+    if (anchored && stats.contextEstimateCalibrated === true && (stats.contextEstimateTokens ?? 0) > 0) {
+        return stats.contextEstimateTokens!;
+    }
+    return stats.localInputEstimate ?? 0;
 }

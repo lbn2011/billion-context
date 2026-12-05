@@ -1957,3 +1957,37 @@ export async function* runCompressLoop(
         }
     }
 }
+
+
+// integration/final: restored from the merged branch that owned it.
+export function readFcSamples(session: Session, routeKey: string): { init: number[]; gap: number[] } | undefined {
+    const table = session.metadata[FC_SAMPLES_META_KEY] as Record<string, { init?: unknown; gap?: unknown }> | undefined;
+    const row = table?.[routeKey];
+    if (!row) return undefined;
+    const clean = (v: unknown): number[] => Array.isArray(v) ? v.filter((x): x is number => typeof x === "number" && Number.isFinite(x) && x >= 0) : [];
+    return { init: clean(row.init), gap: clean(row.gap) };
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function recordFcSample(session: Session, routeKey: string, initMs: number, gapMs?: number): void {
+    const table = (session.metadata[FC_SAMPLES_META_KEY] ?? {}) as Record<string, { init: number[]; gap: number[] }>;
+    const row = table[routeKey] ?? { init: [], gap: [] };
+    if (initMs >= 0) {
+        row.init.push(initMs);
+        if (row.init.length > FC_ADAPTIVE_WINDOW) row.init.shift();
+    }
+    if (gapMs !== undefined && gapMs >= 0) {
+        row.gap.push(gapMs);
+        if (row.gap.length > FC_ADAPTIVE_WINDOW) row.gap.shift();
+    }
+    table[routeKey] = row;
+    session.metadata[FC_SAMPLES_META_KEY] = table;
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function outcomeToFailedFlag(outcome?: ToolOutcomeKind): boolean | undefined {
+    if (outcome === undefined) return undefined;
+    return outcome === "refused" || outcome === "failure";
+}

@@ -41,6 +41,11 @@ import { preflightEmergencyDigestEnabled } from "./knobs.js";
 import { messageTimestampSections } from "./external-summary-surface.js";
 import { isCodexClient } from "./codex-compact.js";
 import { describeExternalSummaryFailure, summaryLengthBudgetClause } from "./external-summary.js";
+import { WireProtocol } from "./util.js";
+import { formatBytes } from "./log-retention-coverage.js";
+import { ccrLoopConfig } from "./store.js";
+import { contentStoreOf } from "./store.js";
+import { ADAPTIVE_EMERGENCY_SLACK } from "./preflight.js";
 // #3635: the failure description moved to the leaf module next to its data
 // type; re-exported here for importers that historically reached it via preflight.
 export { describeExternalSummaryFailure };
@@ -4505,3 +4510,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
     }
     return result;
 }
+
+
+// integration/final: restored from the merged branch that owned it.
+export const ADAPTIVE_EMERGENCY_SLACK = 1.5;

@@ -29,6 +29,13 @@ import { decompressTmpCap as knobDecompressTmpCap } from "./knobs.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
 import { describeRestorable } from "./image-restore.js";
 import { supersededRefRejection } from "./superseded-refs.js";
+import { historyGenerationsOf } from "./session.js";
+import { findArchivedBlock } from "./history-generations.js";
+import { readGenerationBoundary } from "./generation-boundary.js";
+import { HistoryGeneration } from "./history-generations.js";
+import { archivedMessageHits } from "./history-generations.js";
+import { archivedOriginalTexts } from "./history-generations.js";
+import { archivedBlockView } from "./history-generations.js";
 
 /** Bounded retention for large-decompress temp files. Each decompress with
  *  body > 10000 writes one file under tmpdir(); the reaper unlinks oldest past
@@ -1431,3 +1438,5 @@ export function executeSearchContextTarget(
     // originals are not reachable here; the search degrades to summaries.
     return executeSearchContext(args, core, foreign, requested, undefined, resident ? originalTextsOf(resident) : undefined);
 }
+
+

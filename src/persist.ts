@@ -5277,3 +5277,11 @@ export function kvStore(): SessionStore | null {
         return null;
     }
 }
+
+
+// integration/final: restored from the merged branch that owned it.
+export interface LegacyMigrateReport {
+    scannedFiles: number;
+    results: LegacyMigrateSessionResult[];
+    counts: { imported: number; indexed: number; drifted: number; failed: number; planned: number };
+}
