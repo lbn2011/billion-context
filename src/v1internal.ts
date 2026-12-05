@@ -16,8 +16,7 @@
 // int64 of the FNV-1a empty-string hash, "-3750763034362895579") — it must NOT
 // be used as conversation identity; extractConversationId does that instead.
 
-import { defaultCountTokens } from "acp-kernel";
-import { createSseFramer, normalizeSseLineEndings, finalizeSseLineEndings } from "./sse-util.js";
+import { createSseFramer } from "./sse-util.js";
 
 const V1_MODEL_ENDPOINTS = ["streamGenerateContent", "generateContent", "countTokens"] as const;
 
@@ -333,43 +332,67 @@ export function wrapV1SseFrame(frame: string): string {
 // whole JSON body. Mode is decided by the first non-whitespace byte (`{` → one
 // JSON document, otherwise SSE framed by blank lines), mirroring the google
 // adapter's own heuristic. Pass-through when nothing is enveloped.
+//
+// #7800: the SSE path used to re-normalize the WHOLE accumulated buffer on
+// every chunk, so a CRLF-emitting upstream cost O(chunks × stream). Framing is
+// now incremental (createSseFramer: normalize only the new chunk plus a held
+// CR, join incomplete lines once) and the JSON path accumulates fragments for
+// one parse at EOF. Emitted bytes are unchanged: complete frames keep their
+// `\n\n` separator and a final unterminated frame is emitted once, verbatim.
 export function v1UnwrapStream(stream: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
     const decoder = new TextDecoder();
     const encoder = new TextEncoder();
-    const framer = createSseFramer(true);
-    let pending: string[] = [];
+    const framer = createSseFramer();
+    // Undecided prefix only; empty once the mode is known. The JSON body (if
+    // any) accumulates here for one parse at EOF.
+    let head = "";
+    let jsonBuf = "";
     let mode: "unknown" | "sse" | "json" = "unknown";
-    const flushSse = (text: string, controller: TransformStreamDefaultController<Uint8Array>) => {
-        for (const frame of framer.push(text)) {
-            controller.enqueue(encoder.encode(unwrapV1SseFrame(frame)));
-        }
+
+    const decide = (emit: (frame: string) => void): void => {
+        const lead = head.replace(/^[\uFEFF\s]+/, "");
+        if (lead.length === 0) return;
+        mode = lead.startsWith("{") ? "json" : "sse";
+        if (mode === "json") jsonBuf = head;
+        else for (const frame of framer.push(head)) emit(frame);
+        head = "";
     };
+
     return stream.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
         transform(chunk, controller) {
+            const emit = (frame: string): void => controller.enqueue(encoder.encode(unwrapV1SseFrame(frame) + "\n\n"));
             const text = decoder.decode(chunk, { stream: true });
-            if (mode === "sse") { flushSse(text, controller); return; }
-            pending.push(text);
             if (mode === "unknown") {
-                // Earlier chunks contain only whitespace. Inspect the new
-                // chunk once, without joining or rescanning that prefix.
-                const lead = text.replace(/^[\uFEFF\s]+/, "");
-                if (lead.length > 0) mode = lead.startsWith("{") ? "json" : "sse";
+                head += text;
+                decide(emit);
+                return;
             }
-            if (mode === "sse") {
-                for (const part of pending) flushSse(part, controller);
-                pending = [];
+            if (mode === "json") {
+                jsonBuf += text;
+                return;
             }
+            for (const frame of framer.push(text)) emit(frame);
         },
         flush(controller) {
+            const emit = (frame: string): void => controller.enqueue(encoder.encode(unwrapV1SseFrame(frame) + "\n\n"));
             const tail = decoder.decode();
-            // Preserve the old EOF mapping: any last split CR and decoder
-            // residual belong to one final payload, with no invented delimiter.
-            const buf = mode === "sse"
-                ? [...framer.push(tail), ...framer.finish()].join("")
-                : finalizeSseLineEndings(pending.join("") + tail);
-            if (buf.trim().length === 0) return;
-            if (mode === "json") controller.enqueue(encoder.encode(unwrapV1ResponseJson(buf.trim())));
-            else controller.enqueue(encoder.encode(unwrapV1SseFrame(buf)));
+            if (mode === "unknown") {
+                head += tail;
+                decide(emit);
+            } else if (mode === "json") {
+                jsonBuf += tail;
+            } else if (tail.length > 0) {
+                for (const frame of framer.push(tail)) emit(frame);
+            }
+            if (mode === "unknown") return; // only whitespace/BOM arrived
+            if (mode === "json") {
+                const body = jsonBuf.trim();
+                if (body.length > 0) controller.enqueue(encoder.encode(unwrapV1ResponseJson(body)));
+                return;
+            }
+            // A final unterminated frame is emitted once, without the separator
+            // the completed frames above already carry.
+            for (const frame of framer.finish()) controller.enqueue(encoder.encode(unwrapV1SseFrame(frame)));
         },
     }));
 }
