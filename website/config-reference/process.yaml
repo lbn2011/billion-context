@@ -586,3 +586,12 @@ entries:
     desc_en: "Egress checkpoint on fold (#7912): when true, a fold event triggers an additional checkpoint (beyond the periodic everyOps trigger). Default false — the periodic trigger is sufficient for most workloads; enable for workloads with frequent folds where the replay window between folds matters. Env BILI_STORAGE_EGRESS_CHECKPOINT_ON_FOLD=1 enables; the file tier uses the boolean value. Env wins over the file tier."
     desc_zh: "egress fold 时写 checkpoint（#7912）：true 时，fold 事件触发额外 checkpoint（在周期性 everyOps 触发之外）。默认 false——周期性触发对大多数工作负载足够；频繁 fold 且 fold 间重放窗口重要的工作负载可开启。env BILI_STORAGE_EGRESS_CHECKPOINT_ON_FOLD=1 开启；文件层用布尔值。环境变量优先于配置文件层。"
     desc_ja: "egress フォールド時チェックポイント (#7912): true のとき、フォールドイベントが追加のチェックポイントを引き起こす (周期的 everyOps トリガーに加えて)。デフォルト false — 周期的トリガーはほとんどのワークロードに十分; フォールドが頻繁でフォールド間のリプレイウィンドウが重要なワークロードでは有効化。環境変数 BILI_STORAGE_EGRESS_CHECKPOINT_ON_FOLD=1 で有効化; ファイル階層はブール値を使用。環境変数がファイル階層より優先される。"
+  - key: plugin.maxToolCallIdLength
+    type: number
+    default: "4096"
+    kind: file-only
+    audience: user
+    group: process
+    desc_en: "Maximum toolCallId length accepted by the plugin (default: 4096)."
+    desc_zh: "插件接受的toolCallId 最大长度，默认4096"
+    desc_ja: "プラグインが受け付ける toolCallId の最大長（既定値: 4096）。"

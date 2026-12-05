@@ -242,6 +242,7 @@ This index is generated from `website/config-reference/*.yaml` — edit the seed
 | `storage.egress.checkpointEveryOps` | integer | 100 | BILI_STORAGE_EGRESS_CHECKPOINT_EVERY_OPS | Egress checkpoint ring write interval (#7912): a checkpoint (dual ring — message live-set + block live-set, ids only) is written every N egress ops. The ring keeps the last K checkpoints (storage.egress.checkpointKeep) and auto-evicts the oldest on write. Recovery uses the latest surviving checkpoint as the floor and replays ONLY the flow rows after the boundary (≤N ops) — the prefix before the floor is never replayed or judged. 1 = a checkpoint after every op (maximum safety, maximum write overhead); larger values reduce write overhead but increase the replay window. Env wins over the file tier. |
 | `storage.egress.checkpointKeep` | integer | 10 | BILI_STORAGE_EGRESS_CHECKPOINT_KEEP | Egress checkpoint ring retention (#7912): the number of checkpoints to keep per session. When a new checkpoint is written, the oldest checkpoints beyond this count are evicted (both rings, same transaction). The rollback window is keep × everyOps ops (default 10 × 100 = 1000 ops). Larger values widen the rollback window but increase storage (keep × everyOps × avg rows per ring, KB per session). Env wins over the file tier. |
 | `storage.egress.checkpointOnFold` | boolean | false | BILI_STORAGE_EGRESS_CHECKPOINT_ON_FOLD | Egress checkpoint on fold (#7912): when true, a fold event triggers an additional checkpoint (beyond the periodic everyOps trigger). Default false — the periodic trigger is sufficient for most workloads; enable for workloads with frequent folds where the replay window between folds matters. Env BILI_STORAGE_EGRESS_CHECKPOINT_ON_FOLD=1 enables; the file tier uses the boolean value. Env wins over the file tier. |
+| `plugin.maxToolCallIdLength` | number | 4096 | — | Maximum toolCallId length accepted by the plugin (default: 4096). |
 
 **Updates & advisories**
 
@@ -1088,8 +1089,8 @@ Since #2030 every pure-behavior knob has a config-file key alongside its env var
 
 ### `plugin`
 
-- **Type:** `{ snapshotCapBytes?: number }`
-- **Default:** `{ snapshotCapBytes: 104857600 }`
+- **Type:** `{ snapshotCapBytes?: number, maxToolCallIdLength?: number }`
+- **Default:** `{ snapshotCapBytes: 104857600, maxToolCallIdLength: 4096 }`
 - **Status:** ACTIVE
 - **Description:** Plugin-surface knobs (#2017). `snapshotCapBytes` caps the raw wire-history snapshot retained per plugin session for the public fork API (`GET /__bili/plugin/snapshot`, `POST /__bili/plugin/fork`): when the serialized snapshot exceeds the cap, bili refuses to retain it — the session stops being forkable (snapshot/fork answer `409` with the capped reason) instead of retaining an unbounded raw copy on disk. Default `100 MiB`; `0` disables retention entirely (no session is forkable); twins `BILI_PUBLIC_SNAPSHOT_CAP_BYTES`. Details in the [env table](#config-file-keys-for-environment-knobs-2030).
 

@@ -242,6 +242,7 @@
 | `storage.egress.checkpointEveryOps` | integer | 100 | BILI_STORAGE_EGRESS_CHECKPOINT_EVERY_OPS | egress checkpoint 环写间隔（#7912）：每 N 次 egress op 写一次 checkpoint（双环——消息 live-set + 块 live-set，只存 id）。环保留最近 K 个 checkpoint（storage.egress.checkpointKeep），写新 checkpoint 时自动淘汰最旧。恢复用最新存活 checkpoint 作地板，只重放边界之后的 flow 行（≤N ops）——地板之前的前缀永不重放/永不被判。1 = 每次 op 后都写（最大安全、最大写开销）；值越大写开销越小但重放窗口越大。环境变量优先于配置文件层。 |
 | `storage.egress.checkpointKeep` | integer | 10 | BILI_STORAGE_EGRESS_CHECKPOINT_KEEP | egress checkpoint 环保留数（#7912）：每会话保留的 checkpoint 数量。写新 checkpoint 时，超出该数量的最旧 checkpoint 被淘汰（双环、同事务）。回滚窗口 = keep × everyOps ops（默认 10 × 100 = 1000 ops）。值越大回滚窗口越宽但存储越大（keep × everyOps × 平均每环行数，KB/会话）。环境变量优先于配置文件层。 |
 | `storage.egress.checkpointOnFold` | boolean | false | BILI_STORAGE_EGRESS_CHECKPOINT_ON_FOLD | egress fold 时写 checkpoint（#7912）：true 时，fold 事件触发额外 checkpoint（在周期性 everyOps 触发之外）。默认 false——周期性触发对大多数工作负载足够；频繁 fold 且 fold 间重放窗口重要的工作负载可开启。env BILI_STORAGE_EGRESS_CHECKPOINT_ON_FOLD=1 开启；文件层用布尔值。环境变量优先于配置文件层。 |
+| `plugin.maxToolCallIdLength` | number | 4096 | — | 插件接受的toolCallId 最大长度，默认4096 |
 
 **更新与公告**
 
@@ -1082,8 +1083,8 @@
 
 ### `plugin`
 
-- **类型：** `{ snapshotCapBytes?: number }`
-- **默认：** `{ snapshotCapBytes: 104857600 }`
+- **类型：** `{ snapshotCapBytes?: number, maxToolCallIdLength?: number }`
+- **默认：** `{ snapshotCapBytes: 104857600, maxToolCallIdLength: 4096 }`
 - **状态：** ACTIVE
 - **说明：** 插件面开关（#2017）。`snapshotCapBytes` 限制为公开 fork API（`GET /__bili/plugin/snapshot`、`POST /__bili/plugin/fork`）按插件会话保留的原始 wire 历史快照大小：序列化快照超限时 bili 拒绝留存 —— 该会话不再可 fork（snapshot/fork 返回 `409` 并注明原因），而不是在磁盘上无限保留全量原始副本。默认 `100 MiB`；`0` 完全停用留存；对应环境变量 `BILI_PUBLIC_SNAPSHOT_CAP_BYTES`。详见[环境变量表](#环境变量的配置键对照-2030)。
 

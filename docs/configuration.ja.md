@@ -239,6 +239,7 @@
 | `storage.egress.checkpointEveryOps` | integer | 100 | BILI_STORAGE_EGRESS_CHECKPOINT_EVERY_OPS | egress チェックポイントリングの書き込み間隔 (#7912): N 個の egress オプごとにチェックポイント (デュアルリング — メッセージライブセット + ブロックライブセット、ID のみ) を書き込む。リングは最後の K 個のチェックポイントを保持し (storage.egress.checkpointKeep)、書き込み時に最古を自動破棄する。リカバリは最新の生存チェックポイントをフロアとして使用し、境界以降のフロー行のみをリプレイする (≤N オプ) — フロアより前のプレフィックスは決してリプレイされず判定されない。1 = 各オプ後にチェックポイント (最大安全、最大書き込みオーバーヘッド); 大きな値は書き込みオーバーヘッドを減らすが高リプレイウィンドウになる。環境変数がファイル階層より優先される。 |
 | `storage.egress.checkpointKeep` | integer | 10 | BILI_STORAGE_EGRESS_CHECKPOINT_KEEP | egress チェックポイントリングの保持数 (#7912): セッションごとに保持するチェックポイントの数。新しいチェックポイントを書き込むとき、この数を越える最古のチェックポイントが破棄される (デュアルリング、同一トランザクション)。ロールバックウィンドウ = keep × everyOps オプ (デフォルト 10 × 100 = 1000 オプ)。大きな値はロールバックウィンドウを広げるがストレージが増える (keep × everyOps × リングあたり平均行数、KB/セッション)。環境変数がファイル階層より優先される。 |
 | `storage.egress.checkpointOnFold` | boolean | false | BILI_STORAGE_EGRESS_CHECKPOINT_ON_FOLD | egress フォールド時チェックポイント (#7912): true のとき、フォールドイベントが追加のチェックポイントを引き起こす (周期的 everyOps トリガーに加えて)。デフォルト false — 周期的トリガーはほとんどのワークロードに十分; フォールドが頻繁でフォールド間のリプレイウィンドウが重要なワークロードでは有効化。環境変数 BILI_STORAGE_EGRESS_CHECKPOINT_ON_FOLD=1 で有効化; ファイル階層はブール値を使用。環境変数がファイル階層より優先される。 |
+| `plugin.maxToolCallIdLength` | number | 4096 | — | プラグインが受け付ける toolCallId の最大長（既定値: 4096）。 |
 
 **更新 & アドバイズリー**
 
@@ -1087,8 +1088,8 @@
 
 ### `plugin`
 
-- **Type:** `{ snapshotCapBytes?: number }`
-- **Default:** `{ snapshotCapBytes: 104857600 }`
+- **Type:** `{ snapshotCapBytes?: number, maxToolCallIdLength?: number }`
+- **Default:** `{ snapshotCapBytes: 104857600, maxToolCallIdLength: 4096 }`
 - **Status:** ACTIVE
 - **Description:** プラグインサーフェスのノブ（#2017）。`snapshotCapBytes` は、パブリックフォーク API（`GET /__bili/plugin/snapshot`, `POST /__bili/plugin/fork`）のためにプラグインセッションごとに保持される生ワイヤー履歴スナップショットの上限を定める：シリアライズされたスナップショットが上限を超えると、bili はそれを保持することを拒否する — ディスク上に無制限の生コピーを保持する代わりに、セッションはフォーク可能でなくなる（snapshot/fork が上限理由とともに `409` を返す）。デフォルトは `100 MiB`；`0` で保持を完全に無効化（どのセッションもフォーク不可）；対応する環境変数 `BILI_PUBLIC_SNAPSHOT_CAP_BYTES`。詳細は [env table](#config-file-keys-for-environment-knobs-2030) を参照。
 
