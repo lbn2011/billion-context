@@ -3566,7 +3566,7 @@ export function parseDeadlineMs(fieldPath: string, value: unknown): number | und
  *  legitimate long prefills, still under the codex-webui client's ~780s content
  *  watchdog so bili acts first with a clean logged error rather than the client
  *  killing opaquely. SINGLE named constant: retuning the default is one line. */
-export const FC_BUILTIN_DEFAULT_MS = 720_000;
+const FC_BUILTIN_DEFAULT_MS = 720_000;
 /** #3254 follow-up (owner point 5): per-route adaptive refinement of the
  *  deadlines. Each route's HEALTHY first-content durations are sampled into
  *  session metadata as requests complete cleanly; once a route accumulates
@@ -3577,7 +3577,7 @@ export const FC_ADAPTIVE_MIN_SAMPLES = 8;
 export const FC_ADAPTIVE_WINDOW = 32;
 /** Adaptive floor: a warm route's deadline is never tightened below this, so a
  *  fast route doesn't get an absurdly tight bound. */
-export const FC_ADAPTIVE_FLOOR_MS = 120_000;
+const FC_ADAPTIVE_FLOOR_MS = 120_000;
 
 export function fcP95(values: number[]): number {
     const sorted = [...values].sort((a, b) => a - b);
@@ -3595,7 +3595,7 @@ export function adaptiveDeadlineMs(samples: number[] | undefined, ceilingMs: num
     return Math.min(Math.max(3 * fcP95(samples), FC_ADAPTIVE_FLOOR_MS), ceilingMs);
 }
 
-export interface FirstContentDeadlines {
+interface FirstContentDeadlines {
     initialMs?: number;
     gapMs?: number;
     /** Which source produced each phase's value — lands in the fire log so

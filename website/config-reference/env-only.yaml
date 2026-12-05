@@ -578,6 +578,7 @@ entries:
     group: envonly
     desc_en: "Test hook: explicit proxy origin for the Codex SessionStart bootstrap hook to probe and report to; falls back to the route bili wrote into config.toml, then sticky lane-port discovery."
     desc_zh: "测试钩子：Codex SessionStart 引导 hook 探测/上报的显式代理 origin；未设置时回退到 bili 写入 config.toml 的路由，再到粘性车道端口发现。"
+    desc_ja: "テスト用フック：Codex SessionStart ブートストラップフックがプローブおよび報告するプロキシ origin を明示する。未設定の場合は bili が config.toml に書き込んだルート、次に固定レーンポートの検出へフォールバックする。"
   - key: ACP_DUMP_DIR
     type: string
     default: "unset"

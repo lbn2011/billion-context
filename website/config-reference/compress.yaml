@@ -379,6 +379,7 @@ entries:
     render: compress-row
     desc_en: "Hard timeout for the agent-side compress tool call (#2524): positive = abort after N seconds; 0/null = disable the cap; unset = advertised tool budget with a 60 s floor (global level only)."
     desc_zh: "compress 工具调用的客户端侧硬超时（#2524）：正数 = N 秒后中止；0/null = 关闭上限；未设置 = 沿用代理公布的工具预算（至少 60 秒）（仅全局层级生效）。"
+    desc_ja: "エージェント側の compress ツール呼び出しのハードタイムアウト（#2524）：正数 = N 秒後に中止；0/null = 上限を無効化；未設定 = プロキシが通知するツール予算（最低 60 秒）を使用。グローバル階層のみ有効。"
     site_en: "Hard timeout for the agent-side compress tool call: positive = abort after N seconds; 0/null = disable the cap; unset = advertised tool budget with a 60 s floor. Global level only."
     site_zh: "compress 工具调用的客户端侧硬超时：正数 = N 秒后中止；0/null = 关闭上限；未设置 = 沿用代理公布的工具预算（至少 60 秒）。仅全局层级生效。"
   - key: compress.reasoning
@@ -747,24 +748,28 @@ entries:
     group: compress
     desc_en: "Absolute input list price in $/Mtok; presence switches the profile to absolute mode (wins over w/r/q)."
     desc_zh: "绝对输入列表价（$/Mtok）；存在即切换到绝对价模式（整体胜出 w/r/q）。"
+    desc_ja: "絶対入力定価（$/Mtok）。指定すると絶対価格モードに切り替わり、w/r/q より優先される。"
   - key: compress.priceProfile.outputPerMtok
     type: number
     default: "unset (registry)"
     group: compress
     desc_en: "Absolute output list price in $/Mtok (absolute mode)."
     desc_zh: "绝对输出列表价（$/Mtok，绝对价模式）。"
+    desc_ja: "絶対出力定価（$/Mtok、絶対価格モード）。"
   - key: compress.priceProfile.cacheReadPerMtok
     type: number
     default: "unset (registry)"
     group: compress
     desc_en: "Absolute cache-read list price in $/Mtok (absolute mode)."
     desc_zh: "绝对缓存读列表价（$/Mtok，绝对价模式）。"
+    desc_ja: "絶対キャッシュ読み取り定価（$/Mtok、絶対価格モード）。"
   - key: compress.priceProfile.cacheWritePerMtok
     type: number
     default: "unset (registry)"
     group: compress
     desc_en: "Absolute cache-write list price in $/Mtok (absolute mode)."
     desc_zh: "绝对缓存写列表价（$/Mtok，绝对价模式）。"
+    desc_ja: "絶対キャッシュ書き込み定価（$/Mtok、絶対価格モード）。"
   - key: compress.reasoning.drop
     type: boolean
     default: "true"

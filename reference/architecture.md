@@ -17,6 +17,7 @@ billion-context/
 │   │   ├── chain-artifacts.ts    #   Allocation-free byte pre-filter for chain artifacts (#1421)
 │   │   ├── codex-catalog-cache.ts #   Same-credential, bounded offline model metadata for Codex discovery
 │   │   ├── context-window.ts     #   Context-window resolution (launcher model channel, beta headers)
+│   │   ├── dsh-auto-review-block.ts #   Local protocol-correct low-risk replies and counters for blocked dsh auto-review traffic (#4634)
 │   │   ├── dsh-compaction-guard.ts #   Rejects dsh whole-prefix compaction replays (#1729)
 │   │   ├── egress-lane-io.ts     #   Egress plane record/serve seam for the non-OpenAI lanes: serve rebuilds the recorded core view from the flow tables, record appends the turn's outbound core as sparse ops (#7398 ruling 7439-4)
 │   │   ├── envelope.ts           #   Plugin envelope (discussions/7978): the single id protocol — x_bili_env create/append parse, anchor lookup, replay fence, ack build; hard 400, never degrades
@@ -118,6 +119,7 @@ billion-context/
 │   ├── billing.ts                # Per-model USD prices (#4899): billing.prices overrides > models.dev; stamps per request, bills session.stats.costUsd; panel $ faces derive live from the current price table incl. a compression payback view
 │   ├── acp-status.ts             # acp_status payload (ranges/nudge recomputed live)
 │   ├── acp-panel.ts              # Cache report wrapper for transcript display
+│   ├── audit-offline.ts          # Opt-in, counts-only offline scan of persisted session tails and folded originals (#2504)
 │   ├── acp-cache-diff.ts         # Offline prefix-diff attribution over dumps (#1266)
 │   ├── acp-block-ops.ts          # Block retirement + external rewrite host executors (acp_retire/acp_restore/acp_rewrite): arg parse, receipts, dirty mark (#5765)
 │   ├── marker/                   # Inbound marker stripping: one spec table + engine, four wires (#2811)
@@ -138,12 +140,27 @@ billion-context/
 │   ├── apig-resign.ts            # APIG SDK-HMAC-SHA256 re-signing after body rewrite (#1884)
 │   ├── compat-roles.ts           # Wire-compat role rewrite resolution (learn-on-failure)
 │   ├── compat-drop.ts            # compat.dropFields validation
+│   ├── codex-integration/         # Persistent native Codex integration with content-based ownership
+│   │   ├── cc-switch.ts          #   Read-only CC Switch mode detection and routing-compatibility evidence
+│   │   ├── chatgpt-capability.ts #   Declarative ChatGPT Desktop capability boundary without credential access
+│   │   ├── hooks.ts              #   Install/remove only bili-owned Codex SessionStart hooks and hook feature switch
+│   │   ├── route.ts              #   Plan and maintain bili-owned Codex model routes without overwriting foreign providers
+│   │   ├── skill.ts              #   Install/status/remove the ownership-marked ACP skill for native Codex
+│   │   ├── status.ts             #   Codex integration report from route ownership, proxy health and recent traffic evidence
+│   │   └── toml-field.ts         #   Targeted TOML scalar/table edits preserving unrelated user configuration
+│   ├── codex/                     # Native Codex hook entry
+│   │   └── bootstrap-hook.ts     #   Fail-open, attach-only SessionStart health probe and runtime-info report
+│   ├── proxy-service/             # Persistent per-user proxy service management
+│   │   ├── service.ts            #   Ownership-checked service lifecycle, rollback and status across Linux and Windows
+│   │   ├── systemd.ts            #   Pure systemd user-unit rendering and systemctl command plans
+│   │   └── task-scheduler.ts     #   Windows at-logon task XML, hidden launcher and schtasks command plans
 │   ├── codex-compact.ts          # Codex compact mode intercept/pass (knob-resolved)
 │   ├── codex-models.ts           # Codex bundled model-table snapshot
 │   ├── codex-models-snapshot.json # Bundled codex model table data (openai/codex main snapshot)
 │   ├── registry.ts               # models.dev context-window registry (live-first, snapshot floor)
 │   ├── registry-snapshot.json    # Bundled full models.dev snapshot (offline floor)
 │   ├── session.ts                # Session model + in-memory store (bounded, MAX_SESSIONS)
+│   ├── hostid-channel.ts         # Private host-stable tool-unit id ingress: strip, validate and reconcile by exact host id (#2938)
 │   ├── session-id.ts             # Session identity: client value verbatim + persona fork fingerprint
 │   ├── session-title.ts          # Subagent dispatch prompt: prefix matcher + task strip for titles (#7590)
 │   ├── claude-lane-token.ts      # SubagentStart lane-token grammar (mint/extract, #5095)
