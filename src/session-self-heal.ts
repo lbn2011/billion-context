@@ -284,7 +284,6 @@ export function evaluateSelfHealRound(session: Session, inputs: SelfHealRoundInp
     } else {
         st.stallStreak = 0;
     }
-    }
 
     if (selfHealOf(session) !== undefined) return;
     if (pluginBound && st.zombieStreak >= SELF_HEAL_WINDOW) {
