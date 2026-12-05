@@ -407,6 +407,11 @@ async function handleRequest(
      *  body-classified). Undefined for built-in families; drives the envelope
      *  unwrap/rewrap + JSONL codec selection further down the pipeline. */
     let wireFamily: "commandcode" | "zed" | null = null;
+    /** #5763: snapshot of "does this destination name a known protocol" captured
+     *  BEFORE the decode step below can null `protocol`. The unrecognized-path gate
+     *  (near the forward fallback) keys off this, not off `protocol`, so a decode
+     *  failure on a KNOWN path is not misreported as an unknown destination. */
+    let destinationNamesProtocol = false;
     /** Gemini's model, resolved from the request path (its body never carries
      *  one). Undefined for every other protocol. */
     let googleModel: string | undefined;
@@ -570,6 +575,7 @@ async function handleRequest(
         // body holds none, so this is the only source for every model-keyed
         // decision on that wire.
         vertexModel = protocol === "anthropic" ? vertexAnthropicModelFromPath(urlPath) : undefined;
+        destinationNamesProtocol = protocol !== null;
         // Issue #99: decode body only for known protocols — passthrough requests
         // (e.g. GET /models) must forward raw bytes without content-encoding decode.
         if (!passthroughMark && protocol !== null && bodyBuffer.length > 0) {
@@ -2857,22 +2863,20 @@ async function handleRequest(
                 const shapeDrift = inboundMsgs !== null && inboundMsgs > DSH_COMPACTION_SHAPE_MSGS ? `, shape drifted from the ≤${DSH_COMPACTION_SHAPE_MSGS}-msg rc.1 envelope — rc.2 replays the full shadowed region (#2193)` : "";
                 log("warn", `[${session.id}] dsh native compaction call identified (${identifiedAs}, ${inboundMsgs} msgs${shapeDrift}) — REFUSED, not forwarded: bili owns compression on this lane; a landed dsh checkpoint would durably shadow the raw history (#1729, cf. #1206/#1772)`);
             }
-            // #2490: remember the replayed envelope SIZE. The host's raw ledger is
-            // invisible to bili's folded view (folds never shrink what dsh itself
-            // counts), so the next turn's output clamp must plan against the raw
-            // scale or a monster output rides a small folded input out the door
-            // (the 384K-token/7.5MB turn-37 single-message kill chain). High-water
-            // mark, not a sum: the replay is the whole ledger every time, so the
-            // max already bounds every future re-send; a sum would compound on each
-            // retry. Write-only by design: nothing decays or clears this value —
-            // dshLedgerFloorTokens() in budget.ts documents why the mark stays
-            // sticky and consumes it.
+            // #2490/#5596: remember the replayed envelope SIZE as a DIAGNOSTIC
+            // watermark of the host's raw-ledger scale (acp_status, storm logs).
+            // High-water mark, not a sum: the replay is the whole ledger every
+            // time, so the max already bounds every future re-send; a sum would
+            // compound on each retry. Write-only by design: nothing decays or
+            // clears this value while the session lives. #5596: no longer consumed
+            // by the output clamp — the refused bytes never leave bili's door, so
+            // they are not a future forwarded input (the #2490 planning floor built
+            // on them pinned healthy lanes onto the 4096 budget floor; budget.ts).
             const prevBytes = typeof session.metadata["dshCompactionRefusedBytes"] === "number" ? session.metadata["dshCompactionRefusedBytes"] as number : 0;
             session.metadata["dshCompactionRefusedBytes"] = Math.max(prevBytes, inboundBytes);
             if (authored !== null) {
-                // #3733 counters + the same raw-ledger high-water as a refusal
-                // (the envelope still proves the raw scale the output clamp must
-                // plan against); NOT counted in dshCompactionRefusals.
+                // #3733 counters + the same diagnostic raw-scale watermark as a
+                // refusal; NOT counted in dshCompactionRefusals.
                 session.metadata["dshAuthoredCompactions"] = (typeof session.metadata["dshAuthoredCompactions"] === "number" ? session.metadata["dshAuthoredCompactions"] as number : 0) + 1;
                 markDirty(session);
                 if (!res.headersSent && !res.writableEnded && !res.destroyed) {
@@ -4058,12 +4062,23 @@ async function handleRequest(
         }
     }
     if (!prepared && !forwarded) {
-        if (protocol === null && !opts.passthrough && !routePassthrough && !isModelDiscoveryPath(urlPath) && !isV1InternalControlPlanePath(urlPath)) {
+        // #5763: an "unrecognized path" is a MODEL-CALL-shaped request (POST with a
+        // body) that reached a destination naming no known protocol — NOT any request
+        // that happened not to be compressed. The old `protocol === null` gate conflated
+        // three unrelated states into one counter: (1) non-POST probes/scans/enumeration
+        // (HEAD /responses, GET /models, a GET path-brute-force) carry no body to compress
+        // and were never going to be compressed, yet were flagged "not a known protocol";
+        // (2) a decode failure on a KNOWN path (the decode step above nulled `protocol`);
+        // (3) a genuinely unknown path. Only (3) belongs in this counter — the non-POST
+        // noise is what left 4 stale probes resident on the acp_status panel for 6 days.
+        const modelCallCandidate = req.method === "POST" && bodyBuffer.length > 0;
+        if (modelCallCandidate && protocol === null && !destinationNamesProtocol
+            && !opts.passthrough && !routePassthrough
+            && !isModelDiscoveryPath(urlPath) && !isV1InternalControlPlanePath(urlPath)) {
             // A declared model endpoint (src/model-endpoints.ts) is by definition
-            // a recognized URL — GET/HEAD probes or empty-body POSTs against it
-            // are health checks, not misrouted model traffic; "unrecognized
-            // path" warnings here would be pure noise (#1295 review F6). This
-            // mirrors buildForwardTarget's URL derivation exactly.
+            // a recognized URL — requests against it are not misrouted model traffic;
+            // "unrecognized path" warnings here would be pure noise (#1295 review F6).
+            // This mirrors buildForwardTarget's URL derivation exactly.
             const rawUrl = req.url ?? "";
             const probeTarget = (route ? route.rewrittenUrl : /^https?:\/\//i.test(rawUrl) ? rawUrl : `${opts.upstream}${urlPath}`)
                 .replace(/^mitm:\/\//, "https://");
