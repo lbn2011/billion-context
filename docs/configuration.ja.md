@@ -115,6 +115,7 @@
 | `rollout.features.watermarkV6Render` | boolean \| number | 0 (off) | BILI_ROLLOUT_WATERMARK_V6_RENDER | v6 レンダリングスナップショットプレーン（#5664）: composite-identity v6 のヒットターンにおいて、安定した engaged ターンでは、カーネルを介して直近 W 個の frozen コアと新しいテールウィンドウのみをリプレイし、フルビュースキャンの再実行の代わりに、以前に出力されたアウトバウンドバイトをそのまま（verbatim）スプライスする（ターンごとのバイトチェック verifyRenderWindow; 累積推定ベースは全 n 行を再スキャンするのではなく逐次に進む）。いかなる単一の red ゲート条件（not-engaged / arm-turn / title-gen / plane-unavailable / pressure >= モデル上限の 90% / snapshot-lane / fold-pending / absorb-active / ccr-on / markers / lane-dead / hydrate-failed / caps-mismatch / structural-pending / blocks-changed / audit-due: N 回ごとに定期監査 / no-rows / no-plane-geometry / rows-misaligned）が成立した場合、その 1 ターンについて未変更のフルビューレガシーパスにフォールバックし再キャプチャを行う — red 時は変更前と構造的にバイト単位で同一。ストレージ: 3 つの unified-store サイドカーテーブル（pf_render / pf_render_log / pf_render_ckpt、スキーマ v13、セッションと共にカスケード削除）; MySQL/ネットワークバックエンドはソフトにデグレード（プレーン利用不可 -> レガシー）。調整可能パラメータ: BILI_PF_RENDER_WINDOW（W、デフォルト 8）および BILI_PF_RENDER_AUDIT_EVERY（N、デフォルト 8）。パーセントバケット化コホートは watermarkV6MsgId の内側にネスト（v6 msgid 母集団の部分集合）; フォースティア（環境変数オーバーライド / 明示的な `enabled`）は固定設計によりベースチェックをバイパス（src/rollout.ts ヘッダー、#5652 レビュー F10 オーナー確認保留）。デフォルト OFF — 明示的なロールアウトでのみ有効化。 |
 | `rollout.features.watermarkCompactionPassthrough` | boolean \| number | 100 (on, nested under pluginFullResendWatermark) | BILI_ROLLOUT_WATERMARK_COMPACTION_PASSTHROUGH | ウォーターマーク v6 正規台帳の統一（#5403/#5418 v6）：プラグインレーンのウォーターマークターンが形状妥当なホストIDリストを持ち、かつ履歴途中の未知IDがまだ既知のIDより前にある場合（＝釘留めプレフィックスコアが記述する内容を変えたクライアントの構造的書き換え（コンパクション/挿入））— このノブが判定を決める：ON（デフォルト）はそのターンに一度だけ保守的な legacy パス（クレジットミス、自己修復による再スタンプ）を支払うため、増分は次のターンから新メッセージとして通り抜け、その新しいIDはセッションの累積ホストID台帳（`pf:state.lg`、FIFO 上限）に追記される — 抑制ロジックなし、投機的な再構築はしない；OFF はそれらのターンで pre-v6 挙動を復元する（書き換えは ID のみ裁定の下で釘留めプレフィックスに乗る、バイト比較は診断に格下げ）。既に有効なウォーターマークコホート内のIDリストターンにのみ影響；カウントのみのターンはどちらの値でもバイト同一。`false` / 環境変数 = 0 で強制オフ。`technical-notes.md` の「Full-resend watermark fastpath」を参照。 |
 | `rollout.features.passDshExtensions` | boolean \| number | 0 (off = intercept) | BILI_ROLLOUT_PASS_DSH_EXTENSIONS | DSHクライアント拡張インターセプト (#7168/#7439)：DSH（deepseek-harness）は全リクエストにトップレベルの `dsh_*` フィールドを載せる — `dsh_session_log`（公式 DeepSeek API 向けの 8 MiB 無損セッションログアップロード；モデルは読まない）と姉妹フィールド `dsh_plugin_packages`；フォーク/シードされたセッションはウォーターマークが追いつくまで毎ターンログ全体を再送する。デフォルト 0% = インターセプト：bili は受信ボディの解析後、プロトコルパスが送信を構築する前に、すべてのトップレベル `dsh_*` キーを削除する（`src/server/handle.ts`）ため、8 MiB は決して上流に転送されない — バンド幅の無駄がなく、非 DeepSeek 上流での未知フィールドリスクもない。DSH には影響なし：アップロードウォーターマークは 2xx のみで前進し、bili は依然 2xx を返すため、再送は自己修復する。ウィンドウメーターは #7168 の dsh_* スキップ（`src/preflight.ts`）で別途免除。サーバー権威エグレス作業（#6785 / ディスカッション #7439）がクライアント拡張サイドバンドを搭載したら 100% に切り替える（またはストリップを削除する）ことでリリース；当面は `true` / 環境変数 = 1 でパストスルーを強制。 |
+| `rollout.features.foldSummaryCcr` | boolean \| number | 0 (off) | BILI_ROLLOUT_FOLD_SUMMARY_CCR | フォールドサマリー→CCR POC(#6111、根本原因 #6025):**プロキシモード**で、各レンダリング済み折り畳みサマリーがインラインのプロース(弱モデルが現在の質問と誤読する user 発話)ではなく、決定論的な [acp-stored] プレースホルダー(自身の ref、kind `compressed history`、トークン数、96 文字 head)として送信される。全文はセッション CCR ストア(セッションと同時永続化)に自身の ref 下へ保存され、acp_retrieve が提供する——本フラグ ON 中は compress.ccr.enabled が OFF でも acp_retrieve をアドバタイズする。**egress ビューのみ**——セッション状態、op-log 記録、次の圧縮には一切触れない。プレースホルダーはターン間でバイト安定(プレフィックスキャッシュ安全)。デフォルト 0 = オフ:送信は機能前とバイト一致。実験的 POC——オーナーが A/B データをレビューするまでマージしない。 |
 | `maskHosts` | boolean | true | BILI_LOG_MASK_HOSTS | ログ内の非公開ターゲットホストを <private-host> としてマスクする。認証情報ヘッダーは常にマスクされる。 |
 | `security.adminRelay` | boolean | false | — | エンベディングホスト（現在は dsh web）が、リモートブラウザからパネルを開けるように（#3373）、その自身のエントリーオリジンを通じて /__bili/ 管理サーフェス全体をリレーすることを許可する。フェイルクローズ、ファイルのみ。リレーされたホップはローカル非ブラウザクライアントとしてプロキシに到達する（ループバックソース + ループバック Host、Origin なし）ため、管理ゲートは変更されない。これを有効にすると、ホスト Web エントリーに到達できる者に設定編集と認証情報の書き込みが露出する — まずそのエントリー（認証 / リバースプロキシ）を保護すること。 |
 | `subagentSplit` | boolean | true | BILI_SUBAGENT_SPLIT | Claude Code サブエージェントは、メインセッションのキューに並ぶ代わりに、独自のセッション名前空間（<session>\|sub:<agent-id>）を取得します。Anthropic-wire 専用 — Responses wire ではこのスイッチは no-op です（`subagentSplit` / BOTH-mechanisms スコープ注記を参照）。 |
@@ -327,9 +328,7 @@
 | `compress.streamSummary` | boolean | false (unset) | — | 事前チェックの要約を、最初の試行からストリーミング（SSE）コールとして実行することを強制する。エラー駆動の自己学習は、ストリーミングを強制するアップストリームを独自に処理する（非ストリーミング要約での 400 はワンショット SSE プローブをトリガーする、#2494）が、ゲートウェイタイムアウト（例: Cloudflare HTTP 524）では決してアームしない：bili とオリジンの間にそのようなゲートウェイがある場合にこれを設定するか、単に 1 回のプローブ往復をスキップするために設定する。 |
 | `compress.preserveRecentMessages` | number | 3 | — | 最新のメッセージは、折りたたみからソフト保護される。 |
 | `compress.preserveRecentTokens` | number | kernel ≈5000 | — | 最新のトークンはフォールドからソフト保護される。 |
-| `compress.preserveRecentTurns` | number | off | — | 直近 N ターン（ターン = user メッセージ→次の user メッセージ）の全メッセージがソフト保護される（#4593）。 |
-| `compress.protectUserMessages` | boolean | off | — | 全 user テキストメッセージをハード保護し、圧縮不能とする（#4593）。 |
-| `compress.minCompressRangeChars` | number (deprecated alias: minCompressRange) | kernel ≈5000 | — | フォールド可能な最小範囲（文字数）。これより短い範囲はフォールドされない。 |
+| `compress.minCompressRange` | number (deprecated alias: minCompressRangeChars) | kernel ≈1250 | — | フォールド可能な最小範囲（トークン数）。これより短い範囲はフォールドされない。 |
 | `compress.maxSummaryLength` | number | kernel 20000 | — | 1つの生成サマリーに対する文字数のハード上限。これを超える返信は全体として拒否される（切り詰めもリトライもされない）。外部サマライザーにはこの正確な上限が事前に通知される（#3635）。0 = 無制限。 |
 | `compress.minSummaryLength` | number | kernel 50 | — | 生成サマリーの文字数下限：単一範囲はこれに単独で達する必要がある。複数範囲のバッチは、その結合サマリーがこれに達した場合に合格する（#5894）。0 = 無効。外部サマライザーはサマリーごとの下限に引き続き従う（#3635）。 |
 | `compress.reconcile` | "off" \| "warn" \| "repair" | "repair" | BILI_FOLD_RECONCILE | クライアントがターン間で履歴を巻き戻しまたは書き換えた場合、フォールド状態を調整する。 |
@@ -345,6 +344,8 @@
 | `compress.preserveRecentTools` | string[] | n/a (subtraction form) | — | 減算形式：最近ゾーンツールからこのリストを引いたものが完全保護される。ここでの空の配列は誤記として拒否される。 |
 | `compress.visibilityMarkers` | boolean | true | — | `compress`/`decompress`/`search_context`/`acp_status` の結果後に可視性マーカーを追加。オフにすると模倣ナレーションが停止する。 |
 | `compress.messageTimestamps` | boolean | true | BILI_MESSAGE_TIMESTAMPS | 圧縮メッセージレコードに不変の壁時計タイムスタンプを付与：ワイヤー上の ACP タグに `time=`、`compress` 受領証に `[start – end]` カバレッジスパン、サマリーに `Occurred` 行。デフォルトで ON：各メッセージに1つの不変な初回表示スタンプが決定論的にレンダリングされるため、再レンダリングされた履歴はバイト安定性を保つ（有効化時の再起動によるプレフィックス書き換えを超えるプロンプトキャッシュコストなし）。`false` に設定すると、#4313 以前のバイトを正確に再現する。 |
+| `compress.memoryToc` | boolean | true | BILI_MEMORY_TOC | アクティブなメモリブロックの簡潔な単一行インデックスをシステムコンテキストに注入します。 |
+| `compress.memoryTocWindow` | number | 10 | BILI_MEMORY_TOC_WINDOW | メモリインデックスに表示する直近のアクティブブロック数。古いブロックはオーバーフロー通知に折り畳まれます。 |
 | `compress.rules` | boolean | false | — | 注入された `acp_rule` ツールを通じて配信される永続モデルリマインダー。フォールドからハード保護される。`pi/omp/opencode` は `/acp-rule` コマンドを公開する。プロキシモード専用 — プラグインモードでは無効であり、ホストがツールサーフェスを所有する。 |
 | `compress.injectTool` | boolean | true | ACP_COMPRESS_TOOL | クライアント向けに `acp_compress` ツールを登録（グローバルレベルのみ）。 |
 | `compress.injectNudge` | boolean | true | ACP_COMPRESS_NUDGE | ウィンドウが埋まるにつれて成長の通知を送信する（グローバルレベルのみ）。 |
@@ -398,7 +399,7 @@
 | `compress.reasoning.drop` | boolean | true | — | 閾値を超える長さの完了ラウンド推論実行を破棄する。 |
 | `compress.reasoning.threshold` | number | 2048 | — | 完了推論実行を破棄する文字数閾値。 |
 | `compress.reasoning.tail` | boolean | false | — | (#7144 フォローアップ) 保護テール内では compress ラウンド以外に、任意のクローズ済みのラウンド（結果到着後メッセージがあるツール呼び出し、または最後のメッセージでなくなったアシスタントテキスト）の推論実行も破棄する。進行中のラウンドには一切触れない。厳格な推論アップストリームには影響なし：#762/#2169 の空白エコー正規化は破棄後に実行される。 |
-| `compress.minCompressRange` | number | same as minCompressRangeChars | — | minCompressRangeChars の非推奨エイリアス（受け入れられ、それにマッピングされる）。 _(非推奨)_ |
+| `compress.minCompressRangeChars` | number | same as minCompressRange | — | minCompressRange の非推奨エイリアス（受け入れてマッピングする。従来の文字数はトークン数として解釈される）。 _(非推奨)_ |
 | `compress.cacheLedgerLinesMax` | number (≥ 0) | 0 | BILI_CACHE_LEDGER_LINES_MAX | セッションメタデータに保持する cache-ledger `lines` 配列の上限。台帳は metadata_json 内にあり保存のたびにブロブ全体を書き直すため、無制限だと（あるセッションで 39,448 行 / 16.7 MiB）保存に数秒かかった。既定は無効（0＝無制限）。台帳は診断用の履歴なので、必要な場合のみ有効化する。 |
 | `compress.foldMaxOrder` | number (≥ 1) | 32768 | BILI_FOLD_MAX_ORDER | セッションメタデータに永続化するフォールド順序バックボーン（ids + positional canon）の長さと、併存するアンカーウィンドウ。大きいほど長いクライアント再送に耐える。既定値では 1,400 ブロックのセッションで約 4.6 MB に収まる。 |
 | `compress.foldFastResendDelta` | number (≥ 1) | 512 | BILI_FOLD_FAST_RESEND_DELTA | クリーンな再送とみなす追記テールの最大メッセージ数。この範囲ならフォールド照合はバックボーンを前進させるだけで、クレーム梯子全体を走査しない。78k メッセージの定常ターンではその走査に 7.5 秒中 3.2 秒を要した。 |
@@ -438,7 +439,9 @@
 | キー | 型 | デフォルト | 環境変数 | 説明 |
 |-----|------|---------|-----|-------------|
 | `BILI_DSH_AUTHORED_COMPACTION` | boolean | true (on, #3901 flip) | — | bili が dsh のコンパクト化要約呼び出しを拒否する (#3733) 代わりに、折り畳みスナップショットでローカルに ANSWER する: アイデンティティヘッダー + カーネルレンダリングされたブロック要約、ゼロエグレス; リプレイは #2432 リベースによって認識される。 |
-| `BILI_DSH_CONTEXT_TAB` | boolean | true | — | dsh.contextTab (#4237) の環境変数ティア: 0/false で DSH トップバーの「上下文」/「Context」タブを削除 (その他はすべて動作維持); その他の値はファイルティアを上書きして強制オン; 未設定 = ファイルティアが適用 (デフォルト true)。次のページ読み込み / dsh 再起動時に有効化。 |
+| `BILI_DSH_CONTEXT_TAB` | boolean | true | — | dsh.contextTab (#4237) の環境変数ティア: 0/false で DSH トップバーの会話タブ（デフォルト名 "billion-context"）を削除 (その他はすべて動作維持); その他の値はファイルティアを上書きして強制オン; 未設定 = ファイルティアが適用 (デフォルト true)。次のページ読み込み / dsh 再起動時に有効化。 |
+| `BILI_DSH_KEEP_COMMAND_COMPACT` | boolean | false | — | dsh.keepCommandCompact の環境変数ティア (#4872): 1/true は #3354 のロード時オーバーレイの下で @deepseek-ai/dsh-command-compact を有効のままにします (自動コンパクションの compaction-basic のみ無効化)、ctx.commands.find(agent, "compact") でブリッジするサードパーティプラグイン向けに明示的な /compact コマンドを復元します; 0/false または未設定 = 現在の両パッケージ無効ルール。次の dsh リスタート時に有効化。 |
+| `BILI_DSH_AUTOREVIEW_BLOCK` | boolean | true (on by default, #4634) | — | dsh.autoReviewBlock (#4634) の環境変数ティア: 0/false で dsh auto-review トラフィックの上流転送を復元 (ローカルブロックを解除); その他の値はファイルティアを上書きしてローカルブロックを強制オン; 未設定 = ファイルティアが適用 (デフォルトオン)。リクエストごとに読み取られ、再起動は不要。 |
 | `BILI_DSH_MAX_TESTED_VERSION` | string | 0.2.0-rc.2 (CI e2e anchor) | — | dsh ネイティブレーンのブートノート (#4545) 背後にある最新テスト済み @deepseek-ai/dsh ビルド: 実行中のクライアントビルドは、注入バンドルより上位の最も近い node_modules/@deepseek-ai/dsh/package.json から解決される; この上限より厳密に新しい場合、サポートが実装されるまでロールバックを推奨するブート時のノート (永続ログ記録 + バナー) が 1 回発行される。片方向のみ — 上限以下または等しいビルドは沈黙する (既知の旧ビルド破損モードには独自のオーバーレイラッチ検出器がある)。警告のみ — トラフィックをゲートまたはブロックしない。ビルドが検証されるにつれて上限を引き上げる; 空文字列はこのレーンでのチェックをオフにする。解析不能なバージョンは沈黙に向けてオープンに失敗する; 解決不能なバージョン (レイアウトがホストを隠す — パッケージ化デスクトップホストは app.asar に同梱, #5302) は沈黙の代わりに「検出できない」明示ブートノート 1 件を発行 (チェック切替でこれも消音)。 |
 | `BILI_IDENTITY_HARVEST` | string | off | — | 安定したメッセージ ID レーン (#5825) 向けクライアントローカルトランスクリプト/sqlite のロールアウトゲート付きループバックハーベスト。未設定/空 = OFF (完全に不活性)。`all` またはソース ID のカンマ区切りリスト (`claude,codebuddy,mcode`) は、アイデンティティがループバックであるリクエストの一致するソースを有効化する; すべての一致には `pluginLaneServerHistory` ロールアウトが ON であることも必要。判定不能なものは、ターン全体で配線前のパスにデグレード — 部分的なマッピングは決して行われない。設計上の開発/検証スイッチ (レーンはすでにクライアントごとに安全であるため)、調整ノブではない。 |
 | `BILI_STORAGE_BACKEND` | sqlite\|mysql | sqlite | — | storage.backend (#3931) の環境変数ティア: sqlite (デフォルト) または mysql (完全配線済み, #3388 ステップ 2+3 - 非同期シャドウキュー経由でインジェストを保存、同期読み取りは JSON エンベロープに乗る、レプリカ/拡張/GC/フォークは非同期ツイン経由 (#4911); エクスポートも)。ファイルティアに優先する。 |
@@ -2016,7 +2019,6 @@ ACP ネイティブエージェント（現在は `pi` 拡張機能）は、プ�
 | `BILI_ALLOW_DSH_COMPACTION` | `dsh` | {} |
 | `BILI_ALLOW_PRIVATE_HTTP_PROVIDERS` | `network.allowPrivateHttpProviders` | false |
 | `BILI_ANNOUNCEMENTS_URL` | `remoteAnnouncementsUrl` | unset (official feed: GitHub master announcements/remote.json) |
-| `BILI_AUDIT_OFFLINE_ENABLED` | `audit.offline.enabled` | false |
 | `BILI_AUTO_MODE_FORGE` | `autoModeForge.enabled` | true |
 | `BILI_CACHE_KEEPALIVE` | `cacheKeepalive.enabled` | false |
 | `BILI_CACHE_KEEPALIVE_ARM_WITHOUT_BREAKPOINTS` | `cacheKeepalive.armWithoutBreakpoints` | false |
@@ -2063,14 +2065,18 @@ ACP ネイティブエージェント（現在は `pi` 拡張機能）は、プ�
 | `BILI_INVARIANT_JUDGE` | `diagnostics.invariantJudge` | true |
 | `BILI_KEEP_ALIVE_TIMEOUT_MS` | `network.keepAliveTimeoutMs` | 5000 |
 | `BILI_LARGE_DECODED_ADMISSION_BYTES` | `network.largeDecodedAdmissionBytes` | 1073741824 |
+| `BILI_LARGE_DECODED_ADMISSION_BYTES` | `network.largeDecodedAdmissionBytes` | 33554432 |
 | `BILI_LOG_BUDGET_BYTES` | `diagnostics.logBudgetBytes` | 268435456 (256 MiB, floor 1 MiB) |
 | `BILI_LOG_MASK_HOSTS` | `maskHosts` | true |
 | `BILI_LOG_RETENTION_HOURS` | `diagnostics.logRetentionHours` | 48 (floor 1) |
 | `BILI_MAX_LARGE_DECODED_REQUESTS` | `network.maxLargeDecodedRequests` | 64 |
+| `BILI_MAX_LARGE_DECODED_REQUESTS` | `network.maxLargeDecodedRequests` | 2 |
 | `BILI_MAX_MESSAGES` | `network.maxMessages` | 0 |
 | `BILI_MAX_SESSIONS` | `sessions.max` | 256 |
 | `BILI_MAX_SHRINK_PER_COMPRESS` | `network.maxShrinkPerCompress` | unset |
 | `BILI_MCP_PROXY` | `native.attachUrl` | unset (discover per lane) |
+| `BILI_MEMORY_TOC` | `compress.memoryToc` | true |
+| `BILI_MEMORY_TOC_WINDOW` | `compress.memoryTocWindow` | 10 |
 | `BILI_MESSAGE_TIMESTAMPS` | `compress.messageTimestamps` | true |
 | `BILI_MITM` | `mitm.enabled` | true |
 | `BILI_MITM_DOMAINS` | `mitm.domains` | [] |
@@ -2095,7 +2101,6 @@ ACP ネイティブエージェント（現在は `pi` 拡張機能）は、プ�
 | `BILI_PREFLIGHT_EMERGENCY_DIGEST` | `network.emergencyDigest` | false (env BILI_PREFLIGHT_EMERGENCY_DIGEST=1 overrides) |
 | `BILI_PREFLIGHT_HOLD_MS` | `network.preflightHoldMs` | 30000 |
 | `BILI_PROXY_KEEPALIVE_MAX_MS` | `network.proxyKeepAliveMaxMs` | 55000 (0 = one-shot connections) |
-| `BILI_PUBLIC_SNAPSHOT_CAP_BYTES` | `plugin.snapshotCapBytes` | 104857600 (0 disables snapshots) |
 | `BILI_PUBLIC_SNAPSHOT_CAP_BYTES` | `plugin.snapshotCapBytes` | 104857600 (100 MiB) |
 | `BILI_RECEIVE_BODY_BYTES` | `network.receiveBodyBytes` | 5368709120 |
 | `BILI_RELEASE_NOTES_CHECK` | `releaseNotesCheck` | true |
@@ -2109,6 +2114,7 @@ ACP ネイティブエージェント（現在は `pi` 拡張機能）は、プ�
 | `BILI_RESUME_INHERITANCE` | `resumeInheritance` | true |
 | `BILI_ROLLOUT_<FEATURE>` | `rollout.features.enabled` | unset (bucket math decides) |
 | `BILI_ROLLOUT_EGRESS_PLANE` | `rollout.features.egressPlane` | 0 (off) |
+| `BILI_ROLLOUT_FOLD_SUMMARY_CCR` | `rollout.features.foldSummaryCcr` | 0 (off) |
 | `BILI_ROLLOUT_IDENTITY_CHANNEL_HARVEST` | `rollout.features.identityChannelHarvest` | 0 (off) |
 | `BILI_ROLLOUT_NATIVE_IDENTITY_OBSERVATION` | `rollout.features.nativeIdentityObservation` | false (off) |
 | `BILI_ROLLOUT_PASS_DSH_EXTENSIONS` | `rollout.features.passDshExtensions` | 0 (off = intercept) |
@@ -2116,9 +2122,9 @@ ACP ネイティブエージェント（現在は `pi` 拡張機能）は、プ�
 | `BILI_ROLLOUT_PLUGIN_FULL_RESEND_WATERMARK` | `rollout.features.pluginFullResendWatermark` | 0 (default off since 2026-11-29; the 2026-11-22 GA is retracted after #7960) |
 | `BILI_ROLLOUT_PLUGIN_LANE_SERVER_HISTORY` | `rollout.features.pluginLaneServerHistory` | 100 (on, GA) |
 | `BILI_ROLLOUT_PLUGIN_MSG_ID_INCREMENTAL` | `rollout.features.pluginMsgIdIncremental` | 100 (on, GA) |
+| `BILI_ROLLOUT_WATERMARK_COMPACTION_PASSTHROUGH` | `rollout.features.watermarkCompactionPassthrough` | 100 (on, nested under pluginFullResendWatermark) |
 | `BILI_ROLLOUT_WATERMARK_V6_MSG_ID` | `rollout.features.watermarkV6MsgId` | 0 (off) |
 | `BILI_ROLLOUT_WATERMARK_V6_RENDER` | `rollout.features.watermarkV6Render` | 0 (off) |
-| `BILI_ROLLOUT_WATERMARK_COMPACTION_PASSTHROUGH` | `rollout.features.watermarkCompactionPassthrough` | 100 (on, nested under pluginFullResendWatermark) |
 | `BILI_SESSIONS_DIR` | `sessions.dir` | unset (XDG data dir) |
 | `BILI_SESSION_GC` | `sessions.gc.enabled` | false (off) |
 | `BILI_SESSION_GC_INTERVAL_MS` | `sessions.gc.intervalMs` | 3600000 (1 h) |
@@ -2156,9 +2162,9 @@ ACP ネイティブエージェント（現在は `pi` 拡張機能）は、プ�
 | `BILI_UPSTREAM_PROXY` | `proxy` | unset (direct) |
 | `BILI_UPSTREAM_PROXY_MODE` | `upstreamProxyMode` | auto (unset behaves as direct) |
 | `BILI_UPSTREAM_TIMEOUT_MS` | `network.upstreamTimeoutMs` | 720000 |
-| `BILI_WS_IDLE_TIMEOUT_MS` | `network.wsIdleTimeoutMs` | 600000 |
 | `BILI_WATCHDOG_FAILURE_LIMIT` | `watchdog.failureLimit` | 3 |
 | `BILI_WATCHDOG_INTERVAL_MS` | `watchdog.intervalMs` | 30000 (floor 1000) |
+| `BILI_WS_IDLE_TIMEOUT_MS` | `network.wsIdleTimeoutMs` | 600000 |
 | `PI_ACP_DELEGATE_ASYNC_TIMEOUT_MINUTES` | `pi.subagents` | {} (acp_delegate enabled with package defaults) |
 | `PI_ACP_DELEGATE_FORCE_ENABLE` | `pi.subagents` | {} (acp_delegate enabled with package defaults) |
 | `PI_ACP_DELEGATE_IDLE_TIMEOUT_MINUTES` | `pi.subagents` | {} (acp_delegate enabled with package defaults) |

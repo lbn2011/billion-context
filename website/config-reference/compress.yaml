@@ -407,6 +407,7 @@ entries:
     render: compress-row
     desc_en: "Inject a compact single-line index of active memory blocks into system context."
     desc_zh: "向系统上下文中注入紧凑的活动内存块单行索引。"
+    desc_ja: "アクティブなメモリブロックの簡潔な単一行インデックスをシステムコンテキストに注入します。"
     site_en: "Inject a compact single-line index of active compression blocks into system context (on by default)."
     site_zh: "向系统上下文中注入紧凑的活动压缩块单行索引（默认开）。"
   - key: compress.memoryTocWindow
@@ -418,6 +419,7 @@ entries:
     render: compress-row
     desc_en: "Number of most-recent active blocks rendered in the memory index; older blocks collapse into an overflow notice."
     desc_zh: "内存索引中渲染的最近活动块数量；更早的块折叠为一条溢出提示。"
+    desc_ja: "メモリインデックスに表示する直近のアクティブブロック数。古いブロックはオーバーフロー通知に折り畳まれます。"
     site_en: "Number of most-recent active blocks rendered in the memory index (default 10). Older blocks collapse into an overflow notice naming the omitted range; search_context continues to reach them. Value <= 0 lists every active block."
     site_zh: "内存索引中渲染的最近活动块数量（默认 10）。更早的块折叠为标明遗漏范围的溢出提示；search_context 仍可检索它们。值 <= 0 列出全部活动块。"
   - key: compress.rules
