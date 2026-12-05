@@ -242,6 +242,18 @@ The OpenCode V2 adapter collects acknowledgements from `http.response`, using
 the outgoing request's turn-id header to correlate them. Its request hook can
 therefore send deltas when attached to a proxy without a fetch interceptor.
 
+### 9. `POST /__bili/plugin/delete`
+
+Co-delete a conversation's compression artifacts when the **host** deletes the conversation itself (dsh / other agents). This is the host-side counterpart to a manual delete — there is deliberately **no web-UI delete** (accidental-deletion guard, #2935); only a same-host plugin may call it. Same admin gate + request-body limit as every `/__bili/plugin/*` route.
+
+```json
+{ "conversationId": "the value you send as x-bili-plugin-conversation" }
+```
+
+Effect: removes every artifact bound to that conversation's session id(s) — the session file, its lossless CCR content-store companion, any image-spill directory, unified-store rows (+ CAS refcount release), the in-memory resident session, and the prefix-affinity chain. Persona forks (`<id>|sub:<fp>`) cascade with their parent; independent child conversations (own ids) are left untouched. Deletion is compression-state-agnostic — a compressed session's data is exactly what this reclaims. A session with an in-flight request or a pending debounced save is **deferred**, not deleted (removing its file under a live writer would resurrect it on the next flush); the caller's next trigger retries once idle.
+
+The response is always `200` `{ ok, conversationId, deleted[], deferred[] }`, even when nothing was resident — the caller is expected to be a periodic reconcile that must not treat "nothing here" as an error. Errors: `400` invalid JSON / missing `conversationId`.
+
 ## Security
 
 - The tool endpoints sit behind the `/__bili/` admin gate: loopback-only + trusted-origin. A plugin on the same machine as the proxy can call them; nothing else can.
