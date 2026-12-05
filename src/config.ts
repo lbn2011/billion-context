@@ -438,9 +438,10 @@ export type CompressSettings = {
     protectedLatestTools?: string[];
     /* (durable virtual paths) dsh lanes project their durable-state TEXT
      *  carriers to `durable/<name>` identities (#2446 family: skill catalog,
-     *  mcp catalog, agents-md baseline, runtime-context snapshot), so the
+     *  mcp catalog, agents-md baseline, runtime-context snapshot, in-history
+     *  system-prompt update), so the
      *  same pattern machinery governs them: `"durable/*"` keeps the LATEST
-     *  instance of every carrier (all four are cumulative snapshots — the
+     *  instance of every carrier (all five are cumulative snapshots — the
      *  older catalogs/baselines fold away). The agents-md carrier is the one
      *  exception to "one identity per carrier": its mid-session REVISIONS
      *  (`Updated|Additional instructions from:` / `Instructions removed:`)
