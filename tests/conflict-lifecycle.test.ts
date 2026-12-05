@@ -118,6 +118,7 @@ test("formatConflictSection: header age split + advice switches with liveness (#
     assert.ok(!susText.includes("Keep exactly ONE compressor"));
 });
 
+
 test("formatConflictSection: vacuum-only ledger gets its own tier (#2438 F1-a)", () => {
     const now = Date.now();
     const vac: ConflictEvent[] = [
