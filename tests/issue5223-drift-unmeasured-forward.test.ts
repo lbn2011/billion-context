@@ -6,8 +6,8 @@
 // and shipped a ~50MB / ~5.5M-token body upstream — guaranteed 413 plus a
 // wasted upload per turn. These tests pin every forward decision in that
 // state to the view that ACTUALLY ships (the #1498-F2 fallback the sibling
-// branches already use), including the #1839 arbitration escape, which now
-// carries the same doomed-bytes bar (#2490/#2313) as its sibling escapes.
+// branches already use). The #1839 arbitration escape still forwards large
+// rebuilt bodies under the newer #7537 no-local-estimate-refusal policy.
 import assert from "node:assert/strict";
 import http from "node:http";
 import net from "node:net";
@@ -144,17 +144,16 @@ test("a FITTING raw body still forwards as-is when the transform failed and fold
     assert.ok(fwd.body.includes("FILLER_"), "the forwarded body is the raw client history");
 });
 
-test("the #1839 arbitration escape is withheld when the rebuilt body is mathematically doomed (#5223)", { timeout: 30_000 }, async () => {
+test("the #1839 arbitration escape forwards a large rebuilt body under the current #7537 policy (#5223)", { timeout: 30_000 }, async () => {
     await withRelay(async url => {
-        // 2.1M chars of core text clears the doomed bar (max(2MB, window×7.5B))
-        // for a 6000-token window — past any tokenizer density, no upstream
-        // can accept this body, so "let the upstream arbitrate" is a lie.
+        // Even a body beyond the old byte-doom bar must reach the upstream:
+        // the local window can be wrong-small, so #7537 leaves the size
+        // verdict to the upstream after folding has been attempted.
         const f = fixture(url, 6000, 2_100_000, "responses");
         primeUsageEvidence(f);
         const result = await gate(f, async () => f.prepared);
         assert.ok(f.session.state.blocks.length > 0, "the walk must have folded the giant filler first");
-        assert.ok("failFast" in result, "a doom-bytes rebuilt body must fail fast, not ride the #1839 escape");
-        assert.equal(result.status, 502);
-        assert.equal(result.retryable, false);
+        assert.ok(!("failFast" in result), "the rebuilt body must forward for upstream size arbitration (#7537)");
+        assert.equal(result.body, f.prepared.body, "forward the rebuilt wire without a local byte-size refusal");
     });
 });
