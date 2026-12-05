@@ -13,8 +13,8 @@ import { ONE_CALL_HINT } from "acp-kernel";
 import { drainPendingRetrievals } from "./store.js";
 import { recordThreadTail } from "./server/thread-tracking.js";
 import { peekStoredTailView } from "./persist.js";
-import { restorableImagePlaceholders } from "./image-note.js";
-import { containsBiliInternalText, containsDsmlCloseText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, stripAcpTags } from "./loop/tag-echo-filter.js";
+import { foldedImageFooter, imagePlaceholderNotesForSummary, type ImagePlaceholderNote } from "./image-note.js";
+import { containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, stripAcpTags } from "./loop/tag-echo-filter.js";
 import { maxShrinkPerCompress } from "./fetch-util.js";
 import { compressResult, toolFail, type ProxyToolResult } from "./proxy-tool-result.js";
 import { attachSubagentSessions, subagentSessionNote, subagentSessionsOf, syncSubagentSessions } from "./subagent-sessions.js";
@@ -1904,9 +1904,14 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             const afterActive = new Map(res.state.blocks.map((x) => [x.blockId, x.active] as const));
             const prevBlocks = ctx.session.state.blocks;
             for (const b of res.state.blocks) {
-                const prevSum = beforeSummaries.get(b.blockId);
-                if (beforeIds.has(b.blockId) && prevSum === b.summary) continue;
-                const live: string[] = [];
+                if (beforeIds.has(b.blockId) || b.directMessageIds.length === 0) continue;
+                if (!messagesById) {
+                    messagesById = new Map();
+                    for (const message of view) {
+                        if (!messagesById.has(message.id)) messagesById.set(message.id, message);
+                    }
+                }
+                const notes: ImagePlaceholderNote[] = [];
                 for (const id of b.directMessageIds) {
                     if (!messagesById) {
                         messagesById = new Map();
@@ -1916,33 +1921,12 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                     }
                     const m = messagesById.get(id);
                     if (!m) continue;
-                    notes.push(...restorableImagePlaceholders(m, byRaw?.[id]));
+                    notes.push(...imagePlaceholderNotesForSummary(m, byRaw?.[id]));
                 }
-                const carried: string[] = [...foldFooterNotes(prevSum ?? "")];
-                if (!beforeIds.has(b.blockId)) {
-                    // Attribution runs over effectiveMessageIds, not directMessageIds:
-                    // a merge/distillation's own direct ids are the NOT-yet-covered
-                    // stragglers only — the consumed blocks' originals sit in its
-                    // effectiveMessageIds (unit-projection unions them in), which is
-                    // exactly the set a consumed source block's ids must intersect.
-                    const mine = new Set(b.effectiveMessageIds);
-                    for (const c of prevBlocks) {
-                        if (afterActive.get(c.blockId)) continue;
-                        if (!c.directMessageIds.some((id) => mine.has(id))) continue;
-                        const sum = beforeSummaries.get(c.blockId);
-                        if (sum) carried.push(...foldFooterNotes(sum));
-                    }
-                }
-                const seen = new Set<string>();
-                const notes: string[] = [];
-                for (const n of [...live, ...carried]) {
-                    if (!seen.has(n)) { seen.add(n); notes.push(n); }
-                }
-                if (notes.length === 0) continue;
-                const base = stripFoldFooters(b.summary);
-                b.summary = `${base ? `${base}\n\n` : ""}[folded images: ${notes.join(" ")} — decompress({ imageRef }) restores pixels]`;
-                if (carried.length > 0) {
-                    ctx.log(`[acp-proxy: recarried ${carried.length} folded-image ref(s) into block ${b.blockId} across fold (#3726)]`);
+                if (notes.length > 0) {
+                    // #7953: a URL-only attachment has no stored pixels, so the
+                    // footer must not promise decompress({ imageRef }).
+                    b.summary = `${b.summary}\n\n${foldedImageFooter(notes)}`;
                 }
             }
         }
