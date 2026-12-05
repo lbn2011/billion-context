@@ -88,7 +88,7 @@ import { auditStartupSummaryCredentials } from "./external-summary-credentials.j
 import { applyRanges } from "./stream.js";
 import { attachSubagentSessions } from "./subagent-sessions.js";
 import { buildSessionCacheReport, handleAcpCache, learnedImageReserve, noteClientAbort, readKeySwitchStats, readModelSwitchStats, setEgressUsageSink, setEgressUsageStatsSink, settleUsageReport } from "./cache-ledger.js";
-import { extractBillingAttributionBlock, extractSummaryFromSse, preflightCompress, estimateCoreMessages, estimateCoreMessagesUpper, estimateCoreMessagesUpperBytes, describeCoreTextDuplication, estimateRawBodyTokens, estimateRawBodyBreakdown, type PreflightDeps, type PreflightResult, type RawBodyBreakdown } from "./preflight.js";
+import { extractBillingAttributionBlock, extractSummaryFromSse, preflightCompress, estimateCoreMessages, estimateCoreMessagesUpper, estimateCoreMessagesUpperBytes, describeCoreTextDuplication, estimateRawBodyTokens, estimateRawBodyBreakdown, type PreflightDeps, type PreflightResult, type RawBodyBreakdown, type RawBodyTopKey } from "./preflight.js";
 import { epochConfirmPending } from "./fold-reconcile.js";
 import { buildDecisionPrompt, buildDirectiveText, consumeFallback, DEFAULT_DECIDE_MAX_TOKENS, DECIDE_TIMEOUT_MS, extractDecisionText, ladderMode, parseDecision, recordDecision, resolveDecisionRange, type DecideConfig, type DecisionOutcome } from "./nudge-decide.js";
 import { gcConfigFromEnv, gcSessionFiles } from "./session-gc.js";
@@ -4035,6 +4035,9 @@ export function buildEffectiveWallClause(args: {
 interface MeasuredOutbound {
     tokens: number;
     breakdown: RawBodyBreakdown;
+    /** The parsed body the breakdown was computed on — lets a caller derive
+     *  the per-top-level-key view (#7273) without re-parsing. */
+    parsed: unknown;
 }
 
 // #5000 item 3: dimension clause for the measured-doom messages — which part
@@ -4063,6 +4066,15 @@ export function measuredBreakdownClause(b: RawBodyBreakdown): string {
     return s;
 }
 
+// #7273: per-top-level-key clause — the four-bucket "other" is a black box, so
+// when the egress fuse fires on mass that the contextView never counts, name
+// the offending field (key + bytes + est. tokens) instead of just "other".
+export function measuredTopKeysClause(keys: RawBodyTopKey[]): string {
+    return keys
+        .map((k) => `${k.key} ~${k.tokens.toLocaleString("en-US")}tok/~${k.bytes.toLocaleString("en-US")}B`)
+        .join(" · ");
+}
+
 export function measuredOutbound(prepared: { body: string | Buffer; parsedBody?: unknown; protocol?: WireProtocol }): MeasuredOutbound | undefined {
     let parsed: unknown = prepared.parsedBody;
     if (parsed === undefined) {
@@ -4077,7 +4089,7 @@ export function measuredOutbound(prepared: { body: string | Buffer; parsedBody?:
     // field (e.g. Responses `input` riding alongside OpenAI `messages`) is not
     // metered — the upstream never bills it, and counting it false-trips the fuse.
     const breakdown = estimateRawBodyBreakdown(parsed, prepared.protocol);
-    return { tokens: breakdown.total, breakdown };
+    return { tokens: breakdown.total, breakdown, parsed };
 }
 
 function responsesPreflightMeter(prepared: Prepared, limit: number) {
