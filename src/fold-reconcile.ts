@@ -935,7 +935,13 @@ function anchorFrom(message: CoreMessage, ctx?: TurnCtx): FoldAnchor {
         anchor.t = t;
         anchor.m = normalizedIdentityNoToolCallId(message);
     }
-    if (!carriesReconciliationMedia(message) && message.text !== undefined && message.text !== "" && message.contentType !== "reasoning") {
+    // #8234: image-carrying messages (the codec's "[image]" placeholder or
+    // inline image bytes) have NO text content — the word channel (sh/wh)
+    // would say "same words" for any two images (identical placeholder text),
+    // misclassifying an image replacement as nearDup(MUTATION) instead of
+    // proof-less absence. Mint the word channel only for real text, retaining
+    // the broader media-projection guard as well as placeholder detection.
+    if (!carriesReconciliationMedia(message) && !storedMessageCarriesImage(message) && message.text !== undefined && message.text !== "" && message.contentType !== "reasoning") {
         anchor.sh = simhashHex(canonicalTextOf(message.text));
         anchor.wh = wordBagDigest(canonicalTextOf(message.text));
     }
