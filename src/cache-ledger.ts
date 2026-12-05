@@ -2400,6 +2400,14 @@ function ingestCalibrationPair(session: Session, billed: number, upstream: strin
             ring.model = settleModel;
         }
         if (rawSample >= CALIBRATION_SAMPLE_MIN && rawSample <= CALIBRATION_SAMPLE_MAX) {
+            // #7778: tiny same-model utility calls have disproportionate fixed
+            // overhead; their ratios must not evict the main-request evidence.
+            // Only a paired text-only wire estimate can raise this ring's scale.
+            // Keep it with the ring so route/model switches and native rebases
+            // start afresh; legacy rings learn a scale from their next wire pair.
+            const peakEstimate = Math.max(ring.peakEstimate ?? 0, capturePair !== undefined ? pendingEst : 0);
+            if (pendingEst < peakEstimate / 4) return;
+            if (capturePair !== undefined) ring.peakEstimate = peakEstimate;
             ring.values.push(rawSample);
             // #5952: provenances ride in lockstep with values — a legacy
             // ring restored without the array pads with undefined, so the
