@@ -85,6 +85,8 @@ export function mergeCompress(
         requireNudge: pick("requireNudge"),
         requireRecommendation: pick("requireRecommendation"),
         postComPressTail: pick("postComPressTail"),
+        nudgeDecisionTimeoutMs: pick("nudgeDecisionTimeoutMs"),
+        nudgeDecisionReasoning: pick("nudgeDecisionReasoning"),
         preserveRecentMessages: pick("preserveRecentMessages"),
         preserveRecentTokens: pick("preserveRecentTokens"),
         minCompressRangeChars: rangeOf(model) ?? rangeOf(provider) ?? rangeOf(global),
