@@ -44,9 +44,8 @@ import { compactionConversationId, compactionGenerationIsolation, nativeAgent, n
 // this module only DECLARES that the lane is owned, so a disabled or
 // kill-switched bili-native leaves the presets bootable with stock compaction
 // instead of pending on a service no one provides anymore (#3662).
-// dsh has no compaction event hook to observe a manual /compact, so its
-// boundary is left to the kernel's natural ingest diff (#395 gap, acceptable:
-// manual /compact is rare and auto mode is off).
+// The summarizer dispatch can carry the current compaction/start origin for
+// diagnostics. The compaction boundary still follows the normal ingest diff.
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { readFileSync } from "node:fs";
@@ -70,13 +69,15 @@ import { bodyOverWindowDetail as sharedBodyOverWindowDetail, getDeclaredModelEnd
 import { matchModelEndpoint, loadDeclaredModelEndpoints } from "../model-endpoints.js";
 import { runOutsideFetchChain } from "./fetch-chain/index.js";
 import { installNativeWebSocketIntercept } from "./native-ws-intercept.js";
-import { asciiHeaderValue, fetchManifest, fetchProxyManifestVersion, fetchProxyVersion, fetchStatus, fetchStatusLatest, forwardTool, isTransientConnectionError, reportAttributionHealth, reportRuntimeInfo, reportUnroutedEndpoints, reportUnroutedModelEndpoint, waitForProxyVersion, withConnectionRetry, type ManifestTool } from "./shared.js";
+import { asciiHeaderValue, fetchManifest, fetchProxyManifestVersion, fetchProxyVersion, fetchStatus, fetchStatusLatest, forwardTool, reportAttributionHealth, reportRuntimeInfo, waitForProxyVersion, type ManifestTool } from "./shared.js";
+import { DSH_MESSAGE_TIMES_HEADER, dshEventTimeHeader, type DshTimedSession } from "../dsh-message-times.js";
 import { createForkAdopter, sideShapedBody } from "./fork-adopt.js";
 import { detectWireFormat } from "acp-kernel/wire";
 import { coreAlignEnvelopeIds, laneMsgIdsForOpenAiWire, laneMsgIdsForResponsesWire, laneMsgIdsForWire } from "./pi-msgids.js";
 import { createEnvelopeAttach, zipWireEntries } from "./envelope-attach.js";
 import { clearIncrementalProbe, createPrepareDirectSend, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_ID_HEADER, newIncrementalTurnId, noteIncrementalRejection, noteIncrementalAck, planIncrementalTurn, probeIncrementalTurns, rememberOriginalBody, sweepStale, wireMessagesLookAnthropic, type IncrementalWireMessage } from "./incremental-client.js";
-import { compactionCoverageText, declareDshCompactionActive, detectCompactionOverlayGap, dshCompactionGateTelemetry, dshCompactionKeepCommandCompact } from "./dsh-compaction-disable.js";
+import { compactionCoverageText, declareDshCompactionActive, detectCompactionOverlayGap } from "./dsh-compaction-disable.js";
+import { DSH_COMPACTION_ORIGIN_HEADER, type DshCompactionOrigin } from "../server/dsh-compaction-guard.js";
 import { maskUrlForDiagnostics } from "../log-mask.js";
 import { mediaBytesOfWireBody } from "./media-bytes.js";
 import { conversationRecallStats, learnConversation, recallBoundaryOfMessages, recallConversation, recallConversationGlobal, recallHasAnyEntries, recallHistoryFingerprints, recallLaneHasEntries, recallLaneKey } from "./conversation-recall.js";
@@ -191,7 +192,7 @@ export type PluginContext = {
     // snapshot seeds labels for sessions whose `session/title` events all
     // predate this process (resumes); the store lookup re-labels sids with
     // live traffic after a proxy respawn (fresh dedup key, nothing armed).
-    sessions?: { get?: (id: string) => { id?: unknown } | undefined; list?: () => Array<{ id?: unknown }> };
+    sessions?: { get?: (id: string) => DshSessionLike | undefined; list?: () => Array<{ id?: unknown }> };
     sessionTitle?: { get?: (session: unknown) => { title?: unknown } | undefined };
     // #1809: browser HTTP carrier (web/desktop profiles only) — hosts the live
     // /bili/origin route the settings entry polls. Optional like llm/
@@ -448,7 +449,11 @@ async function relayAdminRequest(req: unknown, res: RelayRes): Promise<void> {
 // respawned/rebound proxy re-learns every title on next traffic or event
 // instead of trusting a dead origin's memory.
 const lastReportedTitles = new Map<string, string>();
-type DshSessionLike = { id?: unknown };
+type DshSessionLike = Omit<DshTimedSession, "eventAt"> & {
+    id?: unknown;
+    seq?: number;
+    eventAt?: (seq: number) => { seq?: number; time?: unknown; type?: unknown; data?: { turn?: unknown; sourceCommandId?: unknown } } | undefined;
+};
 const titleServices: { sessions?: PluginContext["sessions"]; sessionTitle?: PluginContext["sessionTitle"] } = {};
 
 function reportDshSessionName(base: string | undefined, sid: string | undefined, name: string): void {
@@ -1098,6 +1103,7 @@ function fireGiveUp(): void {
 
 type ToolsOwner = {
     ctx: PluginContext;
+    messageTimesBase?: string;
     closed: boolean;
     restoring: boolean;
     definitions: Map<string, ToolDefinition>;
@@ -1240,8 +1246,12 @@ async function registerTools(ctx: PluginContext): Promise<void> {
     const base = register.base;
     if (toolsAreReady() || base === undefined) return;
     const pending = (async () => {
-        const tools = await fetchManifest(base, "anthropic");
+        let supportsMessageTimes = false;
+        const tools = await fetchManifest(base, "anthropic", (headers) => {
+            supportsMessageTimes = headers.dshMessageTimes === DSH_MESSAGE_TIMES_HEADER;
+        });
         if (owner !== toolsOwner || owner.closed || register.base !== base) return;
+        owner.messageTimesBase = supportsMessageTimes ? base : undefined;
         owner.definitions = new Map(tools.map((tool) => [tool.name, toolDefinition(tool)]));
         restoreTools(owner);
         register.failStreak = 0;
@@ -1422,7 +1432,9 @@ type GateAttribution =
     // dsh contract: set ONLY on auxiliary calls — ordinary conversation leaves
     // it unset). Stamped as x-bili-plugin-purpose so the server classifies the
     // request BY DECLARATION instead of content-guessing (#6880).
-    | { state: "ok"; sid: string; purpose?: string }
+    // `provenance` is the same declaration for per-message source kinds: the
+    // llm/stream options carry them, the wire body cannot.
+    | { state: "ok"; sid: string; purpose?: string; provenance?: string; compactionOrigin?: DshCompactionOrigin }
     | { state: "none"; initiatorPresent: boolean }
     | { state: "threw"; message: string; stack?: string };
 
@@ -1456,12 +1468,33 @@ interface LlmDispatchScope {
     // by lockstep fingerprint walk, not from the id array alone (pairing
     // must be PROVEN, never assumed positional — pi-msgids.ts discipline).
     messages: unknown;
+    // The anchor-provenance digest built from those same messages (see
+    // msgProvenanceHeaderOf). Undefined = the host could not declare a
+    // reliable map, so the request carries no provenance header and the
+    // server keeps its text-marker fallbacks.
+    provenance?: string;
     // #6880: the dispatch's declared purpose (dsh auxiliary calls; absent
     // for conversation turns).
     purpose?: string;
-    modelTarget?: { provider: string; model: string };
+    compactionOrigin?: DshCompactionOrigin;
 }
 const dispatchScope = new AsyncLocalStorage<LlmDispatchScope>();
+
+// DSH uses the same instruction and purpose for pressure, overflow and
+// /compact. Read only the latest frame at dispatch. An intervening event
+// leaves the origin unknown rather than attributing an older start.
+function currentCompactionOrigin(sessions: PluginContext["sessions"], sid: string): DshCompactionOrigin | undefined {
+    try {
+        const session = sessions?.get?.(sid);
+        if (session?.id !== sid || typeof session.seq !== "number" || !Number.isSafeInteger(session.seq) || session.seq < 1) return;
+        const last = session.seq - 1;
+        const event = session.eventAt?.(last);
+        if (event?.seq !== last || event.type !== "compaction/start") return;
+        const { turn, sourceCommandId } = event.data ?? {};
+        if (typeof turn === "number" && Number.isSafeInteger(turn) && turn >= 0 && sourceCommandId === undefined) return "auto";
+        if (turn === null && typeof sourceCommandId === "string" && sourceCommandId.trim()) return "manual";
+    } catch { /* optional/disposed host service: leave this call unattributed */ }
+}
 
 function compactionAgentOf(ctx: PluginContext, sid: string): AgentLike | undefined {
     const direct = ctx.agents.get?.(sid);
@@ -1493,33 +1526,84 @@ function hostMsgIdsOf(messages: unknown): string[] | undefined {
     const seen = new Set<string>();
     for (const m of messages) {
         if (m === null || typeof m !== "object") return undefined;
-        const id = (m as { id?: unknown }).id;
-        if (typeof id !== "string" || id.length === 0 || id.length > 512) return undefined;
-        if (id.startsWith("acp_summary_")) return undefined; // kernel anchor namespace
-        if (/[\s\p{C}]/u.test(id)) return undefined;
-        if (seen.has(id)) return undefined;
+        const id = usableHostMsgId((m as { id?: unknown }).id);
+        if (id === undefined || seen.has(id)) return undefined;
         seen.add(id);
         ids.push(id);
     }
     return ids;
 }
 
-/** #5418 v3 watermark-capture variant of hostMsgIdsOf (F2 ruling,
- *  owner 2026-11-04): the list rides only when EVERY element resolves a
- *  real, unique id — one hole anywhere returns undefined and the whole
- *  capture degrades to count-only. "?" placeholders never travel: the v6
- *  hard gate treats them as malformed, and hosts are assumed id-complete
- *  post-compaction (source-analysis issue filed), so a hole means drift.
- */
+/** Per-message validity gate shared by hostMsgIdsOf and the provenance
+ *  builder: an id that cannot be a biliMsgIds entry cannot be a provenance
+ *  key either, so the two headers stay mutually consistent (same #4491
+ *  conditions — non-empty, ≤512, not the kernel anchor namespace, no
+ *  space/control char). */
+function usableHostMsgId(id: unknown): string | undefined {
+    if (typeof id !== "string" || id.length === 0 || id.length > 512) return undefined;
+    if (id.startsWith("acp_summary_")) return undefined; // kernel anchor namespace
+    if (id.startsWith("x")) return undefined; // reserved sibling-mark namespace
+    if (/[\s\p{C}]/u.test(id)) return undefined;
+    return id;
+}
+
+/** Pairs per header, ASCII chars per value. lastUserAnchor walks back from the
+ *  NEWEST message, so a long history only needs the tail; the head is dropped
+ *  first and the char budget is re-checked after every drop. */
+const PROVENANCE_MAX_PAIRS = 64;
+const PROVENANCE_MAX_CHARS = 4096;
+const PROVENANCE_MAX_KIND_CHARS = 256;
+
+/** Build `x-bili-msg-provenance` from raw source kinds. Both components use
+ *  encodeURIComponent, so delimiters, percent signs and Unicode round-trip
+ *  without ambiguity; an empty encoded kind means no source. Undefined means
+ *  "send nothing, keep the pre-header behavior". A repeated id or an
+ *  unencodable string refuses the whole map rather than guessing. */
+function msgProvenanceHeaderOf(messages: unknown): string | undefined {
+    if (!Array.isArray(messages) || messages.length === 0) return undefined;
+    const pairs: string[] = [];
+    const seen = new Set<string>();
+    try {
+        for (const m of messages) {
+            if (m === null || typeof m !== "object") return undefined;
+            const id = usableHostMsgId((m as { id?: unknown }).id);
+            if (id === undefined) continue;
+            if (seen.has(id)) return undefined;
+            seen.add(id);
+            const kind = provenanceOf(m);
+            const encodedId = encodeURIComponent(id);
+            let pair = `${encodedId}:${kind === null ? "" : encodeURIComponent(kind)}`;
+            if (pair.length > PROVENANCE_MAX_CHARS) pair = `${encodedId}:`;
+            if (pair.length <= PROVENANCE_MAX_CHARS) pairs.push(pair);
+        }
+    } catch {
+        return undefined;
+    }
+    const tail = pairs.slice(-PROVENANCE_MAX_PAIRS);
+    while (tail.length > 0 && tail.join(",").length > PROVENANCE_MAX_CHARS) tail.shift();
+    const value = tail.join(",");
+    return value.length === 0 ? undefined : value;
+}
+
+/** The raw source kind for one host message. A user-role message without a
+ *  source is a derived wrapper, never a human turn. */
+function provenanceOf(m: object): string | null {
+    const source = (m as { source?: unknown }).source;
+    const kind = source === null || typeof source !== "object" ? undefined : (source as { kind?: unknown }).kind;
+    return typeof kind === "string" && kind.length > 0 && kind.length <= PROVENANCE_MAX_KIND_CHARS ? kind : null;
+}
+
+/** #5418 v3 watermark-capture variant of hostMsgIdsOf: per-slot instead of
+ *  all-or-nothing. Hosts compress/rewrite histories, so one id-less element
+ *  (native-compaction summary, persona sidecar) must NOT poison its
+ *  neighbours' ids — unknown slots ride the "?" placeholder and stay in
+ *  position (order is the binding carrier, #11). */
 function pfSlotIdsOf(messages: unknown): string[] | undefined {
     if (!Array.isArray(messages) || messages.length === 0) return undefined;
     const out: string[] = [];
     for (const m of messages) {
-        let id: unknown = m === null || typeof m !== "object" ? undefined : (m as { id?: unknown }).id;
-        if (typeof id !== "string" || id.length === 0 || id.length > 512 || id.startsWith("acp_summary_") || /[\s\p{C}]/u.test(id)) {
-            return undefined; // F2: any hole ⇒ whole table absent, never a "?" slice
-        }
-        out.push(id);
+        const id = m !== null && typeof m === "object" ? usableHostMsgId((m as { id?: unknown }).id) : undefined;
+        out.push(typeof id === "string" ? id : pfChannel.PF_SLOT_UNKNOWN);
     }
     return out;
 }
@@ -1622,13 +1706,12 @@ export const _pfSlotIdsOfForTest = pfSlotIdsOf;
 /** Re-enter the dispatch scope on every iterator advance: generator bodies
  *  resume in the consumer's dynamic context, so each `next()` must run the
  *  adapter's continuation (its awaits, and any fetches it starts) inside the
- *  same scope the dispatch carried. Each boundary also clears the inherited
- *  fetch-chain re-entry state (#5614) via runLlmDispatch. */
-function wrapScopedIterable<T>(iter: AsyncIterable<T>, scope: LlmDispatchScope): AsyncIterable<T> {
+ *  same scope the dispatch carried. Eager adapter work runs there too. */
+function scopedStream<T>(next: () => AsyncIterable<T>, run: <R>(operation: () => R) => R): AsyncIterable<T> {
+    const iter = run(next);
     return {
         [Symbol.asyncIterator]: () => {
-            const it = runLlmDispatch(scope, () => iter[Symbol.asyncIterator]());
-            const run = <R>(op: () => Promise<R>): Promise<R> => runLlmDispatch(scope, op);
+            const it = run(() => iter[Symbol.asyncIterator]());
             return {
                 next: () => run(() => it.next()),
                 return: (value?: unknown) => run(() => it.return !== undefined ? it.return(value as never) : Promise.resolve({ done: true, value: value as T })),
@@ -1659,7 +1742,7 @@ function attributionOf(ctx: PluginContext): GateAttribution {
             noticedScopedAttribution = true;
             persistClientEvent("bili-native-dsh: llm/stream attribution active — session id rides the request object (#4082)");
         }
-        return { state: "ok", sid: scoped.sid, purpose: scoped.purpose };
+        return { state: "ok", sid: scoped.sid, purpose: scoped.purpose, compactionOrigin: scoped.compactionOrigin, provenance: scoped.provenance };
     }
     try {
         const init = ctx.agents?.currentInitiator?.();
@@ -2535,14 +2618,35 @@ export async function apply(ctx: PluginContext): Promise<void> {
     // always call next() and faithfully pass the iterable through — a
     // listener that drops it would cut the stream (same discipline as the
     // first-party checkpoint-policy plugin). Dispatches WITHOUT a sessionId
-    // (auto-review's agentless lane) pass through untouched and keep riding
-    // the existing attribution ladder (ambient → negotiated recall).
+    // (auto-review's agentless lane) keep riding the existing attribution
+    // ladder (ambient → negotiated recall).
+    let timeSessions: PluginContext["sessions"];
     if (typeof ctx.inject === "function" && typeof ctx.on === "function") {
+        ctx.inject(["sessions"], (sub) => {
+            const service = sub.sessions;
+            timeSessions = service;
+            sub.effect?.(() => () => { if (timeSessions === service) timeSessions = undefined; });
+        });
         const onEvent = ctx.on.bind(ctx);
+        let compactionSessions: PluginContext["sessions"];
+        ctx.inject(["sessions"], (sub) => {
+            const sessions = sub.sessions;
+            compactionSessions = sessions;
+            sub.effect?.(() => () => {
+                if (compactionSessions === sessions) compactionSessions = undefined;
+            }, "bili: compaction session lookup");
+        });
         ctx.inject(["llm"], () => {
             onEvent("llm/stream", (options: { sessionId?: unknown; messages?: unknown; purpose?: unknown; provider?: unknown; model?: unknown }, next: () => AsyncIterable<unknown>) => {
                 const sid = typeof options?.sessionId === "string" && options.sessionId.length > 0 ? options.sessionId : undefined;
-                if (sid === undefined) return next();
+                if (sid === undefined) {
+                    const parent = dispatchScope.getStore();
+                    if (parent?.compactionOrigin === undefined) return next();
+                    // A nested agentless dispatch keeps its existing routing
+                    // context, but cannot claim the parent's compaction/start.
+                    const scope = { ...parent, compactionOrigin: undefined };
+                    return scopedStream(next, op => dispatchScope.run(scope, op));
+                }
                 // #4491: capture the host message ids riding the same options
                 // — undefined (all-or-nothing) when any message lacks a usable
                 // id, so sidecar shapes degrade to id-less turns.
@@ -2555,12 +2659,8 @@ export async function apply(ctx: PluginContext): Promise<void> {
                 // (dsh sets it on every auxiliary call; conversation leaves it
                 // unset). Absent/odd values simply stay off the turn.
                 const purpose = typeof options?.purpose === "string" && options.purpose.length > 0 && options.purpose.length <= 64 && /^[\x21-\x7e]+$/.test(options.purpose) ? options.purpose : undefined;
-                // Size the dispatch against the model IT streams to (auxiliary
-                // calls may use another model than the session header names).
-                // GenerateOptions declares provider + model at the top level.
-                const modelTarget = normalizeModelTarget(options?.provider, options?.model)
-                    ?? sessionModelTargetOf(ctx) ?? globalModelTarget(modelInfo.services);
-                const scope: LlmDispatchScope = { sid, msgIds: hostMsgIdsOf(options?.messages), nativeCompaction: native, conversationId, auxiliary, messages: options?.messages, purpose, modelTarget };
+                const scope: LlmDispatchScope = { sid, msgIds: hostMsgIdsOf(options?.messages), nativeCompaction: native, conversationId, auxiliary, messages: options?.messages, provenance: msgProvenanceHeaderOf(options?.messages), purpose };
+                if (purpose === "compaction") scope.compactionOrigin = currentCompactionOrigin(compactionSessions, sid);
                 // #5403/#5418 v3: feed the per-slot id sequence into the
                 // watermark channel (the fetch chokepoint emits count +
                 // tail-ids; core = pf-channel.ts) — F2 ruling: ONE id-less
@@ -2571,18 +2671,10 @@ export async function apply(ctx: PluginContext): Promise<void> {
                 if (!native) pfChannel.pfCaptureIds(conversationId, pfSlotIdsOf(options?.messages));
                 // next() may start the adapter's fetch eagerly (inside this
                 // call), and lazy continuations resume on each advance —
-                // runLlmDispatch covers the former, wrapScopedIterable the
-                // latter; each also clears inherited fetch-chain re-entry
+                // runLlmDispatch covers both and clears inherited fetch-chain re-entry
                 // state so a new operation never looks like mid-descent
                 // re-entry (#5614).
-                // A model's first dispatch would otherwise fetch before its
-                // window resolved and go out without it; wait (bounded) first.
-                const pending = refreshModelInfo(register.base ?? state.origin, modelTarget);
-                const stream: () => AsyncIterable<unknown> = pending === undefined ? next : async function* () {
-                    await pending;
-                    yield* next();
-                };
-                return runLlmDispatch(scope, () => wrapScopedIterable(stream(), scope));
+                return scopedStream(next, op => runLlmDispatch(scope, op));
             });
         });
     }
@@ -3184,8 +3276,23 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // the header alone and keys declared main traffic on the raw session
         // id (no persona-order ladder); the sentinel itself is not a side.
         const declaredPurpose = attr.purpose ?? "conversation";
+        const dispatch = dispatchScope.getStore();
+        if (compactionGenerationIsolation() && dispatch?.sid === sid && !dispatch.nativeCompaction &&
+            declaredPurpose === "conversation" && dispatch.msgIds?.length && dispatch.conversationId === headers["x-bili-plugin-conversation"]) {
+            headers["x-bili-dsh-generation-owner"] = sid;
+        }
         const purposeHeader = asciiHeaderValue(declaredPurpose);
         if (purposeHeader !== undefined) headers["x-bili-plugin-purpose"] = purposeHeader;
+        if (attr.compactionOrigin !== undefined) headers[DSH_COMPACTION_ORIGIN_HEADER] = attr.compactionOrigin;
+        // The anchor-provenance digest: the one place the host's real
+        // user-vs-injection distinction survives to the server (serialize.ts
+        // drops source before the body leaves). Only a fully printable ASCII
+        // value under the byte budget is stamped — anything else means the
+        // server sees no header and falls back to the marker classifiers.
+        const provenance = attr.provenance;
+        if (provenance !== undefined && provenance.length <= PROVENANCE_MAX_CHARS && /^[\x21-\x7e]+$/.test(provenance)) {
+            headers["x-bili-msg-provenance"] = provenance;
+        }
         // #3370: the incremental-turn marker (and, since #3329, the turn id)
         // is no longer stamped here — a closure-level armed flag shared by
         // every session raced concurrent requests across the awaited
@@ -3220,6 +3327,18 @@ export async function apply(ctx: PluginContext): Promise<void> {
         return effectiveContextWindow(ctx);
     };
 
+    state.httpRequestHeaders = (target, headers) => {
+        const base = toolsOwner?.messageTimesBase;
+        const scope = dispatchScope.getStore();
+        if (!base || register.base !== base || !target.startsWith(`${base}/`) || !scope?.msgIds
+            || headers["x-bili-plugin-purpose"] !== "conversation" || headers["x-bili-plugin-conversation"] !== scope.sid) return;
+        try {
+            const times = dshEventTimeHeader(timeSessions?.get?.(scope.sid), scope.sid, scope.messages, scope.msgIds);
+            if (times !== undefined) return { [DSH_MESSAGE_TIMES_HEADER]: times };
+        } catch {
+            // A disposed session or older service leaves the regular first-seen time in place.
+        }
+    };
     // #2399: fork-child adoption runs before headersFor stamps the child's
     // first plugin request — the proxy then binds the replayed prefix to the
     // adopted parent state on that very request instead of starting fresh.

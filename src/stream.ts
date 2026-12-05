@@ -4,8 +4,8 @@ import { loadConfigFile, resolveMessageTimestamps } from "./config.js";
 import { excludeDeadRefRanges, handleAcpStatus, liveCompressionRanges } from "./acp-status.js";
 import { filterDeadRanges } from "./dead-ranges.js";
 import { handleAcpCache, prefixTokensBeforeRef, recordCacheFoldsFromBlocks } from "./cache-ledger.js";
-import { type Session, hasRefLedgerConflict, cacheBlockContent, markDirty, residentPressure, scrubTurnSeparatorIds, statusInputBaseline, truncatedUpstreamOf, withoutTurnSeparators } from "./session.js";
-import { COMPRESS_TOOL_NAME, parseCompressInput, ABSORB_TOOL_NAME, type ParsedRange, READ_ORIGINAL_IMAGE_TOOL_NAME } from "./compress-tool.js";
+import { COMPRESS_LOOP_KEY, FAIL_STREAK_KEY, type Session, cacheBlockContent, markDirty, residentPressure, scrubTurnSeparatorIds, statusInputBaseline, truncatedUpstreamOf, withoutTurnSeparators } from "./session.js";
+import { COMPRESS_TOOL_NAME, parseCompressInput, ABSORB_TOOL_NAME, type ParsedRange } from "./compress-tool.js";
 import { effectiveAbsorbConfig, executeAbsorb, isProxyToolFor } from "./absorb.js";
 import { recordCompressCommit } from "./context-analysis.js";
 import { executeSearchContextTarget, resolveDecompress } from "./decompress-shared.js";
@@ -27,6 +27,7 @@ import { AUTO_FOLD_MIN_BENEFIT_TOKENS } from "./external-summary-settings.js";
 import { executeProxyToolAsync } from "./loop/core.js";
 import { NUDGE_CREDIT_ROUNDS, unpromptedGateOf } from "./unprompted-gate.js";
 import { describeUncoveredRuns, formatProtectedMassCompact, PROTECTED_MASS_RENDER_FLOOR, shortTokenCount, uncoveredAudit } from "./uncovered.js";
+import { supersededRefRejection } from "./superseded-refs.js";
 
 export type RewriteCtx = {
     core: CompressionCore;
@@ -175,8 +176,9 @@ function reversedRanges(ranges: ParsedRange[]): ParsedRange[] {
 // call 7x over ~13 min while usage climbed 76%→89%). Track recent failed
 // specs per session and escalate on repeat instead of echoing the plain gate
 // error again. Stored on metadata (persisted) so the streak survives LRU
-// eviction/reload; stale keys after a ref reset are harmless (no match).
-const FAIL_STREAK_KEY = "compressFailKeys";
+// eviction/reload; stale keys after a ref reset are harmless (no match). The
+// key NAME is defined in session.ts (#5984) so the rebase reset can clear it
+// too — imported above; only the cap is stream-local.
 const FAIL_STREAK_CAP = 5;
 function normalizedSpecKey(ranges: ParsedRange[]): string {
     return ranges
@@ -225,8 +227,9 @@ function compressFailOccurrencesOf(session: Session, key: string): number {
 // design (config-surface discipline, cf. DEGENERATE_FOLD_COVERAGE). Disarm is
 // success or 10 min of quiet — refs keep advancing DURING the loop (each
 // failed round appends messages), so a frontier-based decay would disarm
-// mid-loop and be defeated the same way.
-const COMPRESS_LOOP_KEY = "compressFailStreak";
+// mid-loop and be defeated the same way. The key NAME is defined in session.ts
+// (#5984) so the rebase reset can clear it too — imported above; threshold and
+// decay are stream-local.
 const COMPRESS_LOOP_THRESHOLD = 3;
 const COMPRESS_LOOP_DECAY_MS = 10 * 60 * 1000;
 // #7300: a success only discharges the breaker when it is a SUBSTANTIAL fold.
@@ -237,6 +240,24 @@ const COMPRESS_LOOP_DECAY_MS = 10 * 60 * 1000;
 // "compression is working" — it must not reset the strikes. Hardcoded by
 // design (config-surface discipline, same as COMPRESS_LOOP_THRESHOLD above).
 const COMPRESS_LOOP_DISCHARGE_MIN_TOKENS = 500;
+
+// #5984: how long after a native-compaction rebase a stale-ref compress failure
+// is attributed to the proxy (its own rebase killed every pre-rebase ref the
+// model still carries in its persisted history) rather than to the model. While
+// the session sits inside this window, a stale-ref failure does NOT advance the
+// model-failure breaker — otherwise the inevitable re-anchor round-trips arm a
+// hard-stop that then scrubs the very acp_status recovery that would let the
+// model out. Hardcoded by design like COMPRESS_LOOP_* (config-surface
+// discipline); generous enough for a slow model working through stale history,
+// bounded so a genuine post-rebase loop still arms once the grace elapses.
+const REBASE_STALE_GRACE_MS = 30 * 60 * 1000;
+function withinRebaseGrace(session: Session): boolean {
+    // nativeCompactionAt is set ONLY by resetSessionCompression (which runs in
+    // reconcileNativeCompactionBoundary), so a number here is a reliable
+    // "recently rebased" marker — no other path writes it.
+    const at = session.metadata.nativeCompactionAt;
+    return typeof at === "number" && Date.now() - at <= REBASE_STALE_GRACE_MS;
+}
 
 type CompressLoopStreak = { n: number; lastAt: number; cause?: string; rescued?: boolean };
 
@@ -398,21 +419,40 @@ const RETURN_TO_TASK_SUFFIX = " This failure only concerns the compress call. Re
  *  success×1 → fail×N" loop can still arm the breaker). The pause paragraph
  *  branches on the failure cause (#2432): substrate-destruction gets the
  *  single-recovery-step wording, everything else keeps the verbatim loop-noise
- *  paragraph. */
-function noteCompressLoopFailure(ctx: RewriteCtx, specLabel: string, errs?: string, forcedCause?: string): string {
+ *  paragraph.
+ *  #5984: a stale-ref failure inside the post-rebase grace window is
+ *  proxy-caused (bili itself rebased, killing the model's retained refs) and is
+ *  NOT counted against the model breaker — it returns "" so the non-armed
+ *  recovery hints (rebaseNote + currentRefsSnapshot + acp_status guidance) stay
+ *  visible until one SUBSTANTIAL success clears everything (#7300). Exported for
+ *  direct testing. */
+export function noteCompressLoopFailure(ctx: RewriteCtx, specLabel: string, errs?: string, forcedCause?: string): string {
     const now = Date.now();
+    // #2432: derive the cause FIRST so the #5984 rebase-grace exemption below
+    // can branch on it. A cause only ever moves forward: an unknown-cause
+    // failure keeps the last known verdict rather than erasing it. #3126:
+    // host-side gates that know their own verdict before the kernel runs pass
+    // it as forcedCause — deriving it from kernel error text would misattribute
+    // a gate refusal to content.
+    const freshCause = forcedCause ?? (errs !== undefined ? compressFailureCause(errs, ctx.session) : "");
+    // #5984: a native-compaction rebase invalidates every pre-rebase ref the
+    // model still carries in its own persisted history, so the staleness is the
+    // proxy's own doing, not the model's. While the session sits in the
+    // post-rebase grace window, do NOT advance the model-failure breaker for it:
+    // returning "" leaves the non-armed hint cluster (rebaseNote +
+    // currentRefsSnapshot + the kernel's acp_status guidance) visible until one
+    // SUBSTANTIAL success clears everything (#7300). acp_status independently
+    // surfaces the rebase via nativeCompactionBoundary, so it does not depend on
+    // this streak to know the refs changed. Non-stale causes (parse / covered /
+    // content-changed) are unaffected and still count even right after a rebase.
+    if (freshCause.startsWith("stale-ref") && withinRebaseGrace(ctx.session)) {
+        ctx.log(`[info: compress-loop] stale-ref failure within ${REBASE_STALE_GRACE_MS / 60000} min of a native-compaction rebase — counted as proxy-caused, model breaker not advanced`);
+        return "";
+    }
     let streak = readCompressLoopStreak(ctx.session);
     if (streak && now - streak.lastAt > COMPRESS_LOOP_DECAY_MS) streak = undefined;
     if (streak && (streak.cause === "external-summary") !== (forcedCause === "external-summary")) streak = undefined;
     const n = (streak?.n ?? 0) + 1;
-    // #2432: persist the failure cause on the streak so surfaces OUTSIDE the
-    // receipt (acp_status) can react to a substrate/stale-ref verdict at n=1
-    // instead of waiting for the third failure to arm the breaker. A cause
-    // only ever moves forward: an unknown-cause failure keeps the last known
-    // verdict rather than erasing it. #3126: host-side gates that know their
-    // own verdict before the kernel runs pass it as forcedCause — deriving it
-    // from kernel error text would misattribute a gate refusal to content.
-    const freshCause = forcedCause ?? (errs !== undefined ? compressFailureCause(errs, ctx.session) : "");
     const cause = freshCause !== "" ? freshCause : streak?.cause;
     // #8193: the one-shot rescue permission is per armed STREAK — a reset
     // (decay / cause flip) rebuilt `streak` to undefined above, so the flag
@@ -1306,99 +1346,10 @@ export function findVisibleStubResubmissions(ctx: RewriteCtx, ranges: ParsedRang
     return hits;
 }
 
-/** #4316 layer 3 PR3/3, #4797 rework: resolve a compress call's refs
- *  against the CURRENT live map first, the superseded map second, and refuse
- *  only genuinely-dead cites.
- *
- *  The original span-scan refused any range with a superseded KEY anywhere
- *  between its endpoints — but the restamp's vacated numbers can be handed to
- *  other messages as seq+1 targets in the same sweep, so in a dense space a
- *  superseded key is routinely ALSO the live ref of a different message
- *  (exactly the numbers acp_status advertises). That made the guard reject
- *  every advertised range and dead-loop the session: "call acp_status" →
- *  status lists the same live numbers → refused again — the proxy's own
- *  preflight rescue included (#4797).
- *
- *  Resolution ladder, per ENDPOINT (span folding is endpoint-defined; the
- *  interior number scan only manufactured false hits):
- *  1. live in the current map → keep as-is (collision-band artifact, the
- *     common case for numbers straight out of acp_status / the nudge);
- *  2. superseded key (genuinely vacated) → identity-preserving translation
- *     oldRef → rawId → the same message's current ref — a model citing a
- *     number it saw BEFORE the restamp folds the SAME messages, never the
- *     new owner of that number;
- *  3. neither → leave to the kernel's boundary-not-found handling.
- *  Refusal only when an endpoint is a superseded key whose translation
- *  dead-ends (the message lost its mapping entirely — an honest stale cite).
- *
- *  Residual hazard (#5199): kernels from #5196 onward retire every seat a
- *  mover vacates into its own seq+1 (slot retirement), so no FRESHLY stamped
- *  number ever names two messages. Sessions whose restamp PREDATES #5196,
- *  however, still carry the ambiguity in their persisted superseded map — a
- *  number that is live for one message yet the recorded old label of another.
- *  For those, case 1 applies a resent pre-restart call to the CURRENT owner
- *  while the model meant the old one, returning success. Live-first stays the
- *  accepted resolution (rejecting dead-loops like #4797; translating to the
- *  old owner would mistranslate legitimate post-restamp cites). Until such
- *  legacy sessions are re-aligned the application is no longer silent:
- *  dualIdentity below names every such ref so callers log it. */
-interface SupersededResolution<T extends { startRef: string; endRef: string } = { startRef: string; endRef: string; summary: string }> {
-    rejection: string | null;
-    translatedRanges: T[];
-    translated: number;
-    /** #5199: refs that are LIVE for one message while still the recorded old
-     *  label of ANOTHER (the restamp re-issued an already-issued number). The
-     *  live-first resolution applies to the current owner — callers log these
-     *  so a replayed pre-restart citation is diagnosable instead of silent. */
-    dualIdentity: string[];
-}
-
-export function supersededRefRejection<T extends { startRef: string; endRef: string }>(
-    ranges: T[],
-    session: Session,
-): SupersededResolution<T> {
-    const superseded = session.restampSuperseded;
-    const out: SupersededResolution<T> = { rejection: null, translatedRanges: [], translated: 0, dualIdentity: [] };
-    if (!superseded || superseded.size === 0) {
-        out.translatedRanges = ranges.map((r) => ({ ...r }));
-        return out;
-    }
-    const byRef = session.state.messageRefs?.byRef ?? {};
-    const byRaw = session.state.messageRefs?.byRaw ?? {};
-    const dead: string[] = [];
-    const dualIdentity = new Set<string>();
-    const resolveEndpoint = (ref: string): string => {
-        const liveOwner = byRef[ref];
-        if (liveOwner !== undefined) {
-            // #5199: live AND still the recorded old label of another message —
-            // the restamp issued this number twice. Live-first wins (the
-            // accepted trade); record it so the caller can log the application.
-            const oldOwner = superseded.get(ref);
-            if (oldOwner !== undefined && oldOwner !== liveOwner) dualIdentity.add(ref);
-            return ref;
-        }
-        const rawId = superseded.get(ref);
-        if (rawId === undefined) return ref;
-        const next = byRaw[rawId];
-        if (typeof next === "string" && next !== ref && byRef[next] === rawId) {
-            out.translated++;
-            return next;
-        }
-        dead.push(ref);
-        return ref;
-    };
-    out.translatedRanges = ranges.map((range) => ({
-        ...range,
-        startRef: resolveEndpoint(range.startRef),
-        endRef: resolveEndpoint(range.endRef),
-    }));
-    out.dualIdentity = [...dualIdentity];
-    if (dead.length === 0) return out;
-    const listed = dead.slice(0, 5).join(", ");
-    const more = dead.length > 5 ? ` (+${dead.length - 5} more)` : "";
-    out.rejection = `ref(s) ${listed}${more} were re-numbered by the ledger alignment and no longer resolve to a live message. Re-read the current labels with acp_status and re-issue.`;
-    return out;
-}
+// #5049 item 4: supersededRefRejection (imported above) lives in
+// ./superseded-refs.ts so the decompress range path can share it without an
+// import cycle; re-exported for the existing import sites.
+export { supersededRefRejection };
 
 // #5683: out-of-bounds gate helpers. The recommendation set a compress call may
 // cover is judged by COVERAGE over message-ref indices: every index of a
@@ -2075,7 +2026,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                 cacheBlockContent(ctx.session, b.blockId, {
                     one: sameView ? null : { text: one.text, count: one.count },
                     full: { text: full.text, count: full.count },
-                });
+                }, { messages: contentSource, ids: b.effectiveMessageIds });
             }
         }
         // #1995 review ④ host-side image-note footer + the #2748 net-benefit

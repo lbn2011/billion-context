@@ -5,12 +5,12 @@ import { recordNudgeInject } from "../cache-ledger.js";
 import { coreToOpenai, injectOpenaiSystem, openaiToCore, type BiliMessage, type OpenAIMessage, type OpenAIRequestBody, type OpenAITool } from "acp-kernel/wire";
 import type { CompressReasoningConfig } from "../reasoning-drop.js";
 import type { ProxyOptions } from "../config.js";
-import { effectivePromptCacheRouting } from "../config.js";
+import { effectivePromptCacheRouting, resolveStrictReasoningEcho } from "../config.js";
 import { currentCalibrationFactor, hardenOpenaiAssistantContent, systemToUser } from "../util.js";
 import { conversationHeaderSource, resolveRelayAffinityPck } from "../session-id.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER, applyMsgSeqStamps, incomingSeqsOf, validateMsgSeqs, wirePinGroups } from "../msgid-pin.js";
-import { pluginAgentHeader, reconcilePluginFoldCallIds } from "../plugin.js";
-import { applyReasoningDrop, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, noteRebasePricing, postRebaseTokenCount, nudgeDiagLogLevel, planReasoningDrop, reapOrphansLogged, resolveKnownOutputCeiling, runNudgeDecision, stripKernelSummaries, warnDroppedOpenaiParts, warnReasoningPairs, type Prepared } from "../server.js";
+import { applyDshEventTimes, pluginAgentHeader, reconcilePluginFoldCallIds } from "../plugin.js";
+import { applyReasoningDrop, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, kernelTokenCountSource, planReasoningDrop, reapOrphansLogged, resolveKnownOutputCeiling, runNudgeDecision, stripKernelSummaries, warnDroppedOpenaiParts, warnReasoningPairs, type Prepared } from "../server.js";
 import { isSubagentPrompt } from "../session-title.js";
 import { recordNudgeObservation } from "../context-analysis.js";
 import { yieldToEventLoop } from "../yield-loop.js";
@@ -66,10 +66,8 @@ interface EgressRecordSourceMsg {
 }
 import { rebuildCoreFromLog, rebuildOutboundFromLog } from "../storage/egress-serve.js";
 import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, stampEgressRids } from "./egress-lane-io.js";
-import { EgressConcurrentWriteError, EgressStateCorruptError } from "../storage/egress-state.js";
-import { DeltaReanchorError, PF_TAIL_IDS_HEADER, evaluateDeltaResend, evaluateWatermarkFastpath, finalizeWatermarkTurn, parseTailIdsForPin, stampOnlyWatermarkTurn, type FastpathHit, type FastpathOutcome } from "./fastpath.js";
-import { evaluateWatermarkV6, finalizeWatermarkV6, FastpathV6IdentityFault, PF_SESSION_HEADER, watermarkV6DebugState, type V6Outcome } from "./fastpath-v6.js";
-import { activeBlocksSignature, boundCoveredPositions, bumpAuditTick, commitRenderCapture, renderPlaneGate, spliceOutboundRows, verifyRenderWindow, type RenderCaps, type RenderGateDecision, type RenderWorld } from "./fastpath-v6-render.js";
+import { EgressConcurrentWriteError, EgressInvariantError } from "../storage/egress-state.js";
+import { DeltaReanchorError, PF_TAIL_IDS_HEADER, evaluateDeltaResend, evaluateWatermarkFastpath, finalizeWatermarkTurn, parseTailIdsForPin, type FastpathHit, type FastpathOutcome } from "./fastpath.js";
 import { collectRequestIds, probeRequestMembership } from "../request-membership.js";
 
 /** #7398: put the conversation array back into a body whose parse handle.ts
@@ -210,6 +208,14 @@ export async function prepareOpenai(
     // core.processTurn — see planReasoningDrop for why the post-turn view is
     // too late (the kernel hides consumed call+result pairs inside it).
     let reasoningPlan = new Set<string>();
+    // #5257: operator strict-echo verdict (providers.<url>.models.<m>
+    // .strictReasoningEcho / providers.<url>.strictReasoningEcho) — passed to
+    // every isStrictReasoningEcho below so a gateway whose schema rejects the
+    // injected reasoning_content field (Mistral 422) can opt out; undefined =
+    // the static /deepseek/ detection applies unchanged.
+    const strictEchoConfigured = resolveStrictReasoningEcho(opts.routes, billingUpstream ?? upstreamOrigin, modelIdOf(parsed));
+    let attachedRetrievals: PendingRetrieval[] = [];
+    let attachedRetrievalNoteIds: string[] = [];
     let originalMessages: CoreMessage[] = [];
     let judgeBaseline: readonly CoreMessage[] | undefined;
     let nudge: NudgeDecision | undefined;
@@ -352,7 +358,7 @@ export async function prepareOpenai(
     // #7064 §8: hoisted so the end-of-prepare response-header block can stamp
     // the pin-mode signal (stage 0 runs inside the try below).
     let s0PinMode: "full" | "incremental" | null = null;
-    // Envelope identity for the egress_debug ids plane (discussions/7978) — hoisted
+    // Envelope identity for the eg_debug ids plane (discussions/7978) — hoisted
     // the same way; `env` itself is scoped to the try.
     let envDebug: { cmd: "create" | "append"; anchorId?: string; entries: number } | undefined;
     try {
@@ -520,6 +526,7 @@ export async function prepareOpenai(
         s0PinMode = s0.pinMode;
         if (s0.pinned !== null) {
             msgs = s0.pinned;
+            applyDshEventTimes(msgs, session, req.headers);
             originalMessages = msgs;
         }
         // #7064 D3 (尾锚常活): the stage-0 cursor may have advanced BEFORE
@@ -799,7 +806,7 @@ export async function prepareOpenai(
         // #3222: BEFORE processTurn — its hide-compress-calls node removes
         // inactive call+result pairs inside, which would strip the anchors
         // this pass needs (the leak applies to the bare name too).
-        reasoningPlan = planReasoningDrop(renderMsgs, reasoning, isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed)));
+        reasoningPlan = planReasoningDrop(renderMsgs, reasoning, isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed), strictEchoConfigured));
         // #4528: processTurn is the largest single synchronous pass over the
         // resent history; yield before it so UI/API requests that queued during
         // this turn are served, not frozen behind the whole turn.
@@ -810,52 +817,11 @@ export async function prepareOpenai(
         // nudge-carrying request rolls the cadence back to pre-turn (lane
         // mirror of the anthropic-lane fix).
         nudgeStampsBefore = nudgeStampsOf(session);
-        // #5664: green-gated hit rounds run the BOUNDED kernel pass here —
-        // last F frozen cores (hydrated from the identity ledger by absolute
-        // pos) + this turn's new cores, over a SCRATCH state clone. Live-state
-        // sync defers to the next full pass (audit cadence ≤ PF_RENDER_AUDIT_EVERY
-        // bounds every deferred quantity); refs/rules minted inside the clone
-        // merge back below. ANY throw → legacy full pass this turn (P7: disk
-        // is truth, mirrors are caches).
-        const turn = (() => {
-            if (renderFast !== null && wpHit !== undefined) {
-                try {
-                    const posFrom = renderFast.maxPos - renderFast.F + 1;
-                    const winCoresJson = getStore().pfHydrateWindow(renderFast.sid, posFrom, renderFast.maxPos);
-                    const frozenCores: CoreMessage[] = [];
-                    for (let p = posFrom; p <= renderFast.maxPos; p++) {
-                        const rawJson = winCoresJson.get(p);
-                        if (rawJson === undefined) throw new Error(`window-core gap at pos ${p}`);
-                        // A ledger element may carry MULTIPLE cores (system/
-                        // content split) — flatten per fastpath-v6's own
-                        // loader semantics and re-stamp wireIndex from pos.
-                        const arr = JSON.parse(rawJson) as CoreMessage[];
-                        for (const c of arr) frozenCores.push(Object.assign(c, { wireIndex: p }));
-                    }
-                    const scratch = structuredClone(session.state);
-                    const t = core.processTurn({ messages: [...frozenCores, ...wpHit.windowCores], state: scratch, config: loopConfig, tokenCount, tokenCountSource, renderTags: renderStrategy });
-                    const liveRefs = session.state.messageRefs as unknown as { byRaw: Record<string, string>; byRef: Record<string, string> };
-                    const srcRefs = scratch.messageRefs as unknown as { byRaw: Record<string, string>; byRef: Record<string, string> };
-                    for (const [k, v] of Object.entries(srcRefs.byRaw)) if (!(k in liveRefs.byRaw)) liveRefs.byRaw[k] = v;
-                    for (const [k, v] of Object.entries(srcRefs.byRef)) if (!(k in liveRefs.byRef)) liveRefs.byRef[k] = v;
-                    for (const r of scratch.rules ?? []) if (!(session.state.rules ?? []).some((x) => x.id === r.id)) (session.state.rules ??= []).push(r);
-                    session.state.nextRuleId = Math.max(session.state.nextRuleId ?? 1, scratch.nextRuleId ?? 1);
-                    return t;
-                } catch (err) {
-                    // Identity-plane faults are deterministic 400s — a
-                    // retry-pass over them would turn fail-fast into
-                    // retry-pass (review P2-6); everything else falls back.
-                    if (err instanceof FastpathV6IdentityFault) throw err;
-                    log("warn", `[${sessionId}] #5664 render window pass failed (${String(err)}) — legacy full pass this turn`);
-                    renderFast = null;
-                }
-            }
-            return core.processTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, tokenCountSource, renderTags: renderStrategy });
-        })();
-        if (renderFast === null) {
-            session.state = turn.state;
-        }
-        applyFoldTaintToTurn(turn, session, log, sessionId);
+        // #8136: kernel sees the overflow arm as usage-grade (estimate-hold
+        // would delay the rescue action); the display stamp below keeps the
+        // arm's own provenance.
+        const turn = core.processTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, tokenCountSource: kernelTokenCountSource(tokenCountSource), renderTags: renderStrategy, contentStore: contentStoreOf(session) });
+        session.state = turn.state;
         const nudgeHeldAfterReject = session.transient?.nudgeHeldAfterReject === true;
         if (nudgeHeldAfterReject) restoreNudgeStamps(session, nudgeStampsBefore);
         // In-request ledger flush: the transcript up to THIS user message is
@@ -1191,6 +1157,7 @@ export async function prepareOpenai(
                     if (err instanceof EgressInvariantFaultError) {
                         throw err;
                     }
+                    if (err instanceof EgressInvariantError) throw err; // H+UD write-time invariant: loud 5xx, the stamped history survives intact (#8098)
                     egressServedFromLog = false;
                     if (err instanceof EgressStateCorruptError) egressLogCorrupt = true;
                     log("warn", `[${sessionId}] egress-serve rebuild failed — legacy kept: ${String(err)}`);
@@ -1205,10 +1172,8 @@ export async function prepareOpenai(
 
         // ONLY the static compress prompt goes into the system message — the
         // system prompt is the prefix-cache anchor and must be byte-stable
-        // across turns. The nudge (which changes every turn: token count,
-        // growth %, dynamic example) is appended as a trailing user message
-        // instead, mirroring pai-acp's design. Putting the nudge in system
-        // would invalidate the cache every turn.
+        // across turns. Dynamic compression guidance follows the conversation as
+        // a developer instruction so the client owns the last user message.
         // sysParts was computed above (seg 4b serve decision needs it).
         rebuiltMessages = injectOpenaiSystem(rebuiltMessages, sysParts);
         if (sysNotes.length > 0) {
@@ -1219,12 +1184,11 @@ export async function prepareOpenai(
         if (injectTools) {
             toolsOut = injectOpenaiTool(parsed.tools, [...(absorbActive ? [absorbTools.openai] : []), ...(rulesActive ? [RULE_TOOL_OPENAI] : []), ...(imageRescaleToolArmed(session) ? [READ_ORIGINAL_IMAGE_TOOL_OPENAI] : []), ...(blockOpsActive ? blockOps.openai : [])], surface?.toolPrompts, externalSummaryEnabled(config));
         }
-        // Nudge as a separate trailing user message (cache-friendly). Injected
+        // The nudge stays at the tail of the request for prefix-cache reuse. Injected
         // in BOTH modes (#451): plugin agents supply the ACP tools but have no
         // nudge channel of their own, so this proxy-side nudge is the proactive
-        // trigger (preflight alone fires only at the hard limit). Ephemeral user
-        // message — not persisted, never enters the agent's re-sent history,
-        // prefix-cache-anchor safe.
+        // trigger (preflight alone fires only at the hard limit). The instruction
+        // is ephemeral and does not enter the agent's re-sent history.
         if (willInjectNudge && turn.nudge) {
             // #2228: model-decided timing (see prepareAnthropic for the policy):
             // gentle/over-limit T1 arms ask the model first; EMERGENCY and
@@ -1240,8 +1204,8 @@ export async function prepareOpenai(
                     const rendered = renderHostNudgeText(turn.nudge, acpStandingText, prompts, surface?.nudgeSections, "openai");
                     const renderedWithPayload = rendered.text;
                     if (rendered.text) {
-                        const wireText = withBreakerRescueSuffix(session, withNudgeNotes(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), acpStandingText, externalSummaryEnabled(config), visibilityMarkers));
-                        rebuiltMessages = [...rebuiltMessages, { role: "user", content: wireText }];
+                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers));
+                        rebuiltMessages = [...rebuiltMessages, { role: "developer", content: wireText }];
                         nudgeOutcome = "injected";
                         emitNudgeInjected({ sessionId, protocol: "openai", kind: "fallback", text: wireText, ts: Date.now(), ...nudgeMeta });
                     } else {
@@ -1254,8 +1218,8 @@ export async function prepareOpenai(
                 const ranges = turn.nudge.compressibleRanges ?? [];
                 // Mirror the post-try strict-echo repair on the stable prefix so
                 // the side call's bytes match the main request's cache line.
-                const stable = normalizeStrictEchoReasoning([...rebuiltMessages], isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed)), log, sessionId);
-                const sideBody: Record<string, unknown> = { ...parsed, messages: [...stable, { role: "user", content: buildDecisionPrompt(ranges) }], tools: toolsOut as OpenAITool[] | undefined, stream: false };
+                const stable = normalizeStrictEchoReasoning([...rebuiltMessages], isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed), strictEchoConfigured), log, sessionId);
+                const sideBody: Record<string, unknown> = { ...parsed, messages: [...stable, { role: "developer", content: buildDecisionPrompt(ranges) }], tools: toolsOut as OpenAITool[] | undefined, stream: false };
                 sideBody[typeof (parsed as Record<string, unknown>).max_completion_tokens === "number" ? "max_completion_tokens" : "max_tokens"] = decide.maxTokens;
                 delete sideBody.prompt_cache_retention;
                 applyDecisionReasoningPolicy("openai", sideBody, decide.reasoning ?? "strip");
@@ -1263,8 +1227,8 @@ export async function prepareOpenai(
                 if (outcome.kind === "yes") {
                     const span = resolveDecisionRange(outcome, ranges);
                     if (span) {
-                        const wireText = withBreakerRescueSuffix(session, withNudgeNotes(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, externalSummaryEnabled(config)), acpStandingText, externalSummaryEnabled(config), visibilityMarkers));
-                        rebuiltMessages = [...rebuiltMessages, { role: "user", content: wireText }];
+                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers));
+                        rebuiltMessages = [...rebuiltMessages, { role: "developer", content: wireText }];
                         nudgeOutcome = "injected";
                         emitNudgeInjected({ sessionId, protocol: "openai", kind: "directive", text: wireText, ts: Date.now(), ...nudgeMeta });
                     } else {
@@ -1283,8 +1247,8 @@ export async function prepareOpenai(
                     const rendered = renderHostNudgeText(turn.nudge, acpStandingText, prompts, surface?.nudgeSections, "openai");
                     const renderedWithPayload = rendered.text;
                     if (rendered.text) {
-                        const wireText = withBreakerRescueSuffix(session, withNudgeNotes(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), acpStandingText, externalSummaryEnabled(config), visibilityMarkers));
-                        rebuiltMessages = [...rebuiltMessages, { role: "user", content: wireText }];
+                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers));
+                        rebuiltMessages = [...rebuiltMessages, { role: "developer", content: wireText }];
                         nudgeOutcome = "injected";
                         emitNudgeInjected({ sessionId, protocol: "openai", kind: "advisory", text: wireText, ts: Date.now(), ...nudgeMeta });
                     } else {
@@ -1319,13 +1283,14 @@ export async function prepareOpenai(
         // #8098: a server-side egress invariant fault is a loud 500 — the
         // generic forward below would serve the client's bytes on a regression.
         if (err instanceof EgressInvariantFaultError) throw err;
+        if (err instanceof EgressInvariantError) throw err; // H+UD write-time invariant: loud 5xx, the stamped history survives intact (#8098)
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
         processedMessages = [];
     }
 
     // #762: repair the strict-echo rejection class BEFORE the sentinel sees
     // the array — a normalized body must not fire its own canary.
-    rebuiltMessages = normalizeStrictEchoReasoning(rebuiltMessages, isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed)), log, sessionId);
+    rebuiltMessages = normalizeStrictEchoReasoning(rebuiltMessages, isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed), strictEchoConfigured), log, sessionId);
     const rebuilt: OpenAIRequestBody = { ...parsed, messages: rebuiltMessages, tools: toolsOut as OpenAITool[] | undefined };
     warnReasoningPairs(rebuiltMessages, log, sessionId);
     // #5664 review (round 2): the rw.*Cum cumulants already cover the last F
@@ -1545,6 +1510,7 @@ export async function prepareOpenai(
             if (err instanceof EgressInvariantFaultError) {
                 throw err;
             }
+            if (err instanceof EgressInvariantError) throw err; // H+UD write-time invariant: fail loudly (5xx), the stamped history survives intact (owner ruling, #8098)
             if (err instanceof EgressConcurrentWriteError) {
                 log("warn", `[${sessionId}] egress op-log recording skipped this turn (another request on this session recorded first): ${String(err)}`);
             } else {

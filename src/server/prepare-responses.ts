@@ -5,9 +5,9 @@ import { recordNudgeInject } from "../cache-ledger.js";
 import { coreToResponses, injectResponsesDeveloperMessage, type BiliMessage, type ResponseInputItem, type ResponsesProjection, type ResponsesRequestBody } from "acp-kernel/wire";
 import type { CompressReasoningConfig } from "../reasoning-drop.js";
 import { resolveAbsorbSettings } from "../compress-settings.js";
-import { effectivePromptCacheRouting, resolveCompressProtocol, type CompressSettings, type ProxyOptions } from "../config.js";
+import { effectivePromptCacheRouting, resolveCompressProtocol, resolveStrictReasoningEcho, type CompressSettings, type ProxyOptions } from "../config.js";
 import { currentCalibrationFactor, strippedResponseIdWarning } from "../util.js";
-import { applyReasoningDrop, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, noteRebasePricing, postRebaseTokenCount, nudgeDiagLogLevel, planReasoningDrop, reapOrphansLogged, resolveKnownOutputCeiling, runNudgeDecision, stripKernelSummaries, usageGradeInputBaseline, warnResponsesReasoningPairs, type Prepared } from "../server.js";
+import { applyReasoningDrop, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, kernelTokenCountSource, planReasoningDrop, reapOrphansLogged, resolveKnownOutputCeiling, runNudgeDecision, stripKernelSummaries, usageGradeInputBaseline, warnResponsesReasoningPairs, type Prepared } from "../server.js";
 import { isSubagentPrompt } from "../session-title.js";
 import { collectSeparatorManifest, repairResponsesAssistantOrdering, type SeparatorSlot } from "./responses-ordering.js";
 import { recordNudgeObservation } from "../context-analysis.js";
@@ -59,7 +59,7 @@ import { applyImageRescaleItems } from "../image-rescale.js";
 import { clampOutgoingOutput, countLoadedToolTokens, countSystemAndToolsTokens, emergencyNudgeArmed, emergencyNudgeForConfig, modelVisibleTools } from "./budget.js";
 import { FORCE_TEXT_PROTOCOL, injectResponsesTool, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
-import { pluginAgentHeader } from "../plugin.js";
+import { applyDshEventTimes, pluginAgentHeader } from "../plugin.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, recordAuthorityTurn, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 import { buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
@@ -106,78 +106,13 @@ export async function prepareResponses(
     // #3222: #651's reasoning-drop plan, computed on the INBOUND history before
     // core.processTurn — see planReasoningDrop for why the post-turn view is too late.
     let reasoningPlan = new Set<string>();
-    let earlyRebased = false;
-    // Codex cloud compaction: the DSH codex adapter names the checkpoint it
-    // installed, so the boundary is wire truth instead of a text guess. A
-    // `reuse` signal (or a repeated fresh id/seq after a crash) never rebases
-    // twice; a new id or a higher seq is a real consecutive compaction.
-    const checkpointSignal = parseCodexCheckpointSignal(req.headers);
-    const checkpointRecord = readCodexCheckpoint(session);
-    const checkpointHost = isCodexHost(req.headers) || codexCheckpointLane(req.headers);
-    const triggerTurn = hasCompactionTrigger(parsed.input);
-    // Two independent wire-truth channels name the same boundary:
-    //  - the header, when dsh-codex-subscription announces the checkpoint;
-    //  - the replayed compaction items, which any codex client sends once the
-    //    server compacted (real Codex CLI included).
-    // Both are keyed on a monotonic ordinal (the announcement seq / the number
-    // of replayed items), so a retry, a restart, or the response-side close
-    // repeating the same event never rebases twice.
-    const inputCompactions = codexCompactionItems(parsed.input);
-    // The replayed-item channel names an event, but only a REPLACED history is
-    // a boundary: a client that still resends every covered message (an older
-    // checkpoint observed for the first time after an upgrade) keeps its folds.
-    const inputCovered = coveredRealHistoryIds(session.state.blocks);
-    const inputGap = foldCoverage(inputCovered, responsesToCore(parsed).msgs.map((message) => message.id));
-    const inputReplaced = inputCovered.size === 0 || inputGap !== null;
-    const headerBoundary = checkpointSignal !== null
-        && checkpointHost
-        && !triggerTurn
-        && isNewCodexBoundary(checkpointRecord, checkpointSignal);
-    const inputBoundary = checkpointHost
-        && !triggerTurn
-        && inputCompactions.count > (checkpointRecord?.seq ?? 0)
-        && inputReplaced;
-    const codexCheckpointBoundary = headerBoundary || inputBoundary;
-    // The generation covers the history the checkpoint REPLACED, not the
-    // truncated tail the client resends: keep the previous full turn view so
-    // every ref in it stays restorable. Also hand it to the relay so a
-    // compaction item in THIS response can close on the same view.
-    const codexBoundaryMessages = session.lastMessages && session.lastMessages.length > 0
-        ? [...session.lastMessages]
-        : Array.isArray(parsed.input) ? [...parsed.input] as unknown as CoreMessage[] : [];
-    const codexBoundaryRequested = checkpointHost && codexCompactionRequested(parsed);
-    if (checkpointHost && codexCheckpointBoundary) {
-        const seq = Math.max(inputCompactions.count, checkpointSignal?.seq ?? 0);
-        const checkpointId = (inputBoundary ? inputCompactions.ids.at(-1) : undefined)
-            ?? checkpointSignal?.checkpointId
-            ?? `compaction-${seq}`;
-        const source = headerBoundary ? "dsh-codex-subscription" : "codex-input-item";
-        recordConflict(session, "native-compaction", `codex cloud checkpoint ${checkpointId} seq ${seq} via ${source}`);
-        markNativeCompactionBoundary(session);
-        const rebased = reconcileNativeCompactionBoundary(session, {
-            messages: codexBoundaryMessages,
-            cause: "codex-cloud-compaction",
-            source,
-            checkpointId,
-        });
-        if (rebased) {
-            earlyRebased = true;
-            session.metadata[CODEX_CHECKPOINT_METADATA_KEY] = {
-                id: checkpointId,
-                seq,
-                at: checkpointRecord?.at ?? Date.now(),
-                covered: checkpointSignal?.covered ?? inputCompactions.count,
-                digest: checkpointSignal?.digest,
-            };
-            markDirty(session);
-        }
-        log("info", `[${sessionId}] codex cloud checkpoint ${checkpointId} seq ${seq} (${source}): rebased=${rebased}`);
-    } else if (checkpointSignal !== null && checkpointHost && (!checkpointRecord || checkpointSignal.seq >= checkpointRecord.seq)) {
-        session.metadata[CODEX_CHECKPOINT_METADATA_KEY] = codexCheckpointRecord(checkpointSignal, checkpointRecord?.at ?? Date.now());
-        markDirty(session);
-    }
-    earlyRebased = reconcileNativeCompactionBoundary(session) || earlyRebased;
-    if (earlyRebased) {
+    // #5257: operator strict-echo verdict (providers.<url>.models.<m>
+    // .strictReasoningEcho / providers.<url>.strictReasoningEcho) — passed to
+    // every isStrictReasoningEcho below so a gateway whose schema rejects the
+    // injected reasoning echo (Mistral 422) can opt out on the Responses lane
+    // too; undefined = the static /deepseek/ detection applies unchanged.
+    const strictEchoConfigured = resolveStrictReasoningEcho(opts.routes, billingUpstream ?? upstreamOrigin, modelIdOf(parsed));
+    if (reconcileNativeCompactionBoundary(session)) {
         log("info", `[${sessionId}] reconciled ACP state after native Responses compact boundary`);
     }
 
@@ -470,6 +405,7 @@ export async function prepareResponses(
         });
         if (s0.pinned !== null) {
             msgs = s0.pinned;
+            applyDshEventTimes(msgs, session, req.headers);
             originalMessages = msgs;
         }
         // #7064 D3 (尾锚常活): the stage-0 cursor may have advanced BEFORE
@@ -631,7 +567,7 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // #3222: BEFORE processTurn — its hide-compress-calls node removes
         // inactive call+result pairs inside, which would strip the anchors
         // this pass needs (the leak applies to the bare name too).
-        reasoningPlan = planReasoningDrop(renderMsgs, reasoning, isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed)));
+        reasoningPlan = planReasoningDrop(renderMsgs, reasoning, isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed), strictEchoConfigured));
         // #4528: processTurn is the largest single synchronous pass over the
         // resent history; yield before it so UI/API requests that queued during
         // this turn are served, not frozen behind the whole turn.
@@ -642,7 +578,10 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // nudge-carrying request rolls the cadence back to pre-turn (lane
         // mirror of the anthropic-lane fix).
         nudgeStampsBefore = nudgeStampsOf(session);
-        const turn = core.processTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, tokenCountSource, renderTags });
+        // #8136: kernel sees the overflow arm as usage-grade (estimate-hold
+        // would delay the rescue action); the display stamp below keeps the
+        // arm's own provenance.
+        const turn = core.processTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, tokenCountSource: kernelTokenCountSource(tokenCountSource), renderTags, contentStore: contentStoreOf(session) });
         session.state = turn.state;
         // #7049: drop taint-covered ranges from the menu BEFORE any gate/render reads it.
         applyFoldTaintToTurn(turn, session, log, sessionId);
@@ -878,8 +817,8 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // redundant — the native compact IS the compression. Otherwise injected
         // in BOTH modes (#451): plugin agents supply the ACP tools but have no
         // nudge channel of their own, so this proxy-side nudge is the proactive
-        // trigger (preflight alone fires only at the hard limit). Ephemeral user
-        // message — not persisted, prefix-cache-anchor safe.
+        // trigger (preflight alone fires only at the hard limit). Ephemeral developer
+        // instructions preserve the cache prefix and the last genuine user turn.
         if (willInjectNudge && turn.nudge) {
             // #2228: model-decided timing (see prepareAnthropic for the policy):
             // gentle/over-limit T1 arms ask the model first; EMERGENCY and
@@ -894,9 +833,9 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                         const inputItems: ResponseInputItem[] = typeof rebuiltInput === "string"
                             ? [{ type: "message", role: "user", content: rebuiltInput }]
                             : rebuiltInput;
-                        inputItems.push({ type: "message", role: "user", content: withBreakerRescueSuffix(session, withNudgeNotes(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), acpStandingText, externalSummaryEnabled(config), visibilityMarkers)) });
+                        inputItems.push({ type: "message", role: "developer", content: withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers)) });
                         rebuiltInput = inputItems;
-                        log("debug", `[${sessionId}] [inject] ephemeral nudge appended as trailing user turn (${rendered.text.length} chars)`);
+                        log("debug", `[${sessionId}] [inject] ephemeral nudge appended as trailing developer message (${rendered.text.length} chars)`);
                         nudgeOutcome = "injected";
                     } else {
                         nudgeOutcome = "skipped";
@@ -910,19 +849,19 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                 // the side call's bytes match the main request's cache line.
                 const stableItems: ResponseInputItem[] = typeof rebuiltInput === "string"
                     ? [{ type: "message", role: "user", content: rebuiltInput }]
-                    : normalizeStrictEchoResponsesInput([...rebuiltInput], isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed)), log, sessionId);
-                const sideBody: Record<string, unknown> = { ...parsed, input: [...stableItems, { type: "message", role: "user", content: buildDecisionPrompt(ranges) }], tools: toolsOut, stream: false, max_output_tokens: decide.maxTokens };
-                applyDecisionReasoningPolicy("responses", sideBody, decide.reasoning ?? "strip");
-                const outcome = await runNudgeDecision({ req, opts, protocol: "responses", sideBody, session, log, timeoutMs: decide.timeoutMs });
+                    : normalizeStrictEchoResponsesInput([...rebuiltInput], isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed), strictEchoConfigured), log, sessionId);
+                const sideBody: Record<string, unknown> = { ...parsed, input: [...stableItems, { type: "message", role: "developer", content: buildDecisionPrompt(ranges) }], tools: toolsOut, stream: false, max_output_tokens: decide.maxTokens };
+                stripDecisionReasoningFields("responses", sideBody);
+                const outcome = await runNudgeDecision({ req, opts, protocol: "responses", sideBody, session, log });
                 if (outcome.kind === "yes") {
                     const span = resolveDecisionRange(outcome, ranges);
                     if (span) {
                         const inputItems: ResponseInputItem[] = typeof rebuiltInput === "string"
                             ? [{ type: "message", role: "user", content: rebuiltInput }]
                             : [...stableItems];
-                        inputItems.push({ type: "message", role: "user", content: withBreakerRescueSuffix(session, withNudgeNotes(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, externalSummaryEnabled(config)), acpStandingText, externalSummaryEnabled(config), visibilityMarkers)) });
+                        inputItems.push({ type: "message", role: "developer", content: withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers)) });
                         rebuiltInput = inputItems;
-                        log("debug", `[${sessionId}] [inject] compress directive appended as trailing user turn`);
+                        log("debug", `[${sessionId}] [inject] compress directive appended as trailing developer message`);
                         nudgeOutcome = "injected";
                     } else {
                         nudgeOutcome = "skipped";
@@ -941,9 +880,9 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                         const inputItems: ResponseInputItem[] = typeof rebuiltInput === "string"
                             ? [{ type: "message", role: "user", content: rebuiltInput }]
                             : rebuiltInput;
-                        inputItems.push({ type: "message", role: "user", content: withBreakerRescueSuffix(session, withNudgeNotes(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), acpStandingText, externalSummaryEnabled(config), visibilityMarkers)) });
+                        inputItems.push({ type: "message", role: "developer", content: withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers)) });
                         rebuiltInput = inputItems;
-                        log("debug", `[${sessionId}] [inject] ephemeral nudge appended as trailing user turn (${rendered.text.length} chars)`);
+                        log("debug", `[${sessionId}] [inject] ephemeral nudge appended as trailing developer message (${rendered.text.length} chars)`);
                         nudgeOutcome = "injected";
                     } else {
                         nudgeOutcome = "skipped";
@@ -1032,7 +971,7 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
     // #1479: Responses-wire twin of the #762 repair — fold + kernel round-trip
     // can leave a tool-call run without its reasoning item. Repair BEFORE the
     // sentinel sees the array (a normalized body must not fire its own canary).
-    if (Array.isArray(rebuiltInput)) rebuiltInput = normalizeStrictEchoResponsesInput(rebuiltInput, isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed)), log, sessionId);
+    if (Array.isArray(rebuiltInput)) rebuiltInput = normalizeStrictEchoResponsesInput(rebuiltInput, isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed), strictEchoConfigured), log, sessionId);
     const rebuilt: ResponsesRequestBody = { ...parsed, input: rebuiltInput, tools: toolsOut };
     warnResponsesReasoningPairs(Array.isArray(rebuiltInput) ? rebuiltInput : [], log, sessionId);
     if (!isCompactionTrigger) {
@@ -1148,7 +1087,9 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         systemNotes: sysNotes,
         protocol: "responses",
         stream,
-        compressInjected: injectTools && !isCompactionTrigger,
+        // #4019: only injectResponsesTool replaces toolsOut. If injection was
+        // suppressed, a same-name function on the JSON wire belongs to the client.
+        compressInjected: stream || responsesTextProtocol ? injectTools && !isCompactionTrigger : toolsOut !== parsed.tools,
         pluginMode,
         mcpDialectNote: laneDecisions.mcpDialect,
         responsesTextProtocol,

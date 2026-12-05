@@ -1,12 +1,13 @@
 import type http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
+import v8 from "node:v8";
 import type { CompressionCore, Config } from "acp-kernel";
 import { getAuditOfflineReport } from "../audit-offline.js";
 import { APIG_RESIGN_SCHEME, KNOWN_SIGNATURE_SCHEMES, readPendingRefusals, unresolvedRefusals } from "../apig-resign.js";
 import { handleAcpCache, readKeySwitchStats, readModelSwitchStats, readProjSwitchStats, readPromptSwitchStats } from "../cache-ledger.js";
 import type { ProxyOptions } from "../config.js";
-import { applyRouteTables, loadConfigFile, loadOptions, resolveResignSettings } from "../config.js";
+import { handoffRevealEnabled, loadConfigFile, loadNamedProviders, loadOptions, loadRoutes, resolveResignSettings } from "../config.js";
 import { resetEgressModuleCache } from "../egress-transforms.js";
 import { applyCompressSettings, listResolvedPacks, resolveCompressSurfaceDetailed } from "../compress-settings.js";
 import { externalSummaryMaxToolDurationMsAcross } from "../external-summary-surface.js";
@@ -39,7 +40,7 @@ import { BILI_TUNNEL_HEADER } from "../tunnel-guard.js";
 import { isLoopbackAddress } from "../util.js";
 import { clearUpstreamAlertsForHost, getUpstreamAlerts, getUpstreamHealthReport } from "../upstream-alerts.js";
 import { pckAblations } from "../pck-probe.js";
-import { formatUpstreamError, getUpstreamConnectionStatus, proxyDispatcher, recordUpstreamConnection, resetProxyCache, resolveProxyDecision } from "../upstream-proxy.js";
+import { egressSummary, formatUpstreamError, getUpstreamConnectionStatus, proxyDispatcher, recordUpstreamConnection, resetProxyCache, resolveProxyDecision } from "../upstream-proxy.js";
 import { detectStaleInstall, getLastInstall } from "../update.js";
 import { getPlannedUpgrade, getUpdatePolicyState } from "../update-policy.js";
 import { PACKAGE_NAME, VERSION, BUILD_COMMIT } from "../version.js";
@@ -57,7 +58,7 @@ import { attributionStatusWire } from "./attribution-status.js";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { readLogFileLines, readLogLines } from "../log-file-lines.js";
-import { unroutedStatusWire } from "./unrouted-status.js";
+import { revealInFileManager, writeHandoffExport } from "../handoff-export.js";
 
 interface AdminCtx {
     opts: ProxyOptions;
@@ -275,6 +276,9 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     if (req.method === "GET" && req.url?.startsWith("/__bili/sessions/") && req.url.endsWith("/detail")) return sendWebSessionDetail(res, req.url);
     // #4173: compact fold-edge feed for the live tree thumbnail (5s client poll).
     if (req.method === "GET" && req.url?.startsWith("/__bili/sessions/") && req.url.endsWith("/tree")) return sendWebSessionTree(res, req.url);
+    // #7233: the existing handoff download button writes through the server
+    // so the file can land in Downloads and get revealed in the OS file manager.
+    if (req.method === "POST" && req.url !== undefined && isHandoffExportPath(req.url)) return await sendHandoffExport(res, req.url);
     // #3917: one block's original text for the 压缩结构 tree — lazy per click, so
     // the detail payload never carries whole originals.
     if (req.method === "GET" && req.url !== undefined && isBlockContentPath(req.url)) return sendWebBlockContent(res, req.url);
@@ -513,7 +517,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             // they are user-initiated diagnostics, not live-traffic evidence.
             recordUpstreamConnection(targetUrl, proxyUrl, error, decision.skippedProxy);
             res.writeHead(502, { "content-type": "application/json" });
-            res.end(JSON.stringify({ error: formatUpstreamError(error, targetUrl, proxyUrl, decision.skippedProxy) }));
+            res.end(JSON.stringify({ error: formatUpstreamError(error, targetUrl, proxyUrl, decision.skippedProxy, decision.source, decision.routeKey) }));
         }
         return;
     }
@@ -590,7 +594,10 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 1 || pid === process.pid) {
                 res.writeHead(400, { "content-type": "application/json" });
                 res.end(JSON.stringify({ ok: false, error: "expected { pid: <integer>, hb?: true }" }));
-            } else if (initialWatcherPid === null) {
+            } else if (initialWatcherPid === null && process.env.BILI_LAUNCHER_LANE === undefined) {
+                // #7482: a lane proxy started without a parent pid (walk miss)
+                // still takes watchers — it relies on the MCP child to detect
+                // session end. Daemons (no BILI_LAUNCHER_LANE) stay daemons.
                 res.writeHead(409, { "content-type": "application/json" });
                 res.end(JSON.stringify({ ok: false, error: "watchdog not armed (no parent pid) — this proxy does not take watchers" }));
             } else {
@@ -820,6 +827,41 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             return;
         }
     }
+    // #7912: egress checkpoint rollback — roll the session's egress plane back
+    // to a surviving checkpoint floor (materialize both state replicas from
+    // the checkpoint rings + truncate both flows + the usage stream to the
+    // boundary, in ONE transaction). Loopback-gated like every /__bili/ route;
+    // 501 in legacy mode.
+    if (req.method === "POST" && req.url === "/__bili/admin/egress/rollback") {
+        try {
+            const parsed = JSON.parse((await readBody(req)).toString("utf8")) as { sessionId?: unknown; ckptSeq?: unknown };
+            if (typeof parsed.sessionId !== "string" || parsed.sessionId.length === 0) {
+                res.writeHead(400, { "content-type": "application/json" });
+                res.end(JSON.stringify({ ok: false, error: "expected { sessionId: string, ckptSeq: number }" }));
+                return;
+            }
+            if (typeof parsed.ckptSeq !== "number" || !Number.isInteger(parsed.ckptSeq) || parsed.ckptSeq < 1) {
+                res.writeHead(400, { "content-type": "application/json" });
+                res.end(JSON.stringify({ ok: false, error: "expected { sessionId: string, ckptSeq: number } — ckptSeq must be a positive integer" }));
+                return;
+            }
+            const store = getStore()?.egressOpLogStore() ?? null;
+            if (!store) {
+                res.writeHead(501, { "content-type": "application/json" });
+                res.end(JSON.stringify({ ok: false, error: "requires the unified store — start this instance with BILI_STORAGE_UNIFIED=shadow|full (or storage.unified in the config file)" }));
+                return;
+            }
+            const { opSeq, blockOpSeq } = store.egressRollback(parsed.sessionId, parsed.ckptSeq);
+            log("info", `[admin] POST /__bili/admin/egress/rollback session=${parsed.sessionId.slice(0, 12)}… ckptSeq=${parsed.ckptSeq} opSeq=${opSeq} blockOpSeq=${blockOpSeq}`);
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: true, opSeq, blockOpSeq }));
+            return;
+        } catch (err) {
+            res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: false, error: String(err) }));
+            return;
+        }
+    }
     // #2671 Phase 2: replica/checkpoint management over the unified store.
     // Loopback-gated like every /__bili/ route; 501 in legacy mode so the
     // operator knows the knob, not the URL, is what is missing.
@@ -852,7 +894,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             // kernel-state-at-now, which is inconsistent).
             if (resident && resident.metadata["egressAuthority"] === true) {
                 // #7577 (dual clocks, owner ruling 2026-11-24): the point-fork
-                // watermark is the FLOW clock — egressStateMaxSeq (egress_flow's
+                // watermark is the FLOW clock — egressStateMaxSeq (eg_flow's
                 // own MAX). Block rows carry their own op_seq clock plus a
                 // flow_op_seq pointer, so they align to this watermark with no
                 // separate high-water to chase.
@@ -1401,11 +1443,20 @@ async function sendMemoryReport(res: http.ServerResponse): Promise<void> {
         // non-linux: peak stays null
     }
     const mu = process.memoryUsage();
+    const hs = v8.getHeapStatistics();
     const report = memoryReport();
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({
         ok: true,
         process: { rssBytes: mu.rss, heapUsedBytes: mu.heapUsed, heapTotalBytes: mu.heapTotal, externalBytes: mu.external, peakRssBytes },
+        v8: {
+            heapSizeLimitBytes: hs.heap_size_limit,
+            heapSizeTotalBytes: hs.total_heap_size,
+            heapSizeUsedBytes: hs.used_heap_size,
+            heapAvailableBytes: hs.total_available_size,
+            mallocedBytes: hs.malloced_memory,
+            peakMallocedBytes: hs.peak_malloced_memory,
+        },
         pool: report.pool,
         breakdown: report.breakdown,
         sessions: report.sessions.slice(0, 25),
@@ -1580,7 +1631,8 @@ async function sendStatus(res: http.ServerResponse, opts: ProxyOptions, laneHost
             loggerLog("warn", `split-session canary (#2170): conversation ${w.base} has live traffic under multiple session keys (design persona forks are excluded): ${w.sessions.map((s) => `${s.id} (requests=${s.requests})`).join("; ")}. For a non-persona host this is the #2165 failure shape (stolen anchor / never-compressing split) — investigate if unexpected.`);
         }
     }
-    res.end(JSON.stringify({ version: VERSION, commit: BUILD_COMMIT, origin: laneHost ?? null, diskVersion, stale, lastInstall, updateReady: updateReadyPayload(), autoRestartOnUpdate: opts.autoRestartOnUpdate, advisory: currentAdvisoryPayload(), resolverWedge: getResolverWedgeState(), updatePolicy: updatePolicyPayload(), pluginAdvisories: detectCostAdvisories(process.env), inFlight: totalInFlight(), splitSessions: splitWarnings, conflicts: summarizeConflicts(listSessions()), storage: storageStatusWire(), snapshotShadow: snapshotShadowStatusWire(), attribution: attributionStatusWire(), unrouted: unroutedStatusWire() }, null, 2));
+    const egress = egressSummary(opts.routes, opts.proxy, opts.upstream, opts.proxyFallback);
+    res.end(JSON.stringify({ version: VERSION, commit: BUILD_COMMIT, origin: laneHost ?? null, diskVersion, stale, lastInstall, updateReady: updateReadyPayload(), autoRestartOnUpdate: opts.autoRestartOnUpdate, advisory: currentAdvisoryPayload(), resolverWedge: getResolverWedgeState(), egress, updatePolicy: updatePolicyPayload(), pluginAdvisories: detectCostAdvisories(process.env), inFlight: totalInFlight(), splitSessions: splitWarnings, conflicts: summarizeConflicts(listSessions()), storage: storageStatusWire(), snapshotShadow: snapshotShadowStatusWire(), attribution: attributionStatusWire() }, null, 2));
 }
 
 // #2090 plan A — read-only view backing the web UI's "Signed upstreams" card:
@@ -1651,6 +1703,7 @@ async function sendOverview(res: http.ServerResponse, opts: ProxyOptions, laneHo
         autoRestartOnUpdate: opts.autoRestartOnUpdate,
         advisory: currentAdvisoryPayload(),
         resolverWedge: getResolverWedgeState(),
+        egress: egressSummary(opts.routes, opts.proxy, opts.upstream, opts.proxyFallback),
         updatePolicy: updatePolicyPayload(),
         pluginAdvisories: detectCostAdvisories(process.env),
         hostPluginNotices: visibleHostPluginNotices(process.env),
@@ -1864,6 +1917,47 @@ async function sendWebSessionTree(res: http.ServerResponse, url: string): Promis
     }
     res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
     res.end(JSON.stringify(tree));
+}
+
+// #7233: `/__bili/sessions/<id>/handoff/export` — write the same Markdown the
+// browser used to download, then best-effort reveal it in the OS file manager.
+const HANDOFF_EXPORT_PATH = "/handoff/export";
+
+function isHandoffExportPath(url: string): boolean {
+    const q = url.indexOf("?");
+    const pathname = q === -1 ? url : url.slice(0, q);
+    return pathname.startsWith("/__bili/sessions/") && pathname.endsWith(HANDOFF_EXPORT_PATH);
+}
+
+async function sendHandoffExport(res: http.ServerResponse, url: string): Promise<void> {
+    const prefix = "/__bili/sessions/";
+    const pathname = url.split("?", 1)[0];
+    let id = "";
+    try {
+        id = decodeURIComponent(pathname.slice(prefix.length, -HANDOFF_EXPORT_PATH.length));
+    } catch {
+        // malformed percent-encoding → unknown session (404 below)
+    }
+    const detail = await buildSessionDetail(id);
+    if (!detail) {
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: `unknown session: ${id}` }));
+        return;
+    }
+    if (!detail.handoffMd) {
+        res.writeHead(409, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "session has no handoff markdown" }));
+        return;
+    }
+    try {
+        const filePath = writeHandoffExport(id, detail.handoffMd);
+        const revealed = handoffRevealEnabled() && await revealInFileManager(filePath);
+        res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+        res.end(JSON.stringify({ ok: true, path: filePath, revealed }));
+    } catch (error) {
+        res.writeHead(500, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: `could not write handoff: ${String(error)}` }));
+    }
 }
 
 // #3917: `/__bili/sessions/<id>/block-content?blockId=bN&view=one|full`.

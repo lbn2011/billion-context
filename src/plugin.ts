@@ -1,7 +1,9 @@
-import { ACP_RETIRE_TOOL_NAME, ACP_RESTORE_TOOL_NAME, ACP_REWRITE_TOOL_NAME, BLOCKED_REF, BLOCK_OP_TOOL_NAMES, COMPRESS_TOOL_NAME, type CompressionCore, type Config, type CoreMessage, type NudgeDecision, type ToolPrompts, applyAcpToolOverrides, countMessageTokens, prune } from "acp-kernel";
-import { egressPlaneGateOn, imageRescaleEnabled, publicSnapshotCapBytes } from "./knobs.js";
+import { ACP_RETIRE_TOOL_NAME, ACP_RESTORE_TOOL_NAME, ACP_REWRITE_TOOL_NAME, BLOCKED_REF, BLOCK_OP_TOOL_NAMES, COMPRESS_TOOL_NAME, type CompressionCore, type Config, type CoreMessage, type NudgeDecision, type RetrievalExport, type ToolPrompts, applyAcpToolOverrides, applyRetrieve, countMessageTokens, parseStoredPlaceholder, prune } from "acp-kernel";
+import { egressPlaneGateOn, imageRescaleEnabled, pluginMaxToolCallIdLength, publicSnapshotCapBytes } from "./knobs.js";
 import { buildStatusPanel } from "acp-kernel/panel";
 import { fileURLToPath } from "node:url";
+import { DSH_EVENT_TAIL, DSH_MESSAGE_TIMES_HEADER, readDshEventTimes } from "./dsh-message-times.js";
+import { elementOfCore } from "./msgid-pin.js";
 import type { ServerResponse } from "node:http";
 import fs from "node:fs";
 import path from "node:path";
@@ -81,11 +83,12 @@ import { currentContextObservation, recordContextObservation, settleUsageReport 
 import { billOutputUsage } from "./billing.js";
 import { promptInputTotal, declaredInclusiveFromUsage, lastIterationContext, type WireProtocol } from "./util.js";
 import { stateDir } from "./paths.js";
-import { lookupToolUseIdSession, lookupToolWitness, normalizeToolName, recordToolUseId, recordToolWitness } from "./tool-ring.js";
+import { lookupToolUseIdSession, lookupToolWitness, lookupToolWitnessCallId, normalizeToolName, recordToolUseId, recordToolWitness } from "./tool-ring.js";
 import { awaitDrain } from "./server/stream-io.js";
 import { incomingCoreMessages, seedTimestampsFromParent } from "./fork-adoption.js";
 import { BUILD_COMMIT } from "./version.js";
 import { isExternalSummaryBlock } from "./external-summary-marker.js";
+import type { MessageProvenanceEntries } from "./durable-message-guards.js";
 
 // The proxy's own version, read from package.json at runtime (works in both dev
 // via tsx and bundled via tsup). Shown in the /acp panel header, aligned with
@@ -293,6 +296,26 @@ function headerValue(headers: Record<string, string | string[] | undefined>, nam
     const s = typeof v === "string" ? v : Array.isArray(v) ? v[0] : undefined;
     const t = s?.trim();
     return t && t.length > 0 ? t : undefined;
+}
+
+/** Attach a DSH event time only after the lane proved the host identity.
+ *  Visit the bounded element tail, including siblings of a split wire message.
+ *  Existing refs and stamps retain their original render across replays. */
+export function applyDshEventTimes(pinned: CoreMessage[], session: Session, headers: import("node:http").IncomingHttpHeaders): void {
+    const raw = headers[DSH_MESSAGE_TIMES_HEADER];
+    if (typeof raw !== "string" || pluginAgentHeader(headers) !== "dsh" ||
+        pluginConversationHeader(headers) !== session.id || pluginPurposeHeader(headers) !== PLUGIN_PURPOSE_CONVERSATION) return;
+    const times = readDshEventTimes(raw);
+    if (!times) return;
+    let elements = 0;
+    for (let i = pinned.length - 1; i >= 0 && elements < DSH_EVENT_TAIL; i--) {
+        const m = pinned[i]!;
+        const { element, ordinal } = elementOfCore(m.id);
+        if (ordinal === 0) elements++;
+        const ts = times.get(element);
+        if (ts !== undefined && m.ts === undefined && !Object.hasOwn(session.state.messageRefs.byRaw, m.id)
+            && !Object.hasOwn(session.state.tsStamps ?? {}, m.id)) m.ts = ts;
+    }
 }
 
 export function pluginPurposeHeader(headers: Record<string, string | string[] | undefined>): string | undefined {
@@ -722,7 +745,7 @@ export function preparePluginWireMetadata(rawWire: Buffer, parsedWire: unknown):
 /** Keep the last prepare()'s view for a plugin session so tool-API execution
  *  sees the exact refs the model was shown (mirrors the wire-mode loop, which
  *  runs executeProxyTool against prepared.processedMessages). */
-export function rememberPluginMessages(sessionId: string, processed: CoreMessage[], original: CoreMessage[], nudge?: NudgeDecision, rawWire?: Buffer | PluginWireMetadata): void {
+export function rememberPluginMessages(sessionId: string, processed: CoreMessage[], original: CoreMessage[], nudge?: NudgeDecision, rawWire?: Buffer | PluginWireMetadata, provenance?: MessageProvenanceEntries): void {
     // #1307: auxiliary requests (auto-review / classifier prompts) bound to the
     // same session key can carry a normal output budget and any message count,
     // so both the ≤200 heuristic and size-based guards are proxies that a new
@@ -748,7 +771,7 @@ export function rememberPluginMessages(sessionId: string, processed: CoreMessage
             if (!incoming.some((m) => knownIds.has(m.id))) return;
         }
     }
-    transient.pluginMessages = { processed, original, nudge };
+    transient.pluginMessages = { processed, original, nudge, provenance };
     if (typeof session.metadata.pluginAgent === "string" && original.length > 0) {
         // #2077: copy-on-write snapshot maintenance. A raw id is a SHA-256 of
         // the message identity plus a deterministic within-conversation
@@ -1425,7 +1448,7 @@ export function handlePluginManifest(res: import("node:http").ServerResponse, co
             openai: [...acpOpenai, ...(absorbTools ? [absorbTools.openai] : []), ...(rulesOn ? [RULE_TOOL_OPENAI] : []), ...(rescaleOn ? [READ_ORIGINAL_IMAGE_TOOL_OPENAI] : []), ...(blockOps ? blockOps.openai : [])],
             responses: [...acpResponses, ...(absorbTools ? [absorbTools.responses] : []), ...(rulesOn ? [RULE_TOOL_RESPONSES] : []), ...(rescaleOn ? [READ_ORIGINAL_IMAGE_TOOL_RESPONSES] : []), ...(blockOps ? blockOps.responses : [])],
         },
-        headers: { agent: PLUGIN_AGENT_HEADER, conversation: PLUGIN_CONVERSATION_HEADER, contextWindow: PLUGIN_CONTEXT_WINDOW_HEADER, maxOutput: PLUGIN_MAX_OUTPUT_HEADER, model: PLUGIN_MODEL_HEADER, instructionsMutable: PLUGIN_INSTRUCTIONS_MUTABLE_HEADER, compression: PLUGIN_COMPRESSION_HEADER, cwd: PLUGIN_CWD_HEADER },
+        headers: { agent: PLUGIN_AGENT_HEADER, conversation: PLUGIN_CONVERSATION_HEADER, contextWindow: PLUGIN_CONTEXT_WINDOW_HEADER, maxOutput: PLUGIN_MAX_OUTPUT_HEADER, model: PLUGIN_MODEL_HEADER, instructionsMutable: PLUGIN_INSTRUCTIONS_MUTABLE_HEADER, compression: PLUGIN_COMPRESSION_HEADER, dshMessageTimes: DSH_MESSAGE_TIMES_HEADER },
         toolEndpoint: "/__bili/plugin/tool",
         statusEndpoint: "/__bili/plugin/status",
         runtimeInfoEndpoint: "/__bili/plugin/runtime-info",
@@ -2030,45 +2053,24 @@ function livePersonaDescendant(parent: Session, maxCited?: number): Session | un
     return cands[0];
 }
 
-/** #8189: the lineage's live VERIFIED derived child when the host-stamped RAW
- *  parent went FROZEN before the child was born — the #1486 resume-inheritance
- *  no-witness shape (host-initiated nudge / acp_status forwards that keep
- *  stamping the raw id). Same discriminator as #2601 (birth order:
- *  `child.createdAt > parent.lastSeen` means the parent saw NO traffic after
- *  the child was minted, so the child's namespace is the only one the host's
- *  refs can live in; a parent that kept receiving turns stays authoritative).
- *  The child's `metadata.derivedFromSessionId` link is proxy-verified, so
- *  following it is the same class of decision as #2601. #3397: among several
- *  live children, the args' cited refs pick the child whose minted ref space
- *  can hold them (frontier ≥ max cited); with no fit or no citation the pick
- *  falls back to recency (listSessions order = lastSeen desc).
- *  SUFFIX-LANE CHILDREN ARE EXCLUDED (#8190 CI): a child whose id is
- *  `parent|…` (a `|aux:` memory worker, a `|sub:` persona lane) is a PARALLEL
- *  auxiliary conversation of the same root — the parent stays the
- *  authoritative main session for its own management calls (the zcode memory
- *  isolation invariant: "main management must not follow the worker"). Only a
- *  DIFFERENT-ROOT child (the #1486 resume-inheritance shape: a fresh
- *  client-provided key that inherited the parent's refs) is the continuation
- *  the host's raw-id traffic has moved to. `|sub:` persona forks are already
- *  handled by livePersonaDescendant with their own discriminator. */
-function liveDerivedChild(parent: Session, maxCited?: number): Session | undefined {
-    if (parent.id.includes("|sub:")) return undefined;
-    const now = Date.now();
-    const cands = listSessions().filter((s) =>
-        !s.id.startsWith(parent.id + "|") &&
-        (s.metadata?.derivedFromSessionId === parent.id || s.metadata?.derivedFrom === parent.id) &&
-        (s.stats?.requests ?? 0) > 0 &&
-        now - (s.lastSeen ?? 0) <= PERSONA_LINEAGE_FRESH_MS &&
-        holdsRefs(s) &&
-        (s.createdAt ?? 0) > (parent.lastSeen ?? 0)
-    );
-    if (cands.length === 0) return undefined;
-    const cited = maxCited ?? 0;
-    if (cited > 0) {
-        const fits = cands.filter((s) => highestMintedRefNum(s) >= cited);
-        if (fits.length > 0) return fits[0];
+/** #7075: stale persona descendant that holds the cited refs — the #6883
+ *  purpose-header transition shape: pre-#6883 traffic minted refs in a
+ *  `|sub:` fork, post-#6883 compress forwards stamp the raw id and the
+ *  purpose header routes them to the parent. The fork went stale (no model
+ *  traffic for >10 min) so `livePersonaDescendant`'s freshness filter
+ *  excludes it, but its ref space still holds the refs the compress cites.
+ *  No freshness gate — the refs are the discriminator, not recency. */
+function stalePersonaWithRefs(parent: Session, maxCited: number): Session | undefined {
+    if (parent.id.includes("|sub:") || maxCited <= 0) return undefined;
+    const prefix = `${parent.id}|sub:`;
+    for (const s of listSessions()) {
+        if (!s.id.startsWith(prefix)) continue;
+        if ((s.stats?.requests ?? 0) === 0) continue;
+        if (!holdsRefs(s)) continue;
+        if (highestMintedRefNum(s) < maxCited) continue;
+        return s;
     }
-    return cands[0];
+    return undefined;
 }
 
 /** #2601: pick the witness session when it is a fresh `|sub:` fork of the
@@ -2466,8 +2468,129 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
                 }
                 return;
             }
-            const child = createSession(request.childConversationId, { ...parent.meta, label: request.childConversationId });
-            await completeForkTarget(res, child, parent, snapshot, request, requestHash, source, false);
+            child.state.nextBlockId = parent.state.nextBlockId;
+            child.state.nextRunId = parent.state.nextRunId;
+            child.state.lastPassIds = prefix.map((m) => m.rawId);
+            child.state.rules = structuredClone(parent.state.rules);
+            child.state.nextRuleId = parent.state.nextRuleId;
+            const forkRefs = new Set(prefix.map((m) => m.ref));
+            child.state.hiddenOrphanRefs = parent.state.hiddenOrphanRefs?.filter((ref) => forkRefs.has(ref));
+            // #3939 ③: only latch entries whose messages rode the forked
+            // prefix — the child never sees the others, so their entries
+            // would be dead weight (and retire on the next latch pass anyway).
+            child.state.emergencyTruncateLatch = parent.state.emergencyTruncateLatch?.filter((e) => forkRefs.has(e.ref));
+            // #3939 ②: deferred refs are content-keyed (byRaw ids) — keep only
+            // the ones whose carrier rode the forked prefix.
+            child.state.renderDeferredRefs = parent.state.renderDeferredRefs?.filter((r) => forkRefs.has(r));
+            // #3939 ⑤: view-latch entries are ref-keyed — keep only the
+            // carriers that rode the forked prefix.
+            if (parent.state.viewLatches) {
+                child.state.viewLatches = Object.fromEntries(
+                    Object.entries(parent.state.viewLatches).filter(([r]) => forkRefs.has(r)),
+                );
+            }
+            if (parent.state.viewLatchConfigDigest) {
+                child.state.viewLatchConfigDigest = parent.state.viewLatchConfigDigest;
+            }
+            // #5608/#5609: carry the timestamp ledger (raw-id-keyed cache bytes,
+            // same content-addressed discipline as the ref seeding above) so the
+            // child's first replay re-renders the provider-cached time= attrs
+            // instead of minting "now" for inherited history.
+            seedTimestampsFromParent(child, parent);
+            // #5608-B: uniform arm on recognized continuations — carried
+            // parent stamps win over mints; bounds boundary-turn fresh ids.
+            child.state.suppressMintingOnce = true;
+            // #5608-C: inherit the parent's visibility mark with its number
+            // space (see fork-adoption.ts for the byte-parity rationale).
+            // Guarded: a markless parent must not materialize the key on the child.
+            if (parent.state.timestampsHighWaterRefSeq !== undefined)
+                child.state.timestampsHighWaterRefSeq = parent.state.timestampsHighWaterRefSeq;
+            // #2362: inverse of the orphan filter — a dead ref whose message IS
+            // in the forked prefix is visible again in the child; refs outside
+            // it stay dead (their messages are absent from the child too).
+            child.state.deadRefs = parent.state.deadRefs?.filter((ref) => !forkRefs.has(ref));
+            child.state.stats.tokensCompressed = child.state.blocks.filter((b) => b.active).reduce((sum, b) => sum + b.compressedTokens, 0);
+            child.state.stats.compressionCount = blocks.length;
+            if (prefix.length === snapshot.orderedMessages.length) child.state.nudge = structuredClone(parent.state.nudge);
+            child.pluginSnapshot = structuredClone(source!.slice(0, request.branchPoint.messageCount));
+            const forkView = prune(child.pluginSnapshot, child.state);
+            // Hiding the original pair is safe only if its summary survives the fork.
+            child.state.absorbed = structuredClone(parent.state.absorbed?.filter((a) =>
+                rawIds.has(a.callMessageId) && rawIds.has(a.resultMessageId) && (
+                    (a.absorbCallId !== undefined && forkView.some((m) => m.contentType === "tool-call" && m.toolCallId === a.absorbCallId)) ||
+                    child.state.blocks.some((b) => b.active && !b.expanded && a.summary.length > 0 && b.summary.includes(a.summary))
+                )) ?? []);
+            child.lastMessages = structuredClone(child.pluginSnapshot);
+            child.lastMessagesFolded = false;
+            const parentStore = contentStoreOf(parent);
+            for (const { ref, rawId } of prefix) {
+                if (ref === null) continue;
+                const entry = parentStore.byRef[ref];
+                if (entry && (entry.rawId !== rawId || typeof parentStore.byHash[entry.hash] !== "string")) return forkReply(res, 409, { ok: false, status: "unavailable", code: "PARENT_STATE_INCOMPLETE", error: "CCR original unavailable or alias inconsistent" });
+            }
+            child.contentStore = cloneStoreForRefs(parentStore, new Set(prefix.filter((m) => m.ref !== null).map((m) => m.ref!))) ?? undefined;
+            child.metadata.publicSnapshotTextComparable = true;
+            child.metadata.publicSnapshotStoredRefs = Object.keys(child.contentStore?.byRef ?? {});
+            for (const key of ["pluginAgent", "lastModel", "effectiveConfig", "effectiveConfigEpoch", "effectiveCcr", "effectiveContextLimit", "reservedContextLimit", "lastWindowSource", "systemPromptTokens", "egressAuthority"]) if (parent.metadata[key] !== undefined) child.metadata[key] = structuredClone(parent.metadata[key]);
+            child.metadata.parentConversationId = request.parentConversationId;
+            child.metadata.parentRevision = request.parentRevision;
+            child.stats.contextTokens = prune(child.pluginSnapshot, child.state).reduce((sum, m) => sum + countMessageTokens(m), 0) + (typeof child.metadata.systemPromptTokens === "number" ? child.metadata.systemPromptTokens : 0);
+            child.stats.contextTokensSource = "estimate";
+            recordContextObservation(child, child.stats.contextTokens, "estimate");
+            // Seed the nudge sizing fallback (#728 lane). The receipt starts
+            // the child on a FRESH stats block: no usage-grade baseline (billing
+            // isolation is deliberate) and no per-turn localInputEstimate yet,
+            // so effectiveTokenCount feeds the kernel tokenCount 0 and every
+            // nudge trigger goes dark on the child's first turn — exactly when
+            // the inherited context is at its fullest. A mid-history model
+            // switch onto a smaller window then falls straight into the
+            // preflight summarization marathon on every request (field repro:
+            // dsh fork at branch point 93, 671 msgs, "nudge idle: usage=0%
+            // (0/936000)" with 929710 pending, 19-round preflight per request).
+            // The receipt's own estimate describes the child's exact next
+            // outbound view: seeding it keeps the nudge live from turn 1. It
+            // errs EARLY only (char-count upper bound), a real usage report
+            // takes precedence immediately (#728 invariant), and every prepare*
+            // overwrites it with the measured outbound each turn.
+            child.stats.localInputEstimate = child.stats.contextTokens;
+            // #4805: the child inherits the parent's membership needle — its
+            // resent history IS the parent's, so the probe must not
+            // cold-start (an auxiliary persona striking the fork child first
+            // would sail through an unplanted needle and pollute the fresh
+            // anchor before any guard has evidence).
+            if (parent.transient?.latestKnownMsgId) {
+                (child.transient ??= {}).latestKnownMsgId = parent.transient.latestKnownMsgId;
+                child.transient.needlePayloadUpper = parent.transient.needlePayloadUpper;
+            }
+            const response = { ok: true, status: forkDriftFrom !== undefined ? (crossing.length > 0 ? "expanded+drifted" : "drifted") : crossing.length > 0 ? "expanded" : "exact", protocolVersion: 2, parentConversationId: request.parentConversationId, childConversationId: request.childConversationId, sessionId: child.id, parentRevision: request.parentRevision, childRevision: forkSnapshot(child).parentRevision, branchPoint: request.branchPoint, ...(forkDriftFrom !== undefined ? { driftFrom: forkDriftFrom } : {}), expandedBlocks: crossing.map((b) => b.blockId), inheritedBlocks: child.state.blocks.map((b) => ({ id: b.blockId, tier: b.tier, active: b.active, expanded: b.expanded === true })), replayed: false };
+            child.metadata.publicForkReceipt = { requestHash, response };
+            await publishForkSession(child, parent.id);
+            recordPluginSession(request.childConversationId, child.id);
+            // [#2399 stage 2] the host's session_start identity register claimed
+            // this id with the same parent (see forkChildHeldBySameParent) — the
+            // fork-created conversation supersedes it; a lingering entry would
+            // re-bind plugin mode on the child's next request, which the map
+            // binding already does without dragging the derived-parent path in.
+            registeredIds.delete(request.childConversationId);
+            const provenance = parent.transient?.pluginMessages?.provenance;
+            (child.transient ??= {}).pluginMessages = {
+                processed: structuredClone(child.pluginSnapshot),
+                original: structuredClone(child.pluginSnapshot),
+                ...(provenance ? { provenance: provenance.map(([id, kind]) => [id, kind] as const) } : {}),
+            };
+            // #2077: the parent snapshot is now an external contract — this child
+            // was cut from it, and later forks/replays depend on its continuity.
+            // The receipt lives on the CHILD only, so without this sticky flag a
+            // lazily-persisted parent would drop its snapshot on disk and the next
+            // restart would 409. Flush eagerly (publishForkSession precedent) so
+            // the flag and the snapshot land in one write.
+            // #5140 item 4: only a SUCCESSFUL fork retains the verified source —
+            // materialize the reconstructed tail on the parent so the flushSync
+            // below persists the real raw copy for continuity (GET never does).
+            if (source && source !== parent.pluginSnapshot) parent.pluginSnapshot = structuredClone(source);
+            parent.metadata.publicSnapshotRetained = true;
+            if (!getStore().flushSync(parent)) loggerLog("warn", `fork ${request.childConversationId}: parent snapshot flush failed (${parent.id}); the debounced save will retry`);
+            forkReply(res, 201, response);
         });
     } catch (err) {
         forkReply(res, 503, { ok: false, status: "unavailable", code: "FORK_FAILED", error: String(err) });
@@ -2900,7 +3023,12 @@ export async function handlePluginTool(
     // bare-uuid session the proxy created from the model request header.
     const conversationId = stripSessPrefix(typeof parsed.conversationId === "string" ? parsed.conversationId : undefined) ?? "";
     const tool = typeof parsed.tool === "string" ? parsed.tool : "";
-    if (parsed.toolCallId !== undefined && (typeof parsed.toolCallId !== "string" || !parsed.toolCallId.trim() || parsed.toolCallId.length > 512)) return forkReply(res, 400, { ok: false, code: "INVALID_REQUEST", error: "toolCallId must be a non-empty string of at most 512 characters" });
+    if (parsed.toolCallId !== undefined) {
+        const maxLength = pluginMaxToolCallIdLength();
+        if (typeof parsed.toolCallId !== "string" || parsed.toolCallId.length > maxLength || !parsed.toolCallId.trim()) {
+            return forkReply(res, 400, { ok: false, code: "INVALID_REQUEST", error: `toolCallId must be a non-empty string of at most ${maxLength} characters` });
+        }
+    }
     if (parsed.expectedRevision !== undefined && (typeof parsed.expectedRevision !== "string" || !/^[a-f0-9]{64}$/.test(parsed.expectedRevision))) return forkReply(res, 400, { ok: false, code: "INVALID_REQUEST", error: "expectedRevision must be a snapshot revision" });
     if (parsed.expectedRevision !== undefined && !conversationId) return forkReply(res, 400, { ok: false, code: "INVALID_REQUEST", error: "expectedRevision requires conversationId" });
     // Explicit ids never yield to another session's outbound witness. A
@@ -3022,17 +3150,19 @@ export async function handlePluginTool(
             // #3397: among several live forks, the args' cited refs pick the
             // fork whose ref space can hold them (recency alone chased dsh's
             // chatty sidecar persona instead of the owner conversation).
-            // #8189: a VERIFIED derived child (metadata.derivedFromSessionId,
-            // the #1486 resume-inheritance shape) is the same no-witness
-            // lineage case — the host keeps stamping the raw id while the
-            // resumed child holds the live refs minted above the parent's
-            // frontier.
-            const live = livePersonaDescendant(session, maxCitedRefNum(bodyArgs))
-                ?? liveDerivedChild(session, maxCitedRefNum(bodyArgs));
+            const cited = maxCitedRefNum(bodyArgs);
+            const live = livePersonaDescendant(session, cited);
             if (live) {
                 session = live;
                 routedBy = "native";
-                deps.log("info", `[plugin] tool "${tool}": host-stamped native caller "${conversationId}" resolves to a stale parent — following live lineage "${live.id}" (#2601/#8189)`);
+                deps.log("info", `[plugin] tool "${tool}": host-stamped native caller "${conversationId}" resolves to a stale persona parent — following live fork "${live.id}" (#2601)`);
+            } else {
+                const stale = stalePersonaWithRefs(session, cited);
+                if (stale) {
+                    session = stale;
+                    routedBy = "native";
+                    deps.log("info", `[plugin] tool "${tool}": host-stamped native caller "${conversationId}" — live fork not fresh, following stale fork "${stale.id}" that holds cited refs (max m${String(cited).padStart(5, "0")}) (#7075)`);
+                }
             }
         }
     } else if (witnessIds.size === 1) {
@@ -3110,7 +3240,7 @@ export async function handlePluginTool(
         res.end(JSON.stringify({
             ok: false,
             error: !entry
-                ? `unknown plugin conversation (no model request has arrived with this conversation id yet — if your messages ARE still reaching the model, its LLM transport may be bypassing this proxy's fetch interception (SDK-injected fetch / non-global dispatcher), the host's attribution may have left this traffic unclaimed by the proxy, or the id may be stale after a host resume; check bili.log for processTurn lines)${directThroughUnroutedNote()}`
+                ? "unknown plugin conversation (no model request has arrived with this conversation id yet — if your messages ARE still reaching the model, its LLM transport may be bypassing this proxy's fetch interception (SDK-injected fetch / non-global dispatcher), the host's attribution may have left this traffic unclaimed by the proxy, the id may be stale after a host resume, or the host's handoff changed the session id (e.g. DS Bot rolling to part N) while the tool call still carries the old id; check bili.log for processTurn lines)"
                 : "unknown plugin conversation (id registered but its session is not resident in this proxy instance — a fresh model request re-binds it)",
         }));
         return;
@@ -3145,7 +3275,14 @@ export async function handlePluginTool(
     // may still echo one — strip it before kernel arg parsing sees it (the
     // witness hash in tool-ring.ts strips the same key).
     delete args.conversation_id;
-    const callId = typeof parsed.toolCallId === "string" ? parsed.toolCallId : `${PLUGIN_FOLD_CALLID_PREFIX}${Date.now().toString(36)}`;
+    // #7478: the compress call is the on-wire carrier of its fold's summary, and
+    // the anchor is dropped only when the block's id is the id on the wire. A
+    // host whose tool channel carries no call id (the MCP shim for codex /
+    // zcode / kimi) gets that id from the proxy's own record of the call it
+    // streamed — the host resends the call under exactly that id.
+    const witnessedCallId = normalizeToolName(tool) === COMPRESS_TOOL_NAME && typeof parsed.toolCallId !== "string" ? lookupToolWitnessCallId(session.id, tool, args) : undefined;
+    if (witnessedCallId !== undefined) deps.log("info", `[plugin] tool "${tool}": carrier id taken from the outbound witness (#7478): "${witnessedCallId}"`);
+    const callId = typeof parsed.toolCallId === "string" ? parsed.toolCallId : (witnessedCallId ?? `${PLUGIN_FOLD_CALLID_PREFIX}${Date.now().toString(36)}`);
     acquireInFlight(session);
     let result: ProxyToolResult | undefined;
     try {
@@ -3217,6 +3354,11 @@ export async function handlePluginTool(
                 session,
                 log: (m) => deps.log("info", `[${session.id}] [plugin] ${m}`),
             }, callId, undefined, deps.signal);
+            if (nativeCaller && toolResult.outcome === "success" && tool === retrieveToolName(session) && typeof args.ref === "string") {
+                // Preserve the session's export before a same-ref concurrent lookup.
+                const retrieved = applyRetrieve({ store: contentStoreOf(session), ref: toolResult.retrievalRef ?? args.ref, exportDir: path.join(stateDir(), "retrieve") });
+                if (retrieved.ok && retrieved.toolResultText === toolResult.text) retrievalExport = retrieved.export;
+            }
             const creditDelta = (session.stats.compressCreditTokens ?? 0) - creditBefore;
             const restoredInjections = session.pendingRetrievals.filter((p) => !pendingBefore.has(p.ref));
             // The string tool protocol has distinct success headers for whole/derived and range restores.
@@ -3575,6 +3717,10 @@ export async function pipePluginChatWithStrip(
         reply?.tool(key, name, id, args);
     };
     let sawReplyError = false;
+    // #8075: the in-band error frame's own payload (sanitized) — the
+    // truncation diag must name the upstream's refusal, not just that no
+    // terminal arrived.
+    let replyErrorDiag: { code?: string; message?: string } | undefined;
     let sawStrippedEcho = false;
     // #2405(c): one warn line per event, session-prefixed — the former second
     // write through the request logger landed in the SAME tee file, doubling
@@ -3729,7 +3875,7 @@ export async function pipePluginChatWithStrip(
     // full argument JSON (observe-only; bytes are still forwarded verbatim per
     // #1039) so settleWitnesses can ring-record each complete tool call for
     // id-less MCP routing.
-    const seenToolCalls = new Map<string, { label: string; id: string; name: string; argsLen: number; frags: number; args: string }>();
+    const seenToolCalls = new Map<string, { label: string; id: string; name: string; argsLen: number; frags: number; args: string; witnessed?: boolean }>();
     // #2580 (#1518 stage 2): compress argument fragments are held until
     // content_block_stop so invalid JSON can be salvaged BEFORE the host's
     // strict JSON.parse aborts the turn; valid bytes are released untouched.
@@ -3741,7 +3887,10 @@ export async function pipePluginChatWithStrip(
         if (!sid) return;
         for (const tc of seenToolCalls.values()) {
             if (tc.name.length === 0) continue;
-            recordToolWitness(sid, tc.name, tc.args);
+            if (!tc.witnessed) {
+                recordToolWitness(session.id, tc.name, tc.args, tc.id);
+                tc.witnessed = true;
+            }
             // #4580: the same observation carries the host's tool_use id —
             // ring it so a later tools/call stamped with that id routes to
             // THIS lane even when the shared MCP shim is bound elsewhere.
@@ -3904,6 +4053,18 @@ export async function pipePluginChatWithStrip(
                 ? "the turn degenerated again after the continuation nudge"
                 : `the turn degenerated again after ${degenerateRetries} continuation nudges`,
                 undefined, streamErrorShape, { blockIndex: blocksForwarded, messageStarted: sawMessageStart });
+            return true;
+        }
+        // #7410: thinking-then-stop — the model thought but produced no answer
+        // or tool call. Refetching the same request + same nudge degenerates
+        // again 41% of the time (measured), so skip the refetch and hand the
+        // turn back to the host as a retryable in-band error (same frame shape
+        // as the exhausted-retry path above). The host's own retry is the right
+        // recovery path for this shape; the first attempt's thinking block is
+        // the complete visible output, so no second thinking block is appended.
+        if (sawThinking && answerChars === 0 && !sawToolUse && !stalledTail) {
+            log?.("[plugin] degenerate terminal turn (thinking-then-stop); not refetching, emitting in-band error for host retry (#7410)");
+            emitStreamError(res, protocol, "the turn degenerated (thinking-then-stop)", undefined, streamErrorShape, { blockIndex: blocksForwarded, messageStarted: sawMessageStart });
             return true;
         }
         degenerateRetries += 1;
@@ -4094,6 +4255,10 @@ export async function pipePluginChatWithStrip(
         ...(session && typeof session.stats.lastLocalTextEstimate === "number" ? { outboundEstimateTokens: session.stats.lastLocalTextEstimate } : {}),
         visibleChars: visibleTextChars,
         sawStrippedEcho,
+        // #8075: the in-band error frame the upstream sent inside the 200
+        // stream (e.g. a gateway size refusal) — the classification stays
+        // no-terminal-seen, but the log line names the actual refusal.
+        ...(replyErrorDiag !== undefined ? { replyError: replyErrorDiag } : {}),
         // #5951: the read error itself, so a cut that was not replayed names its
         // cause instead of only its classification.
         ...(cause === "read-error" && readError !== undefined ? { readError: describeReadError(readError) } : {}),
@@ -4180,10 +4345,13 @@ export async function pipePluginChatWithStrip(
         const s = streams.get(`${field}:${index}`);
         return s ? s.filter.flush() : "";
     };
-    const write = (s: string) => {
+    let forwardedReplyEnd = false;
+    const write = (s: string, completesReply = false) => {
         if (res.destroyed || res.writableEnded) return;
         forwardedAny = true;
-        if (!res.write(Buffer.from(s, "utf8"))) {
+        const writable = res.write(Buffer.from(s, "utf8"));
+        if (completesReply) forwardedReplyEnd = true;
+        if (!writable) {
             return awaitDrain(res);
         }
     };
@@ -4208,6 +4376,13 @@ export async function pipePluginChatWithStrip(
     // #498: whether a terminal event ([DONE] / message_stop) was seen. A
     // stream that ends without one was cut mid-flight.
     let sawTerminal = false;
+    // #4059: whether the wire's terminal byte ACTUALLY reached the client
+    // (openai [DONE], anthropic message_stop, google finish-reason chunk).
+    // sawTerminal is set at parse time and feeds the degenerate-turn retry;
+    // this flag is set only after the awaited write succeeds, so a read error
+    // caught afterwards knows the turn was already complete for the client
+    // and must end clean instead of appending a duplicate terminator.
+    let terminalForwarded = false;
     const maybeWarnDegenerate = () => {
         if (!sawTerminal || res.destroyed || res.writableEnded) return;
         let inputChars = 0;
@@ -4350,7 +4525,10 @@ export async function pipePluginChatWithStrip(
                         const firstToolFragment = !seenToolCalls.has(key);
                         const accTc = seenToolCalls.get(key) ?? { label: `idx=${tIdx}`, id: "", name: "", argsLen: 0, frags: 0, args: "" };
                         if (ci === 0 && firstToolFragment) setReplyTool(key, "", "", "", true);
-                        if (typeof t["id"] === "string" && t["id"]) accTc.id = t["id"];
+                        if (typeof t["id"] === "string" && t["id"]) {
+                            accTc.id = t["id"];
+                            if (session) recordToolUseId(accTc.id, session.id);
+                        }
                         const fn = t["function"];
                         if (fn && typeof fn === "object") {
                             const f = fn as Record<string, unknown>;
@@ -4492,6 +4670,10 @@ export async function pipePluginChatWithStrip(
                     frags: 1,
                     args: "",
                 });
+                // Ring tool_use id eagerly before forwarding start/stop frames: hosts
+                // dispatch each tool call upon content_block_stop while later blocks
+                // in the same turn are still streaming.
+                if (session && tcId.length > 0) recordToolUseId(tcId, session.id);
                 setReplyTool(`block:${blockIndex}`, tcName, tcId, JSON.stringify(cb?.["input"] ?? {}), true);
                 if (tcName === COMPRESS_TOOL_NAME) heldCompressBlocks.set(blockIndex, { id: tcId, frags: 0, json: "" });
             } else if (bt === "thinking" || bt === "redacted_thinking") sawThinking = true;
@@ -4508,8 +4690,21 @@ export async function pipePluginChatWithStrip(
                 heldCompressBlocks.delete(stopIndex);
                 const salvage = salvageCompressArgs(held.json, held.id || `block=${stopIndex}`);
                 loggerLog(salvage.action === "verbatim" ? "debug" : "warn", `[plugin] compress tool args ${salvage.action}: ${held.json.length} char(s), ${held.frags} fragment(s), ${salvage.ranges} range(s)${salvage.kind ? `, kind=${salvage.kind}` : ""} (#2580)`);
+                const accTc = seenToolCalls.get(`block:${stopIndex}`);
+                if (accTc) accTc.args = salvage.out;
+                if (session) {
+                    recordToolWitness(session.id, COMPRESS_TOOL_NAME, salvage.out, held.id);
+                    if (accTc) accTc.witnessed = true;
+                    if (held.id.length > 0) recordToolUseId(held.id, session.id);
+                }
                 setReplyTool(`block:${stopIndex}`, COMPRESS_TOOL_NAME, held.id, salvage.out);
                 return compressDeltaFrame(stopIndex, salvage.out) + rawEvent + "\n\n";
+            }
+            const stoppedTc = seenToolCalls.get(`block:${stopIndex}`);
+            if (session && stoppedTc && stoppedTc.name.length > 0) {
+                recordToolWitness(session.id, stoppedTc.name, stoppedTc.args, stoppedTc.id);
+                stoppedTc.witnessed = true;
+                if (stoppedTc.id.length > 0) recordToolUseId(stoppedTc.id, session.id);
             }
         }
         if (ev["type"] !== "content_block_delta") {
@@ -4520,6 +4715,13 @@ export async function pipePluginChatWithStrip(
                     heldCompressBlocks.delete(idx);
                     const salvage = salvageCompressArgs(held.json, held.id || `block=${idx}`);
                     loggerLog("warn", `[plugin] compress tool args flushed at terminal without content_block_stop (${salvage.action}, ${held.json.length} char(s)) (#2580)`);
+                    const accTc = seenToolCalls.get(`block:${idx}`);
+                    if (accTc) accTc.args = salvage.out;
+                    if (session) {
+                        recordToolWitness(session.id, COMPRESS_TOOL_NAME, salvage.out, held.id);
+                        if (accTc) accTc.witnessed = true;
+                        if (held.id.length > 0) recordToolUseId(held.id, session.id);
+                    }
                     setReplyTool(`block:${idx}`, COMPRESS_TOOL_NAME, held.id, salvage.out);
                     pre += compressDeltaFrame(idx, salvage.out);
                 }
@@ -4650,16 +4852,25 @@ export async function pipePluginChatWithStrip(
                     // name is final here (#1501). Observe-only — bytes untouched.
                     const fcObj = p["functionCall"] && typeof p["functionCall"] === "object" ? p["functionCall"] as Record<string, unknown> : undefined;
                     const fcArgs = fcObj && fcObj["args"] !== null && typeof fcObj["args"] === "object" ? JSON.stringify(fcObj["args"]) : "";
+                    const fcName = fcObj && typeof fcObj["name"] === "string" ? fcObj["name"] : "";
+                    const fcId = typeof fcObj?.["id"] === "string" ? fcObj["id"] : "";
+                    let fcWitnessed = false;
+                    if (session && fcName.length > 0) {
+                        recordToolWitness(session.id, fcName, fcArgs, fcId);
+                        fcWitnessed = true;
+                        if (fcId.length > 0) recordToolUseId(fcId, session.id);
+                    }
                     seenToolCalls.set(`cand:${ci}/part:${pi}`, {
                         label: `candidate=${ci}/part=${pi}`,
-                        id: "",
-                        name: fcObj && typeof fcObj["name"] === "string" ? fcObj["name"] : "",
+                        id: fcId,
+                        name: fcName,
                         argsLen: fcArgs.length,
                         frags: 1,
                         args: fcArgs,
+                        witnessed: fcWitnessed,
                     });
                     if (protocol !== "google" || ci === 0) {
-                        setReplyTool(`google_${++replyTool}`, fcObj && typeof fcObj["name"] === "string" ? fcObj["name"] : "", typeof fcObj?.["id"] === "string" ? fcObj["id"] : "", fcArgs, true);
+                        setReplyTool(`google_${++replyTool}`, fcName, fcId, fcArgs, true);
                     }
                 }
                 if (p["thought"] === true) sawThinking = true;
@@ -4820,7 +5031,9 @@ export async function pipePluginChatWithStrip(
                         diagEvents++;
                         diagPushType("[DONE]");
                         sawTerminal = true;
-                        await write(flushTails() + rawEvent + "\n\n");
+                        const deliversTerminal = !res.destroyed && !res.writableEnded;
+                        await write(flushTails() + rawEvent + "\n\n", !sawReplyError);
+                        if (deliversTerminal) terminalForwarded = true;
                         continue;
                     }
                     let ev: Record<string, unknown>;
@@ -4850,7 +5063,10 @@ export async function pipePluginChatWithStrip(
                         diagPushType(typeof fr === "string" ? `chunk:finish=${fr}` : "chunk");
                     } else diagPushType("frame");
                     if (retryFraming(ev)) continue;
-                    if (ev["error"] || ev["type"] === "error") sawReplyError = true;
+                    if (ev["error"] || ev["type"] === "error") {
+                        sawReplyError = true;
+                        if (replyErrorDiag === undefined) replyErrorDiag = describeUpstreamReplyError(ev);
+                    }
                     if (protocol === "anthropic" && ev["type"] === "content_block_start") blocksForwarded++;
                     // After the retryFraming gate: only the first attempt's
                     // message_start reaches here (the retry's was consumed).
@@ -4908,7 +5124,16 @@ export async function pipePluginChatWithStrip(
                     // count before the turn may be called empty. The event's output is
                     // dropped only when the retry takes the turn over.
                     if (turnTerminal !== undefined && (await retryEmptyTurn(turnTerminal))) continue;
-                    if (out.length > 0) await write(offsetRetryIndices(out));
+                    if (out.length > 0) {
+                        // #4059: anthropic's message_stop IS its terminal byte;
+                        // google's finish-reason chunk IS its terminator. The
+                        // openai terminal byte is [DONE], tracked above.
+                        const deliversTerminalByte = protocol === "anthropic" && ev["type"] === "message_stop"
+                            || protocol === "google" && turnTerminal !== undefined;
+                        const wrote = !res.destroyed && !res.writableEnded;
+                        await write(offsetRetryIndices(out), sawTerminal && !sawReplyError);
+                        if (deliversTerminalByte && wrote) terminalForwarded = true;
+                    }
                 }
             }
             if (done) break;
@@ -4959,12 +5184,23 @@ export async function pipePluginChatWithStrip(
         maybeSummarizeStrips();
         settleWitnesses();
         if (res.destroyed || res.writableEnded) {
-            log?.("client aborted mid-stream");
-            // #5293: the partial output of an aborted turn never reports usage — record the pre-abort anchor so the first nudge decision after resume can absorb that debt.
-            if (session) noteAbortedTurn(session);
+            // Hosts can close immediately after the terminal frame. Only a
+            // partial reply can add unreported growth on resume (#5293).
+            if (!forwardedReplyEnd) {
+                log?.("client aborted mid-stream");
+                if (session) noteAbortedTurn(session);
+            }
             // A terminal already arrived before the client left: the reply is
             // complete, so it still belongs in the handoff snapshot.
             if (sawTerminal && !sawReplyError) reply?.save();
+            return;
+        }
+        // #4059: the terminal byte already reached the client — the turn is
+        // complete from the client's side. A read failure after it is
+        // transport noise, not truncation: synthesize nothing (a duplicate
+        // [DONE]/message_stop would violate strict lifecycle validation).
+        if (terminalForwarded) {
+            loggerLog("warn", `[plugin] upstream stream read failed (${protocol}): ${String(e instanceof Error ? e.message : e)} — terminal byte already forwarded, ending clean without a duplicate terminator (#4059)`);
             return;
         }
         // #721: upstream read failed while the client is still connected —
@@ -5434,6 +5670,30 @@ function describeReadErrorCause(error: unknown): Array<{ name: string; code?: st
     return chain.length > 0 ? chain : undefined;
 }
 
+/** #8075: name an in-band upstream error frame in the truncation diag. The
+ *  frame is the user's own gateway's content (e.g. a size refusal), truncated
+ *  and logged — the forwarding path is untouched, this only feeds the log. */
+function describeUpstreamReplyError(ev: Record<string, unknown>): { code?: string; message?: string } {
+    const e = ev["error"];
+    let code: string | undefined;
+    let message: string | undefined;
+    if (typeof e === "string") {
+        message = e;
+    } else if (e !== null && typeof e === "object") {
+        const eo = e as Record<string, unknown>;
+        if (typeof eo["code"] === "string") code = eo["code"];
+        else if (typeof eo["type"] === "string") code = eo["type"];
+        if (typeof eo["message"] === "string") message = eo["message"];
+    }
+    if (code === undefined && typeof ev["code"] === "string") code = ev["code"] as string;
+    if (message === undefined && typeof ev["message"] === "string") message = ev["message"] as string;
+    const out: { code?: string; message?: string } = {};
+    if (code !== undefined) out.code = code.slice(0, 128);
+    if (message !== undefined) out.message = message.slice(0, 256).replace(/\s+/g, " ");
+    if (out.code === undefined && out.message === undefined) out.message = "in-band error frame (no parseable code/message)";
+    return out;
+}
+
 function safeDiagnosticId(value: string | undefined): string | undefined {
     return value !== undefined && value.length <= 128 && /^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(value) ? value : undefined;
 }
@@ -5626,13 +5886,16 @@ export async function pipePluginResponsesWithStrip(
     // #1685 witness feed: function_call items carry their name at
     // output_item.added and their FULL argument string at
     // function_call_arguments.done; both are accumulate-then-record at settle.
-    const witnessedCalls = new Map<string, { name: string; args: string; named: boolean }>();
+    const witnessedCalls = new Map<string, { name: string; args: string; named: boolean; callId: string; witnessed?: boolean }>();
     const settleWitnesses = () => {
         const sid = witnessSessionId ?? session?.id;
         if (!sid) return;
         for (const [itemId, wc] of witnessedCalls) {
             if (!wc.named || wc.name.length === 0) continue;
-            recordToolWitness(sid, wc.name, wc.args);
+            if (!wc.witnessed) {
+                recordToolWitness(session.id, wc.name, wc.args, wc.callId);
+                wc.witnessed = true;
+            }
             // #4580: the map key is the output item's id (fc_…), i.e. the
             // host's per-call id — ring it for id-stamped tools/call routing.
             // Synthetic fallback keys ("oi:<index>") are never host-stamped;
@@ -5645,6 +5908,10 @@ export async function pipePluginResponsesWithStrip(
      *  turn produced output, even when none survived to be visible. */
     let sawStrippedEcho = false;
     let responseStatus: string | undefined;
+    // #8075: the in-band `error` frame's payload (sanitized) — this lane has
+    // no #870 in-band-error handling (see below), so a bare error frame leaves
+    // the turn no-terminal-seen; the diag must still name what upstream said.
+    let replyErrorDiag: { code?: string; message?: string } | undefined;
     // Degenerate-turn retry (#732/#821 for this pipe). The first attempt's
     // done-family events are HELD until its completion event decides the turn:
     // released in place on a healthy turn, dropped whole when the retry takes
@@ -5733,10 +6000,13 @@ export async function pipePluginResponsesWithStrip(
         buf = "";
         return true;
     };
-    const write = (s: string): Promise<void> => {
+    let forwardedReplyEnd = false;
+    const write = (s: string, completesReply = false): Promise<void> => {
         if (res.destroyed || res.writableEnded) return Promise.resolve();
         forwardedAny = true;
-        if (!res.write(Buffer.from(s, "utf8"))) {
+        const writable = res.write(Buffer.from(s, "utf8"));
+        if (completesReply) forwardedReplyEnd = true;
+        if (!writable) {
             return awaitDrain(res);
         }
         return Promise.resolve();
@@ -5758,6 +6028,13 @@ export async function pipePluginResponsesWithStrip(
     // #498: whether a terminal event (done-family / [DONE]) was seen. A
     // stream that ends without one was cut mid-flight.
     let sawTerminal = false;
+    // #4059: whether a completion-family frame (or [DONE]) ACTUALLY reached
+    // the client. Set only after the awaited write succeeds — sawTerminal is
+    // set at parse time and feeds retryEmptyTurn, which can drop the frame —
+    // so only this flag answers "is the turn complete for the client?". A
+    // read failure caught after it must end clean, never append the
+    // contradictory upstream_stream_truncated error.
+    let terminalForwarded = false;
     const maybeWarnDegenerate = () => {
         if (!sawTerminal || res.destroyed || res.writableEnded) return;
         const st = tagFilter.stats();
@@ -5880,6 +6157,9 @@ export async function pipePluginResponsesWithStrip(
         ...(session && typeof session.stats.lastLocalTextEstimate === "number" ? { outboundEstimateTokens: session.stats.lastLocalTextEstimate } : {}),
         visibleChars: visibleTextChars,
         sawStrippedEcho,
+        // #8075: see the chat-pipe twin — a bare in-band error frame leaves the
+        // turn no-terminal-seen; the log line names the actual refusal.
+        ...(replyErrorDiag !== undefined ? { replyError: replyErrorDiag } : {}),
         // #5951: the read error itself, so a cut that was not replayed names its
         // cause instead of only its classification.
         ...(cause === "read-error" && readError !== undefined ? { readError: describeReadError(readError) } : {}),
@@ -6102,12 +6382,15 @@ export async function pipePluginResponsesWithStrip(
                     if (dataLines.length === 0) continue;
                     const jsonStr = dataLines.map((l) => l.slice(5).replace(/^ /, "")).join("\n").trim();
                     if (!jsonStr || jsonStr === "[DONE]") {
-                        if (jsonStr === "[DONE]") {
+                        const isDone = jsonStr === "[DONE]";
+                        if (isDone) {
                             diagEvents++;
                             diagPushType("[DONE]");
                             sawTerminal = true;
                         }
+                        const deliversTerminal = isDone && !res.destroyed && !res.writableEnded;
                         await write(rawEvent + "\n\n");
+                        if (deliversTerminal) terminalForwarded = true;
                         continue;
                     }
                     let ev: Record<string, unknown>;
@@ -6128,6 +6411,10 @@ export async function pipePluginResponsesWithStrip(
                     if (sample) mergeUsageSample(acc, sample);
                     const type = ev["type"];
                     if (typeof type === "string") {
+                        // #8075: a bare in-band error frame (no completion-family
+                        // status) never sets responseStatus — remember its
+                        // payload for the truncation diag.
+                        if (type === "error" && replyErrorDiag === undefined) replyErrorDiag = describeUpstreamReplyError(ev);
                         if (type.startsWith("response.reasoning")) sawReasoning = true;
                         if (type === "response.output_item.added" || type === "response.output_item.done") {
                             const item = ev["item"] as Record<string, unknown> | undefined;
@@ -6135,13 +6422,23 @@ export async function pipePluginResponsesWithStrip(
                             if (it === "function_call" || it === "custom_tool_call") sawFunctionCall = true;
                             if (it === "function_call") {
                                 const key = typeof item?.["id"] === "string" && item["id"] ? item["id"] as string : `oi:${typeof ev["output_index"] === "number" ? ev["output_index"] as number : 0}`;
-                                const wc = witnessedCalls.get(key) ?? { name: "", args: "", named: false };
+                                const wc = witnessedCalls.get(key) ?? { name: "", args: "", named: false, callId: "" };
                                 if (typeof item?.["name"] === "string" && item["name"].length > 0) {
                                     wc.name = item["name"];
                                     wc.named = true;
                                 }
+                                // The host resends the call under call_id (never the fc_ item id).
+                                if (typeof item?.["call_id"] === "string" && item["call_id"].length > 0) wc.callId = item["call_id"];
                                 if (typeof item?.["arguments"] === "string" && item["arguments"].length > 0) wc.args = item["arguments"];
                                 witnessedCalls.set(key, wc);
+                                if (session) {
+                                    if (typeof item?.["id"] === "string" && item["id"].length > 0) recordToolUseId(item["id"], session.id);
+                                    if (typeof item?.["call_id"] === "string" && item["call_id"].length > 0) recordToolUseId(item["call_id"], session.id);
+                                    if (type === "response.output_item.done" && !wc.witnessed && wc.named && wc.name.length > 0) {
+                                        recordToolWitness(session.id, wc.name, wc.args, wc.callId);
+                                        wc.witnessed = true;
+                                    }
+                                }
                             }
                         }
                         const resp = ev["response"] as Record<string, unknown> | undefined;
@@ -6162,9 +6459,16 @@ export async function pipePluginResponsesWithStrip(
                     // visible text: forwarded verbatim (#1039).
                     if (type === "response.function_call_arguments.done") {
                         const itemId = typeof ev["item_id"] === "string" && ev["item_id"] ? ev["item_id"] : `oi:${typeof ev["output_index"] === "number" ? ev["output_index"] as number : 0}`;
-                        const wc = witnessedCalls.get(itemId) ?? { name: "", args: "", named: false };
+                        const wc = witnessedCalls.get(itemId) ?? { name: "", args: "", named: false, callId: "" };
                         if (typeof ev["arguments"] === "string") wc.args = ev["arguments"];
                         witnessedCalls.set(itemId, wc);
+                        if (session) {
+                            if (wc.named && wc.name.length > 0) {
+                                recordToolWitness(session.id, wc.name, wc.args, wc.callId);
+                                wc.witnessed = true;
+                            }
+                            if (itemId.length > 0 && !itemId.startsWith("oi:")) recordToolUseId(itemId, session.id);
+                        }
                         await write(flushArgTails() + rawEvent + "\n\n");
                         continue;
                     }
@@ -6264,7 +6568,15 @@ export async function pipePluginResponsesWithStrip(
                             recordContextObservation(session, Math.max(0, acc.inputTokens - credit), credit > 0 ? "estimate" : "usage");
                             markDirty(session);
                         }
-                        await write(rebuild ? rebuildEvent(rawEvent, evOut) : rawEvent + "\n\n");
+                        // #4059: the completion-family frame IS the turn's
+                        // terminal for the client (completed stays completed,
+                        // failed/incomplete keep their own status — nothing is
+                        // re-voiced here). Track delivery so a read failure
+                        // caught afterwards ends clean instead of appending
+                        // a contradictory truncation error.
+                        const deliversTerminal = !res.destroyed && !res.writableEnded;
+                        await write(rebuild ? rebuildEvent(rawEvent, evOut) : rawEvent + "\n\n", type === "response.completed");
+                        if (deliversTerminal) terminalForwarded = true;
                         continue;
                     }
                     if (type === "response.output_text.delta" && typeof ev["delta"] === "string") {
@@ -6378,11 +6690,23 @@ export async function pipePluginResponsesWithStrip(
         maybeSummarizeStrips();
         settleWitnesses();
         if (res.destroyed || res.writableEnded) {
-            log?.("client aborted mid-stream");
-            // #5293: same as the chat lane — record the pre-abort anchor for the post-resume re-anchor.
-            if (session) noteAbortedTurn(session);
+            if (!forwardedReplyEnd) {
+                log?.("client aborted mid-stream");
+                if (session) noteAbortedTurn(session);
+            }
             // Completed turn, dead socket: keep the reply for the handoff render.
             if (replyCompleted) reply?.save();
+            return;
+        }
+        // #4059: the completion-family frame already reached the client — the
+        // turn is complete from the client's side. A read failure after it is
+        // transport noise, not truncation: retain the forwarded terminal
+        // result and end clean instead of appending the contradictory
+        // upstream_stream_truncated error. Held tails are empty by
+        // construction here (the terminal branch flushed them first), so
+        // nothing is dropped by skipping the flush below.
+        if (terminalForwarded) {
+            loggerLog("warn", `[plugin] upstream stream read failed (responses): ${String(e instanceof Error ? e.message : e)} — terminal already forwarded, ending clean without a truncation signal (#4059)`);
             return;
         }
         // #721: upstream read failed while the client is still connected —
@@ -6605,7 +6929,7 @@ function recordJsonToolWitnesses(sessionId: string, json: Record<string, unknown
                 const b = block as Record<string, unknown>;
                 if (b["type"] !== "tool_use") continue;
                 if (typeof b["name"] !== "string" || b["name"].length === 0) continue;
-                recordToolWitness(sessionId, b["name"], b["input"] !== null && b["input"] !== undefined ? b["input"] as Record<string, unknown> : "");
+                recordToolWitness(sessionId, b["name"], b["input"] !== null && b["input"] !== undefined ? b["input"] as Record<string, unknown> : "", typeof b["id"] === "string" ? b["id"] : undefined);
                 // #4580: anthropic tool_use ids are the ids Claude Code stamps
                 // on its MCP tools/call — ring them for routing.
                 if (typeof b["id"] === "string" && b["id"].length > 0) recordToolUseId(b["id"], sessionId);
@@ -6620,7 +6944,7 @@ function recordJsonToolWitnesses(sessionId: string, json: Record<string, unknown
                 const o = item as Record<string, unknown>;
                 if (o["type"] !== "function_call") continue;
                 if (typeof o["name"] !== "string" || o["name"].length === 0) continue;
-                recordToolWitness(sessionId, o["name"], typeof o["arguments"] === "string" ? o["arguments"] : "");
+                recordToolWitness(sessionId, o["name"], typeof o["arguments"] === "string" ? o["arguments"] : "", typeof o["call_id"] === "string" ? o["call_id"] : undefined);
                 // #4580: responses function_call ids double as per-call ids.
                 const rcId = o["call_id"] ?? o["id"];
                 if (typeof rcId === "string" && rcId.length > 0) recordToolUseId(rcId, sessionId);
@@ -6661,9 +6985,9 @@ function recordJsonToolWitnesses(sessionId: string, json: Record<string, unknown
                 if (!fn || typeof fn !== "object") continue;
                 const f = fn as Record<string, unknown>;
                 if (typeof f["name"] !== "string" || f["name"].length === 0) continue;
-                recordToolWitness(sessionId, f["name"], typeof f["arguments"] === "string" ? f["arguments"] : "");
-                // #4580: chat-completions tool_calls ids double as per-call ids.
                 const tcId = (tc as Record<string, unknown>)["id"];
+                recordToolWitness(sessionId, f["name"], typeof f["arguments"] === "string" ? f["arguments"] : "", typeof tcId === "string" ? tcId : undefined);
+                // #4580: chat-completions tool_calls ids double as per-call ids.
                 if (typeof tcId === "string" && tcId.length > 0) recordToolUseId(tcId, sessionId);
             }
         }
@@ -6686,4 +7010,8 @@ export function _resetPluginStateForTest(): void {
 export function _rememberedForTest(): ReadonlyMap<string, NonNullable<NonNullable<Session["transient"]>["pluginMessages"]>> {
     return new Map(listSessions().flatMap((session) => session.transient?.pluginMessages
         ? [[session.id, session.transient.pluginMessages] as const] : []));
+}
+
+export function _stalePersonaWithRefsForTest(parent: Session, maxCited: number): Session | undefined {
+    return stalePersonaWithRefs(parent, maxCited);
 }

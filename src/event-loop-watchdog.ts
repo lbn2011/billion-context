@@ -24,17 +24,18 @@
  * seconds to minutes and yield between requests — so the hard threshold is
  * deadlock detection, not load detection.
  *
- * Second axis (#5449): the same worker probes the SPAWNER'S owner pid off-loop
- * (`process.kill(pid, 0)` — EPERM counts as alive, #3890 discipline). When the
- * owner has failed its probe N ticks running, the main loop has been silent ≥
- * SOFT_WARN_MS (a still-yielding loop reaches its OWN graceful shutdown path
- * first — this axis only acts where the in-loop reaper cannot), and no other
- * owner is attached (#7 shared-proxy semantics: die when the LAST owner
- * exits), the worker exits the process so the spawner respawns onto the freed
- * port. This closes the orphan window the in-loop watcher cannot close: under
- * sparse event-loop yields the in-loop reaper's detect→decide chain takes
- * minutes, while the incident orphan held its port and DB write lock for 33.
- * A reused pid reads alive, so the probe can miss a reap but never false-trips.
+ * Freeze detection (#7482): the worker's OWN tick interval is the signal that
+ * separates a real main-thread wedge from an OS-level freeze (a sleeping
+ * phone / deep-sleep laptop suspends the WHOLE process — main thread AND
+ * worker). On a wedge the worker keeps ticking on schedule, so its tick gap
+ * stays near `checkIntervalMs`; on a freeze the worker misses its own ticks
+ * and the tick gap jumps. When the tick gap exceeds 2× `checkIntervalMs` the
+ * worker resets its baseline (lastBeat/warned/tripped) instead of tripping, so
+ * an unattended lane survives the freeze and is still alive when the device
+ * wakes — instead of self-exiting into a dead port with no spawner to
+ * respawn it. A genuine wedge that happens to span a freeze is delayed by one
+ * freeze cycle, never masked permanently: after the reset the heartbeat gap
+ * grows again from the fresh baseline and trips as before.
  *
  * Scope discipline: plugin-injection mode (dist/agent/*) never calls
  * startServer, so a wedged HOST process is never at risk of being killed by
@@ -82,27 +83,15 @@ export function watchdogVerdict(gapMs: number, warned: boolean, softWarnMs: numb
     return "ok";
 }
 
-/** Pure predicate for the off-loop owner-reap axis (#5449): true only when ALL
- *  three hold — the owner failed its kill-0 probe `confirmTicks` times running,
- *  the main loop has been silent ≥ softWarnMs (a still-yielding loop reaches
- *  its own graceful shutdown first, so this axis never preempts it), and no
- *  other owner is attached (#7: die when the LAST owner exits). */
-export function ownerReapVerdict(deadStreak: number, confirmTicks: number, gapMs: number, softWarnMs: number, watcherCount: number): boolean {
-    return deadStreak >= confirmTicks && gapMs >= softWarnMs && watcherCount <= 0;
-}
-
-/** The production count of OTHER attached owners for the off-loop reap guard
- *  (#5449/#7): the in-loop watcher set minus the probed parentPid, whose
- *  removal from the set depends on the in-loop reaper this axis backstops —
- *  without the exclusion the guard freezes at ≥1 and the off-loop reap
- *  degenerates back into the starved in-loop path (the incident shape).
- *  undefined = pre-context window, where no socket exists yet so no attach
- *  could have landed: 0 is truth there, not a fallback. */
-export function otherOwnerCount(watchers: ReadonlySet<number> | undefined, probedPid: number | null): number {
-    if (!watchers) return 0;
-    let n = watchers.size;
-    if (probedPid !== null && watchers.has(probedPid)) n -= 1;
-    return n;
+/** Pure freeze-detection (#7482): `true` when the worker's OWN tick interval
+ *  jumped far beyond `checkIntervalMs` — the worker missed its own ticks, so
+ *  the WHOLE process was frozen by the OS (a sleeping phone / deep-sleep
+ *  laptop), NOT a main-thread wedge (where the worker's event loop keeps
+ *  running on schedule). On a freeze the worker resets its baseline instead of
+ *  tripping, so an unattended lane survives the freeze instead of self-exiting
+ *  into a dead port with no spawner to respawn it. */
+export function watchdogFreezeVerdict(tickGapMs: number, checkIntervalMs: number): boolean {
+    return tickGapMs > 2 * checkIntervalMs;
 }
 
 interface EventLoopWatchdogHandle {
@@ -182,6 +171,8 @@ const WORKER_CODE = [
     "let hardTimeoutMs = 0;",
     "let fatalMode = \"exit\";",
     "let lastBeat = Date.now();",
+    "let lastWorkerTick = Date.now();",
+    "let checkIntervalMs = 5000;",
     "let warned = false;",
     "let tripped = false;",
     "let parentPid = 0;",
@@ -197,6 +188,10 @@ const WORKER_CODE = [
     "  if (gap >= hardTimeoutMs) return \"trip\";",
     "  if (gap >= softWarnMs && !warned) return \"warn\";",
     "  return \"ok\";",
+    "}",
+    "",
+    "function isFrozen(tickGap) {",
+    "  return tickGap > 2 * checkIntervalMs;",
     "}",
     "",
     "function fmt(ms) {",
@@ -225,7 +220,20 @@ const WORKER_CODE = [
     "}",
     "",
     "function tick() {",
-    "  const gap = Date.now() - lastBeat;",
+    "  const now = Date.now();",
+    "  const tickGap = now - lastWorkerTick;",
+    "  lastWorkerTick = now;",
+    "  if (isFrozen(tickGap)) {",
+    "    // The worker's own tick interval jumped: the WHOLE process was frozen",
+    "    // by the OS (sleeping device), not a main-thread wedge. Reset the",
+    "    // baseline so the freeze does not count as silence (#7482).",
+    "    lastBeat = now;",
+    "    warned = false;",
+    "    tripped = false;",
+    "    line(\"info\", \"[event-loop-watchdog] process frozen for \" + fmt(tickGap) + \" (worker tick interval jumped) — resetting baseline, not tripping (#7482)\");",
+    "    return;",
+    "  }",
+    "  const gap = now - lastBeat;",
     "  const v = verdict(gap);",
     "  if (v === \"warn\") {",
     "    warned = true;",
@@ -259,15 +267,12 @@ const WORKER_CODE = [
     "    softWarnMs = Number(m.softWarnMs) || 0;",
     "    hardTimeoutMs = Number(m.hardTimeoutMs) || 0;",
     "    fatalMode = m.fatalMode === \"report\" ? \"report\" : \"exit\";",
+    "    checkIntervalMs = Math.max(10, Number(m.checkIntervalMs) || 5000);",
     "    lastBeat = Date.now();",
+    "    lastWorkerTick = Date.now();",
     "    warned = false;",
     "    tripped = false;",
-    "    parentPid = Number.isInteger(m.parentPid) && m.parentPid > 0 ? m.parentPid : 0;",
-    "    parentConfirmTicks = Number.isInteger(m.parentConfirmTicks) && m.parentConfirmTicks > 0 ? m.parentConfirmTicks : 3;",
-    "    parentDeadStreak = 0;",
-    "    parentTripped = false;",
-    "    watcherCount = Number.isInteger(m.watcherCount) && m.watcherCount >= 0 ? m.watcherCount : 0;",
-    "    if (timer === null) timer = setInterval(tick, Math.max(10, Number(m.checkIntervalMs) || 5000));",
+    "    if (timer === null) timer = setInterval(tick, checkIntervalMs);",
     "  } else if (m.type === \"beat\") {",
     "    lastBeat = Date.now();",
     "    warned = false;",

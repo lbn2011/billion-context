@@ -296,6 +296,12 @@ function attachWorkerStderr(stream: Readable | null | undefined, dbPath: string)
  * defers to the worker's own completion write). */
 const inflight = new Set<string>();
 
+/** In-flight workers keyed by dbPath (#6987: shutdown must not wait for a
+ * worker stuck in a long synchronous PRAGMA quick_check — a 10 GB store's
+ * scan takes ~45 min and the main thread futex-waits on it). Unref'd on
+ * shutdown so the worker does not hold the event loop open. */
+const inflightWorkers = new Map<string, Worker>();
+
 /** Fire-and-forget background quick_check on a second read-only connection
  * (#4609). Records the outcome for the operator's alarms (ok or fail —
  * 2026-10-30 owner policy: background findings are ALARMS ONLY, never
@@ -311,13 +317,33 @@ export function scheduleBackgroundIntegrityCheck(
     loggerLog("info", `[storage] background quick_check started for ${dbPath} (${(size / (1024 * 1024)).toFixed(1)} MiB over the ${Math.round(effectiveSyncThreshold() / (1024 * 1024))} MiB sync threshold) — serving continues; the verdict lands in /__bili/status (#4609)`);
     inflight.add(dbPath);
     noteCheckRun();
-    const sql = checkSqlOverride ?? DEFAULT_CHECK_SQL;
-    let handle: CheckHandle | undefined;
-    let settled = false;
+    let worker: Worker;
+    try {
+        // stderr: true — capture the worker's own stderr instead of inheriting
+        // the host terminal (#5940): Node emits "ExperimentalWarning: SQLite is
+        // an experimental feature" once per thread on first node:sqlite use,
+        // and with default stdio that printed straight into the agent's TUI
+        // mid-session. attachWorkerStderr drops only that known notice block;
+        // every other line still reaches loggerLog diagnostics. Node-only:
+        // bun workers expose no capturable stderr (and bun:sqlite emits no
+        // such notice), so nothing is routed there.
+        worker = new Worker(WORKER_SOURCE, {
+            eval: true,
+            workerData: { path: dbPath },
+            ...(isBunRuntime() ? {} : { stderr: true }),
+        });
+        inflightWorkers.set(dbPath, worker);
+        attachWorkerStderr(worker, dbPath);
+    } catch (err) {
+        inflight.delete(dbPath);
+        loggerLog("warn", `[storage] background quick_check could not start for ${dbPath}: ${String(err)} — the store serves unverified; the next boot rechecks`);
+        return;
+    }
     const finish = (fn: () => void): void => {
         if (settled) return;
         settled = true;
         inflight.delete(dbPath);
+        inflightWorkers.delete(dbPath);
         try {
             fn();
         } finally {
@@ -466,6 +492,25 @@ export function integrityCheckPidForTests(dbPath: string): number | undefined {
 /** Test seam: true when a background check for dbPath is still running. */
 export function backgroundIntegrityInflightForTests(dbPath: string): boolean {
     return inflight.has(dbPath);
+}
+
+/** #6987: unref every in-flight background quick_check worker so a clean
+ * shutdown can exit without waiting for a worker stuck in a long synchronous
+ * PRAGMA quick_check (a 10 GB store's scan takes ~45 min; the main thread
+ * futex-waits on it and the process never exits until SIGKILL). The next boot
+ * re-scans anyway (no PASS is cached while the check is in flight), so
+ * abandoning the worker here loses nothing. */
+export function unrefIntegrityWorkers(): void {
+    for (const worker of inflightWorkers.values()) {
+        worker.unref();
+    }
+}
+
+/** Test seam (#6987): the in-flight worker for dbPath, or undefined when no
+ * background check is running. Lets a test pin the shutdown unref by observing
+ * the worker's ref state (Worker exposes no hasRef() in current Node). */
+export function integrityWorkerForTests(dbPath: string): Worker | undefined {
+    return inflightWorkers.get(dbPath);
 }
 
 // --- test seams ------------------------------------------------------------

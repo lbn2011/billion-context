@@ -471,6 +471,10 @@ export class UnifiedShadow {
                     // asserting the LEGACY table shape while egressPlane=1
                     // simulate a pre-gate DB and set it — production never does.
                     legacyTables: !egressPlaneGateOn() || !!process.env.BILI_TEST_FORCE_FULL_DDL,
+                    // #7912 discipline 4: the egress_* group is created only
+                    // when the egress plane is on (the mirror image of the
+                    // legacy gate above; the test escape hatch forces both).
+                    egressTables: egressPlaneGateOn() || !!process.env.BILI_TEST_FORCE_FULL_DDL,
                 });
             } catch (err) {
                 // #4175: anything else throwing StorageIntegrityError means quick_check
@@ -2218,7 +2222,7 @@ class BatchedViewVerification {
     // #5677: the parsed row rides along with its signature so the FIRST
     // divergent slot can be field-diffed without re-reading the store; the
     // verifier is per-sample and short-lived, so the extra retention is bounded.
-    private readonly messages = new Map<number, { sig: ReturnType<typeof messageSignature>; raw: unknown }>();
+    private readonly messages = new Map<number, { sig: ReturnType<typeof messageSignature>; raw: unknown; ts: MessageRow["ts"] }>();
     private readonly keys = new Set<string>();
     private headerDiag: DriftDiagnostics | null = null;
     private drift = false;
@@ -2287,18 +2291,8 @@ class BatchedViewVerification {
 
     addMessages(rows: MessageRow[]): void {
         for (const row of rows) {
-            let raw: unknown;
-            try {
-                raw = JSON.parse(row.content);
-            } catch {
-                // #7335: a poisoned row must not abort the whole save — the
-                // verify-sample throw retried on every subsequent save until
-                // the store was cleaned. Skip it and mark drift so the
-                // comparison surfaces the disagreement loudly instead.
-                this.changed("messages");
-                continue;
-            }
-            this.messages.set(row.seq, { sig: messageSignature(raw), raw });
+            const raw = JSON.parse(row.content);
+            this.messages.set(row.seq, { sig: messageSignature(raw), raw, ts: row.ts });
         }
     }
 
@@ -2351,7 +2345,14 @@ class BatchedViewVerification {
                 continue;
             }
             const wantIndex = index - offset;
-            const want = expected !== undefined && wantIndex >= 0 && wantIndex < expected.length ? messageSignature(expected[wantIndex]) : undefined;
+            let core = expected?.[wantIndex];
+            // serializeForStore writes an explicit event time to messages.ts and
+            // omits it from the content bytes. Verify both against their own columns.
+            if (core?.ts !== undefined && core.ts === rec.ts) {
+                core = { ...core };
+                delete core.ts;
+            }
+            const want = core === undefined ? undefined : messageSignature(core);
             if (want !== undefined && want.digest !== rec.sig.digest) {
                 this.changed(key);
                 if (key === "lastMessages" && expected && !this.tailSlot) {

@@ -7,7 +7,7 @@
 
 ## 职责
 
-到达代理的每个模型流量请求都走这个模块：入站字节被剥标签、分诊，转成宿主无关的核形态，过内核的折叠判定，重序列化回客户端的 wire，再做响应侧改写后流式返回。管理流量（`/__bili/*`、`/__acp/*`）在最前面被分走，进 [webui 模块](./webui.zh-CN.md)。
+到达代理的每个模型流量请求都走这个模块：入站字节被剥标签、分诊，转成宿主无关的核形态，过内核的折叠判定，重序列化回客户端的 wire，经响应侧改写后，以流或 JSON 返回。管理流量（`/__bili/*`、`/__acp/*`）在最前面被分走，进 [webui 模块](./webui.zh-CN.md)。
 
 ## 基本原理
 
@@ -19,15 +19,15 @@
 
 **入站。** marker strip（`src/marker/`）是有序管道，按 wire 识别并剥掉 ACP 渲染标签。`handle.ts` 分诊路由、检测 wire、交给对应的 `prepare-*`。
 
-**准备（按 wire）。** `prepare-anthropic` / `prepare-openai` / `prepare-responses` / `prepare-google` 把请求转成 canonical cores（宿主 msgid 等 in-flight 信封字段在此剥掉——见 [identity](./identity.zh-CN.md)），跑折叠→重建→注入，把 system 与 nudge 落到该 wire 要求的位置。
+**准备（按 wire）。** `prepare-anthropic` / `prepare-openai` / `prepare-responses` / `prepare-google` 把请求转成 canonical cores（宿主 msgid 等 in-flight 信封字段在此剥掉——见 [identity](./identity.zh-CN.md)），跑折叠→重建→注入，把 system 与 nudge 落到该 wire 要求的位置。交接前，`handle.ts` 只解析一次 `x-bili-msg-provenance`，把按 id 键控的原始 `source.kind` 映射用于 durable-message 分类；同一批条目仅在 `pluginMessages` 快照被接受时才加入该瞬态快照。
 
 **内核。** canonical cores 加会话的 `CompressionState` 进 acp-kernel，判定与产物回来——见 [kernel 模块](./kernel.zh-CN.md)。
 
 **统一 loop（`src/loop`）。** 协议中立核心 + 4 个 wire 适配器，做工具裁决与散文 tag-echo 过滤（`tag-echo-filter.ts`——只滤散文、参数不动）。两种压缩模式在这里共用同一条代码路径（KDD #7）：plugin 模式抑制 tool + nudge 注入（agent 自己压）；proxy 模式发 `acp_summary` 载体、改口为 user 消息，让严格后端保持前缀稳定。
 
-**Anthropic 非流式原图读取。** 当助手只调用代理工具时，`compress-loop-anthropic.ts` 按各自的 `tool_use_id` 把结果交回模型。`acp_read_original_image` 读取成功时，`tool_result.content` 同时包含文字回执和原图字节。原图缺失时，模型收到文字回执。同回合还调用了客户端工具时，代理将原图读取回执作为文本，连同客户端工具调用一起返回。
+**Google 非流式工具调用。** 单个 `generateContent` 候选只调用代理工具时，`src/compress-loop-google.ts` 在会话锁内执行工具，释放锁后将模型原有的签名 part 和带配对 `functionResponse` 的 user 回合发给 Google。一次客户端请求因此可以完成搜索、解压和最终作答。混合调用会把客户端工具交回客户端执行。达到轮数上限时，只有工具回执的回合会返回错误。
 
-**出站。** `stream-*` 按 wire 改写上游 SSE（块框架、cache-control 断点 #1637、`wire-body` 尾 user 回合补位）。请求侧另有用户可注册的 `egressTransforms[]` 管道（`src/egress-transforms.ts`，#6003）：ESM 插件在所有会话处理之后、re-sign/v1Wrap 之前改写每个出站模型请求体——逐插件 fail-open，可经 `/__bili/config/reload` 热重载，未配置时严格 no-op。协议头（pf-*/信封）永不出代理——上游 hop 头白名单剥掉它们。（命名说明：本段的“egress”是用户 `egressTransforms` 插件面与 SSE 改写，**不是** egress 平面——armed 插件会话的 op log 正史，那个在 [egress-plane.md](../egress-plane.zh-CN.md)。）
+**出站。** `stream-*` 按 wire 改写上游 SSE（块框架、cache-control 断点 #1637、`wire-body` 尾 user 回合补位）。请求侧另有用户可注册的 `egressTransforms[]` 管道（`src/egress-transforms.ts`，#6003）：ESM 插件在所有会话处理之后、re-sign/v1Wrap 之前改写每个出站模型请求体——逐插件 fail-open，可经 `/__bili/config/reload` 热重载，未配置时严格 no-op。协议头（pf-*/信封）永不出代理——上游 hop 头白名单剥掉它们。
 
 **闸门与恢复。** `preflight.ts`（hold 宽限、死路冷却）、`reasoning-guard`（签名载荷永不进折叠输入）、`request-body-budget`（收/解/发字节预算，可用性大于性能 #3128）、`content-encoding`（解压炸弹守卫，413）。错误形态：`stream-error`（最小 SSE 错误+收尾）、`fake-completion`（可选重试提示）、`degenerate-turn` / `degenerate-retry`、`exit-matrix`（wire 出口 × 关注点，#588）。
 

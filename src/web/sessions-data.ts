@@ -23,7 +23,7 @@ import { contextAnalysisView, type ContextAnalysisView } from "../context-analys
 import { log } from "../logger.js";
 import { dataDir, sessionsDirRelocated } from "../paths.js";
 import { isExternalSummaryBlock } from "../external-summary-marker.js";
-import { parentConversationId } from "../plugin.js";
+import { dshCompactionCounts } from "../server/dsh-compaction-guard.js";
 import { readdirSync, statSync } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
 import * as path from "node:path";
@@ -72,8 +72,10 @@ interface WebSessionSummary {
     slowSession?: { requests: number };
     contextTokens: number;
     /** #1839: provenance of contextTokens — "usage" = last real usage report,
+     *  "overflow-arm" = rescue-grade overflow arm baseline (evidence, not a
+     *  measurement — display falls through to estimate/upper, #8136),
      *  "estimate" = bounded local estimate (display should mark it as such). */
-    contextTokensSource?: "usage" | "estimate";
+    contextTokensSource?: "usage" | "estimate" | "overflow-arm";
     /** #3756 follow-up: snapshot-render shadow counters (view computed, never
      *  emitted). Present only for sessions with at least one armed turn. */
     snapshotShadow?: { turns: number; errors: number; lastClass: "watch" | "degraded" | "error"; lastReason?: string };
@@ -118,11 +120,11 @@ interface WebSessionSummary {
     /** #4571: which engine served this session — "inline" (pi in-process) or
      *  "server" (standalone proxy process). Absent on pre-stamp sessions. */
     engineLane?: "inline" | "server";
-    /** #7744: dsh compaction call counters — how many compaction calls this
-     *  session has sent (auto = declaration-only, manual = text-match).
-     *  Absent when no compaction call has been observed. */
+    /** DSH compaction calls by host-reported origin. Older calls have unknown
+     *  origin. Absent when no compaction call has been observed. */
     dshCompactionCallsAuto?: number;
     dshCompactionCallsManual?: number;
+    dshCompactionCallsUnknown?: number;
     /** #7744: high-water mark of inbound message count on this session —
      *  tracks the host-side history growth even when no compaction call
      *  arrives. Absent when no request has been observed. */
@@ -744,7 +746,7 @@ export function _diskScanStatsForTest(): { files: number; decodedTotal: number; 
 interface SummarySource {
     id: string;
     meta: { protocol?: string; upstreamOrigin?: string; label?: string; title?: string; hostTitle?: string };
-    stats: { requests: number; tokensSaved: number; inputTokens: number; cachedTokens: number; outputTokens: number; contextTokens: number; contextTokensSource?: "usage" | "estimate"; lastUsageGradeTokens?: number; lastInputTokensSource?: "usage" | "estimate" | "overflow-arm"; contextEstimateTokens?: number; contextEstimateCalibrated?: boolean; costUsd?: { input: number; cacheRead: number; cacheWrite: number; output: number } };
+    stats: { requests: number; tokensSaved: number; inputTokens: number; cachedTokens: number; outputTokens: number; contextTokens: number; contextTokensSource?: "usage" | "estimate" | "overflow-arm"; lastUsageGradeTokens?: number; lastInputTokensSource?: "usage" | "estimate" | "overflow-arm"; contextEstimateTokens?: number; contextEstimateCalibrated?: boolean; costUsd?: { input: number; cacheRead: number; cacheWrite: number; output: number } };
     metadata: Record<string, unknown>;
     state: { blocks: Array<{ topic?: string; summary: string; active?: boolean; compressedTokens?: number }>; blockCount?: number };
     lastSeen: number;
@@ -863,7 +865,8 @@ function summaryFromRecord(rec: unknown): WebSessionSummary {
             contextTokens: Math.max(0, num(stats.contextTokens, num(r.contextTokens))),
             // #1839: mirror buildSession's narrowing (persist.ts) — grouped stats
             // only, so list rows always agree with detail rows; legacy files lack it.
-            contextTokensSource: stats.contextTokensSource === "usage" || stats.contextTokensSource === "estimate" ? stats.contextTokensSource : undefined,
+            // #8136: overflow-arm keeps its own provenance (display falls through).
+            contextTokensSource: stats.contextTokensSource === "usage" || stats.contextTokensSource === "estimate" || stats.contextTokensSource === "overflow-arm" ? stats.contextTokensSource : undefined,
             // #2117 x #1937: display-caliber fields — without these the bounded
             // index rows fall back to the char-count bound for evicted sessions.
             lastUsageGradeTokens: num(stats.lastUsageGradeTokens) > 0 ? num(stats.lastUsageGradeTokens) : undefined,
@@ -906,7 +909,8 @@ function summaryFromRow(row: WebSummaryRow): WebSessionSummary {
             cachedTokens: num(stats.cachedTokens),
             outputTokens: num(stats.outputTokens),
             contextTokens: Math.max(0, num(stats.contextTokens)),
-            contextTokensSource: stats.contextTokensSource === "usage" || stats.contextTokensSource === "estimate" ? stats.contextTokensSource : undefined,
+            // #8136: overflow-arm keeps its own provenance (display falls through).
+            contextTokensSource: stats.contextTokensSource === "usage" || stats.contextTokensSource === "estimate" || stats.contextTokensSource === "overflow-arm" ? stats.contextTokensSource : undefined,
             lastUsageGradeTokens: num(stats.lastUsageGradeTokens) > 0 ? num(stats.lastUsageGradeTokens) : undefined,
             lastInputTokensSource: stats.lastInputTokensSource === "usage" || stats.lastInputTokensSource === "estimate" || stats.lastInputTokensSource === "overflow-arm" ? stats.lastInputTokensSource : undefined,
             contextEstimateTokens: num(stats.contextEstimateTokens) > 0 ? num(stats.contextEstimateTokens) : undefined,
@@ -1117,6 +1121,7 @@ function summaryOf(s: SummarySource, resident: boolean): WebSessionSummary {
     const firstBlockHint = firstBlockTopicLead(s.state.blocks) ?? "";
     // #1426: which client this session came from (plugin stamp wins, then sniff/UA hint).
     const metaRec = s.metadata as Record<string, unknown>;
+    const compaction = dshCompactionCounts(metaRec);
     // Host-stamped parent for a subagent/derived session. New sessions
     // stamp derivedFromSessionId; keep derivedFrom as the legacy fallback.
     const parentSessionId = str(metaRec["derivedFromSessionId"]) ?? str(metaRec["derivedFrom"]);
@@ -1219,10 +1224,11 @@ function summaryOf(s: SummarySource, resident: boolean): WebSessionSummary {
         ...(clientHint ? { clientHint } : {}),
         ...(parent ? { child: true, parent } : {}),
         ...(engineLane ? { engineLane } : {}),
-        // #7744: dsh compaction observability — expose the three signals so
-        // the caller can poll /__bili/sessions without grepping logs.
-        ...(typeof metaRec["dshCompactionCallsAuto"] === "number" ? { dshCompactionCallsAuto: metaRec["dshCompactionCallsAuto"] as number } : {}),
-        ...(typeof metaRec["dshCompactionCallsManual"] === "number" ? { dshCompactionCallsManual: metaRec["dshCompactionCallsManual"] as number } : {}),
+        ...(compaction.auto + compaction.manual + compaction.unknown > 0 ? {
+            dshCompactionCallsAuto: compaction.auto,
+            dshCompactionCallsManual: compaction.manual,
+            dshCompactionCallsUnknown: compaction.unknown,
+        } : {}),
         ...(typeof metaRec["dshMaxInboundMsgs"] === "number" ? { dshMaxInboundMsgs: metaRec["dshMaxInboundMsgs"] as number } : {}),
     };
 }

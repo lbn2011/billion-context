@@ -121,6 +121,10 @@ egress 平面文档收口（#7581 块生命周期/双时钟 + #7617 身份收拢
 
 旧契约「每个入口一个自包含文件」让 undici/node-forge/kernel/launcher/store 等共享图在 20 个入口里各复制一份（dist 62MB，pi-native 6.95MB，冷启动 import ~0.8s #8074）。现改为：tsup `splitting: true`，共享代码落 `dist/chunks/bili-[hash].js`（静态相对 import，内容哈希命名）；`src/inline-engine.ts` 仍是**独立入口**且宿主入口只经 `src/agent/inline-engine-ref.ts` 的 opaque runtime specifier 惰性加载——spawn 模式永不解析引擎图（#8074 收益）；`registry-snapshot.json` 不再 JSON-import 内联（每入口 1MB 重复），改运行时读 `dist/registry-snapshot.json`（缺失降级，同 zod/jimp 纪律）。**新分发契约：每条车道必须整包分发**（npm install / src/update.ts 整 tarball 覆盖 / dsh profile bundle 整目录）——禁止单文件拷贝 dist 入口。零运行时依赖契约不变（KDD #1）。Gate：`check-dist-external.mjs`（不变）+ `check-dist-import-annotations.mjs`（相对 import()/require() 仅当**目标文件不存在**才失败——真实 chunk 引用放行，ENOENT 类仍拦截）+ `check-dist-thin-install.mjs`（scratch 整包安装 + 引擎/快照探针）。Full text: design-decisions.md #26。
 
+### #27 — egress 账本 checkpoint 环：有界重放、快速恢复、回滚接口（owner 裁定 2026-11-29，#7912） (Tier B)
+
+egress 账本（`egress_flow`/`egress_block_flow`）是 append-only 日志，恢复靠全量重放——会话越长恢复越慢（10w 行 ~2s）。本条引入 **checkpoint 环**：两张新表 `egress_checkpoint`（消息环）+ `egress_block_checkpoint`（块环），只存 id 清单（不存字节/JSON），每 N 次 append 写一次（`checkpointEveryOps` 默认 100），保留最近 K 个（`checkpointKeep` 默认 10），同事务写双环 + 自动淘汰最旧。恢复：最新存活 checkpoint（max ckpt_seq）= 地板 = 初始 live-set；字节按 rid 查 flow I 行（表查找非重放）；**只重放边界之后的 flow 行**（≤everyOps）过当前版本全量校验；**地板之前的前缀永不重放/永不被判**（跨版本坏账结构性不可能）。无存活 checkpoint → 全量重放自愈（3.4 逃生口，一次性响亮告警，**永不回落 legacy**）。回滚：`POST /__bili/admin/egress/rollback` 单事务（校验 ckptSeq → 物化双 state → 截断双 flow + usage 流）。fork：两条 fork 路径（whole-copy + point-fork）都 `INSERT...SELECT` 双 checkpoint 表。五纪律：0=无回落铁律（egress 平面永不回落 legacy 架构）；1=行字母表锁定 {I,D,U}；2=重放输入 = 最新 checkpoint 地板 + 后缀 ONLY（全量重放 = 3.4 逃生口）；3=不造人工大账本行（~2K 开发纪律）；4=全部 egress_* 表只在 egressPlane on 时创建（gate off 不建、空表可 drop、非空冻结告警）。Full text: design-decisions.md #27.
+
 ### Install-Lane & Update-Ownership Contract (#1196)
 
 Every bili presence on a machine follows ONE contract — decide changes against it, not ad hoc:
@@ -373,3 +377,44 @@ Of 326 analyzed merged PRs, 26 (~7%) needed a second+ human review round. Two dr
 2. **Incomplete first pass** — the initial fix addresses the reported symptom but misses an adjacent path/edge case, leaves promised work unfinished, or needs its approach reconsidered. Gate signal: does the fix cover ALL paths of the bug, not just the repro?
 
 These map directly onto §7.2–7.3; a reviewer walks those bullets in order.
+
+### 7.6 Egress Ledger GENERATION Discipline (discussions/7896, MANDATORY)
+
+The egress plane keeps append-only op logs — `eg_flow` (message log) and
+`eg_block_flow` (block log) — that are REPLAYED by a single law at read time.
+A version upgrade changes that law; a log written by the older version may be
+illegal under the newer one. The 11-24 incident class (sessions dead-looping
+on `EgressStateCorruptError: cited number N is already live`) is exactly this:
+old rows, new judge, no boundary — every turn re-replays the illegal prefix,
+so "self-heals next turn" is a lie and the session is stuck until it dies.
+
+Rules:
+
+1. **Two rulers, different things.** `STORAGE_SCHEMA_VERSION` covers DDL
+   (columns, indexes, tables). `LEDGER_GENERATION` (exported from
+   `src/storage/egress-state.ts`) covers ROW SEMANTICS: column meanings,
+   addressing keys, numbering schemes, replay invariants, payload shapes.
+   Additive DDL bumps the schema version only. Any change to row semantics
+   MUST bump `LEDGER_GENERATION`.
+2. **The G boundary row is the mechanism.** When the writer's law changes
+   (the last flow row reads as an older generation), the append path writes a
+   `row_type = 'G'` boundary row whose payload is the FULL materialized view
+   at the boundary before any new-gen ops. Every replay starts from the latest
+   G at or below its target and NEVER judges rows before it. A G-less old-gen
+   prefix that violates the new law fails loudly once (one-time legacy
+   damage) — no silent skip, no per-turn error storm.
+3. **PR gate.** A PR that touches the row semantics of `eg_flow` /
+   `eg_block_flow` must ship all three: the `LEDGER_GENERATION` bump, the G
+   write wired into BOTH append paths (`egressStateAppend` /
+   `egressBlockAppend`), and a cross-generation fixture test
+   (`tests/eg-ledger-generation-7896.test.ts`) proving a dirty old-gen prefix
+   replays cleanly from its G and fails once without one. Missing any of the
+   three = the PR does not merge.
+4. **Table discipline.** The egress tables carry the `eg_` prefix and are
+   created only when the egress plane gate is on (`egressTables` in
+   `migrateSchema`; decided next to `legacyTables` in `src/storage/shadow.ts`).
+   Gate off: empty `eg_*` tables are dropped, non-empty ones are frozen
+   read-only (reported in `frozenEgressTables`). Old `egress_*`-named tables
+   migrate on first open: empty → dropped, current-shape non-empty → copied
+   with `gen = 0`, old-shape non-empty → frozen. Renaming or dropping egress
+   storage outside this migration path is a bug, not a refactor.

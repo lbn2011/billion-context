@@ -16,10 +16,10 @@ import { bundledSnapshotOutputLimit, contextFromRegistry, peekRegistryContext, p
 import { stampBillingPrice } from "../billing.js";
 import { recordClientUa } from "../client-ua-registry.js";
 import { codexAlignedWindow, codexWindowNetsOutputHeadroom } from "../codex-models.js";
-import { DecodedRequestAdmission, DecodedRequestBusyError } from "../request-body-budget.js";
+import { DecodedRequestAdmission, DecodedRequestBusyError, largeDecodedBudgetStatus } from "../request-body-budget.js";
 import { hostIdForLog, maskHeadersForLog, maskUrlForLog, maskUrlsInText } from "../log-mask.js";
 import { bodyMightCarryImages, buildIncomingImageIndex, pruneRetrieveImgExports, refreshIncomingImageIndex, type IndexedImage } from "../image-restore.js";
-import { durableMessageToolPaths, withBiliDurableProtection, withDurableProtection } from "../durable-message-guards.js";
+import { MSG_PROVENANCE_HEADER, durableMessageToolPaths, msgProvenanceFromHeader, withDurableProtection } from "../durable-message-guards.js";
 import { biliToolsDeclaredOnWire, countBiliToolUses, declaresMcpBiliToolsOnWire, evaluateSelfHealRound, pluginLaneDegraded, pluginLaneRestore } from "../session-self-heal.js";
 import { acquireInFlight, getSessionAsync, hasProcessedState, markDirty, peekSession, removeOrphanSession, releaseInFlight, retireCrossModelBaselines, storeEffectiveConfig, tickPostRebuildAnchor, withSessionLock, type Session } from "../session.js";
 import { witnessForkedGeneration } from "../generation-boundary.js";
@@ -51,6 +51,7 @@ function onSessionResolveEvent(rawId: string, r: SessionOrderResolution): void {
 import { prefixAffinity, describeResumeMiss, type AnonymousAffinity } from "../prefix-affinity.js";
 import { buildAnonymousProvenance, type AnonymousProvenance } from "../anon-provenance.js";
 import { maybeAdoptForkBlocks, maybeAdoptResume, maybeAdoptDerivedFork } from "../fork-adoption.js";
+import { generationScope, visitGeneration } from "../dsh-generation-reuse.js";
 import { executeThreadsReforge, threadsBetaToDecline } from "./threads-lane.js";
 import { resetThreadTailTracking } from "./thread-tracking.js";
 import { FastpathV6IdentityFault } from "./fastpath-v6.js";
@@ -73,8 +74,8 @@ import { buildForgeResponse, classifierForgeVariant, estimateCjkTokens, isAutoMo
 import { extractConversationId, findV1Continuation, isV1BackgroundSideRequest, isV1InternalRequest, spliceV1ContinuationInner, truncateV1ContentsForBudget, unwrapV1Internal, wrapV1Internal } from "../v1internal.js";
 import { anthropicBetaContextWindow, anthropicBetaMessageThreads, BILI_HOP_HEADER, capRegistryWindowByStandard, expandedContextSuffixWindow, launcherContextWindow, launcherMaxOutput, noteUnresolvedModelSession, noteWindowSource, UNRESOLVED_MODEL_SESSION_THRESHOLD } from "./context-window.js";
 import { NO_IDENTITY_MESSAGE, safeSessionId } from "./headers.js";
-import { demoteGate, hasLeakedBiliToolsOnly, hasSingleShotBudget, isAudioOutputCall, isClaudeCodeTitleRequest, isClaudeCodeSubagentHelper, isClaudeNotificationRequest, isDshAutoReviewRequest, isDshSingleShotSidecar, isDshTitleRequest, isMcodeOneShotAuxRequest, isMcodeTitleRequest, isOpencodeTitleRequest, isResponsesServerToolSingleShot, isServerToolUtilityCall, isSideRequest, isStructuredOutputCall, resolveSideLane, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools } from "./side-request.js";
-import { DSH_COMPACTION_SHAPE_MSGS, DSH_COMPACTION_OBS_LOG_EVERY, DSH_REFUSAL_STORM_LOG_EVERY, detectPassthroughDshCompactionCall, dshCompactionRefusal, dshPassthroughGuardStats, isDshCompactionCall } from "./dsh-compaction-guard.js";
+import { demoteGate, hasLeakedBiliToolsOnly, hasSingleShotBudget, isAudioOutputCall, isClaudeCodeTitleRequest, isDshAutoReviewRequest, isDshSingleShotSidecar, isDshTitleRequest, isMcodeOneShotAuxRequest, isMcodeTitleRequest, isOpencodeTitleRequest, isResponsesServerToolSingleShot, isServerToolUtilityCall, isSideRequest, isStructuredOutputCall, resolveSideLane, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools } from "./side-request.js";
+import { DSH_COMPACTION_SHAPE_MSGS, DSH_COMPACTION_OBS_LOG_EVERY, DSH_COMPACTION_ORIGIN_HEADER, DSH_REFUSAL_STORM_LOG_EVERY, detectPassthroughDshCompactionCall, dshCompactionCounts, dshCompactionRefusal, dshPassthroughGuardStats, isDshCompactionCall } from "./dsh-compaction-guard.js";
 import { buildDshCompactionForgeBody, renderDshAuthoredCheckpoint } from "./dsh-authored-compaction.js";
 import { buildAutoReviewEmptyBody, recordAutoReviewBlock } from "./dsh-auto-review-block.js";
 import { artifactSeedHit, detectAcpArtifacts } from "./chain-artifacts.js";
@@ -195,6 +196,7 @@ function persistLineageLinkNow(session: Session): void {
  *  lookup miss read as "compression chose not to", and a line per request would
  *  be noise on a stream that re-sends the same id every turn. */
 const vertexModelNormalised = new Set<string>();
+const generationAwaitingSave = new WeakSet<Session>();
 const VERTEX_MODEL_LOG_CAP = 64;
 
 /** undefined keeps ordinary identity resolution; null forwards an ambiguous turn without a ledger. */
@@ -421,6 +423,8 @@ async function handleRequest(
     admission: DecodedRequestAdmission,
     decodingSignal: AbortSignal,
 ): Promise<void> {
+    const generationOwner = req.headers["x-bili-dsh-generation-owner"];
+    delete req.headers["x-bili-dsh-generation-owner"]; // host-to-proxy evidence, never forward
     // #1073/#3245: an absolute-form request addressed to THIS instance's own
     // endpoint is a fetch of us, not a tunnel — strip the authority so every
     // downstream stage (admin gate, /bili/ tunnel admission, protocol detection)
@@ -687,9 +691,11 @@ async function handleRequest(
     } catch (err) {
         if (decodingSignal.aborted || res.destroyed) return;
         if (err instanceof DecodedRequestBusyError) {
-            log("warn", "503: large decoded request budget is busy");
+            const budget = largeDecodedBudgetStatus();
+            const heldForS = budget.oldestHeldMs === undefined ? "-" : Math.round(budget.oldestHeldMs / 1000) + "s";
+            log("warn", `503: large decoded request budget is busy — held ${budget.held}/${budget.cap} slots, oldest slot held for ${heldForS}, band ${budget.bandBytes} bytes (widen: BILI_MAX_LARGE_DECODED_REQUESTS / BILI_LARGE_DECODED_ADMISSION_BYTES or network.maxLargeDecodedRequests / network.largeDecodedAdmissionBytes, #7277)`);
             res.writeHead(503, { "content-type": "application/json", "retry-after": "1" });
-            res.end(JSON.stringify({ error: { type: "request_body_busy", stage: "decode", message: err.message } }));
+            res.end(JSON.stringify({ error: { type: "request_body_busy", stage: "decode", message: `${err.message} (held ${budget.held}/${budget.cap} slots; oldest slot held for ${heldForS})` } }));
             return;
         }
         if (err instanceof BodyTooLargeError || err instanceof DecompressedTooLargeError || err instanceof IngestBodyTooLargeError) {
@@ -2296,6 +2302,10 @@ async function handleRequest(
                 markDirty(session);
             }
         }
+        const isolatedGeneration = pluginAgent === "dsh" && pluginConversation?.includes("|dsh-generation:");
+        const dshScope = generationOwner !== undefined && pluginAgent === "dsh" && pluginConversation === sessionId &&
+            rawDeclaredPurpose === PLUGIN_PURPOSE_CONVERSATION && !designNamespaced && !sideRequestLike && !countTokens && !responsesCompact &&
+            !adminGateDenial(req, opts.host) ? generationScope(generationOwner, sessionId) : undefined;
         // #5490: the first-sight warn above needs no session identity; this one
         // does — recurrence across DISTINCT sessions is what turns "a model I
         // haven't declared" into "an alias this host resolves internally that
@@ -2561,7 +2571,8 @@ async function handleRequest(
         // The same three signals are also pollable on /__bili/sessions.
         if (pluginAgent === "dsh" || session.metadata.clientHint === "dsh") {
             if (session.stats.requests === 0 || session.stats.requests % DSH_COMPACTION_OBS_LOG_EVERY === 0) {
-                log("info", `[${session.id}] dsh compaction obs: auto=${session.metadata["dshCompactionCallsAuto"] ?? 0}, manual=${session.metadata["dshCompactionCallsManual"] ?? 0}, maxInboundMsgs=${session.metadata["dshMaxInboundMsgs"] ?? 0}, contextTokens=${session.stats.contextTokens}, contextTokensSource=${session.stats.contextTokensSource ?? "unknown"}`);
+                const counts = dshCompactionCounts(session.metadata);
+                log("info", `[${session.id}] dsh compaction obs: auto=${counts.auto}, manual=${counts.manual}, unknown=${counts.unknown}, maxInboundMsgs=${session.metadata["dshMaxInboundMsgs"] ?? 0}, contextTokens=${session.stats.contextTokens}, contextTokensSource=${session.stats.contextTokensSource ?? "unknown"}`);
             }
         }
         // #1206: first request of this session — identify the client and scan
@@ -2621,7 +2632,7 @@ async function handleRequest(
         // now set) skips the redundant read-only link; on a miss the link
         // lands on the SAME first request (pi RLM children: no replay, link
         // as before — no deferral, no timing change).
-        if (clientProvided && !anonAffinity && session.stats.requests === 0 && session.metadata.derivedFromSessionId === undefined && session.metadata.publicForkReceipt === undefined && opts.resumeInheritance !== false) {
+        if (!isolatedGeneration && clientProvided && !anonAffinity && session.stats.requests === 0 && session.metadata.derivedFromSessionId === undefined && session.metadata.publicForkReceipt === undefined && opts.resumeInheritance !== false) {
             const loadParent = (id: string): Session | undefined => peekSession(id) ?? getStore().loadSync(id, { protocol, upstreamOrigin }) ?? undefined;
             // #5608-B: where the honest-NULL arm actually lives — the PROVEN
             // identity paths only: weak/strong resume adoptions (maybeAdoptResume,
@@ -2857,7 +2868,7 @@ async function handleRequest(
         // the gate is idempotence, not first-request. Runs AFTER the #1486
         // resume match above: a replay-fork child that already inherited has
         // derivedFromSessionId set and skips this link.
-        if (derivedParent !== undefined && session.metadata.derivedFromSessionId === undefined && session.metadata.publicForkReceipt === undefined) {
+        if (!isolatedGeneration && derivedParent !== undefined && session.metadata.derivedFromSessionId === undefined && session.metadata.publicForkReceipt === undefined) {
             try {
                 // #7421: resolveConversation is memory-only (conversations map +
                 // peekSession), so after a proxy restart even a corrected parent
@@ -3105,22 +3116,15 @@ async function handleRequest(
             const identifiedAs = declaredDshCompaction
                 ? "declared purpose=compaction (#6880)"
                 : "final user message = COMPACTION_INSTRUCTION";
-            // #7744: track compaction calls per session, distinguishing auto/manual.
-            // Manual = text match (final user message starts with
-            // COMPACTION_INSTRUCTION); auto = declaration-only
-            // (purpose=compaction without text match).
-            // When BOTH match (text + declaration), the text match wins (manual)
-            // — the text is the stronger signal (a user-typed instruction
-            // outranks a machine-stamped header). This priority is deliberate;
-            // do not swap it without re-reading #7744's rationale.
-            const isManualCompaction = isDshCompactionCall(protocol, parsed);
-            if (isManualCompaction) {
-                session.metadata["dshCompactionCallsManual"] = (typeof session.metadata["dshCompactionCallsManual"] === "number" ? session.metadata["dshCompactionCallsManual"] as number : 0) + 1;
-            } else {
-                session.metadata["dshCompactionCallsAuto"] = (typeof session.metadata["dshCompactionCallsAuto"] === "number" ? session.metadata["dshCompactionCallsAuto"] as number : 0) + 1;
-            }
+            const origin = declaredDshCompaction && pluginConversationHeader(req.headers)
+                ? req.headers[DSH_COMPACTION_ORIGIN_HEADER] : undefined;
+            const counts = dshCompactionCounts(session.metadata);
+            counts[origin === "auto" || origin === "manual" ? origin : "unknown"]++;
+            session.metadata.dshCompactionCallsAuto = counts.auto;
+            session.metadata.dshCompactionCallsManual = counts.manual;
+            session.metadata.dshCompactionCallsUnknown = counts.unknown;
             markDirty(session);
-            log("info", `[${session.id}] dsh compaction call tracked: auto=${session.metadata["dshCompactionCallsAuto"] ?? 0}, manual=${session.metadata["dshCompactionCallsManual"] ?? 0}, inboundMsgs=${inboundMsgs}, maxInboundMsgs=${session.metadata["dshMaxInboundMsgs"] ?? 0}, contextTokensSource=${session.stats.contextTokensSource ?? "unknown"}`);
+            log("info", `[${session.id}] dsh compaction call tracked: auto=${counts.auto}, manual=${counts.manual}, unknown=${counts.unknown}, inboundMsgs=${inboundMsgs}, maxInboundMsgs=${session.metadata["dshMaxInboundMsgs"] ?? 0}, contextTokensSource=${session.stats.contextTokensSource ?? "unknown"}`);
             // #3733: AUTHORED compaction — when the knob is on and the session
             // holds active fold blocks, answer the call LOCALLY with our folded
             // snapshot instead of refusing: zero egress (autoModeForge #2740
@@ -3760,10 +3764,14 @@ async function handleRequest(
         );
         storeEffectiveConfig(session, reqConfig, opts.configSourceEpoch);
         const durableClassifier = pluginAgent ? durableMessageToolPaths[pluginAgent] : undefined;
-        if (durableClassifier !== undefined) reqConfig = withDurableProtection(reqConfig, durableClassifier);
-        // #2555: explicit first-line declarations protect on every lane while
-        // retaining the resolved classifier and configured user predicates.
-        reqConfig = withBiliDurableProtection(reqConfig);
+        // Parse once. The request config uses the map now; the same clone-safe
+        // entries join the admitted pluginMessages snapshot only after forward
+        // succeeds, so a failed prepare/forward cannot retag the old snapshot.
+        const msgProvenance = durableClassifier === undefined ? undefined : msgProvenanceFromHeader(req.headers[MSG_PROVENANCE_HEADER]);
+        const pluginProvenanceEntries = msgProvenance === undefined ? undefined : Array.from(msgProvenance.entries());
+        if (durableClassifier !== undefined) {
+            reqConfig = withDurableProtection(reqConfig, durableClassifier, msgProvenance);
+        }
         // acquireInFlight must precede the lock so evictOldest() cannot flush
         // this session between getSession and lock acquisition (inFlight===0
         // window). Released in the outer finally after forward completes.
@@ -4468,7 +4476,23 @@ async function handleRequest(
             // stamp; mode relearned as "full" via the header.
             let pendingForward: { body: string | Buffer; prepared: Prepared | null } | null = null;
             try {
-                pendingForward = await withSessionLock(session, () => runPreparedPipeline!(true));
+                pendingForward = await withSessionLock(session, () => {
+                    if (dshScope && !subagentFallback.present && opts.resumeInheritance !== false && !egressPlaneGateOn() &&
+                        req.headers["x-bili-pf-delta"] === undefined && (protocol === "openai" || protocol === "anthropic")) {
+                        const result = visitGeneration(session, dshScope, protocol, JSON.parse(bodyBuffer.toString("utf8")), reqConfig,
+                            id => peekSession(id) ?? getStore().loadSync(id, { protocol, upstreamOrigin }) ?? undefined);
+                        if (result?.adopted.length && getStore().enabled) generationAwaitingSave.add(session);
+                        if (result && (result.adopted.length || Object.keys(result.rejected).length)) log("info", "[dsh-generation] " + JSON.stringify(result));
+                    } else if (session.metadata.dshGenerationWitness) {
+                        delete session.metadata.dshGenerationWitness;
+                        markDirty(session);
+                    }
+                    if (generationAwaitingSave.has(session)) {
+                        if (!getStore().flushSync(session)) throw new Error("DSH generation inheritance could not be persisted; retry before forwarding");
+                        generationAwaitingSave.delete(session);
+                    }
+                    return runPreparedPipeline!(true);
+                });
             } catch (err) {
                 if (err instanceof FastpathV6IdentityFault && !res.headersSent && res.writable !== false) {
                     loggerLog("error", `[${sessionId}] fastpath v6 identity fault refused: ${err.detail}`);
@@ -4552,7 +4576,7 @@ async function handleRequest(
                 // plugin tool call sees a consistent window.
                 if (pendingForward.prepared) {
                     const preparedToRemember = pendingForward.prepared;
-                    await withSessionLock(session, () => rememberPluginMessages(sessionId, preparedToRemember.processedMessages, preparedToRemember.originalMessages, preparedToRemember.nudge, rawWireMetadata));
+                    await withSessionLock(session, () => rememberPluginMessages(sessionId, preparedToRemember.processedMessages, preparedToRemember.originalMessages, preparedToRemember.nudge, rawWireMetadata, pluginProvenanceEntries));
                 }
             }
         } finally {

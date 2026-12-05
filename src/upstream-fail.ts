@@ -255,14 +255,14 @@ export interface UpstreamFailureDetail {
     /** #4254: seconds until the next half-open probe (circuitOpen only) — becomes
      *  the Retry-After header so compliant hosts back off instead of resending. */
     retryAfterSeconds?: number;
-    /** #4403 P0-2: probe-captured forensics of the certificate the endpoint
-     *  presented (upstream-cert-probe). Absent unless a trust-code TLS failure
-     *  ran on a direct connection AND the async probe already landed. */
-    remoteAddress?: string;
-    certSubject?: string;
-    certIssuer?: string;
-    certSan?: string[];
-    certFingerprint256?: string;
+    /** #8230: the config tier that won the proxy decision (provider / global /
+     *  env-var name / windows-system / direct) — names WHICH config entry picked
+     *  the proxy so a stale explicit per-provider proxy is actionable in the
+     *  client-facing error without reading the server log. */
+    proxySource?: string;
+    /** #8230: the provider route key (longest URL-prefix match) when proxySource
+     *  is "provider" — the exact config key to fix. */
+    proxyRouteKey?: string;
 }
 
 const UPSTREAM_FAILURE = Symbol("upstreamFailure");
@@ -340,12 +340,8 @@ export function buildProxyFailureResponse(msg: string, err: unknown): { status: 
     if (uf && uf.host !== undefined) diag.host = uf.host;
     if (uf && uf.circuitOpen === true) diag.circuitOpen = true;
     if (uf && typeof uf.retryAfterSeconds === "number") diag.retryAfterSeconds = uf.retryAfterSeconds;
-    // #4403 P0-2: probe-captured certificate identity rides the same slice.
-    if (uf && uf.remoteAddress !== undefined) diag.remoteAddress = uf.remoteAddress;
-    if (uf && uf.certSubject !== undefined) diag.certSubject = uf.certSubject;
-    if (uf && uf.certIssuer !== undefined) diag.certIssuer = uf.certIssuer;
-    if (uf && uf.certSan !== undefined) diag.certSan = uf.certSan;
-    if (uf && uf.certFingerprint256 !== undefined) diag.certFingerprint256 = uf.certFingerprint256;
+    if (uf && uf.proxySource !== undefined) diag.proxySource = uf.proxySource;
+    if (uf && uf.proxyRouteKey !== undefined) diag.proxyRouteKey = uf.proxyRouteKey;
     const body = JSON.stringify({ error: errorField, detail: msg, ...(Object.keys(diag).length > 0 ? { upstreamFailure: diag } : {}) });
     return { status, headers, body };
 }

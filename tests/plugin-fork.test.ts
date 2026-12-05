@@ -461,6 +461,40 @@ function forkRequest(snapshot: { parentRevision: string; orderedMessages: unknow
     return { protocolVersion: 1, parentConversationId: "parent", childConversationId: child, parentRevision: snapshot.parentRevision, branchPoint: { messageCount: count, orderHash: hash(orderedMessages) }, orderedMessages, idempotencyKey: `fork-${child}` };
 }
 
+test("HTTP fork inherits raw provenance with the parent snapshot", { timeout: 60_000 }, async () => {
+    const h = await harness(false, false);
+    try {
+        const ids = ["prov-user", "prov-runtime", "prov-wrapper"];
+        const messages = h.messages.map((message, i) => ({ ...message, id: ids[i]! }));
+        const response = await fetch(`${h.origin}/bili/${h.upstreamUrl}/v1/chat/completions`, {
+            method: "POST",
+            headers: {
+                "content-type": "application/json",
+                "x-bili-plugin": "dsh",
+                "x-bili-plugin-conversation": "parent",
+                "x-bili-msg-provenance": "prov-user:user,prov-runtime:runtime-context,prov-wrapper:",
+            },
+            body: JSON.stringify({ model: "claude-test", max_tokens: 256, stream: false, messages, biliMsgIds: ids }),
+        });
+        assert.equal(response.status, 200, await response.text());
+        const parent = resolveConversation("parent").session!;
+        const provenance = [
+            ["prov-user", "user"],
+            ["prov-runtime", "runtime-context"],
+            ["prov-wrapper", null],
+        ] as const;
+        assert.deepEqual(parent.transient?.pluginMessages?.provenance, provenance);
+        const snapshot = (await h.request("/__bili/plugin/snapshot?conversationId=parent")).body;
+        const fork = await h.request("/__bili/plugin/fork", forkRequest(snapshot, "provenance-child", 3));
+        assert.equal(fork.status, 201, JSON.stringify(fork.body));
+        const child = resolveConversation("provenance-child").session!;
+        assert.deepEqual(child.transient?.pluginMessages?.provenance, provenance);
+        assert.notEqual(child.transient?.pluginMessages?.provenance, provenance);
+    } finally {
+        await h.close();
+    }
+});
+
 test("HTTP fork retains ref state in source order and removes only the excluded side", { timeout: 60_000 }, async () => {
     const h = await harness(false, false);
     try {
@@ -1599,172 +1633,285 @@ test("fork protocol v2: revision is stable across state churn that does not move
     } finally { await h.close(); }
 });
 
-test("HTTP snapshot serves the recent raw view when no retained copy exists (#3011)", async () => {
-    const h = await harness();
-    try {
-        const session = getSession("parent");
-        assert.ok(session.pluginSnapshot, "the seeded parent retains a raw snapshot");
-        // Simulate the residency gap: LRU evict / host restart loses the
-        // retained copy (persisted only after a fork receipt or explicit
-        // retention) while lastMessages — written by every request and
-        // persisted unconditionally — survives. Stale stored-ref bookkeeping
-        // from the lost view must not veto the tail path.
-        session.pluginSnapshot = undefined;
-        session.metadata.publicSnapshotStoredRefs = ["m99998"];
-        const snapshot = await h.request("/__bili/plugin/snapshot?conversationId=parent");
-        assert.equal(snapshot.status, 200, JSON.stringify(snapshot.body));
-        assert.equal(snapshot.body.orderedMessages.length, 3);
-        assert.deepEqual(snapshot.body.messages.map((m) => m.text), h.messages.map((m) => m.content));
-        // A full-prefix fork materializes from the same source view (the old
-        // code crashed here on parent.pluginSnapshot!.slice).
-        const fork = await h.request("/__bili/plugin/fork", forkRequest(snapshot.body, "child", 3));
-        assert.equal(fork.status, 201, JSON.stringify(fork.body));
-        const childSnap = (await h.request("/__bili/plugin/snapshot?conversationId=child")).body;
-        assert.deepEqual(childSnap.orderedMessages, snapshot.body.orderedMessages);
-    } finally { await h.close(); }
-});
+for (const lane of ["plugin", "proxy"])
+    test("DSH generation first send, original lookup and retry: " + lane, async () => {
+        const h = await harness(true, false);
+        try {
+            const sid = "session-reuse-test",
+                child = sid + "|dsh-generation:1";
+            const send = async (id: string, messages: typeof h.messages, system: string) => {
+                const r = await fetch(h.origin + "/bili/" + h.upstreamUrl + "/v1/messages", {
+                    method: "POST",
+                    headers: {
+                        "content-type": "application/json",
+                        "x-bili-plugin": "dsh",
+                        "x-bili-plugin-conversation": id,
+                        "x-bili-plugin-purpose": "conversation",
+                        "x-bili-dsh-generation-owner": sid,
+                        "x-bili-plugin-agent": "main",
+                        ...(lane === "proxy" ? { "x-bili-plugin-compression": "proxy" } : {}),
+                    },
+                    body: JSON.stringify({ model: "claude-test", max_tokens: 4096, system, messages }),
+                });
+                assert.equal(r.status, 200, await r.text());
+            };
+            const history = [{ role: "user", content: "pinned first request" }, ...h.messages];
+            await send(sid, history, "old instructions");
+            await compress(h, sid, "m00002", "m00003");
+            const source = getSession(sid);
+            assert.ok(source.metadata.dshGenerationWitness, "source identity/wire witness");
+            assert.ok(h.store.flushSync(source));
+            _resetSessionsForTest(); // parent must be found without a resident session
+            const withHole = [
+                ...history.slice(0, 2),
+                { role: "user", content: "hole stays visible" },
+                ...h.messages.slice(1),
+            ];
+            const n = h.forwarded.length;
+            await send(child, withHole, "new instructions");
+            assert.equal(h.forwarded.length, n + 1, "no extra summarizer call");
+            const body = JSON.stringify(h.forwarded.at(-1));
+            assert.ok(body.includes(summary), body.slice(-600));
+            assert.ok(body.includes("hole stays visible"));
+            assert.ok(!body.includes("first original ".repeat(4)));
+            assert.equal(getSession(child).metadata.dshGenerationParent, sid);
+            for (const path of ["status", "snapshot"])
+                assert.equal(
+                    (await h.request("/__bili/plugin/" + path + "?conversationId=" + encodeURIComponent(child))).status,
+                    200,
+                );
+            const d = await h.request("/__bili/plugin/tool", {
+                conversationId: child,
+                tool: "decompress",
+                args: { blockId: "b1", full: true },
+            });
+            assert.match(d.body.result, /second original/);
+            const search = await h.request("/__bili/plugin/tool", {
+                conversationId: child,
+                tool: "search_context",
+                args: { query: "second original" },
+            });
+            assert.match(search.body.result, /b1/);
+            await send(child, withHole, "new instructions");
+            assert.equal(getSession(child).state.blocks.length, 1);
+        } finally {
+            await h.close();
+        }
+    });
 
-test("HTTP snapshot stays unavailable with neither retained copy nor recent raw view (#3011)", async () => {
-    const h = await harness();
-    try {
-        const session = getSession("parent");
-        session.pluginSnapshot = undefined;
-        session.lastMessages = undefined;
-        const snapshot = await h.request("/__bili/plugin/snapshot?conversationId=parent");
-        assert.equal(snapshot.status, 409);
-        assert.equal(snapshot.body.code, "SNAPSHOT_UNAVAILABLE");
-    } finally { await h.close(); }
-});
+test(
+    "DSH process restart: large raw replay folds before window guard; concurrent retries and crash recovery",
+    { timeout: 60000 },
+    async (t) => {
+        const h = await harness(false, false);
+        const dir = mkdtempSync(join(testRoot, "generation-process-"));
+        let worker: ReturnType<typeof spawn> | undefined;
+        const start = async (n: number) => {
+            worker = spawn(
+                process.execPath,
+                ["--import", "tsx", "tests/fixtures/dsh-generation-worker.mjs", dir, h.upstreamUrl, String(n)],
+                {
+                    cwd: fileURLToPath(new URL("../", import.meta.url)),
+                    stdio: ["ignore", "ignore", "inherit", "ipc"],
+                    env: {
+                        ...process.env,
+                        TMPDIR: dir,
+                        TEMP: dir,
+                        TMP: dir,
+                        BILI_SESSIONS_DIR: dir + "/sessions",
+                        XDG_DATA_HOME: dir,
+                        XDG_STATE_HOME: dir,
+                        XDG_CONFIG_HOME: dir,
+                        XDG_CACHE_HOME: dir,
+                    },
+                },
+            );
+            const [port] = await once(worker, "message");
+            return "http://127.0.0.1:" + String(port);
+        };
+        const stop = async (crash = false) => {
+            if (!worker || worker.exitCode !== null || worker.signalCode !== null) return;
+            const done = once(worker, "exit");
+            if (crash) worker.kill("SIGKILL");
+            else worker.send!("flush");
+            await done;
+        };
+        try {
+            const sid = "session-restart",
+                child = sid + "|dsh-generation:1";
+            const messages = [
+                { role: "user", content: "pinned opening" },
+                { role: "assistant", content: "alpha beta gamma delta ".repeat(12000) },
+                { role: "user", content: "long original to retrieve ".repeat(8500) },
+                { role: "assistant", content: "kept tail" },
+                { role: "user", content: "continue from here" },
+            ];
+            const turn = async (base: string, id: string, system: string) => {
+                const r = await fetch(base + "/bili/" + h.upstreamUrl + "/v1/messages", {
+                    method: "POST",
+                    headers: {
+                        "content-type": "application/json",
+                        "x-bili-plugin": "dsh",
+                        "x-bili-plugin-conversation": id,
+                        "x-bili-plugin-purpose": "conversation",
+                        "x-bili-dsh-generation-owner": sid,
+                    },
+                    body: JSON.stringify({ model: "claude-test", system, max_tokens: 1024, messages }),
+                });
+                const result = await r.text();
+                assert.equal(r.status, 200, result.slice(0, 350));
+            };
+            const tool = async (base: string, id: string, name: string, args: unknown) => {
+                const r = await fetch(base + "/__bili/plugin/tool", {
+                    method: "POST",
+                    headers: { "content-type": "application/json" },
+                    body: JSON.stringify({ conversationId: id, tool: name, args }),
+                });
+                const j = (await r.json()) as { result: string };
+                assert.equal(r.status, 200);
+                assert.ok(!j.result.includes("FAILED"), j.result.slice(0, 250));
+                return j.result;
+            };
+            let base = await start(400000);
+            await turn(base, sid, "system before upgrade");
+            await tool(base, sid, "compress", { content: [{ startId: "m00002", endId: "m00003", summary }] });
+            await stop();
+            base = await start(24000);
+            const prev = h.forwarded.length;
+            await Promise.all([turn(base, child, "system after upgrade"), turn(base, child, "system after upgrade")]);
+            assert.equal(h.forwarded.length - prev, 2, "preflight must not invoke the summarizer for inherited folds");
+            const { estimateRawBodyBreakdown } = await import("../src/preflight.js");
+            const raw = estimateRawBodyBreakdown({
+                model: "claude-test",
+                system: "system after upgrade",
+                max_tokens: 1024,
+                messages,
+            });
+            const folded = estimateRawBodyBreakdown(h.forwarded[prev]);
+            assert.ok(raw.total > 24000 && folded.total + 1024 < 24000);
+            t.diagnostic(JSON.stringify({ raw, folded, window: 24000, requestedOutput: 1024 }));
+            for (const body of h.forwarded.slice(prev)) {
+                const out = JSON.stringify(body);
+                assert.equal(out.split(summary).length, 2);
+                assert.ok(out.length < 24000);
+                assert.ok(!out.includes("alpha beta gamma delta ".repeat(2)));
+                assert.ok(out.includes("continue from here"));
+            }
+            await stop(true);
+            base = await start(24000);
+            await turn(base, child, "system after upgrade");
+            const original = await tool(base, child, "decompress", { blockId: "b1", full: true });
+            const exported = /written to: ([^\r\n]+)/.exec(original)?.[1];
+            assert.ok(exported?.startsWith(join(dir, "acp-decompress-")));
+            assert.ok(readFileSync(exported!, "utf8").includes(messages[2]!.content));
+            const snapshot = await fetch(base + "/__bili/plugin/snapshot?conversationId=" + encodeURIComponent(child));
+            const s = (await snapshot.json()) as SnapshotResponse;
+            assert.equal(s.sessionId, child);
+            assert.equal(s.messages.find((m) => m.text?.startsWith("alpha beta gamma"))?.ref, "m00002");
+        } finally {
+            await stop();
+            await h.close();
+        }
+    },
+);
 
-test("HTTP snapshot never serves a folded tail view (#3011)", async () => {
-    const h = await harness();
-    try {
-        const session = getSession("parent");
-        session.pluginSnapshot = undefined;
-        session.lastMessagesFolded = true;
-        const snapshot = await h.request("/__bili/plugin/snapshot?conversationId=parent");
-        assert.equal(snapshot.status, 409);
-        assert.equal(snapshot.body.code, "SNAPSHOT_UNAVAILABLE");
-    } finally { await h.close(); }
-});
+for (const wire of ["openai", "anthropic"])
+    test("DSH " + wire + " real tool pair keeps original content and ref", async () => {
+        const h = await harness(false, false);
+        try {
+            const sid = "session-pair-test",
+                child = sid + "|dsh-generation:1";
+            const original = "retrievable tool record ".repeat(300);
+            const rows =
+                wire === "openai"
+                    ? [
+                          { role: "user", content: "pinned" },
+                          {
+                              role: "assistant",
+                              content: null,
+                              tool_calls: [
+                                  {
+                                      type: "function",
+                                      id: "call_a",
+                                      function: { name: "read", arguments: '{"path":"a"}' },
+                                  },
+                              ],
+                          },
+                          { role: "tool", tool_call_id: "call_a", content: original },
+                          { role: "user", content: "what next?" },
+                      ]
+                    : [
+                          { role: "user", content: "pinned" },
+                          {
+                              role: "assistant",
+                              content: [{ type: "tool_use", id: "call_a", name: "read", input: { path: "a" } }],
+                          },
+                          {
+                              role: "user",
+                              content: [{ type: "tool_result", tool_use_id: "call_a", content: original }],
+                          },
+                          { role: "user", content: "what next?" },
+                      ];
+            const send = async (id: string) => {
+                const r = await fetch(
+                    h.origin + "/bili/" + h.upstreamUrl + (wire === "openai" ? "/v1/chat/completions" : "/v1/messages"),
+                    {
+                        method: "POST",
+                        headers: {
+                            "content-type": "application/json",
+                            "x-bili-plugin": "dsh",
+                            "x-bili-plugin-conversation": id,
+                            "x-bili-plugin-purpose": "conversation",
+                            "x-bili-dsh-generation-owner": sid,
+                        },
+                        body: JSON.stringify({ model: "claude-test", max_tokens: 4096, messages: rows }),
+                    },
+                );
+                assert.equal(r.status, 200, await r.text());
+            };
+            await send(sid);
+            await compress(h, sid, "m00002", "m00003");
+            await send(child);
+            const out = JSON.stringify(h.forwarded.at(-1));
+            assert.ok(out.includes(summary), "first child send lacks summary");
+            assert.ok(!out.includes(original));
+            const d = await h.request("/__bili/plugin/tool", {
+                conversationId: child,
+                tool: "decompress",
+                args: { blockId: "b1", full: true },
+            });
+            assert.ok(d.body.result.includes(original));
+            assert.equal(
+                getSession(child).state.messageRefs.byRef.m00003,
+                getSession(sid).state.messageRefs.byRef.m00003,
+            );
+        } finally {
+            await h.close();
+        }
+    });
 
-test("HTTP snapshot prefers the fresh raw view over a stale frozen snapshot (#3011)", async () => {
-    const h = await harness();
+test("DSH reuse requires a declared main request and the supported storage plane", async () => {
+    const h = await harness(true, false);
+    const prior = process.env.BILI_ROLLOUT_EGRESS_PLANE;
     try {
-        const session = getSession("parent");
-        assert.ok(session.lastMessages && session.lastMessages.length > 0);
-        // A full-cover native compaction froze pluginSnapshot pre-compaction
-        // (zero-overlap guard refuses to shrink it) while the rebase re-issued
-        // the ref space; the next raw request rewrote lastMessages. Serving
-        // the stale head would fail closed on its dead mapping forever — the
-        // head-divergent tail is the freshest raw view the client replays next.
-        const freshHead = { id: hash("fresh-head"), role: "user" as const, contentType: "text" as const, text: "post-compaction opener" };
-        session.state.messageRefs.byRaw[freshHead.id] = "m00099";
-        session.state.messageRefs.byRef["m00099"] = freshHead.id;
-        session.lastMessages = [freshHead, ...session.lastMessages.slice(1)];
-        session.lastMessagesFolded = false;
-        const snapshot = await h.request("/__bili/plugin/snapshot?conversationId=parent");
-        assert.equal(snapshot.status, 200, JSON.stringify(snapshot.body));
-        assert.equal(snapshot.body.messages[0].text, freshHead.text);
-        assert.equal(snapshot.body.orderedMessages[0].ref, "m00099");
-    } finally { await h.close(); }
-});
-
-// #3025: a child whose first stamped request landed before adoption gets
-// registered server-side during that request — pre-fix every later fork POST
-// then met CHILD_CONFLICT forever. These tests drive that exact shape: the
-// child sends its inherited history as a real model request FIRST, and the
-// fork POST arrives afterwards.
-async function latchChild(h: Awaited<ReturnType<typeof harness>>, conversationId: string, messages: unknown[]) {
-    const r = await fetch(`${h.origin}/bili/${h.upstreamUrl}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "x-bili-plugin": "test", "x-bili-plugin-conversation": conversationId }, body: JSON.stringify({ model: "claude-test", max_tokens: 1024, stream: false, messages }) });
-    assert.equal(r.status, 200);
-    await r.text();
-}
-
-test("HTTP fork completes late for a latched unforked child instead of latching CHILD_CONFLICT (#3025)", async () => {
-    const h = await harness();
-    try {
-        await compress(h);
-        await latchChild(h, "child", h.messages);
-        const snapshot = await h.request("/__bili/plugin/snapshot?conversationId=parent");
-        assert.equal(snapshot.status, 200, JSON.stringify(snapshot.body));
-        // Pre-fix this POST hit the registration gate and latched as a
-        // permanent 409 CHILD_CONFLICT.
-        const fork = await h.request("/__bili/plugin/fork", forkRequest(snapshot.body, "child", 3));
-        assert.equal(fork.status, 201, JSON.stringify(fork.body));
-        assert.equal(fork.body.lateAdopted, true);
-        assert.equal(fork.body.inheritedBlocks.length, 1);
-        const childSession = resolveConversation("child").session!;
-        assert.equal(childSession.metadata.parentConversationId, "parent");
-        assert.notEqual(childSession.metadata.publicForkReceipt, undefined);
-        // Idempotency survives late completion: identical payload replays the receipt.
-        const again = await h.request("/__bili/plugin/fork", forkRequest(snapshot.body, "child", 3));
-        assert.equal(again.status, 200);
-        assert.equal(again.body.replayed, true);
-        // The adopted child serves the inherited prefix...
-        const childSnap = await h.request("/__bili/plugin/snapshot?conversationId=child");
-        assert.equal(childSnap.status, 200, JSON.stringify(childSnap.body));
-        assert.deepEqual(childSnap.body.orderedMessages, snapshot.body.orderedMessages);
-        // ...and the inheritance is live: the next request folds through it.
-        const next = await fetch(`${h.origin}/bili/${h.upstreamUrl}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "x-bili-plugin": "test", "x-bili-plugin-conversation": "child" }, body: JSON.stringify({ model: "claude-test", max_tokens: 1024, stream: false, messages: [...h.messages.slice(0, 2), { role: "user", content: "continue child" }] }) });
-        assert.equal(next.status, 200, await next.text());
-        const forwarded = JSON.stringify(h.forwarded.at(-1)?.messages);
-        assert(forwarded.includes(summary), forwarded);
-        assert(!forwarded.includes("second original"), forwarded);
-        assert.equal(childSession.state.blocks[0].active, true);
-    } finally { await h.close(); }
-});
-
-test("HTTP fork late completion refuses a child that grew its own turns (#3025)", async () => {
-    const h = await harness();
-    try {
-        await latchChild(h, "child-grown", h.messages);
-        await latchChild(h, "child-grown", [...h.messages, { role: "assistant", content: "answer" }, { role: "user", content: "fourth original" }]);
-        const snapshot = await h.request("/__bili/plugin/snapshot?conversationId=parent");
-        const fork = await h.request("/__bili/plugin/fork", forkRequest(snapshot.body, "child-grown", 3));
-        assert.equal(fork.status, 409);
-        assert.equal(fork.body.code, "CHILD_CONFLICT");
-        assert.equal(resolveConversation("child-grown").session!.metadata.publicForkReceipt, undefined);
-    } finally { await h.close(); }
-});
-
-test("HTTP fork late completion refuses a child that folded its own history (#3025)", async () => {
-    const h = await harness();
-    try {
-        await latchChild(h, "child-folded", h.messages);
-        await compress(h, "child-folded", "m00001", "m00002");
-        const snapshot = await h.request("/__bili/plugin/snapshot?conversationId=parent");
-        const fork = await h.request("/__bili/plugin/fork", forkRequest(snapshot.body, "child-folded", 3));
-        assert.equal(fork.status, 409);
-        assert.equal(fork.body.code, "CHILD_CONFLICT");
-        assert.equal(resolveConversation("child-folded").session!.metadata.publicForkReceipt, undefined);
-    } finally { await h.close(); }
-});
-
-test("HTTP fork late completion refuses ref-numbering divergence instead of corrupting (#3025)", async () => {
-    const h = await harness();
-    try {
-        await latchChild(h, "child-drift", h.messages);
-        const snapshot = await h.request("/__bili/plugin/snapshot?conversationId=parent");
-        resolveConversation("child-drift").session!.state.messageRefs.byRaw[snapshot.body.orderedMessages[0].rawId] = "m99999";
-        const fork = await h.request("/__bili/plugin/fork", forkRequest(snapshot.body, "child-drift", 3));
-        assert.equal(fork.status, 409);
-        assert.equal(fork.body.code, "CHILD_CONFLICT");
-        assert.equal(resolveConversation("child-drift").session!.metadata.publicForkReceipt, undefined);
-    } finally { await h.close(); }
-});
-
-test("HTTP fork late completion serializes behind an in-flight child request without deadlocking (#3025)", async () => {
-    const h = await harness();
-    try {
-        await compress(h);
-        await latchChild(h, "child-race", h.messages);
-        const snapshot = await h.request("/__bili/plugin/snapshot?conversationId=parent");
-        const childSession = resolveConversation("child-race").session!;
-        const held = withSessionLock(childSession, () => new Promise<void>((resolve) => setTimeout(resolve, 400)));
-        const forkPromise = h.request("/__bili/plugin/fork", forkRequest(snapshot.body, "child-race", 3));
-        const [fork] = await Promise.all([forkPromise, held]);
-        assert.equal(fork.status, 201, JSON.stringify(fork.body));
-        assert.equal(fork.body.lateAdopted, true);
-    } finally { await h.close(); }
+        for (const kind of ["no-purpose", "auxiliary", "egress-plane"]) {
+            const sid = "session-gate-" + kind;
+            if (kind === "egress-plane") process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+            const r = await fetch(h.origin + "/bili/" + h.upstreamUrl + "/v1/messages", {
+                method: "POST",
+                headers: {
+                    "content-type": "application/json", "x-bili-plugin": "dsh",
+                    "x-bili-plugin-conversation": sid, "x-bili-dsh-generation-owner": sid,
+                    ...(kind === "no-purpose" ? {} : { "x-bili-plugin-purpose": kind === "auxiliary" ? "session-title" : "conversation" }),
+                },
+                body: JSON.stringify({ model: "test", max_tokens: 4096, messages: h.messages }),
+            });
+            assert.equal(r.status, 200, await r.text());
+            assert.equal(getSession(sid).metadata.dshGenerationWitness, undefined, kind);
+        }
+    } finally {
+        if (prior === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = prior;
+        await h.close();
+    }
 });

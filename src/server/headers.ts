@@ -1,4 +1,6 @@
 import { BILI_HOST_RECOVERY_OWNER_HEADER } from "../util.js";
+import { DSH_MESSAGE_TIMES_HEADER } from "../dsh-message-times.js";
+import { DSH_COMPACTION_ORIGIN_HEADER } from "./dsh-compaction-guard.js";
 
 /** Session ids are client-provided verbatim (#286) — sanitize before using
  *  one in a debug-dump FILENAME so a hostile value cannot escape the dir. */
@@ -28,6 +30,7 @@ export const UPSTREAM_HOP_HEADERS = new Set([
     // #1117: bili-internal passthrough marker (native fetch patch → proxy);
     // never meaningful to a real upstream.
     "x-bili-passthrough",
+    DSH_COMPACTION_ORIGIN_HEADER,
     // OMP host owns recovery; consume this marker before provider egress.
     BILI_HOST_RECOVERY_OWNER_HEADER,
     // #5418: watermark fastpath handshake — client→proxy watermark claim and
@@ -53,15 +56,11 @@ export const UPSTREAM_HOP_HEADERS = new Set([
     // host↔bili bookkeeping like the pf-* handshake above; the real upstream
     // must never see it.
     "x-bili-msg-ids",
-    // Codex cloud-compaction boundary signal (dsh-codex-subscription →
-    // proxy): checkpoint identity of the encrypted item the client just
-    // installed. Host↔proxy bookkeeping only — the real upstream must never
-    // see the proxy's generation bookkeeping.
-    "x-bili-codex-checkpoint",
-    "x-bili-codex-checkpoint-seq",
-    "x-bili-codex-checkpoint-state",
-    "x-bili-codex-checkpoint-covered",
-    "x-bili-codex-checkpoint-digest",
+    DSH_MESSAGE_TIMES_HEADER,
+    // The host declares each message's raw source kind here as percent-encoded
+    // `<id>:<kind>` pairs (empty kind = no source), comma-joined. Pure
+    // host↔bili bookkeeping; a model endpoint must never see it.
+    "x-bili-msg-provenance",
     // zed cloud lane marker: stamped by the /completions envelope classifier in
     // handle() so the prepare* layers can tell the zed wire apart (its response
     // is NDJSON byte-passthrough, so the model-side compress surface is off).

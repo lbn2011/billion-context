@@ -70,6 +70,13 @@ export type ProviderRoute = {
     protocol?: WireProtocol;
     /** Per-provider compression overrides (level 2 of 3). See CompressSettings. */
     compress?: CompressSettings;
+    /** #5257 per-provider strict-echo opt in/out — beats the static
+     *  /deepseek/ origin+model-id detection, loses to a per-model entry and
+     *  to the session's learned flag (set after a real upstream 400 that
+     *  names the reasoning field). `false` for a gateway like Mistral whose
+     *  schema rejects the injected `reasoning_content` with 422; `true`
+     *  forces the echo for a host/model the /deepseek/ match misses. */
+    strictReasoningEcho?: boolean;
     /** Per-provider wire-compat overrides. `roles` maps message roles to the
      *  role name this upstream accepts (e.g. `"developer": "system"`) —
      *  applied at the forward boundary to the FINAL wire body, covering
@@ -228,10 +235,12 @@ export type ModelEntry = {
     /** #3376 per-model idle-cache-keepalive override — the deepest config
      *  tier (env > model > provider > global) for that model's snapshots. */
     cacheKeepalive?: CacheKeepaliveSettings;
-    /** #3254 level-3 (deepest): per-model overrides of the provider route's
-     *  model-content deadlines. Same semantics as the route-level fields. */
-    firstContentTimeoutMs?: number;
-    contentGapTimeoutMs?: number;
+    /** #5257 per-model strict-echo opt in/out — the deepest tier (model >
+     *  provider > static /deepseek/ detection). `false` stops bili from
+     *  injecting the blank `reasoning_content` echo for THIS model even when
+     *  its id matches /deepseek/i (gateways like Mistral reject the field
+     *  with 422); `true` forces the echo for a non-matching id. */
+    strictReasoningEcho?: boolean;
 };
 
 /** User-facing compression tuning. Configurable at three levels — global
@@ -516,6 +525,14 @@ export type CompressSettings = {
     minSummaryLength?: number;
     /** Enable multi-tier (T2/T3) distillation (kernel `tiers.enabled`). */
     tiers?: boolean;
+    /** Active tier-1 block count that enables T2 distillation nudges
+     *  (kernel `tiers.tier2Trigger`, default 1000 — disabled by count).
+     *  Integer >= 2; deepest level wins across global → provider → model. */
+    tier2Trigger?: number;
+    /** Active tier-2 block count that enables T3 distillation nudges
+     *  (kernel `tiers.tier3Trigger`, default 2000 — disabled by count).
+     *  Integer >= 2; deepest level wins across global → provider → model. */
+    tier3Trigger?: number;
     /** Tool-name patterns whose LATEST tool-call + paired result are never
      *  compressed (kernel `protectedLatestTools`, acp-kernel >= 0.0.80).
      *  Built for cumulative-snapshot tools (e.g. a client's todo/task list):
@@ -1116,6 +1133,28 @@ export function resolveConfiguredContextLimit(
     const m = resolveModelEntry(routes, upstreamUrl, model).entry;
     if (m?.context && m.context > 0) return m.context;
     return undefined;
+}
+
+/** #5257: resolved strict-echo verdict for a request's provider/model —
+ *  explicit `false` opts the route (or just the model) OUT of the static
+ *  /deepseek/ detection so gateways that reject the injected
+ *  `reasoning_content` field (Mistral 422) are never patched; explicit
+ *  `true` forces it in. Model level wins over provider level; unset at both
+ *  returns undefined and the static detection applies unchanged. The
+ *  session's learned flag (real upstream 400 evidence) outranks any verdict
+ *  here — see isStrictReasoningEcho. */
+export function resolveStrictReasoningEcho(
+    routes: ProviderRoutes,
+    upstreamUrl: string | undefined,
+    model?: string | undefined,
+): boolean | undefined {
+    const route = findRoute(routes, upstreamUrl);
+    if (!route) return undefined;
+    if (model && route.models) {
+        const m = resolveModelEntryOnModels(route.models, model).entry;
+        if (typeof m?.strictReasoningEcho === "boolean") return m.strictReasoningEcho;
+    }
+    return route.strictReasoningEcho;
 }
 
 /** #924: the operator-declared max OUTPUT of a model (ModelEntry.output,
@@ -2614,6 +2653,31 @@ type FileConfig = {
          *  sweep (archive + tombstone + CAS release). 0 disables; env
          *  BILI_STORAGE_ARCHIVE_AFTER_DAYS wins. Default 365. */
         archiveAfterDays?: number;
+        /** Egress checkpoint ring (#7912, owner design 2026-11-29): the
+         *  bounded-replay recovery + rollback substrate. The egress plane
+         *  NEVER falls back to the legacy architecture — a lost/corrupt
+         *  state recovers from the newest surviving checkpoint floor (the
+         *  live-set id list) plus a bounded replay of the flow rows after
+         *  it; the prefix before the floor is never re-judged. All three
+         *  knobs are env > file > default (src/knobs.ts); they bound the
+         *  checkpoint storage (keep x everyOps x avg rows/ring, KB/session)
+         *  and the write cost (one small tx per everyOps appends). */
+        egress?: {
+            /** Write-ring period: a checkpoint every N flow ops (I/D/U rows).
+             *  env BILI_STORAGE_EGRESS_CHECKPOINT_EVERY_OPS wins. Default
+             *  100. Bounds the recovery replay window to <= N rows. */
+            checkpointEveryOps?: number;
+            /** Ring depth: the newest K checkpoints are kept; the oldest is
+             *  evicted on every write. env
+             *  BILI_STORAGE_EGRESS_CHECKPOINT_KEEP wins. Default 10. The
+             *  rollback window = keep x everyOps ops (default ~1000). */
+            checkpointKeep?: number;
+            /** Second trigger: take a checkpoint at every fold (block I) in
+             *  addition to the periodic every-N-ops trigger. env
+             *  BILI_STORAGE_EGRESS_CHECKPOINT_ON_FOLD ("1") wins. Default
+             *  false. */
+            checkpointOnFold?: boolean;
+        };
     };
     /** Network & timing knobs (#2030) — every field was an env-only variable
      *  before (BILI_*_MS / BILI_REPLAY_* family); env still wins when set.
@@ -2712,8 +2776,24 @@ type FileConfig = {
         allowPrivateHttpProviders?: boolean;
         /** Per-request inbound wire byte budget (#3128; was hardcoded 100 MiB, now default 5 GiB).
          *  Env BILI_RECEIVE_BODY_BYTES wins. Also the threshold above which a decoded request
-         *  consumes one of two shared large-decode admission slots. WebSocket lanes keep 100 MiB. */
+         *  consumes one shared large-decode admission slot (effective band = the smaller of this
+         *  and largeDecodedAdmissionBytes). WebSocket lanes keep 100 MiB. */
         receiveBodyBytes?: number;
+        /** How many OVER-BAND decoded requests may be admitted at once — the 503 request_body_busy
+         *  budget (#5794 banding, #7277 configurability). A decoded body over
+         *  min(receiveBodyBytes, largeDecodedAdmissionBytes) consumes one slot until it finishes;
+         *  the next gets 503 retry-after. Env BILI_MAX_LARGE_DECODED_REQUESTS wins. Default 64
+         *  (owner ruling 2026-11-24: effectively-off — only >1 GiB bodies count as over-band);
+         *  0 refuses every over-band body (long in-flight upstream streams can hold all slots
+         *  for minutes — widen when your hosts send large bodies while a big stream is running). */
+        maxLargeDecodedRequests?: number;
+        /** Decoded bytes above which a request consumes one large-decode admission slot (#5794;
+         *  was hardcoded 32 MiB, now #7277). A body this size costs seconds of single-threaded
+         *  ingest+parse, which is what the slot budget protects. Env
+         *  BILI_LARGE_DECODED_ADMISSION_BYTES wins. Default 1 GiB (owner ruling 2026-11-24:
+         *  effectively-off); also bounded by
+         *  receiveBodyBytes (the smaller wins). */
+        largeDecodedAdmissionBytes?: number;
         /** Per-request DECODED byte budget after content-encoding expansion (#3128; default 10 GiB = 2x receive). Env BILI_DECODED_BODY_BYTES wins. */
         decodedBodyBytes?: number;
         /** Per-request rebuilt-outbound byte budget forwarded upstream (#3128; default 5 GiB). Env BILI_OUTBOUND_BODY_BYTES wins. */
@@ -2794,7 +2874,7 @@ type FileConfig = {
      *  fork API — beyond the cap the session stops being forkable (409)
      *  instead of retaining an unbounded raw copy. Default 100 MiB; `0`
      *  disables retention entirely; env BILI_PUBLIC_SNAPSHOT_CAP_BYTES wins. */
-    plugin?: { snapshotCapBytes?: number };
+    plugin?: { snapshotCapBytes?: number; maxToolCallIdLength?: number };
     /** Updater knobs (#2030) — was BILI_UPDATE_REGISTRY / BILI_UPDATE_CHECK_INTERVAL_MS.
      *  `staggerMinDelayMs`/`staggerMaxDelayMs` override the LOCAL base window of
      *  the #3619 staggered rollout (remote policy `default`/overrides still stack
@@ -2876,6 +2956,9 @@ type FileConfig = {
      *  (no env tier); hot-reloaded via POST /__bili/config/reload. See
      *  docs/configuration.md "Egress transforms". */
     egressTransforms?: unknown;
+    /** #7233: browser handoff export -> Downloads + reveal the file. Default on;
+     *  set `{ "reveal": false }` for headless/bot profiles. */
+    handoff?: { reveal?: boolean };
 };
 
 function nonEmpty(value: string | undefined): string | undefined {
@@ -2935,10 +3018,8 @@ const KNOWN_TOP_LEVEL_KEYS = new Set([
     "cacheKeepalive",
     // #6003 phase 2: user-registerable egress body-rewrite pipeline.
     "egressTransforms",
-    // #2504 audit lane:
-    "audit",
-    // #4006:
-    "watchdog",
+    // #7233: handoff export reveal.
+    "handoff",
 ]);
 
 // Every field parseCompressSettings accepts — hint source for misplaced keys:
@@ -2952,7 +3033,7 @@ const COMPRESS_SETTING_FIELDS = new Set([
     "nudgeEscalationPct", "nudgeDecisionTimeoutMs", "nudgeDecisionReasoning",
     "minCompressRange", "minCompressRangeChars",
     "cacheLedgerLinesMax", "foldMaxOrder", "foldFastResendDelta",
-    "outputHeadroomMaxPct", "tiers", "protectedLatestTools", "protectedTools",
+    "outputHeadroomMaxPct", "tiers", "tier2Trigger", "tier3Trigger", "protectedLatestTools", "protectedTools",
     "neverPreserveRecentTools", "preserveRecentTools",
     "visibilityMarkers", "messageTimestamps", "memoryToc", "memoryTocWindow", "rules", "injectTool", "injectNudge", "timeoutSeconds",
     "acknowledgePromptsRisk", "absorb", "blockOps", "anchorSidecar", "search",
@@ -3082,6 +3163,13 @@ export function loadConfigFile(): FileConfig {
     if (raw === undefined || value === undefined) return {};
     configFileCache = { raw, value };
     return value;
+}
+
+/** #7233 option C: reveal-after-export is opt-in. */
+export function handoffRevealEnabled(): boolean {
+    const block = loadConfigFile().handoff;
+    return Boolean(block && typeof block === "object" && !Array.isArray(block)
+        && (block as { reveal?: unknown }).reveal === true);
 }
 
 /** #2960⑥ (config epoch): stable identity of the config FILE SOURCE right now —
@@ -3546,13 +3634,14 @@ export function parseRouteEntry(v: unknown): ProviderRoute | undefined {
     // is the KEY in the providers map (identical to the /bili/<url> string),
     // so it is NOT repeated inside the value.
     if (v && typeof v === "object" && !Array.isArray(v)) {
-        const obj = v as { models?: Record<string, ModelEntry>; proxy?: string; compressProtocol?: string; protocol?: unknown; compress?: CompressSettings; cacheKeepalive?: unknown; compat?: { roles?: unknown; dropFields?: unknown }; passthrough?: boolean; renderNone?: unknown; firstContentTimeoutMs?: unknown; contentGapTimeoutMs?: unknown; direct?: boolean; imageBilling?: unknown; imageTokenCap?: unknown; calibration?: unknown; baseUrl?: unknown; api?: unknown; apiKeyEnv?: unknown; credentialRef?: unknown };
+        const obj = v as { models?: Record<string, ModelEntry>; proxy?: string; compressProtocol?: string; protocol?: unknown; compress?: CompressSettings; cacheKeepalive?: unknown; compat?: { roles?: unknown; dropFields?: unknown }; passthrough?: boolean; direct?: boolean; imageBilling?: unknown; imageTokenCap?: unknown; calibration?: unknown; baseUrl?: unknown; api?: unknown; apiKeyEnv?: unknown; credentialRef?: unknown; strictReasoningEcho?: unknown };
         const route: ProviderRoute = { models: obj.models };
         if (typeof obj.proxy === "string") route.proxy = obj.proxy;
         if (obj.compressProtocol === "marker" || obj.compressProtocol === "tools") route.compressProtocol = obj.compressProtocol;
         const declaredProtocol = parseDeclaredWireProtocol(obj.protocol);
         if (declaredProtocol !== undefined) route.protocol = declaredProtocol;
         if (obj.compress) route.compress = obj.compress;
+        if (obj.strictReasoningEcho === true || obj.strictReasoningEcho === false) route.strictReasoningEcho = obj.strictReasoningEcho;
         const cacheKeepalive = parseCacheKeepaliveSettings(obj.cacheKeepalive);
         if (cacheKeepalive) route.cacheKeepalive = cacheKeepalive;
         // Per-model keepalive blocks share the same strict parser (#1909
@@ -3922,9 +4011,22 @@ export function parseCompressSettings(v: unknown): (CompressSettings & CompressF
         if (typeof obj.tiers !== "boolean") ok = false;
         else out.tiers = obj.tiers;
     }
-    if ("preserveFirstUser" in obj) {
-        if (typeof obj.preserveFirstUser !== "boolean") ok = false;
-        else out.preserveFirstUser = obj.preserveFirstUser;
+    for (const key of ["tier2Trigger", "tier3Trigger"] as const) {
+        if (!(key in obj)) continue;
+        const v = obj[key];
+        if (typeof v !== "number" || !Number.isInteger(v) || v < 2) ok = false;
+        else out[key] = v;
+    }
+    // Kernel invariant (validateConfig): tier3Trigger must be greater than
+    // tier2Trigger. Enforce it against the EFFECTIVE values — unset fields fall
+    // back to the kernel defaults — so a combination that would only surface as
+    // a runtime kernel warning is rejected at parse time (fail-fast, matching
+    // the rest of this function).
+    {
+        const tierDefaults = defaultConfig(0).tiers;
+        const effT2 = out.tier2Trigger ?? tierDefaults.tier2Trigger;
+        const effT3 = out.tier3Trigger ?? tierDefaults.tier3Trigger;
+        if (effT3 <= effT2) ok = false;
     }
     if ("tierNudgeTokens" in obj && obj.tierNudgeTokens !== undefined) {
         const v = obj.tierNudgeTokens;

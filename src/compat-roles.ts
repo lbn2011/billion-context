@@ -155,11 +155,10 @@ const ROLE_PRODUCING_TYPES = new Set([
  * #1996 — does this wire body carry the shape placement-strict backends
  * reject? A literal role:"system" message that is not the first chat-producing
  * item (or a second system anywhere) trips Qwen-family Jinja chat templates
- * served by vLLM/SGLang: "System message must be at the beginning." Bili never
- * emits such items itself (front block/anchors ride as developer,
- * nudges/separators as user, top-level instructions stripped), so offenders
- * are client-origin mid-history system items forwarded verbatim by the
- * plugin-mode position-preserving pass-through (#1638). Eligibility mirrors
+ * served by vLLM/SGLang: "System message must be at the beginning." The plugin
+ * lane preserves client-origin mid-history system items (#1638). A developer
+ * instruction rewritten to system for compatibility can also be off-head.
+ * Eligibility mirrors
  * applyCompatRolesJson exactly; on the Responses wire a non-empty top-level
  * `instructions` string becomes a leading system upstream, so with it present
  * ANY input[] system is off-head.

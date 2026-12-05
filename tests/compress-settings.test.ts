@@ -395,63 +395,29 @@ test("applyCompressSettings: maps tierNudgeTokens onto kernel nudge.tierGrowthTo
     assert.equal(base.nudge.tierGrowthTokens, undefined, "base config not mutated");
 });
 
-test("mergeCompress: preserveRecentTurns / protectUserMessages cascade per field (#4593)", () => {
-    const merged = mergeCompress(
-        { preserveRecentTurns: 3, protectUserMessages: true },
-        { preserveRecentTurns: 2 },
-        { protectUserMessages: false },
-    );
-    assert.equal(merged.preserveRecentTurns, 2);
-    assert.equal(merged.protectUserMessages, false);
-    const absent = mergeCompress({}, {}, {});
-    assert.equal(absent.preserveRecentTurns, undefined);
-    assert.equal(absent.protectUserMessages, undefined);
-});
-
-test("parseCompressSettings: preserveRecentTurns validates a finite >= 0 number, 0 = explicit off (#4593)", () => {
-    assert.equal(parseCompressSettings({ preserveRecentTurns: 3 })?.preserveRecentTurns, 3);
-    assert.equal(parseCompressSettings({ preserveRecentTurns: 0 })?.preserveRecentTurns, 0);
-    assert.equal(parseCompressSettings({ preserveRecentTurns: 3.7 })?.preserveRecentTurns, 3);
-    assert.equal(parseCompressSettings({ preserveRecentTurns: -1 }), undefined);
-    assert.equal(parseCompressSettings({ preserveRecentTurns: "3" }), undefined);
-    assert.equal(parseCompressSettings({ preserveRecentTurns: Number.NaN }), undefined);
-    assert.equal(parseCompressSettings({})?.preserveRecentTurns, undefined);
-});
-
-test("parseCompressSettings: protectUserMessages is a strict boolean (#4593)", () => {
-    assert.equal(parseCompressSettings({ protectUserMessages: true })?.protectUserMessages, true);
-    assert.equal(parseCompressSettings({ protectUserMessages: false })?.protectUserMessages, false);
-    assert.equal(parseCompressSettings({ protectUserMessages: "yes" }), undefined);
-    assert.equal(parseCompressSettings({ protectUserMessages: 1 }), undefined);
-    assert.equal(parseCompressSettings({})?.protectUserMessages, undefined);
-});
-
-test("applyCompressSettings: maps #4593 keys onto the kernel config; unset inherits base", () => {
-    const base = defaultConfig(200000);
-    const out = applyCompressSettings(base, 200000, { preserveRecentTurns: 4, protectUserMessages: true });
-    assert.equal(out.preserveRecentTurns, 4);
-    assert.equal(out.protectUserMessages, true);
-    const inherited = applyCompressSettings(base, 200000, {});
-    assert.equal(inherited.preserveRecentTurns, base.preserveRecentTurns);
-    assert.equal(inherited.protectUserMessages, base.protectUserMessages);
-});
-
-test("mergeCompress / parseCompressSettings / applyCompressSettings: anchorSidecar", () => {
-    const merged = mergeCompress(
-        { anchorSidecar: { enabled: true, maxAnchors: 12 } },
-        { anchorSidecar: { maxSectionChars: 900 } },
-        undefined,
-    );
-    assert.deepEqual(merged.anchorSidecar, { enabled: true, maxAnchors: 12, maxSectionChars: 900 });
+test("mergeCompress / parseCompressSettings / applyCompressSettings: tier2Trigger and tier3Trigger", () => {
     assert.deepEqual(
-        parseCompressSettings({ anchorSidecar: { enabled: true, maxAnchors: 20, maxSectionChars: 1500 } })?.anchorSidecar,
-        { enabled: true, maxAnchors: 20, maxSectionChars: 1500 },
+        mergeCompress({ tier2Trigger: 10, tier3Trigger: 6 }, { tier2Trigger: 8 }, undefined),
+        { ...mergeCompress({}, {}, undefined), tier2Trigger: 8, tier3Trigger: 6 },
     );
-    assert.equal(parseCompressSettings({ anchorSidecar: true }), undefined);
-    assert.equal(parseCompressSettings({ anchorSidecar: { maxAnchors: 0 } }), undefined);
-    assert.equal(parseCompressSettings({ anchorSidecar: { maxSectionChars: 50 } }), undefined);
+    assert.deepEqual(parseCompressSettings({ tier2Trigger: 4, tier3Trigger: 8 }), { tier2Trigger: 4, tier3Trigger: 8 });
+    assert.equal(parseCompressSettings({ tier2Trigger: 1 }), undefined);
+    assert.equal(parseCompressSettings({ tier2Trigger: 0 }), undefined);
+    assert.equal(parseCompressSettings({ tier2Trigger: 2.5 }), undefined);
+    assert.equal(parseCompressSettings({ tier3Trigger: "8" }), undefined);
+    // Cross-field constraint (kernel invariant): tier3Trigger must be greater
+    // than tier2Trigger, judged against the EFFECTIVE values (unset fields fall
+    // back to the kernel defaults 1000/2000).
+    assert.equal(parseCompressSettings({ tier2Trigger: 8, tier3Trigger: 4 }), undefined, "t3 < t2 rejected");
+    assert.equal(parseCompressSettings({ tier2Trigger: 8, tier3Trigger: 8 }), undefined, "t3 == t2 rejected");
+    assert.equal(parseCompressSettings({ tier2Trigger: 2000 }), undefined, "t2 at the default t3 (2000) rejected");
+    assert.equal(parseCompressSettings({ tier3Trigger: 1000 }), undefined, "t3 at the default t2 (1000) rejected");
+    assert.deepEqual(parseCompressSettings({ tier3Trigger: 1001 }), { tier3Trigger: 1001 }, "t3 just above default t2 accepted");
+    assert.deepEqual(parseCompressSettings({ tier2Trigger: 1999 }), { tier2Trigger: 1999 }, "t2 just below default t3 accepted");
     const base = defaultConfig(200000);
-    const out = applyCompressSettings(base, 200000, { anchorSidecar: { enabled: true, maxAnchors: 12, maxSectionChars: 800 } });
-    assert.deepEqual(out.anchorSidecar, { enabled: true, maxAnchors: 12, maxSectionChars: 800 });
-    assert.equal(applyCompressSettings(base, 200000, {}).anchorSidecar, undefined);
+    const out = applyCompressSettings(base, 200000, { tier2Trigger: 8, tier3Trigger: 4 });
+    assert.equal(out.tiers.tier2Trigger, 8);
+    assert.equal(out.tiers.tier3Trigger, 4);
+    assert.equal(base.tiers.tier2Trigger, 1000, "base config not mutated");
+    assert.equal(base.tiers.tier3Trigger, 2000, "base config not mutated");
 });

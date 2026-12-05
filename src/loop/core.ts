@@ -257,11 +257,21 @@ export interface LoopCtx {
      *  while default-direct mode ran this session's upstream directly. Names
      *  itself in re-request transport-failure logs like the outer forward does. */
     skippedProxy?: SkippedProxyInfo;
+    /** #8230: diagnostic-only — the config tier that won the proxy decision.
+     *  Named in re-request transport-failure logs like the outer forward does. */
+    proxySource?: string;
+    /** #8230: diagnostic-only — the provider route key when proxySource is
+     *  "provider"/"provider-direct". */
+    proxyRouteKey?: string;
     /** #1536: origin (scheme://host) of the LLM endpoint this loop forwards to
      *  — part of the cache-invalidation target identity (rotating relays busts
      *  the prefix even for the same model+wire). Distinct from proxyUrl, which
      *  is the routing CONNECT-proxy, not the target. */
     upstreamOrigin?: string;
+    /** #5257: operator strict-echo verdict resolved at the loop-construction
+     *  site (the loop has no route table) — passed to isStrictReasoningEcho
+     *  so a per-provider/per-model opt-out survives into loop re-requests. */
+    strictEchoConfigured?: boolean;
     textProtocol?: boolean;
     debug?: boolean;
     /** #422: host hook that re-runs the kernel fold (processTurn) on the
@@ -919,7 +929,7 @@ export async function* runCompressLoop(
         strictEchoOrigin = undefined;
     }
     const withStrictEchoRepair = (body: Record<string, unknown>): Record<string, unknown> =>
-        normalizeStrictEchoBody(body, isStrictReasoningEcho(ctx.session, strictEchoOrigin, modelIdOf(requestBody)), (level, msg) => loggerLog(level, `[acp-loop] ${msg}`), ctx.session.id ?? "unknown");
+        normalizeStrictEchoBody(body, isStrictReasoningEcho(ctx.session, strictEchoOrigin, modelIdOf(requestBody), ctx.strictEchoConfigured), (level, msg) => loggerLog(level, `[acp-loop] ${msg}`), ctx.session.id ?? "unknown");
 
     // #1766: accumulated across rounds — every upstream terminal frame is
     // replaced by the final synthetic completion, so each round's unmodeled
@@ -2150,14 +2160,7 @@ export async function* runCompressLoop(
                             : absorbed ? "context work committed; " : "";
                         const msg = `${note}the follow-up request to the model failed (${TRANSPORT_FAILURE_LABELS[kind]}) before any response — your context is intact, resend your last message to continue`;
                         ctx.log(`[acp-loop] round ${round}: re-request transport failure (${kind}); ending turn in-band instead of throwing (#1453)`);
-                        const transportDetail = formatUpstreamError(e, requestOptions.url, ctx.proxyUrl, ctx.skippedProxy);
-                        loggerLog("error", `[acp-loop] re-request transport failure after ${round} round(s): ${transportDetail}`);
-                        // #4403 P0-3: the re-request hits the same upstream host as the relay —
-                        // a final transport death here is reachability evidence too. (Success
-                        // clearing needs no twin: the enclosing relay fetch already resolved.)
-                        recordUpstreamAlert(requestOptions.url, e, ctx.proxyUrl !== undefined, ctx.skippedProxy);
-                        recordUpstreamCircuitFailure(requestOptions.url, e, ctx.proxyUrl !== undefined, transportDetail);
-                        if (wantsCertProbe(e, ctx.proxyUrl !== undefined)) scheduleCertProbe(requestOptions.url);
+                        loggerLog("error", `[acp-loop] re-request transport failure after ${round} round(s): ${formatUpstreamError(e, requestOptions.url, ctx.proxyUrl, ctx.skippedProxy, ctx.proxySource, ctx.proxyRouteKey)}`);
                         yield adapter.emitError(msg);
                         return;
                     }

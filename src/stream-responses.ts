@@ -22,13 +22,8 @@ export async function rewriteResponsesJsonResponseAsync(body: unknown, ctx: Rewr
     return runJsonRewriteAsync(rewriteResponsesJsonSteps(body, ctx), async (call) => await applyConfiguredCompression(call.args, ctx, call.id, signal));
 }
 
-function* rewriteResponsesJsonSteps(body: unknown, ctx: RewriteCtx): Generator<JsonToolCall, unknown, ProxyToolResult> {
-    if (!body || typeof body !== "object") return body;
-    const b = body as {
-        output?: Array<Record<string, unknown>>;
-        status?: string;
-    };
-    if (!Array.isArray(b.output)) return body;
+export function stripResponsesJsonEcho(b: Record<string, unknown>, ctx: RewriteCtx): void {
+    if (!Array.isArray(b.output)) return;
     const probe = JSON.stringify(b.output);
     // #460 residual: the other two wires' JSON rewriters strip model-emitted
     // render tags from prose (stream.ts on content[].text, stream-openai.ts on
@@ -44,6 +39,13 @@ function* rewriteResponsesJsonSteps(body: unknown, ctx: RewriteCtx): Generator<J
         const requestText = absorbArmed ? JSON.stringify(ctx.messages) : undefined;
         stripResponsesText(b, absorbArmed, requestText);
     }
+}
+
+function* rewriteResponsesJsonSteps(body: unknown, ctx: RewriteCtx): Generator<JsonToolCall, unknown, string> {
+    if (!body || typeof body !== "object") return body;
+    const b = body as { output?: Array<Record<string, unknown>>; status?: string };
+    if (!Array.isArray(b.output)) return body;
+    stripResponsesJsonEcho(b, ctx);
     let converted = false;
     let sawReal = false;
     const noteParts: string[] = [];

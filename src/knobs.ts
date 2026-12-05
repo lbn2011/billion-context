@@ -308,6 +308,12 @@ export function mitmHandshakeTimeoutMs(): number {
 
 const DEFAULT_LIMITS_RECEIVE_BYTES = 5 * 1024 * 1024 * 1024;
 const DEFAULT_LIMITS_DECODED_BYTES = 10 * 1024 * 1024 * 1024;
+// #7277: shipped defaults, kept as named exports (tests pin against them).
+// Owner ruling 2026-11-24: raise the defaults to effectively-off — only bodies
+// above 1 GiB occupy a slot, and up to 64 of them at once (real DSH workloads
+// never reach the band; the knobs below still tighten it per deployment).
+export const DEFAULT_MAX_LARGE_DECODED_REQUESTS = 64;
+export const DEFAULT_LARGE_DECODED_ADMISSION_BYTES = 1024 * 1024 * 1024;
 const DEFAULT_LIMITS_OUTBOUND_BYTES = 5 * 1024 * 1024 * 1024;
 // #5794 → #7426: disabled by default (0 = no ingest cap, all lanes). The original
 // 32 MiB cost band was a proxy for "beyond every model window", but on the re-send
@@ -333,6 +339,26 @@ export function limitsReceiveBytes(): number {
     return Number.isFinite(v) && v > 0 ? Math.floor(v) : DEFAULT_LIMITS_RECEIVE_BYTES;
 }
 
+/** #7277: how many OVER-BAND decoded requests may be admitted at once (the 503
+ *  request_body_busy budget). BILI_MAX_LARGE_DECODED_REQUESTS >
+ *  network.maxLargeDecodedRequests > 64 (owner ruling 2026-11-24, effectively-off). 0 = refuse every over-band body (the
+ *  budget was hardcoded 2, so an operator facing a long in-flight upstream
+ *  stream had no way to widen it without a patch). */
+export function maxLargeDecodedRequests(): number {
+    const v = tInt("BILI_MAX_LARGE_DECODED_REQUESTS", loadConfigFile().network?.maxLargeDecodedRequests);
+    return Number.isFinite(v) && v >= 0 ? Math.floor(v) : DEFAULT_MAX_LARGE_DECODED_REQUESTS;
+}
+
+/** #7277: decoded bytes above which a request consumes one admission slot.
+ *  BILI_LARGE_DECODED_ADMISSION_BYTES > network.largeDecodedAdmissionBytes >
+ *  1 GiB (owner ruling 2026-11-24: only bodies above 1 GiB count as "large").
+ *  observe() still takes Math.min with limitsReceiveBytes(), so a
+ *  smaller operator receive cap stays binding. */
+export function largeDecodedAdmissionBytes(): number {
+    const v = tInt("BILI_LARGE_DECODED_ADMISSION_BYTES", loadConfigFile().network?.largeDecodedAdmissionBytes);
+    return Number.isFinite(v) && v > 0 ? Math.floor(v) : DEFAULT_LARGE_DECODED_ADMISSION_BYTES;
+}
+
 /** BILI_DECODED_BODY_BYTES > network.decodedBodyBytes > 10 GiB. Max DECODED bytes after
  *  content-encoding expansion (2x the receive default, mirroring the legacy decode cap). */
 export function limitsDecodedBytes(): number {
@@ -356,6 +382,22 @@ export function limitsOutboundBytes(): number {
 export function limitsIngestBytes(): number {
     const v = tInt("BILI_INGEST_BODY_BYTES", loadConfigFile().network?.ingestBodyBytes);
     return Number.isFinite(v) && v >= 0 ? Math.floor(v) : DEFAULT_INGEST_BODY_BYTES;
+}
+
+// #7277: the #5794 large-decode ADMISSION slot budget — how many decoded bodies
+// over the cost band may be in flight at once, and the band itself. Both were
+// hardcoded module consts in request-body-budget.ts; they now resolve like the
+// rest of the #3128 family (env > file > default) so an operator of a long
+// single-user gateway can raise the concurrency or the band without a code
+// change, and the 503 refusal reports the live values.
+/** Compatibility name from #7283; shares #7518's defaults and explicit-zero semantics. */
+export function limitsMaxLargeDecodedRequests(): number {
+    return maxLargeDecodedRequests();
+}
+
+/** Compatibility name from #7283; shares #7518's live admission-band getter. */
+export function limitsLargeDecodedAdmissionBytes(): number {
+    return largeDecodedAdmissionBytes();
 }
 
 // #5000 item 2: per-upstream hard cap on the messages[] array length — a wire
@@ -668,6 +710,24 @@ export function publicSnapshotCapBytes(): number {
             return typeof f === "number" && Number.isFinite(f) ? f : NaN;
         })();
     return Number.isFinite(v) && v >= 0 ? v : 104_857_600;
+}
+
+/** Plugin tool endpoint only (#7380); not the routing witness ring. */
+export function pluginMaxToolCallIdLength(): number {
+    const v = loadConfigFile().plugin?.maxToolCallIdLength;
+    return typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : 4096;
+}
+
+/** BILI_CCR_RETRIEVAL_TTL_MS > ccrRetrievalTtlMs > 600000. */
+export function ccrRetrievalTtlMs(): number {
+    const envRaw = process.env.BILI_CCR_RETRIEVAL_TTL_MS;
+    const v = envRaw === undefined || envRaw === ""
+        ? (() => {
+            const f = loadConfigFile().ccrRetrievalTtlMs;
+            return typeof f === "number" ? f : NaN;
+        })()
+        : Number(envRaw);
+    return Number.isFinite(v) && v >= 0 ? v : 10 * 60 * 1000;
 }
 
 export type CodexCompactMode = "intercept" | "pass";
@@ -1135,6 +1195,35 @@ export function fileStorageMysqlDsn(): string | undefined {
 export function fileStorageWalJournalSizeLimit(): number | undefined {
     const v = loadConfigFile().storage?.walJournalSizeLimitBytes;
     return typeof v === "number" && Number.isInteger(v) && v > 0 ? v : undefined;
+}
+
+// --- egress checkpoint ring (#7912) ---
+
+/** BILI_STORAGE_EGRESS_CHECKPOINT_EVERY_OPS > storage.egress.checkpointEveryOps
+ *  > 100. The write-ring period: a checkpoint is taken every N flow ops
+ *  (I/D/U rows). Bounds the recovery replay window to <= N rows. */
+export function egressCheckpointEveryOps(): number {
+    const v = tInt("BILI_STORAGE_EGRESS_CHECKPOINT_EVERY_OPS", loadConfigFile().storage?.egress?.checkpointEveryOps);
+    return Number.isInteger(v) && v >= 1 ? v : 100;
+}
+
+/** BILI_STORAGE_EGRESS_CHECKPOINT_KEEP > storage.egress.checkpointKeep > 10.
+ *  The ring depth: the newest K checkpoints are kept; the oldest is evicted
+ *  on every write. The rollback window = keep x everyOps ops. */
+export function egressCheckpointKeep(): number {
+    const v = tInt("BILI_STORAGE_EGRESS_CHECKPOINT_KEEP", loadConfigFile().storage?.egress?.checkpointKeep);
+    return Number.isInteger(v) && v >= 1 ? v : 10;
+}
+
+/** BILI_STORAGE_EGRESS_CHECKPOINT_ON_FOLD > storage.egress.checkpointOnFold
+ *  > false. Second trigger: take a checkpoint at every fold (block I) in
+ *  addition to the periodic every-N-ops trigger. A fold reshapes the live
+ *  set (a D range), so pinning a floor right after it keeps the replay
+ *  window small across folds. */
+export function egressCheckpointOnFold(): boolean {
+    const envRaw = process.env.BILI_STORAGE_EGRESS_CHECKPOINT_ON_FOLD;
+    if (envRaw !== undefined) return envRaw === "1";
+    return loadConfigFile().storage?.egress?.checkpointOnFold === true;
 }
 
 
