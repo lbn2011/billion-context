@@ -75,6 +75,7 @@ import { applyOutputSteering, applyOutputSteeringJson } from "../output-steering
 import { estimateWireOverhead, outputBudgetField, readOutputBudget, writeOutputBudget } from "./budget.js";
 import { buildForwardHeaders, connectionNamedHeaders, RESPONSE_ONLY_STRIP_HEADERS, safeSessionId, UPSTREAM_HOP_HEADERS } from "./headers.js";
 import { bodyDumpEnabled, logDumpFailure } from "./observability.js";
+import { noteReforgeCreateRejected, observeThreadsAssistantReply } from "./threads-lane.js";
 import { isQuietPollPath, noteQuietPoll } from "../quiet-traffic.js";
 import { rejectionDiagnosticSuffix } from "./rejection-diagnostics.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
@@ -2059,6 +2060,11 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 }
             }
         }
+        // #3744: a reforged create that upstream REJECTS must not loop — roll
+        // the mirror back to its pre-reforge view and cool the side-call down.
+        if (prepared?.session && prepared.threadsReforgeSwapped) {
+            noteReforgeCreateRejected(prepared.session.id, prepared.threadsReforgeSwapped.prevMeta, upstream.status, (level, msg) => log(level, msg));
+        }
         // #604: relay/gateway 5xx — no usage report will arrive, so arm the
         // emergency shrink with a local estimate of the wire body we just sent
         // (see armFailureShrink for the deadlock this breaks). A generic relay
@@ -2468,6 +2474,20 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         const [a, b] = responseBody.tee();
         responseBody = a;
         dumpRaw = dumpStreamToFile(b, opts.dumpSse, `${Date.now()}-${safeSessionId(prepared.session.id)}-raw.sse`);
+    }
+    // #3744: threads turns hold state server-side the client never re-sends —
+    // mirror the model's reply from a tee'd branch of the SAME bytes the
+    // client receives (byte-verbatim otherwise; fail-open inside).
+    if (prepared !== null && prepared.threadsLane && responseBody !== null) {
+        const [toClient, toCapture] = responseBody.tee();
+        responseBody = toClient;
+        observeThreadsAssistantReply(
+            prepared.session.id,
+            toCapture,
+            (upstream.headers.get("content-type") ?? "").includes("text/event-stream"),
+            clientAbort.signal,
+            (level, msg) => log(level, msg),
+        );
     }
     // #3129: v1internal response envelope — unwrap upstream frames so every
     // branch below (compress loop, strip pipes, JSON rewriter) reads a standard
