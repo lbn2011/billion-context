@@ -331,3 +331,24 @@ export function dshCompactionRefusal(protocol: string): Refusal {
  * passthrough lane's per-refusal warn so an agentless storm cannot spam the
  * log either. Constant, not config (#2155 precedent). */
 export const DSH_REFUSAL_STORM_LOG_EVERY = 100;
+
+export const DSH_COMPACTION_ORIGIN_HEADER = "x-bili-plugin-compaction-origin";
+export type DshCompactionOrigin = "auto" | "manual";
+
+/** Versions before the host origin header guessed both buckets from the
+ *  instruction. Their total survives, but their split cannot be recovered. */
+export function dshCompactionCounts(metadata: Record<string, unknown>) {
+    const auto = typeof metadata.dshCompactionCallsAuto === "number" ? metadata.dshCompactionCallsAuto : 0;
+    const manual = typeof metadata.dshCompactionCallsManual === "number" ? metadata.dshCompactionCallsManual : 0;
+    return typeof metadata.dshCompactionCallsUnknown === "number"
+        ? { auto, manual, unknown: metadata.dshCompactionCallsUnknown }
+        : { auto: 0, manual: 0, unknown: auto + manual };
+}
+
+/** #7744: cadence for the dsh compaction-observability line (source
+ * counters + max-inbound high-water + context-token state). Fires on the
+ * session's FIRST request (proves the sampler is live) and then every 50th
+ * main-lane request — a session that sends no compaction calls at all
+ * (the anthropic direct-lane case) still leaves a periodic log trail
+ * instead of a blank log. Constant, not config (#2155 precedent). */
+export const DSH_COMPACTION_OBS_LOG_EVERY = 50;

@@ -69,7 +69,7 @@ import { extractConversationId, isV1BackgroundSideRequest, isV1InternalRequest, 
 import { anthropicBetaContextWindow, anthropicBetaMessageThreads, BILI_HOP_HEADER, capRegistryWindowByStandard, expandedContextSuffixWindow, launcherContextWindow, launcherMaxOutput, noteUnresolvedModelSession, noteWindowSource, UNRESOLVED_MODEL_SESSION_THRESHOLD } from "./context-window.js";
 import { NO_IDENTITY_MESSAGE, safeSessionId } from "./headers.js";
 import { demoteGate, hasLeakedBiliToolsOnly, hasSingleShotBudget, isAudioOutputCall, isClaudeCodeTitleRequest, isDshAutoReviewRequest, isDshSingleShotSidecar, isDshTitleRequest, isMcodeOneShotAuxRequest, isMcodeTitleRequest, isOpencodeTitleRequest, isResponsesServerToolSingleShot, isServerToolUtilityCall, isSideRequest, isStructuredOutputCall, resolveSideLane, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools } from "./side-request.js";
-import { DSH_COMPACTION_SHAPE_MSGS, DSH_REFUSAL_STORM_LOG_EVERY, detectPassthroughDshCompactionCall, dshCompactionRefusal, dshPassthroughGuardStats, isDshCompactionCall } from "./dsh-compaction-guard.js";
+import { DSH_COMPACTION_SHAPE_MSGS, DSH_COMPACTION_OBS_LOG_EVERY, DSH_COMPACTION_ORIGIN_HEADER, DSH_REFUSAL_STORM_LOG_EVERY, detectPassthroughDshCompactionCall, dshCompactionCounts, dshCompactionRefusal, dshPassthroughGuardStats, isDshCompactionCall } from "./dsh-compaction-guard.js";
 import { buildDshCompactionForgeBody, renderDshAuthoredCheckpoint } from "./dsh-authored-compaction.js";
 import { artifactSeedHit, detectAcpArtifacts } from "./chain-artifacts.js";
 import { piSubagentChannelFallback } from "./pi-subagent-channel.js";
@@ -2062,6 +2062,16 @@ async function handleRequest(
         // be able to reload from the DB instead of starting a fresh session.
         const session = await getSessionAsync(sessionId, { protocol, upstreamOrigin, label: clientLabel ?? (anonAffinity ? `prefix-affinity ${anonAffinity.tailHash.slice(0, 8)}` : undefined) });
         memProbe(opts.debug, log, sessionId, "inbound-parsed", bodyBuffer.length);
+        // #7744: track the high-water mark of inbound message count on EVERY
+        // request (not just compaction calls) so the signal is observable for
+        // sessions that never send a compaction call.
+        if (inboundMsgs !== null) {
+            const prevMaxMsgs = typeof session.metadata["dshMaxInboundMsgs"] === "number" ? session.metadata["dshMaxInboundMsgs"] as number : 0;
+            if (inboundMsgs > prevMaxMsgs) {
+                session.metadata["dshMaxInboundMsgs"] = inboundMsgs;
+                markDirty(session);
+            }
+        }
         // #5490: the first-sight warn above needs no session identity; this one
         // does — recurrence across DISTINCT sessions is what turns "a model I
         // haven't declared" into "an alias this host resolves internally that
@@ -2278,6 +2288,22 @@ async function handleRequest(
             // same discipline — the fork records under its suffixed id and
             // the raw key stays owned by the main session.
             recordPluginSession((claudeSub !== undefined || personaForked || zcodeMemory !== undefined) ? conversation : (pluginConversation ?? conversation), session.id);
+        }
+        // #7744: dsh compaction observability — periodic log line (the
+        // high-water sampling above runs on every request; this line is
+        // dsh-lane gated so other lanes don't get a per-50-requests log
+        // entry). Fires on the session's FIRST request (proves the sampler
+        // is live) and then every 50th main-lane request: a session that
+        // sends no compaction calls at all (the stuck anthropic direct-lane
+        // case) still leaves a trail, and the context-token state makes
+        // "threshold not reached" (estimate + low count) distinguishable
+        // from "no call at all" (counters 0 while maxInboundMsgs grows).
+        // The same three signals are also pollable on /__bili/sessions.
+        if (pluginAgent === "dsh" || session.metadata.clientHint === "dsh") {
+            if (session.stats.requests === 0 || session.stats.requests % DSH_COMPACTION_OBS_LOG_EVERY === 0) {
+                const counts = dshCompactionCounts(session.metadata);
+                log("info", `[${session.id}] dsh compaction obs: auto=${counts.auto}, manual=${counts.manual}, unknown=${counts.unknown}, maxInboundMsgs=${session.metadata["dshMaxInboundMsgs"] ?? 0}, contextTokens=${session.stats.contextTokens}, contextTokensSource=${session.stats.contextTokensSource ?? "unknown"}`);
+            }
         }
         // #1206: first request of this session — identify the client and scan
         // its plugin registry for a co-resident THIRD-PARTY compression plugin
@@ -2830,6 +2856,15 @@ async function handleRequest(
             const identifiedAs = declaredDshCompaction
                 ? "declared purpose=compaction (#6880)"
                 : "final user message = COMPACTION_INSTRUCTION";
+            const origin = declaredDshCompaction && pluginConversationHeader(req.headers)
+                ? req.headers[DSH_COMPACTION_ORIGIN_HEADER] : undefined;
+            const counts = dshCompactionCounts(session.metadata);
+            counts[origin === "auto" || origin === "manual" ? origin : "unknown"]++;
+            session.metadata.dshCompactionCallsAuto = counts.auto;
+            session.metadata.dshCompactionCallsManual = counts.manual;
+            session.metadata.dshCompactionCallsUnknown = counts.unknown;
+            markDirty(session);
+            log("info", `[${session.id}] dsh compaction call tracked: auto=${counts.auto}, manual=${counts.manual}, unknown=${counts.unknown}, inboundMsgs=${inboundMsgs}, maxInboundMsgs=${session.metadata["dshMaxInboundMsgs"] ?? 0}, contextTokensSource=${session.stats.contextTokensSource ?? "unknown"}`);
             // #3733: AUTHORED compaction — when the knob is on and the session
             // holds active fold blocks, answer the call LOCALLY with our folded
             // snapshot instead of refusing: zero egress (autoModeForge #2740
