@@ -527,21 +527,23 @@ const MODEL_INFO_CACHE_CAP = 32;
 // against its unconfigured fallback. A failed resolve now retries after this
 // cooldown instead of latching.
 const MODEL_INFO_RETRY_COOLDOWN_MS = 30_000;
+// #8199: how long the first send may wait for the host's model-info resolve
+// after an adapter update. A stalled resolver must not hold sends
+// indefinitely — the send proceeds headerless (proxy fallback window) and a
+// late result still warms the cache for the current adapter generation.
+const MODEL_INFO_RESOLVE_BUDGET_MS = 1500;
 function modelInfoRetryCooldownMs(): number {
     // BILI_MODEL_INFO_RETRY_MS: test hook to exercise the retry cadence without wall-clock waits.
     const raw = process.env.BILI_MODEL_INFO_RETRY_MS;
     const parsed = raw === undefined ? Number.NaN : Number(raw);
     return Number.isFinite(parsed) && parsed >= 0 ? parsed : MODEL_INFO_RETRY_COOLDOWN_MS;
 }
-// How long after a resolve starts a dispatch may wait on it before its first
-// fetch; a slow or hung resolver must never stall the stream beyond this.
-const MODEL_INFO_DISPATCH_WAIT_MS = 2_000;
 const modelInfo: {
     byKey: Map<string, ModelInfoEntry>;
-    refreshingKeys: Map<string, Promise<void>>;
+    pending: Map<string, Promise<void>>;
     retryAtByKey: Map<string, number>;
     services?: { llm?: PluginContext["llm"]; agentDefaultModel?: PluginContext["agentDefaultModel"] };
-} = { byKey: new Map(), refreshingKeys: new Map(), retryAtByKey: new Map() };
+} = { byKey: new Map(), pending: new Map(), retryAtByKey: new Map() };
 
 function modelInfoKey(provider: string, model: string): string {
     return `${provider}\u0000${model}`;
@@ -629,9 +631,15 @@ export function bodyOverWindowDetail(
     return sharedBodyOverWindowDetail(body?.bytes, rawBodyStringOf(init), declaredWindow);
 }
 
-// Returns a wait handle for the target's in-flight resolve (settles when it
-// lands, or MODEL_INFO_DISPATCH_WAIT_MS after it started), undefined when
-// there is nothing to wait for.
+// Adapter updates carry no provider id. Replace the pending map as well as
+// clearing cached limits: a lookup started on a retired adapter must not
+// publish metadata or remove the new adapter's in-flight lookup.
+function invalidateModelInfo(): void {
+    modelInfo.byKey.clear();
+    modelInfo.retryAtByKey.clear();
+    modelInfo.pending = new Map();
+}
+
 function refreshModelInfo(origin: string | undefined, target?: { provider: string; model: string }): Promise<void> | undefined {
     const svc = modelInfo.services;
     if (svc === undefined) return;
@@ -647,7 +655,8 @@ function refreshModelInfo(origin: string | undefined, target?: { provider: strin
     if (cached !== undefined && cached.contextWindow !== undefined) return;
     const retryAt = modelInfo.retryAtByKey.get(key);
     if (cached !== undefined && retryAt !== undefined && Date.now() < retryAt) return;
-    if (modelInfo.refreshingKeys.has(key)) return modelInfo.refreshingKeys.get(key);
+    const pending = modelInfo.pending;
+    if (pending.has(key)) return pending.get(key);
     // The host registers llm as a service object, so resolveModelInfo needs its
     // receiver; called detached below, this threw
     // "Cannot read properties of undefined (reading 'resolveModelInfoFor')"
@@ -660,9 +669,10 @@ function refreshModelInfo(origin: string | undefined, target?: { provider: strin
         return;
     }
     modelInfo.retryAtByKey.set(key, Date.now() + modelInfoRetryCooldownMs());
-    const flight = Promise.resolve()
+    const lookup = Promise.resolve()
         .then(() => resolve(provider, model))
         .then((info) => {
+            if (modelInfo.pending !== pending) return;
             // Per-key commit (#2381): the entry belongs to its OWN key, so a
             // model switch mid-resolve can no longer strand or clobber it —
             // stamping reads only the live request's key, and a switched-away
@@ -682,13 +692,15 @@ function refreshModelInfo(origin: string | undefined, target?: { provider: strin
             if (modelInfo.byKey.get(key)?.contextWindow !== undefined) modelInfo.retryAtByKey.delete(key);
         })
         .catch(() => {
+            if (modelInfo.pending !== pending) return;
             // Resolution failed (transient catalog read, model offline): keep
             // the model id (usable for registry lookup) without window claims.
             modelInfo.byKey.set(key, { provider, model });
             evictModelInfoEntries();
         })
         .finally(() => {
-            modelInfo.refreshingKeys.delete(key);
+            if (modelInfo.pending !== pending) return;
+            pending.delete(key);
             const entry = modelInfo.byKey.get(key);
             if (entry !== undefined && origin !== undefined) {
                 void reportRuntimeInfo(origin, {
@@ -700,9 +712,27 @@ function refreshModelInfo(origin: string | undefined, target?: { provider: strin
                 }).catch(() => {});
             }
         });
-    const waitable = Promise.race([flight, new Promise<void>((done) => { setTimeout(done, MODEL_INFO_DISPATCH_WAIT_MS).unref?.(); })]);
-    modelInfo.refreshingKeys.set(key, waitable);
-    return waitable;
+    // Bound the first send even if the host resolver stalls. Late results
+    // still warm the cache, but only for the current adapter generation.
+    const ready = new Promise<void>(done => {
+        const timer = setTimeout(done, MODEL_INFO_RESOLVE_BUDGET_MS);
+        void lookup.then(() => {
+            clearTimeout(timer);
+            done();
+        });
+    });
+    pending.set(key, ready);
+    return ready;
+}
+
+async function awaitModelInfo(ctx: PluginContext): Promise<void> {
+    let generation;
+    do {
+        generation = modelInfo.pending;
+        const ready = refreshModelInfo(register.base, sessionModelTargetOf(ctx));
+        if (ready === undefined) return;
+        await ready;
+    } while (generation !== modelInfo.pending);
 }
 
 function errMessage(err: unknown): string {
@@ -2208,6 +2238,8 @@ export async function apply(ctx: PluginContext): Promise<void> {
         table.push({ kind: "global", name: "__BILI__", value: withCtxTabFace(origin !== undefined && adminRelayEnabled() ? { origin: null, relay: true } : { origin: origin ?? null }) });
     });
 
+    ctx.on?.("llm/adapters-updated", invalidateModelInfo);
+
     // #2604: follow the host session name (dsh-session-title service). Every
     // titled session emits `session/title` (fallback creation, LLM acceptance,
     // user rename — latest-wins); `session/created` seeds resumed sessions
@@ -2893,6 +2925,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
         await maybeIncrementalNative(url, init);
         await maybeStampEnvelopeMsgIds(ctx, url, init);
         emitHostParseDiagnostic(init);
+        await awaitModelInfo(ctx);
     };
     // #3304: the dsh swap stamps the turn id atomically with the body, so the
     // strict shared guard applies — mutated + unrestorable ⇒ refuse locally.
@@ -3377,9 +3410,7 @@ export function _resetRegisterForTest(base: string | undefined, toolsReady = fal
     register.lastRegistrationError = undefined;
     register.giveUpSeq = 0;
     regAdoptLogged = false;
-    modelInfo.byKey.clear();
-    modelInfo.refreshingKeys.clear();
-    modelInfo.retryAtByKey.clear();
+    invalidateModelInfo();
     modelInfo.services = undefined;
 }
 
