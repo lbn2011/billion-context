@@ -44,6 +44,9 @@ const TABLES = [
     "message_media",
 ] as const;
 const BATCH = 200;
+// Column renames between the SQLite source and the MySQL target (key is
+// reserved in MySQL, so the kv_store column is kv_key there).
+const RENAME: Record<string, Record<string, string>> = { kv_store: { key: "kv_key" } };
 
 function arg(name: string): string | undefined {
     const i = process.argv.indexOf(`--${name}`);
@@ -103,18 +106,21 @@ async function main(): Promise<void> {
             const srcCols = (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((c) => c.name);
             const [destRows] = (await pool.query(`SHOW COLUMNS FROM ${table}`)) as unknown as [{ Field: string }[]];
             const destCols = new Set(destRows.map((c) => c.Field));
-            const cols = srcCols.filter((c) => destCols.has(c));
+            const destName = (c: string): string => RENAME[table]?.[c] ?? c;
+            const cols = srcCols.filter((c) => destCols.has(destName(c)));
             if (cols.length !== srcCols.length) {
-                console.log(`[migrate]   ${table}: skipping source-only columns ${srcCols.filter((c) => !destCols.has(c)).join(", ")}`);
+                console.log(`[migrate]   ${table}: skipping source-only columns ${srcCols.filter((c) => !destCols.has(destName(c))).join(", ")}`);
             }
-            const stmt = db.prepare(`SELECT ${cols.join(", ")} FROM ${table}`);
+            const destColsList = cols.map(destName);
+            const selectList = cols.map((c) => (destName(c) === c ? c : `${c} AS ${destName(c)}`));
+            const stmt = db.prepare(`SELECT ${selectList.join(", ")} FROM ${table}`);
 
             let copied = 0;
             let batch: unknown[][] = [];
             let batchBytes = 0;
             const flush = async (): Promise<void> => {
                 if (batch.length === 0) return;
-                await pool.query(`REPLACE INTO ${table} (${cols.join(", ")}) VALUES ?`, [batch]);
+                await pool.query(`REPLACE INTO ${table} (${destColsList.join(", ")}) VALUES ?`, [batch]);
                 copied += batch.length;
                 batch = [];
                 batchBytes = 0;
@@ -125,7 +131,7 @@ async function main(): Promise<void> {
                 // text — the mysql DDL stores these as LONGTEXT exactly
                 // because the bytes are utf8 JSON/base64.
                 const values = cols.map((c) => {
-                    const v = row[c];
+                    const v = row[destName(c)];
                     if (v === null || v === undefined) return null;
                     return v instanceof Uint8Array ? Buffer.from(v).toString("utf8") : v;
                 });

@@ -153,7 +153,8 @@ for (const [file, freq] of freqs) {
     for (const line of texts.get(file).split("\n")) {
         const m = DECL_RE.exec(line.trimStart());
         if (!m) continue;
-        names.add(m[1]); // same-name merge (interface decls etc.)
+        names.add(m[1
+]); // same-name merge (interface decls etc.)
     }
     for (const name of names) {
         let total = 0;
