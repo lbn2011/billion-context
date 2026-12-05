@@ -1209,9 +1209,9 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 // upstream answers with its own real numbers (annotated in
                 // the upstream size-error branch below, same issue).
                 // #5172: the wall is the UNRESERVED one — name it "declared",
-                // never "effective" (that label means the lower reserved
-                // judging window nudge/preflight use: one word, two numbers).
-                log("warn", `[${prepared.session.id}] egress window fuse profile: outbound body measures ~${fuseRawTokens.toLocaleString("en-US")} tokens (${measuredBreakdownClause(fuseMeasured.breakdown)}; the #554 meter) vs the declared model window ${declaredWindow.toLocaleString("en-US")} (the unreserved upstream wall — nudge/preflight judge against the lower reserved window, see [headroom]; model=${prepared.model ?? "unknown"}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative`);
+                // never "effective" (that label also names the lower reserved
+                // input budget absolute budgets/preflight use, #8153).
+                log("warn", `[${prepared.session.id}] egress window fuse profile: outbound body measures ~${fuseRawTokens.toLocaleString("en-US")} tokens (${measuredBreakdownClause(fuseMeasured.breakdown)}; the #554 meter) vs the declared model window ${declaredWindow.toLocaleString("en-US")} (the unreserved upstream wall — absolute budgets/preflight judge against the lower reserved input budget; nudge percentage bands use the full window, see [headroom]; model=${prepared.model ?? "unknown"}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative`);
                 log("info", `[${prepared.session.id}] egress window fuse profile (duplication): ${describeCoreTextDuplication(fuseMsgs)}`);
                 // #7273 diagnostics remain additive; #7537 keeps the upstream authoritative.
                 const topKeys = estimateRawBodyTopKeys(fuseMeasured.parsed);
@@ -1224,7 +1224,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             if (fuseBytes > Math.max(DOOMED_PROBE_ABSOLUTE_BYTES, fuseWindow * DOOMED_PROBE_BYTES_PER_TOKEN)) {
                 // #7537: byte-math profile over the local window bar — log and
                 // forward, same ruling as above.
-                log("warn", `[${prepared.session.id}] egress window fuse profile: outbound billable content is ~${fuseBytes} bytes (${fuseTextBytes}B message text + ${fuseOverheadBytes}B system/tools overhead) (≥ ~${Math.ceil(fuseBytes / DOOMED_PROBE_BYTES_PER_TOKEN)} tok at the densest observed density, #2122) vs the effective model window ${declaredWindow} (model=${prepared.model ?? "unknown"}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative`);
+                log("warn", `[${prepared.session.id}] egress window fuse profile: outbound core text alone is ~${fuseBytes} bytes (≥ ~${Math.ceil(fuseBytes / DOOMED_PROBE_BYTES_PER_TOKEN)} tok at the densest observed density, #2122) vs the declared model window ${declaredWindow} (the unreserved upstream wall — absolute budgets/preflight judge against the lower reserved input budget; nudge percentage bands use the full window, see [headroom]; model=${prepared.model ?? "unknown"}) — forwarding per #7537 (no local estimate-refusal); the upstream's own size verdict is authoritative`);
             }
         }
     }
