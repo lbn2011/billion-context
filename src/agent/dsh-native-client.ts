@@ -534,6 +534,7 @@ const zh: Dict = {
     "upstreams_down_many": "{n} 个上游不可用",
     "upstream_retry_hint": "约 {s}s 后重试",
     "upstreams_ok": "上游已恢复",
+    "upstream_dismiss": "关闭上游告警",
     "probe_error": "连接 bili 代理失败——最近一次探测报出的错误（可复制，便于反馈）：",
     "copy": "复制",
     "copied": "已复制",
@@ -564,6 +565,7 @@ const en: Dict = {
     "upstreams_down_many": "{n} upstreams unavailable",
     "upstream_retry_hint": "~{s}s until retry",
     "upstreams_ok": "Upstreams recovered",
+    "upstream_dismiss": "Dismiss upstream alert",
     "probe_error": "Failed to reach the bili proxy — last probe error (copyable for reporting):",
     "copy": "Copy",
     "copied": "Copied",
@@ -1250,6 +1252,7 @@ export function apply(ctx: ClientContext): void {
             { role: "alert", style: biliToastStyle(phase) },
             biliToastIcon(notice.tone),
             createElement("span", { style: { minWidth: 0 } }, notice.text),
+            createElement("button", { type: "button", "aria-label": t("upstream_dismiss"), onClick: () => setNotice(null), style: { pointerEvents: "auto", border: 0, background: "transparent", color: "inherit", cursor: "pointer", fontSize: 14, lineHeight: 1, padding: "0 2px" } }, "×"),
         );
     };
     ctx.slots.inject(

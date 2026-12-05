@@ -2285,7 +2285,7 @@ test("#5701: shell.overlay upstream health is a one-shot host-style toast, not a
     let tree = m.component() as ElementNode;
     // #5701: the old translucent literal-color banner let host text bleed
     // through and had no dismiss. The notice is now the host Toast shape:
-    // fixed top-center, opaque theme background, shadow, non-interactive.
+    // fixed top-center, opaque theme background, shadow, click-through except close.
     assert.equal(tree.props?.role, "alert", "toast carries the alert role");
     const style = tree.props?.style as Record<string, unknown>;
     assert.equal(style.position, "fixed");
@@ -2313,6 +2313,22 @@ test("#5701: shell.overlay upstream health is a one-shot host-style toast, not a
     await tick();
     m.component();
     assert.equal(activeTimers(6000).length, 1, "unchanged health reuses the same toast");
+
+    // #8256: manual dismissal is available without restoring the persistent
+    // banner; the incident signature ignores an ever-growing failure tally.
+    const dismiss = findButton(m.component() as ElementNode);
+    assert.ok(dismiss !== undefined, "the positioned toast has a close control");
+    assert.equal(dismiss.props?.["aria-label"], "关闭上游告警");
+    assert.equal((dismiss.props?.style as Record<string, unknown>).pointerEvents, "auto", "only the close control intercepts clicks");
+    (dismiss.props?.onClick as () => void)();
+    assert.equal(m.component(), null, "the close button dismisses the current incident");
+    intervals[0].fn();
+    await tick();
+    assert.equal(m.component(), null, "an unchanged poll does not resurrect the toast");
+    upstreams = [{ host: "127.0.0.1:7864", kind: "connect-refused", code: "ECONNREFUSED", count: 10 }];
+    intervals[0].fn();
+    await tick();
+    assert.equal(m.component(), null, "a growing tally on the same incident stays dismissed");
 
     // A changed failure set replaces the toast (new sequence, fresh hold).
     upstreams = [{ host: "10.0.0.5:9000", kind: "connect-timeout", count: 2 }];
