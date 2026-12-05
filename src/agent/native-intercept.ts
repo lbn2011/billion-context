@@ -1880,6 +1880,7 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
             defaultInput: string | URL | Request,
             init: RequestInit | undefined,
             degradeLog?: string,
+            noLiveProxy?: boolean,
         ): Promise<Response> => {
             const prep = await prepareForDirectSend(dispatchUrl, defaultInput, init);
             if (prep.outcome === "unrestorable") {
@@ -1912,7 +1913,7 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
             // readyOrigin here would hold every degraded send up to the 15 s
             // readiness timeout, and each caller below already ran that wait.
             if (
-                state.origin === undefined &&
+                (noLiveProxy === true || state.origin === undefined) &&
                 routedBiliModelUrl(dispatchUrl) === undefined &&
                 fetchMethodOf(defaultInput, init) === "POST" &&
                 isModelApiUrl(dispatchUrl)
@@ -2170,7 +2171,10 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
                 // the steady-state verdict rewrites history. Steady-state
                 // degraded-mode visibility is #4516's dispatch-mode tracker's
                 // job (noteDispatchMode below), not this slot's.
-                return directSendOrRefuse(routedTarget, makeTarget(routedTarget), init, "no live proxy — model requests go direct (uncompressed)");
+                // #5686 P0-1: routedTarget IS the raw upstream (the /bili/ form
+                // was unrouted by construction) and recovery just failed — no
+                // live proxy, so marker-decisive compaction calls refuse here.
+                return directSendOrRefuse(routedTarget, makeTarget(routedTarget), init, "no live proxy — model requests go direct (uncompressed)", true);
             }
         }
         if (!isModelApiUrl(url)) {
@@ -2237,7 +2241,12 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
                     }
                     clearSignedRefusal(signedScheme);
                     noteSignedDirect(url, signedScheme, "built-in passthrough opt-in (#1884) — byte-untouched, no compression");
-                    return directSendOrRefuse(url, input, init);
+                    // #5686 P0-1 (delta absorbed from parallel PR #5692): this
+                    // entry short-circuits BEFORE the origin machinery, so the
+                    // per-caller judgment is made here — refuse marker-decisive
+                    // compaction calls exactly when there is no live proxy
+                    // (mechanism B enumerates this signed-passthrough shape).
+                    return directSendOrRefuse(url, input, init, undefined, state.origin === undefined);
                 }
                 resignExtra = {
                     [APIG_RESIGN_HEADER]: APIG_RESIGN_SCHEME,
@@ -2287,7 +2296,11 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
                     state.onDispatch?.(url, "refused");
                     return verdict === "refuse-oversized" ? oversizeRefusal(url) : verdict === "refuse-oversized-unattributed" ? unattributedOversizeRefusal(url) : hostDyingRefusal(url);
                 }
-                return directSendOrRefuse(url, input, init);
+                // #5686 P0-1: any marker-sniffed POST reaching here already ran
+                // readyOrigin in the divert above and found no live origin —
+                // so the choke point's refusal applies; GETs and sniff-misses
+                // pass through it untouched.
+                return directSendOrRefuse(url, input, init, undefined, true);
             }
         }
 
@@ -2324,7 +2337,9 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
             // what provably cannot fit, send the rest direct (uncompressed),
             // and log every transition into this state (#4516).
             state.lastUnavailableReason = everHeldOrigin ? "dead" : "bootstrap-failed";
-            return directSendOrRefuse(url, input, init, everHeldOrigin ? "proxy respawn failed — model requests go direct (uncompressed)" : "proxy not ready — model requests go direct (uncompressed)");
+            // #5686 P0-1: origin is undefined after the respawn wait — no live
+            // proxy by construction of this branch.
+            return directSendOrRefuse(url, input, init, everHeldOrigin ? "proxy respawn failed — model requests go direct (uncompressed)" : "proxy not ready — model requests go direct (uncompressed)", true);
         }
         state.lastUnavailableReason = undefined;
         everHeldOrigin = true;
@@ -2413,8 +2428,10 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
                 state.onGiveUp?.();
                 // #4125/#4824: same as the routed branch — the branch reason
                 // stays readable after the fire; the degraded-mode tracker
-                // carries the steady-state visibility.
-                return directSendOrRefuse(url, input, init, "proxy respawn failed — model requests go direct (uncompressed)");
+                // carries the steady-state visibility. #5686 P0-1: recover()
+                // found no replacement — no live proxy, so marker-decisive
+                // compaction calls refuse here instead of landing upstream.
+                return directSendOrRefuse(url, input, init, "proxy respawn failed — model requests go direct (uncompressed)", true);
             }
             throw err;
         }

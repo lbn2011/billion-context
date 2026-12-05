@@ -3241,21 +3241,29 @@ export async function apply(ctx: PluginContext): Promise<void> {
         } catch {
             // older dsh builds without the service: diagnostic only
         }
-        // #5686: the latch check (pure structural typeof probes on the cordis
-        // host surface — cheap, side-effect-free) runs for EVERY profile
-        // shape now. The pre-#5686 code only called it inside the
-        // @deepseek-ai/dsh-web-app branch, so every other form — in
-        // particular the desktop app-in-bundle layout where NO @deepseek-ai/*
-        // package sits under the profile and the core ships inside the app —
-        // booted SILENTLY when the #3354 disable middleware could not latch:
-        // native auto-compaction armed with zero boot-time signal while bili's
-        // wire refusals were its only backstop.
+        // #5686 P0-2: the latch probe (pure structural typeof checks on the
+        // cordis host surface — cheap, side-effect-free) now runs for EVERY
+        // profile shape, including the shape whose bundle list cannot be
+        // introspected at all (bundles === undefined, older dsh builds).
+        // Pre-#5686 it ran ONLY inside the @deepseek-ai/dsh-web-app branch, so
+        // desktop app-in-bundle installs (#5684 clients=dsh desktop profiles)
+        // and unintrospectable builds booted SILENTLY when the #3354 disable
+        // middleware could not latch — native auto-compaction armed with zero
+        // boot-time signal. Host capability is stable within a process, so one
+        // probe per process suffices; latching webProfileWarned here (not only
+        // in the web branch) keeps that once-per-process semantics for all
+        // shapes.
         const isWeb = bundles !== undefined && bundles.includes("@deepseek-ai/dsh-web-app");
         const gap = detectCompactionOverlayGap(ctx);
         webProfileWarned = true;
         if (gap !== null) {
             // #3806/#5686: overlay failed to latch -> boot-time alarm on ANY profile shape.
-            persistClientEvent(`profile${isWeb ? " bundles include @deepseek-ai/dsh-web-app and" : bundles === undefined ? " shape could not be introspected (older dsh build) and" : " (non-web-app bundle list) and"} the load-time compaction-disable overlay (#3354) could not latch on this dsh build (${gap}) — dsh native auto-compaction is likely ARMED here. bili's wire-level refusal (#1729) refuses routed compaction calls but CANNOT stop dsh writing its checkpoint locally, so a landed checkpoint will destroy the compression substrate and surface later as a 'compression conflict' banner. Apply the #2474 full-snapshot override of preset-standard in your profile's cordis.patch.yml now (a partial snippet silently drops everything not restated; see docs/configuration.md)`);
+            const shape = isWeb
+                ? "profile bundles include @deepseek-ai/dsh-web-app and"
+                : bundles === undefined
+                    ? "the profile bundle list could not be introspected on this dsh build and"
+                    : "profile bundles do not include @deepseek-ai/dsh-web-app and";
+            persistClientEvent(`${shape} the load-time compaction-disable overlay (#3354) could not latch on this dsh build (${gap}) — dsh native auto-compaction is likely ARMED here${bundles === undefined ? "" : isWeb ? "" : " (silent arming blind spot for non-web profile shapes, #5684/#3806)"}. bili's wire-level refusal (#1729) refuses routed compaction calls but CANNOT stop dsh writing its checkpoint locally, so a landed checkpoint will destroy the compression substrate and surface later as a 'compression conflict' banner. Apply the #2474 full-snapshot override of preset-standard in your profile's cordis.patch.yml now (a partial snippet silently drops everything not restated; see docs/configuration.md)`);
         } else if (isWeb) {
             persistClientEvent("profile bundles include @deepseek-ai/dsh-web-app — its agent presets run their own compaction-basic in nested rows no patch layer can address by id (#1772/#2360); bili disables those preset rows at load time via a vendored overlay (deshark42/dsh-compaction-basic-disable, MIT, #3354; since #4147 the match is structural, covering custom presets too), so dsh native auto-compaction stays OFF in this profile (ACP compression unaffected). If you still see a dsh compaction checkpoint land on a newer/older dsh build — the overlay rides cordis' INTERNAL 'internal/config' hook and is version-sensitive — fall back to the #2474 full-snapshot override of preset-standard in your profile's cordis.patch.yml (a partial snippet silently drops everything not restated; see docs/configuration.md)." + gateCoverageSuffix());
         } else if (bundles !== undefined && !nonWebTraceLogged) {

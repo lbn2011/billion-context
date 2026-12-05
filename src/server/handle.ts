@@ -38,14 +38,6 @@ import { agentProviderRecipes } from "../agent-providers.js";
 import { affinityToken, claudeAnthropicPersonaOrderApplies, conversationHeaderSource, claudeSubagentAgentId, claudeSubagentSplit, claudeSubagentLaneTokenOf, clientConversationHeader, codexTurnIdentity, dshPersonaFingerprintApplies, instructionsFingerprintApplies, openaiSystemTextForPersona, preferPromptCacheKeyIdentity, preferZedThreadIdIdentity, qoderSideTaskConversation, zcodeMemoryConversation } from "../session-id.js";
 import { preferKiroConversationIdentity } from "../kiro.js";
 import { personaConversationOrder, type SessionOrderResolution } from "../session-resolve.js";
-
-/** #5686: fork visibility on the server side. The raw stamped id is the
- *  steady state (silent); a #5095 lane-token derived lane is the incident
- *  class → warn level. */
-function onSessionResolveEvent(rawId: string, r: SessionOrderResolution): void {
-    if (!r.action.startsWith("derived-")) return;
-    loggerLog("warn", `[session-resolve] ${r.action}: ${rawId} -> ${r.key}${r.reason !== undefined ? ` (${r.reason})` : ""}`);
-}
 import { prefixAffinity, describeResumeMiss, type AnonymousAffinity } from "../prefix-affinity.js";
 import { buildAnonymousProvenance, type AnonymousProvenance } from "../anon-provenance.js";
 import { maybeAdoptForkBlocks, maybeAdoptResume, maybeAdoptDerivedFork } from "../fork-adoption.js";
@@ -182,6 +174,23 @@ function persistLineageLinkNow(session: Session): void {
     void getStore().writeNow(session).catch((err) => {
         loggerLog("warn", `[${session.id}] [lineage] immediate lineage persist failed (${String(err)}); the debounced save will retry (#2986)`);
     });
+}
+
+/** #5686 P1-1: log explicit derived-lane transitions once, including when a
+ *  lane token changes. #7525 retired history-based reanchors: raw stamped
+ *  IDs remain silent. Repeated turns on one derived key do not spam logs. */
+const sessionResolutionLastLogged = new Map<string, string>();
+const SESSION_RESOLUTION_LOG_CAP = 4096;
+
+function noteSessionResolution(rawId: string, resolution: SessionOrderResolution): void {
+    const signature = `${resolution.action}:${resolution.key}`;
+    if (sessionResolutionLastLogged.get(rawId) === signature) return;
+    if (sessionResolutionLastLogged.size >= SESSION_RESOLUTION_LOG_CAP) sessionResolutionLastLogged.clear();
+    sessionResolutionLastLogged.set(rawId, signature);
+    // #7525: stamped IDs ride raw; only token-derived lanes are forks.
+    if (resolution.action.startsWith("derived-")) {
+        loggerLog("warn", `[session-resolve] ${rawId} → ${resolution.key}: forked (${resolution.action}) — ${resolution.reason}`);
+    }
 }
 
 /** Vertex model ids are mixed-convention — `claude-haiku-5-5` is bare while
@@ -1740,7 +1749,7 @@ async function handleRequest(
                           googleIdentity?.value ?? googleSignal,
                           personaSystemText,
                           undefined,
-                          onSessionResolveEvent,
+                          noteSessionResolution,
                       ))
                   : (googleIdentity?.value ?? googleSignal))
             : protocol === "anthropic"
@@ -1768,7 +1777,7 @@ async function handleRequest(
                                anthropicIdentity?.value ?? anthropicSignal,
                                personaSystemText,
                                undefined,
-                               onSessionResolveEvent,
+                               noteSessionResolution,
                            ))
                      : claudeAnthropicPersonaOrderApplies(req.headers) && opts.subagentSplit !== false
                        && !sideRequestLike && personaSystemText !== ""
@@ -1787,7 +1796,7 @@ async function handleRequest(
                            anthropicIdentity?.value ?? anthropicSignal,
                            personaSystemText,
                            claudeSubagentLaneTokenOf((parsed as AnthropicRequestBody).messages),
-                           onSessionResolveEvent,
+                           noteSessionResolution,
                          )
                        : anthropicIdentity?.value ?? anthropicSignal)
              : protocol === "openai"
@@ -1796,7 +1805,7 @@ async function handleRequest(
                           openaiIdentity?.value ?? openaiSignal,
                           personaSystemText,
                           undefined,
-                          onSessionResolveEvent,
+                          noteSessionResolution,
                       )
                     : openaiIdentity?.value ?? openaiSignal)
               : codexTurn
@@ -1817,7 +1826,7 @@ async function handleRequest(
                           responsesIdentity?.value ?? conversationSignalResponses(parsed as ResponsesRequestBody, convHeader),
                           (parsed as ResponsesRequestBody).instructions ?? "",
                           undefined,
-                          onSessionResolveEvent,
+                          noteSessionResolution,
                       )
                  : opts.stableSystemAnchor && pluginAgentHeader(req.headers) === undefined
                    // #1085: with anchoring on (plain-proxy mode only — see the
@@ -1854,7 +1863,7 @@ async function handleRequest(
                                 responsesIdentity?.value ?? conversationSignalResponses(parsed as ResponsesRequestBody, convHeader),
                                 (parsed as ResponsesRequestBody).instructions ?? "",
                                 undefined,
-                                onSessionResolveEvent,
+                                noteSessionResolution,
                           )
                           : (responsesIdentity?.value ?? conversationSignalResponses(parsed as ResponsesRequestBody, convHeader)))
                       : (responsesIdentity?.value ?? conversationSignalResponses(parsed as ResponsesRequestBody, convHeader));
