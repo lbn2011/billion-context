@@ -44,8 +44,9 @@ import {
     diffBlockSet,
     egressBlockAppend,
     egressBlockReplay,
-    egressBlockView,
+    egressBlockStateRead,
     egressPointFork,
+    egressRollback,
     serializeKstateResidual,
     serializeKstateResidualFromKstateJson,
     type EgressBlockOp,
@@ -715,7 +716,7 @@ export class UnifiedStore {
     static open(
         path: string,
         engine?: SqliteEngineName,
-        opts?: { walJournalSizeLimitBytes?: number; legacyTables?: boolean },
+        opts?: { walJournalSizeLimitBytes?: number; legacyTables?: boolean; egressTables?: boolean },
     ): UnifiedStore {
         mkdirSync(dirname(path), { recursive: true });
         // #8167: is THIS open at the shared sessions dir (the one path every
@@ -949,6 +950,10 @@ export class UnifiedStore {
                 // while egressPlane=1 simulate a pre-gate DB and set it.
                 // Direct UnifiedStore.open callers default to the full set.
                 legacyTables: opts?.legacyTables ?? true,
+                // #7912 discipline 4: the egress_* group follows the same
+                // gate (the caller passes egressPlaneGateOn || the test
+                // escape hatch; direct callers default to the full set).
+                egressTables: opts?.egressTables ?? true,
             });
         } catch (err) {
             // #8167 shared-topology rule as in close(): a close of a WAL
@@ -3169,6 +3174,14 @@ export class UnifiedStore {
         });
     }
 
+    /** #7912: rollback to a checkpoint floor — materialize both state
+     *  replicas from the checkpoint rings and truncate both flows + the
+     *  usage stream to the boundary, in ONE transaction. Throws when the
+     *  ckptSeq does not exist. */
+    egressRollback(sessionId: string, ckptSeq: number): { opSeq: number; blockOpSeq: number } {
+        return egressRollback(this.db, sessionId, ckptSeq);
+    }
+
     /** Egress usage event stream (8th egress table, owner ruling 2026-11-27):
      *  append-only S/F/M events — the restart-survival source of the cache
      *  ledger on 7+1-table instances. */
@@ -3203,8 +3216,12 @@ export class UnifiedStore {
         return egressBlockAppend(this.db, sessionId, ops, kstateJson, nowMs);
     }
 
+    /** The block-state accessor (the serving fast path). Serves the
+     *  materialized view DIRECT; on a damaged copy it self-heals (checkpoint
+     *  floor recovery, else the full-history replay backstop) — the same
+     *  discipline as the message-side egressStateRead (#7912 scope ②). */
     egressBlockView(sessionId: string): Map<string, EgressBlockSnapshot> {
-        return egressBlockView(this.db, sessionId);
+        return egressBlockStateRead(this.db, sessionId);
     }
 
     /** Fork/rollback reconstruction of the block set at the block's OWN

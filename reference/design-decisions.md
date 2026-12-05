@@ -133,3 +133,26 @@ Full text: discussion #7064 §8；实现：本 PR（#6785）。
 **不变量（红线）**：零运行时依赖契约不变（KDD #1）——chunks 是包内文件不是依赖；zod/jimp/mysql2 的惰性 external 形态不变；minifyWhitespace-only（不 mangle）不变（#1234 注释面治理仍靠它）；`dsh-native-client` 浏览器构建仍是独立单文件 CJS（不受影响）。**新分发契约**：任何车道若出现「只拷单个 dist 文件」的行为即违规——评审时按此拦截。
 
 **验证矩阵**：typecheck + 全量单测 + 构建 gate 双绿；`check:dist-thin` scratch 整包安装 11 入口 import OK；冷启动实测 pi-native import 166ms（旧 6.95MB 整文件 ~800ms 级）；本地 gate（release-gate-local，A/B/U 三车道）真模型回归。
+
+### KDD #27 — egress 账本 checkpoint 环：有界重放、快速恢复、回滚接口（owner 裁定 2026-11-29，#7912）
+
+**问题**：egress 账本（`egress_flow`/`egress_block_flow`）是 append-only 日志，恢复靠全量重放（`egressRebuildState`/`egressBlockReplay`）——会话越长恢复越慢（10w 行 ~2s）。跨版本升级后，旧前缀行可能在新版本校验下失败（跨版本坏账），全量重放会炸在旧前缀上，无法恢复。
+
+**设计**：两张新表 `egress_checkpoint`（消息环，PK(session_id, ckpt_seq, pos)）+ `egress_block_checkpoint`（块环，同形，block_id TEXT）。只存 id 清单（rid/block_id + 边界游标 op_seq/block_op_seq），不存字节/JSON——消息字节从 flow I 行按 rid 表查找，块 payload 从 block_flow 最后一条 I/U 行按 block_id 表查找。
+
+**写环**：`checkpointEveryOps`（默认 100）次 append 后写一次 checkpoint；`checkpointKeep`（默认 10）保留最近 K 个，写新 checkpoint 时自动淘汰最旧（`ckpt_seq < ckptSeq - keep + 1`）。同事务写双环（消息环 + 块环）。`checkpointOnFold`（默认 false）控制 fold 事件是否触发额外 checkpoint。三个旋钮均 env>config>default（`BILI_STORAGE_EGRESS_CHECKPOINT_EVERY_OPS`/`_KEEP`/`_ON_FOLD` + `storage.egress.{checkpointEveryOps,checkpointKeep,checkpointOnFold}`）。
+
+**恢复**：最新存活 checkpoint（max ckpt_seq）= 地板 = 初始 live-set。`buildViewAtFloor` 按 rid 查 flow I 行（表查找非重放）重建初始视图；`egressCheckpointRecover` 只重放边界之后的 flow 行（≤everyOps）过当前版本全量校验（`applyRow`），地板之前的前缀**永不重放/永不被判**（跨版本坏账结构性不可能）。块环同理（`egressBlockCheckpointRecover`）。无存活 checkpoint → 全量重放自愈（3.4 逃生口，一次性响亮告警，**永不回落 legacy**）。
+
+**回滚**：`POST /__bili/admin/egress/rollback` body {sessionId, ckptSeq}，单事务：校验 ckptSeq 存在 → 物化 egress_state + egress_block_state 从两个 checkpoint → 截断消息 flow 到边界 op_seq + 块 flow 到边界 block_op_seq → usage 流同步截断。窗口 = keep×everyOps（≈1000 ops）。
+
+**fork**：两条 fork 路径（whole-copy `egressFork` + point-fork `egressPointFork`）都 `INSERT...SELECT` 双 checkpoint 表（whole-copy 全量复制；point-fork 只复制 `op_seq <= wm` 的 checkpoint）。
+
+**五纪律**：
+0. **无回落铁律**：egress 平面永不回落 legacy 架构。state 形状不兼容 → open 时形状探针 drop+recreate（eg 内部，#7910 机制）；state 丢失 + 无 checkpoint → 全量重放自愈（响亮一次性告警，修代码永不退）。
+1. **行字母表锁定 {I,D,U}**：egress_flow 行类型只有 I（insert）/D（delete）/U（update），不扩展。
+2. **重放输入 = 最新 checkpoint 地板 + 后缀 ONLY**：全量重放是 3.4 逃生口（无 checkpoint 时的自愈），不是日常路径。
+3. **不造人工大账本行**：~2K 开发纪律（客户端自然数十 K 可以，但代码不得故意造大行）。
+4. **全部 egress_* 表只在 egressPlane on 时创建**：gate off 不建、空表可 drop、非空冻结告警。`migrateSchema` 的 `egressTables` 参数（默认 true，直接调用方/单测建全表；生产路径传 `egressPlaneGateOn() || BILI_TEST_FORCE_FULL_DDL`）。
+
+**不在本条**：表改名 egress_*→eg_*；物理前缀修剪。
