@@ -29,6 +29,7 @@ import { safePrefix } from "./text-safe.js";
 import { decompressTmpCap as knobDecompressTmpCap } from "./knobs.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
 import { describeRestorable } from "./image-restore.js";
+import { supersededRefRejection } from "./superseded-refs.js";
 
 /** Bounded retention for large-decompress temp files. Each decompress with
  *  body > 10000 writes one file under tmpdir(); the reaper unlinks oldest past
@@ -145,6 +146,29 @@ function toFilePointer(args: Record<string, unknown>, ctx: ProxyToolCtx, header:
     }
 }
 
+// #5013: bodies above this ride the wire as a temp-file pointer, not bytes.
+const INLINE_RESTORE_CHAR_CAP = 10000;
+
+/** Auto-spill leg shared by every inline restore path (whole-block, range,
+ *  derived-parent — the last used to skip it entirely, #5013). Under the cap
+ *  the caller proceeds inline; over it the body lands in a tracked 0600 temp
+ *  file (bounded retention via the reaper) and the caller gets a pointer — or
+ *  the failure receipt when the write cannot happen. Each spill owns its path
+ *  even when sessions reuse block and span ids in the same millisecond (#6191). */
+function autoSpillReceipt(header: string, body: string, fileTag: string): ProxyToolResult | null {
+    if (body.length <= INLINE_RESTORE_CHAR_CAP) return null;
+    const outPath = join(tmpdir(), `acp-decompress-${fileTag}-${randomUUID()}.txt`);
+    try {
+        mkdirSync(dirname(outPath), { recursive: true });
+        writeFileSync(outPath, body, { encoding: "utf8", mode: 0o600, flag: "wx" });
+        trackedTempFiles.push({ path: outPath, mtimeMs: Date.now() });
+        reapTempFiles();
+        return toolOk(`${header}\nContent (${body.length} chars) written to: ${outPath}\nUse the read tool to access it.`);
+    } catch (e) {
+        return exportFailureReceipt(outPath, e, body);
+    }
+}
+
 /** Resolve a decompress request to a result string, honoring the `full` flag
  *  and the cross-round original-content cache on the session.
  *
@@ -247,19 +271,8 @@ export function resolveDecompress(
     const header = `[Block ${blockId} content — ${count} item(s)${full ? ", full" : ""}]`;
     const toFileOut = toFilePointer(args, ctx, header, body);
     if (toFileOut !== null) return toFileOut;
-    const safeBlockId = blockId.replace(/[^a-zA-Z0-9_-]/g, "-");
-    const outPath = body.length > 10000 ? join(tmpdir(), `acp-decompress-${safeBlockId}-${randomUUID()}.txt`) : null;
-    if (outPath) {
-        try {
-            mkdirSync(dirname(outPath), { recursive: true });
-            writeFileSync(outPath, body, { encoding: "utf8", mode: 0o600, flag: "wx" });
-            trackedTempFiles.push({ path: outPath, mtimeMs: Date.now() });
-            reapTempFiles();
-            return toolOk(`${header}\nContent (${body.length} chars) written to: ${outPath}\nUse the read tool to access it.`);
-        } catch (e) {
-            return exportFailureReceipt(outPath, e, body);
-        }
-    }
+    const spilled = autoSpillReceipt(header, body, blockId.replace(/[^a-zA-Z0-9_-]/g, "-"));
+    if (spilled !== null) return spilled;
     // #398/#403 + #1294 P2 wiring (dedup of #1316 × #1298): a successful INLINE
     // whole-block restore hands the block's re-summarization material back to
     // the model via this tool result, and the client keeps tool results in its
@@ -398,11 +411,25 @@ function resolveDecompressRange(args: Record<string, unknown>, ctx: ProxyToolCtx
     if (!sb || sb.kind !== "message" || !eb || eb.kind !== "message") {
         return toolFail(`[decompress FAILED: startId/endId must be mNNNNN message refs (got "${startRaw}", "${endRaw}") — block ids (bN) are not valid here]`);
     }
-    if (sb.numericId > eb.numericId) return toolFail(`[decompress FAILED: startId ${startRaw} is after endId ${endRaw} — swap them]`);
+    // #5049 item 4: run the endpoints through the SAME resolution ladder as
+    // compress (live-first, then superseded translation, refuse only dead
+    // cites) so a pre-restamp citation restores the same messages instead of
+    // falling into a generic FAILED or silently picking a shifted window.
+    const sup = supersededRefRejection(
+        [{ startRef: `m${String(sb.numericId).padStart(5, "0")}`, endRef: `m${String(eb.numericId).padStart(5, "0")}` }],
+        ctx.session,
+    );
+    if (sup.rejection) {
+        ctx.log(`[acp-decompress-range] ${block.blockId} ${startRaw}–${endRaw}: superseded refusal — ${sup.rejection}`);
+        return toolFail(`[decompress FAILED: ${sup.rejection}]`);
+    }
+    const sNum = refNum(sup.translatedRanges[0].startRef) ?? sb.numericId;
+    const eNum = refNum(sup.translatedRanges[0].endRef) ?? eb.numericId;
+    if (sNum > eNum) return toolFail(`[decompress FAILED: startId ${startRaw} is after endId ${endRaw} — swap them]`);
     const state = ctx.session.state;
     const cov = coveredMessages(state, block);
     if (!cov) return toolFail(`[decompress FAILED: ${block.blockId} has no per-message coverage recorded (older block) — use plain decompress {blockId} for the whole block]`);
-    const pickedSet = new Set(cov.raws.filter(({ num }) => num >= sb.numericId && num <= eb.numericId).map(({ raw }) => raw));
+    const pickedSet = new Set(cov.raws.filter(({ num }) => num >= sNum && num <= eNum).map(({ raw }) => raw));
     if (pickedSet.size === 0) return toolFail(`[decompress FAILED: ${block.blockId} covers no messages in ${startRaw}–${endRaw} (its coverage is ${cov.text})]`);
     const parts: string[] = [];
     let restoredFromStore = 0;
@@ -450,23 +477,16 @@ function resolveDecompressRange(args: Record<string, unknown>, ctx: ProxyToolCtx
         // queued and no restore is counted; the block stays untouched.
         if (toFileOut.outcome === "failure") return toFileOut;
         injText = toFileOut.text;
-    } else if (body.length > 10000) {
-        const safeBlockId = block.blockId.replace(/[^a-zA-Z0-9_-]/g, "-");
-        // [#1207 review F4] Span in the filename; each spill owns its path even when sessions
-        // reuse block and span ids in the same millisecond (#6191). 0600: folded conversation
-        // content is not world-readable on multi-user hosts.
-        const outPath = join(tmpdir(), `acp-decompress-${safeBlockId}-${startRaw}-${endRaw}-${randomUUID()}.txt`);
-        try {
-            mkdirSync(dirname(outPath), { recursive: true });
-            writeFileSync(outPath, body, { encoding: "utf8", mode: 0o600, flag: "wx" });
-            trackedTempFiles.push({ path: outPath, mtimeMs: Date.now() });
-            reapTempFiles();
-            injText = `${header}\nContent (${body.length} chars) written to: ${outPath}\nUse the read tool to access it.`;
-        } catch (e) {
-            return exportFailureReceipt(outPath, e, body);
-        }
     } else {
-        injText = `${header}\n${body}`;
+        // [#1207 review F4] Span stays in the file tag: two spans of one block
+        // in the same millisecond must not clobber each other.
+        const spilled = autoSpillReceipt(header, body, `${block.blockId.replace(/[^a-zA-Z0-9_-]/g, "-")}-${startRaw}-${endRaw}`);
+        if (spilled !== null) {
+            if (spilled.outcome === "failure") return spilled;
+            injText = spilled.text;
+        } else {
+            injText = `${header}\n${body}`;
+        }
     }
     // [#1207 review F5] A client retry re-executes this path; the injection id
     // is deterministic, so dedupe on it — retries re-ack without queueing a
@@ -517,6 +537,13 @@ export function derivedAncestorSessions(session: Session): Session[] {
 // turn) and a short steering section is appended. No store/fold/injection
 // mechanics are touched. Absent plan state or disabled ⇒ byte-identical
 // output (the stable sort degrades to the kernel's lexical order).
+// #5047: plan signal comes from the ACTIVE tier of a recognized complete
+// TodoWrite/todowrite snapshot only (in_progress descriptions, else pending);
+// terminal tasks stop contributing while their historical blocks stay
+// searchable through the lexical pool. Unrecognized inputs (custom planning
+// tools, incremental updates, malformed JSON) keep the legacy whole-text
+// tokenization. Ranking additionally protects explicit queries: a query term
+// that discriminates within the candidate pool outranks plan-only affinity.
 
 const EFFECTIVE_SEARCH_PLAN_KEY = "searchPlanAware";
 
@@ -570,6 +597,51 @@ function planTokenize(text: string): string[] {
     return out;
 }
 
+// #5047: known TodoWrite status vocabulary. A snapshot whose items all use
+// this vocabulary is a recognized complete snapshot; anything else (custom
+// planning tools, incremental updates, foreign status values) keeps the
+// legacy whole-text tokenization below.
+const PLAN_TODO_STATUSES = new Set(["pending", "in_progress", "completed", "cancelled"]);
+
+/** Recognize a complete TodoWrite/todowrite snapshot in a planning tool
+ *  call's raw JSON input (`{"todos":[{"content":string,"status":string},…]}`).
+ *  Null when the shape is not a recognized complete snapshot (malformed or
+ *  truncated JSON, missing fields, unknown status vocabulary) — callers then
+ *  keep the pre-#5047 whole-text behavior for that message. */
+function parseTodoSnapshot(text: string): Array<{ content: string; status: string }> | null {
+    const trimmed = text.trim();
+    if (!trimmed.startsWith("{")) return null;
+    let doc: unknown;
+    try {
+        doc = JSON.parse(trimmed);
+    } catch {
+        return null;
+    }
+    if (typeof doc !== "object" || doc === null || Array.isArray(doc)) return null;
+    const todos = (doc as Record<string, unknown>).todos;
+    if (!Array.isArray(todos) || todos.length === 0) return null;
+    const items: Array<{ content: string; status: string }> = [];
+    for (const entry of todos) {
+        if (typeof entry !== "object" || entry === null) return null;
+        const rec = entry as Record<string, unknown>;
+        if (typeof rec.content !== "string" || typeof rec.status !== "string") return null;
+        if (!PLAN_TODO_STATUSES.has(rec.status)) return null;
+        items.push({ content: rec.content, status: rec.status });
+    }
+    return items;
+}
+
+/** #5047: the plan-signal tier of a recognized snapshot — in_progress
+ *  descriptions, or pending descriptions when nothing is in progress.
+ *  Terminal (completed/cancelled) descriptions contribute no plan signal;
+ *  their historical blocks stay reachable through the lexical pool. Empty
+ *  result ⇒ the whole snapshot is terminal. */
+function activeTodoDescriptions(items: Array<{ content: string; status: string }>): string {
+    const inProgress = items.filter((t) => t.status === "in_progress").map((t) => t.content);
+    const tier = inProgress.length > 0 ? inProgress : items.filter((t) => t.status === "pending").map((t) => t.content);
+    return tier.join("\n");
+}
+
 function resolveDerivedDecompress(
     args: Record<string, unknown>,
     ctx: ProxyToolCtx,
@@ -596,6 +668,13 @@ function resolveDerivedDecompress(
         const body = view?.text || block.summary;
         const count = view?.count ?? 0;
         const header = `[Block ${blockId} content — ${count} item(s)${full ? ", full" : ""} · read-only from derived session ${anc.id} (#1333)]`;
+        // #5013: mirror the gates the other restore paths carry — an explicit
+        // toFile was silently ignored here, and an oversized parent block rode
+        // the wire unbounded into a near-full child window.
+        const toFileOut = toFilePointer(args, ctx, header, body);
+        if (toFileOut !== null) return toFileOut;
+        const spilled = autoSpillReceipt(header, body, `${blockId.replace(/[^a-zA-Z0-9_-]/g, "-")}-derived`);
+        if (spilled !== null) return spilled;
         return toolOk(`${header}\n${body}`);
     }
     return toolFail(`[Block ${blockId} not found]`);
@@ -605,7 +684,10 @@ function resolveDerivedDecompress(
  *  tool call matching each planning pattern (mirrors the kernel's
  *  collectLatestProtected latest-wins semantics — per projected path for
  *  slash patterns, so `skill/*` keeps one slot per skill, #1947) plus the
- *  most recent user turn. Returns null when nothing usable is in context. */
+ *  most recent user turn. Recognized complete TodoWrite/todowrite snapshots
+ *  contribute only their active tier (#5047); unrecognized inputs keep the
+ *  legacy whole-text tokenization. Returns null when nothing usable is in
+ *  context. */
 export function extractPlanState(messages: CoreMessage[], extraPatterns?: string[]): { terms: PlanTerms } | null {
     const patterns = [...new Set([...PLANNING_TOOL_PATTERNS, ...(extraPatterns ?? [])])];
     const start = Math.max(0, messages.length - PLAN_WINDOW_MESSAGES);
@@ -628,7 +710,19 @@ export function extractPlanState(messages: CoreMessage[], extraPatterns?: string
         }
     }
     const sources: Array<{ text: string; weight: number }> = [];
-    for (const msg of latestByPattern.values()) if (msg.text) sources.push({ text: msg.text, weight: 2 });
+    for (const msg of latestByPattern.values()) {
+        if (!msg.text) continue;
+        // #5047: recognized complete snapshots contribute their ACTIVE tier
+        // only (terminal tasks stop steering retrieval); unrecognized shapes
+        // keep the legacy whole-text tokenization.
+        const snapshot = parseTodoSnapshot(msg.text);
+        if (snapshot) {
+            const active = activeTodoDescriptions(snapshot);
+            if (active) sources.push({ text: active, weight: 2 });
+            continue;
+        }
+        sources.push({ text: msg.text, weight: 2 });
+    }
     if (lastUserText) sources.push({ text: lastUserText, weight: 1 });
     if (sources.length === 0) return null;
     const terms: PlanTerms = new Map();
@@ -875,8 +969,20 @@ export function executeSearchContext(
     if (plan && !foreignSessionId && pool.length > limit) {
         const planState = extractPlanState(plan.messages, plan.protectedPatterns);
         if (planState) {
-            const withScores = pool.map((b, i) => ({ b, i, score: planBlockScore(b.topic, b.summary, planState.terms) }));
-            withScores.sort((x, y) => y.score - x.score || x.i - y.i);
+            // #5047: explicit-query protection — a query term that discriminates
+            // within the candidate pool (matches SOME but not ALL blocks) marks the
+            // blocks it hits as explicit-query matches; they outrank blocks whose
+            // only claim is plan affinity. A non-discriminating term (hits every
+            // block, e.g. a shared noun like "token") carries no such signal, so a
+            // genuinely ambiguous query degrades to the pure #1336 plan ranking.
+            const discriminating = terms.filter((t) => {
+                const f = freq.get(t) ?? 0;
+                return f > 0 && f < pool.length;
+            });
+            const qMatch = (b: CompressionBlock): boolean =>
+                discriminating.some((t) => (b.topic ?? "").toLowerCase().includes(t) || b.summary.toLowerCase().includes(t));
+            const withScores = pool.map((b, i) => ({ b, i, score: planBlockScore(b.topic, b.summary, planState.terms), q: qMatch(b) ? 1 : 0 }));
+            withScores.sort((x, y) => y.q - x.q || y.score - x.score || x.i - y.i);
             ranked = withScores.map((s) => s.b);
             scored = withScores.map((s) => ({ block: s.b, score: s.score }));
             plan.log(`[acp-search-plan] "${query}": ${withScores.filter((s) => s.score > 0).length}/${pool.length} candidates plan-relevant → ${scored.slice(0, limit).map((s) => `${s.block.blockId}:${s.score}`).join(", ")}`);
@@ -969,6 +1075,14 @@ function resolveForeignSessionState(id: string): CompressionState | null {
     return getStore().loadStateForSearch(id);
 }
 
+// A search result that surfaced nothing — neither a summary block nor a folded
+// original. The derived-session fallback uses this to decide whether an
+// ancestor actually answered the query (#7001): the old summary-only precheck
+// skipped an ancestor whose only hit lived in its folded originals.
+function isSearchNoResult(text: string): boolean {
+    return text.startsWith("[No compressed blocks exist yet") || text.startsWith('[No blocks matched "');
+}
+
 export function executeSearchContextTarget(
     args: Record<string, unknown>,
     core: CompressionCore,
@@ -993,12 +1107,16 @@ export function executeSearchContextTarget(
         // #1333: a derived session (pi RLM child) has no blocks of its own —
         // fall back to the recorded parent chain (read-only) instead of a
         // bare "nothing to search".
-        if (local.text.startsWith("[No compressed blocks exist yet") || local.text.startsWith('[No blocks matched "')) {
+        // #7001: run the FULL original-aware search per ancestor (not a
+        // summary-only precheck) and stop at the first real hit — a keyword
+        // retained only in an ancestor's folded originals must still be found,
+        // matching what the explicit conversation_id path below returns.
+        if (isSearchNoResult(local.text)) {
             const self2 = peekSession(sessionId);
             if (self2) {
                 for (const anc of derivedAncestorSessions(self2)) {
-                    const inherited = executeSearchContext(args, core, anc.state, anc.id, undefined, originalTextsOf(anc));
-                    if (inherited.text.startsWith("Found ")) return inherited;
+                    const ancResult = executeSearchContext(args, core, anc.state, anc.id, undefined, originalTextsOf(anc));
+                    if (!isSearchNoResult(ancResult.text)) return ancResult;
                 }
             }
         }
