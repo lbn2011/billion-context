@@ -233,6 +233,7 @@ export type MessageRefContentRow = { refNum: number; role: string; kind: string;
  *  restampRefsToLedger renumbering, so it is the correct join key for the web
  *  hydration lane once the live ref space has diverged from the stored numbers. */
 export type MessageIdContentRow = { msgId: string; role: string; kind: string; content: string };
+export type MessageIdReadMode = "live" | "fold-original";
 
 export interface BlockRow {
     blockId: string;
@@ -340,11 +341,13 @@ export interface CheckpointRow {
      firstSummary?: string | null;
  }
 
-/** #2960 R2.2: row backing the WEB session list in full mode. Carries the
- *  JSON columns the web summaryOf needs (stats/metadata) plus block
- *  aggregates extracted from payloads (topic/summary lead of the first
- *  block, gross compressed tokens over ACTIVE blocks) — everything the
- *  bounded disk index used to decode whole envelope files for. */
+/** Boot aliases need identity fields only, without web-list aggregates. */
+export type SessionAliasRow = Pick<SessionSummaryRow, "sessionId" | "label" | "protocol" | "origin" | "updatedAt">;
+
+/** Row backing the web list: only summary-consumed stats/metadata and block
+ * aggregates. SQLite returns a normalized preview in firstSummary (at most
+ * 51 UTF-16 units, enough for topicLeadFrom's 48-unit hint/title + ellipsis)
+ * and null firstTopic; these fields are not full block text. */
  export interface WebSummaryRow {
      sessionId: string;
      title: string | undefined;
@@ -369,6 +372,46 @@ export interface CheckpointRow {
      *  already cover it). */
     egressRecords: number;
 }
+
+/** Only fields consumed by the web summary view cross the SQLite/V8 boundary.
+ * Preserve JSON booleans (json_extract alone returns SQLite integers). Missing
+ * fields become null and use the same defaults as missing persisted fields. */
+function webJsonValue(column: string, path: string): string {
+    return `CASE json_type(${column}, '${path}')
+        WHEN 'true' THEN json('true') WHEN 'false' THEN json('false')
+        ELSE json_extract(${column}, '${path}') END`;
+}
+
+function webJsonFields(column: string, fields: readonly string[], prefix = "$"): string {
+    return `json_object(${fields.map((field) => `'${field}', ${webJsonValue(column, `${prefix}.${field}`)}`).join(", ")})`;
+}
+
+const WEB_STATS_JSON = webJsonFields("s.stats_json", [
+    "requests", "tokensSaved", "inputTokens", "cachedTokens", "outputTokens", "contextTokens",
+    "contextTokensSource", "lastUsageGradeTokens", "lastInputTokensSource", "contextEstimateTokens", "contextEstimateCalibrated",
+]);
+const WEB_METADATA_JSON = `json_object(
+    'lastModel', json_extract(s.metadata_json, '$.lastModel'),
+    'effectiveContextLimit', ${webJsonValue("s.metadata_json", "$.effectiveContextLimit")},
+    'contextTokensAt', ${webJsonValue("s.metadata_json", "$.contextTokensAt")},
+    'pluginAgent', json_extract(s.metadata_json, '$.pluginAgent'),
+    'clientHint', json_extract(s.metadata_json, '$.clientHint'),
+    'engineLane', json_extract(s.metadata_json, '$.engineLane'),
+    'derivedFromSessionId', json_extract(s.metadata_json, '$.derivedFromSessionId'),
+    'derivedFrom', json_extract(s.metadata_json, '$.derivedFrom'),
+    'cachePriceProfileAbs', CASE WHEN json_type(s.metadata_json, '$.cachePriceProfileAbs') = 'true' THEN json('true') ELSE json('false') END,
+    'cachePriceProfile', ${webJsonFields("s.metadata_json", ["w", "r", "q"], "$.cachePriceProfile")},
+    'billingPrice', ${webJsonFields("s.metadata_json", ["input"], "$.billingPrice")},
+    'snapshotShadow', ${webJsonFields("s.metadata_json", ["turns", "errors", "lastClass", "lastReason"], "$.snapshotShadow")},
+    'selfHeal', ${webJsonFields("s.metadata_json", ["detected", "action", "since"], "$.selfHeal")},
+    'autoModeForge', ${webJsonFields("s.metadata_json", ["count", "lastAt", "lastVariant"], "$.autoModeForge")},
+    'cacheLedger', json_object(
+        'agg', ${webJsonFields("s.metadata_json", ["requests", "input", "cached", "output", "nc", "cr", "tr", "switches", "switchMissed", "keySwitches", "keySwitchMissed"], "$.cacheLedger.agg")},
+        'folds', (SELECT json_group_array(${webJsonFields("CASE WHEN f.type = 'object' THEN f.value ELSE '{}' END", ["S", "sigma", "T", "requestsAfter", "bid"])})
+                  FROM json_each(CASE WHEN json_type(s.metadata_json, '$.cacheLedger.folds') = 'array'
+                      THEN json_extract(s.metadata_json, '$.cacheLedger.folds') ELSE '[]' END) f)),
+    'foldCoverageByBlock', (SELECT json_group_object(c.key, ${webJsonFields("CASE WHEN c.type = 'object' THEN c.value ELSE '{}' END", ["e", "p", "r"])})
+                           FROM json_each(s.metadata_json, '$.foldCoverageByBlock') c))`;
 
 /** #3928: per-session footprint inside index.db, backing `bili sessions ls`.
  *  CAS ownership follows the references deleteSession releases: several
@@ -439,6 +482,13 @@ export interface IngestSessionInput {
      *  absolute seqs before insert — see remapPlanSeqs. */
     pluginSnapshotSeqs?: number[] | null;
     tailSeqs?: number[] | null;
+    /** #5597-C: the session's authoritative-clear generation (a native-
+     *  compaction rebase bumps it via resetSessionCompression). A value above
+     *  the persisted row's generation means the journal was cleared
+     *  authoritatively: the store DROPs the session's orphan_blocks rows
+     *  before merging. Ordinary saves leave it unchanged and keep the
+     *  #6785/#4242 merge/survive semantics. */
+    orphanJournalGeneration?: number;
     /** Serialized orphan map (Record<blockId, {one, full}>) — blockContents
      *  entries whose block is absent from state.blocks (#4216/#4242: the reap
      *  shape is REPRESENTABLE; rides the same transaction so the session row,
@@ -458,7 +508,7 @@ export interface IngestSessionInput {
  *  namespace by convention like "r3:" / "web:" / "lane:"), hostile by
  *  accident is what we guard, not hostile by design. */
 const EXT_KEY_MAX = 256;
-const EXT_VALUE_MAX_BYTES = 4 * 1024 * 1024;
+export const EXT_VALUE_MAX_BYTES = 4 * 1024 * 1024;
 
 export function validateExtKey(value: string, what: string): void {
     if (typeof value !== "string" || value.length === 0 || value.length > EXT_KEY_MAX) {
@@ -481,6 +531,24 @@ export function serializeExtValue(value: unknown): string {
         throw new Error(`[storage] extension value exceeds ${EXT_VALUE_MAX_BYTES} bytes — store large payloads in the content CAS instead`);
     }
     return json;
+}
+
+/** #7378: when a kv value exceeds the inline cap, the kv row stores a small
+ *  CAS ref and the payload lives in the content CAS (refcount-managed, so GC
+ *  and delete-on-zero keep it leak-free). The hash is validated as 64 lowercase
+ *  hex before resolution so a user value that happens to match the shape is not
+ *  misread as a ref. */
+const CAS_REF_KEY = "$biliCas";
+const CAS_HASH_RE = /^[0-9a-f]{64}$/;
+
+export function casRefOf(value: unknown): string | null {
+    if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+    const ref = (value as Record<string, unknown>)[CAS_REF_KEY];
+    return typeof ref === "string" && CAS_HASH_RE.test(ref) ? ref : null;
+}
+
+export function makeCasRef(hash: string): string {
+    return JSON.stringify({ [CAS_REF_KEY]: hash });
 }
 
 /** kv_store value hard cap (KDD #25, discussions/7735): kv_store is the
@@ -1247,11 +1315,17 @@ export class UnifiedStore {
     /** Content CAS: insert-if-absent + refcount bump; returns hash. */
     private putContent(content: string | Buffer, precomputedHash?: string): string {
         const bytes = typeof content === "string" ? Buffer.from(content, "utf8") : content;
-        // #3133: planner-produced rows carry the digest from their intern or
-        // delta pass — skip the per-message re-hash here (same value: sha256
-        // over the same utf8 bytes). Only direct callers without a planner
-        // pay the hash at this layer.
-        const hash = precomputedHash ?? sha256Hex(bytes);
+        // #3133 kept the planner digest as the CAS key to skip the per-message
+        // re-hash; #7335 turns the same digest into a VERIFIED one — the CAS
+        // key is what every reader resolves by, so a caller-supplied hash that
+        // does not match its bytes silently poisons the store (observed: 26
+        // mismatched rows from an older dev build killed an entire session).
+        const hash = sha256Hex(bytes);
+        if (precomputedHash !== undefined && precomputedHash !== hash) {
+            throw new Error(
+                `content CAS digest mismatch: caller supplied ${precomputedHash} but ${bytes.byteLength} bytes hash to ${hash} — refusing to persist an unverified row`,
+            );
+        }
         const existing = this.db.prepare("SELECT refcount FROM content WHERE hash = ?").get(hash) as
             | { refcount: number }
             | undefined;
@@ -1274,8 +1348,20 @@ export class UnifiedStore {
      *  only ever INSERT/UPDATE, never DELETE within a session. The legacy
      *  orphans_json column migrates onto the table on first ingest and is
      *  then cleared, so the column stops growing and stops being re-written
-     *  on every save. Returns null: the column is deprecated. */
-    private applyOrphanBlocks(sessionId: string, incomingJson: string | null): null {
+     *  on every save. Returns null: the column is deprecated.
+     *  #5597-C (owner ruling B): the ONE exception to "never DELETE" is an
+     *  authoritative clear — a native-compaction rebase bumps the session's
+     *  orphanJournalGeneration (resetSessionCompression), and a value above
+     *  the persisted row's generation drops this session's journal rows
+     *  before the merge. An ordinary save cannot express a clear (its plan
+     *  may simply omit trimmed entries), so a plain empty plan still merges. */
+    private applyOrphanBlocks(sessionId: string, incomingJson: string | null, generation: number): null {
+        const prior = this.db.prepare("SELECT metadata_json FROM sessions WHERE session_id = ?").get(sessionId) as
+            | { metadata_json: string | null }
+            | undefined;
+        if (generation > this.storedOrphanJournalGeneration(prior?.metadata_json ?? null)) {
+            this.db.prepare("DELETE FROM orphan_blocks WHERE session_id = ?").run(sessionId);
+        }
         const existing = this.db
             .prepare("SELECT block_id, one_json, full_json FROM orphan_blocks WHERE session_id = ?")
             .all(sessionId) as { block_id: string; one_json: string | null; full_json: string }[];
@@ -1315,6 +1401,20 @@ export class UnifiedStore {
             this.db.prepare("UPDATE sessions SET orphans_json = NULL WHERE session_id = ?").run(sessionId);
         }
         return null;
+    }
+
+    /** #5597-C: the persisted authoritative-clear generation. A missing or
+     *  malformed value reads as 0 — legacy rows pre-date the counter and the
+     *  first clear after upgrade simply wins (no migration needed). */
+    private storedOrphanJournalGeneration(metadataJson: string | null): number {
+        if (typeof metadataJson !== "string" || metadataJson.length === 0) return 0;
+        try {
+            const parsed = JSON.parse(metadataJson) as { orphanJournalGeneration?: unknown };
+            const value = parsed?.orphanJournalGeneration;
+            return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+        } catch {
+            return 0;
+        }
     }
 
     /** #6785 step 8: row-backed CompressionState fields — one row per field,
@@ -1911,7 +2011,9 @@ export class UnifiedStore {
                     // #4216/#4242: orphan journal rides the normal upsert with
                     // MERGE semantics (existing entries survive — LazyBlockContents
                     // means the live map may not carry trimmed entries).
-                    orphansJson: this.applyOrphanBlocks(s.sessionId, s.orphansJson ?? null),
+                    // #5597-C: except an authoritative clear (generation bump),
+                    // which drops this session's journal rows first.
+                    orphansJson: this.applyOrphanBlocks(s.sessionId, s.orphansJson ?? null, input.orphanJournalGeneration ?? 0),
                 });
 
             // #6785 step 8: row-backed kstate fields ride the same tx (the
@@ -1931,7 +2033,18 @@ export class UnifiedStore {
             // #4313: one wall-clock sample per save batch — rows without a
             //  per-message first-sight stamp all carry the same second.
             const batchTs = Date.now();
+            const existingMessages = new Map<number, { msg_id: string; identity: string; content_hash: string }>();
+            if (!delta && messages.length > 0) {
+                const rows = this.db.prepare("SELECT m.seq, m.msg_id, m.identity, m.content_hash FROM messages m " +
+                    "JOIN content c ON c.hash = m.content_hash AND c.refcount > 0 WHERE m.session_id = ?")
+                    .all(s.sessionId) as { seq: number; msg_id: string; identity: string; content_hash: string }[];
+                for (const row of rows) existingMessages.set(row.seq, row);
+            }
             for (const m of messages) {
+                const existing = existingMessages.get(m.seq);
+                if ((!m.media || m.media.length === 0) && existing && existing.msg_id === m.msgId &&
+                    existing.identity === (m.identity ?? identityOfStoredContent(m.content)) &&
+                    existing.content_hash === (m.contentHash ?? sha256Hex(m.content))) continue;
                 const hash = this.putContent(m.content, m.contentHash);
                 const res = this.db
                     .prepare(
@@ -3644,19 +3757,21 @@ export class UnifiedStore {
      *  refs at cold load (the #5196 parked band lands on fresh high numbers), but
      *  messages.ref_num is frozen at index time, so a ref-number join silently
      *  misses every renumbered row. msg_id never moves under a restamp; unknown
-     *  ids come back absent and retired rows stay excluded, exactly like the
-     *  ref-number sibling. */
-    messageContentByMsgIds(sessionId: string, msgIds: readonly string[]): MessageIdContentRow[] {
+     *  ids come back absent. Live reads exclude retired rows. A fold names
+     *  its original msg_ids but does not pin their versions. For that read
+     *  include retired rows and require one row across the entire ID history. */
+    messageContentByMsgIds(sessionId: string, msgIds: readonly string[], mode: MessageIdReadMode = "live"): MessageIdContentRow[] {
         if (!this.legacyTablesPresent) return []; // KDD #25: missing legacy group = no data
         if (msgIds.length === 0) return [];
         const ids = [...new Set(msgIds)];
         const CHUNK = 500;
         const out: MessageIdContentRow[] = [];
+        const selection = mode === "fold-original" ? "GROUP BY msg_id HAVING COUNT(*) = 1" : "AND retired_at IS NULL";
         for (let i = 0; i < ids.length; i += CHUNK) {
             const chunk = ids.slice(i, i + CHUNK);
             const ph = chunk.map(() => "?").join(",");
             for (const r of this.db
-                .prepare(`SELECT msg_id, role, kind, content_hash FROM messages WHERE session_id = ? AND retired_at IS NULL AND msg_id IN (${ph})`)
+                .prepare(`SELECT msg_id, role, kind, content_hash FROM messages WHERE session_id = ? AND msg_id IN (${ph}) ${selection}`)
                 .all(sessionId, ...chunk) as { msg_id: string; role: string; kind: string; content_hash: string }[]) {
                 const base = this.getContent(r.content_hash);
                 if (base !== null) out.push({ msgId: r.msg_id, role: r.role, kind: r.kind, content: this.hydrateMedia(base) });
@@ -3689,8 +3804,13 @@ export class UnifiedStore {
             }
             // #6785 step 7: the reaped-block journal lives in orphan_blocks
             // now (same merge semantics the column had — incoming entries win
-            // on key collision, trimmed entries survive).
-            this.applyOrphanBlocks(sessionId, orphanContents.size > 0 ? JSON.stringify(Object.fromEntries(orphanContents)) : null);
+            // on key collision, trimmed entries survive). #5597-C: a reap is
+            // not an authoritative clear, so the generation stays 0.
+            this.applyOrphanBlocks(
+                sessionId,
+                orphanContents.size > 0 ? JSON.stringify(Object.fromEntries(orphanContents)) : null,
+                0,
+            );
         });
     }
 
@@ -4557,13 +4677,36 @@ export class UnifiedStore {
         if (egressPlaneGateOn()) assertKvValueSize(namespace, key, value);
         validateExtKey(namespace, "namespace");
         validateExtKey(key, "key");
-        const valueJson = serializeExtValue(value);
-        this.db
-            .prepare(
-                "INSERT INTO kv_store (namespace, key, value_json, updated_at) VALUES (?, ?, ?, ?) " +
-                    "ON CONFLICT (namespace, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
-            )
-            .run(namespace, key, valueJson, Date.now());
+        const json = JSON.stringify(value);
+        if (json === undefined) {
+            throw new Error("[storage] extension values must be JSON-serializable (undefined/functions are not)");
+        }
+        this.db.transaction(() => {
+            // #7378: release the old CAS ref on overwrite (if any) so the refcount
+            // stays balanced — putContent bumps, releaseContent drops it.
+            const oldRow = this.db
+                .prepare("SELECT value_json FROM kv_store WHERE namespace = ? AND key = ?")
+                .get(namespace, key) as { value_json: string } | undefined;
+            let oldCasHash: string | null = null;
+            if (oldRow !== undefined) {
+                try {
+                    oldCasHash = casRefOf(JSON.parse(oldRow.value_json));
+                } catch {
+                    oldCasHash = null;
+                }
+            }
+            const valueJsonToStore =
+                Buffer.byteLength(json, "utf8") > EXT_VALUE_MAX_BYTES ? makeCasRef(this.putContent(json)) : json;
+            this.db
+                .prepare(
+                    "INSERT INTO kv_store (namespace, key, value_json, updated_at) VALUES (?, ?, ?, ?) " +
+                        "ON CONFLICT (namespace, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+                )
+                .run(namespace, key, valueJsonToStore, Date.now());
+            if (oldCasHash !== null) {
+                this.releaseContent(oldCasHash);
+            }
+        });
     }
 
     getKv(namespace: string, key: string): unknown {
@@ -4572,7 +4715,7 @@ export class UnifiedStore {
         const row = this.db
             .prepare("SELECT value_json FROM kv_store WHERE namespace = ? AND key = ?")
             .get(namespace, key) as { value_json: string } | undefined;
-        return row === undefined ? undefined : JSON.parse(row.value_json);
+        return row === undefined ? undefined : this.resolveKvValue(row.value_json);
     }
 
     listKv(namespace?: string, keyPrefix?: string): { namespace: string; key: string; value: unknown; updatedAt: number }[] {
@@ -4594,7 +4737,19 @@ export class UnifiedStore {
             " ORDER BY namespace, key";
         return (
             this.db.prepare(sql).all(...(args as never[])) as { namespace: string; key: string; value_json: string; updated_at: number }[]
-        ).map((r) => ({ namespace: r.namespace, key: r.key, value: JSON.parse(r.value_json), updatedAt: r.updated_at }));
+        ).map((r) => ({ namespace: r.namespace, key: r.key, value: this.resolveKvValue(r.value_json), updatedAt: r.updated_at }));
+    }
+
+    /** #7378: release the CAS ref a kv row holds (if any) before it is deleted,
+     *  so the refcount drops and delete-on-zero can reclaim the blob. */
+    private releaseKvCasRef(valueJson: string | undefined): void {
+        if (valueJson === undefined) return;
+        try {
+            const hash = casRefOf(JSON.parse(valueJson));
+            if (hash !== null) this.releaseContent(hash);
+        } catch {
+            /* unparseable row — nothing to release */
+        }
     }
 
     /** Deletes one key of a namespace, or the whole namespace when the key
@@ -4603,9 +4758,15 @@ export class UnifiedStore {
     deleteKv(namespace: string, key?: string): number {
         validateExtKey(namespace, "namespace");
         if (key === undefined) {
+            const rows = this.db.prepare("SELECT value_json FROM kv_store WHERE namespace = ?").all(namespace) as { value_json: string }[];
+            for (const r of rows) this.releaseKvCasRef(r.value_json);
             return Number(this.db.prepare("DELETE FROM kv_store WHERE namespace = ?").run(namespace).changes);
         }
         validateExtKey(key, "key");
+        const row = this.db
+            .prepare("SELECT value_json FROM kv_store WHERE namespace = ? AND key = ?")
+            .get(namespace, key) as { value_json: string } | undefined;
+        this.releaseKvCasRef(row?.value_json);
         return Number(this.db.prepare("DELETE FROM kv_store WHERE namespace = ? AND key = ?").run(namespace, key).changes);
     }
 
@@ -4767,6 +4928,22 @@ export class UnifiedStore {
         return rows.map((r) => ({ namespace: r.namespace, conversationId: r.conversation_id, sessionId: r.session_id, claimedAt: r.claimed_at }));
     }
 
+    /** Boot alias seed (#6850): identity fields only, no web-list aggregates. */
+    sessionAliasRows(): SessionAliasRow[] {
+        // Keep the summary query's table-scan order: equal-time alias ties
+        // retain its last-row-wins behavior even with a covering index.
+        const rows = this.db.prepare(
+            "SELECT session_id AS sessionId, label, protocol, origin, updated_at AS updatedAt FROM sessions NOT INDEXED",
+        ).all() as { sessionId: string; label: string | null; protocol: string | null; origin: string | null; updatedAt: number }[];
+        return rows.map((row) => ({
+            sessionId: row.sessionId,
+            label: row.label ?? undefined,
+            protocol: row.protocol ?? undefined,
+            origin: row.origin ?? undefined,
+            updatedAt: row.updatedAt,
+        }));
+    }
+
     /** Summary rows for the export/web list fast path (#2960 R2.1):
      *  one SQL over the sessions table + blocks aggregate — no legacy file
      *  parse, no Session hydration. Parity contract with the legacy walk
@@ -4846,15 +5023,18 @@ export class UnifiedStore {
         });
     }
 
-    /** #2960 R2.2: web list rows — sessions table + block aggregates in one
-     *  SQL (payload json_extract for the first-block lead and active-block
-     *  compressed-token sum). Replaces the bounded envelope-file decode the
-     *  disk index performs per refresh. */
-    webSummaryRows(): WebSummaryRow[] {
+    /** Map one projected session at a time, retaining only the caller's compact
+     * result. Never .all() stats/metadata or block payloads: their corpus can
+     * exceed the JS heap even for a ten-row page. The read snapshot keeps the
+     * scalar id scan and point reads consistent across concurrent writers.
+     * The no-mapper backend API still returns projected rows for compatibility. */
+    webSummaryRows(): WebSummaryRow[];
+    webSummaryRows<T>(map: (row: WebSummaryRow) => T): T[];
+    webSummaryRows(map: (row: WebSummaryRow) => unknown = (row) => row): unknown[] {
         // #B4 (KDD#25): a 7-table (egress) instance does NOT create the legacy
-        // CAS projection tables — the `blocks` CTE below would throw "no such
-        // table: blocks" and the whole list would crash to the disk walk, where
-        // egress sessions (no JSON files) are missing → the panel shows 0.
+        // CAS projection tables — the point-read block scan below would throw
+        // "no such table: blocks" and the whole list would crash to the disk walk,
+        // where egress sessions (no JSON files) are missing → the panel shows 0.
         // When the legacy group is absent, query the sessions table alone
         // (blocks-derived fields zero/NULL) and count the egress_state rows so
         // a single-turn egress session isn't mistaken for an empty stub
@@ -4874,87 +5054,102 @@ export class UnifiedStore {
                     protocol: string | null; origin: string | null; status: string; updatedAt: number;
                     statsJson: string; metadataJson: string; egressRecords: number;
                 }>;
-            return rows.map((r) => ({
-                sessionId: r.sessionId,
-                title: r.title ?? undefined,
-                hostTitle: r.hostTitle ?? undefined,
-                label: r.label ?? undefined,
-                protocol: r.protocol ?? undefined,
-                origin: r.origin ?? undefined,
-                status: r.status,
-                updatedAt: r.updatedAt,
-                statsJson: r.statsJson,
-                metadataJson: r.metadataJson,
-                blocks: 0,
-                firstTopic: null,
-                firstSummary: null,
-                activeCompressedTokens: 0,
-                egressRecords: r.egressRecords ?? 0,
-            }));
+            const out: unknown[] = [];
+            for (const r of rows) {
+                out.push(map({
+                    sessionId: r.sessionId,
+                    title: r.title ?? undefined,
+                    hostTitle: r.hostTitle ?? undefined,
+                    label: r.label ?? undefined,
+                    protocol: r.protocol ?? undefined,
+                    origin: r.origin ?? undefined,
+                    status: r.status,
+                    updatedAt: r.updatedAt,
+                    statsJson: r.statsJson,
+                    metadataJson: r.metadataJson,
+                    blocks: 0,
+                    firstTopic: null,
+                    firstSummary: null,
+                    activeCompressedTokens: 0,
+                    egressRecords: r.egressRecords ?? 0,
+                }));
+            }
+            return out;
         }
-        // #7156: a corrupt/empty payload_json (e.g. left by an interrupted
-        // .recover) made json_extract throw "malformed JSON" and fail the WHOLE
-        // .all() — the panel then silently fell back to 0 historical sessions.
-        // Guard each extract with json_valid so a bad row degrades to NULL
-        // (skipped by the filters, ignored by SUM) instead of killing the list.
-        const rows = this.db
-            .prepare(
-                `WITH bl AS (
-                     SELECT b.session_id, b.ord, b.active,
-                            CASE WHEN json_valid(b.payload_json) THEN b.payload_json END AS payload
-                     FROM blocks b
-                 )
-                 SELECT s.session_id AS sessionId, s.title AS title, s.host_title AS hostTitle, s.label AS label,
-                        s.protocol AS protocol, s.origin AS origin, s.status AS status, s.updated_at AS updatedAt,
-                        s.stats_json AS statsJson, s.metadata_json AS metadataJson,
-                        (SELECT COUNT(*) FROM bl WHERE bl.session_id = s.session_id) AS blocks,
-                        (SELECT json_extract(bl.payload, '$.topic') FROM bl
-                          WHERE bl.session_id = s.session_id
-                            AND (json_extract(bl.payload, '$.topic') IS NOT NULL
-                                 OR json_extract(bl.payload, '$.summary') IS NOT NULL)
-                          ORDER BY bl.ord LIMIT 1) AS firstTopic,
-                        (SELECT json_extract(bl.payload, '$.summary') FROM bl
-                          WHERE bl.session_id = s.session_id
-                            AND (json_extract(bl.payload, '$.topic') IS NOT NULL
-                                 OR json_extract(bl.payload, '$.summary') IS NOT NULL)
-                          ORDER BY bl.ord LIMIT 1) AS firstSummary,
-                        (SELECT COALESCE(SUM(json_extract(bl.payload, '$.compressedTokens')), 0)
-                          FROM bl WHERE bl.session_id = s.session_id AND bl.active = 1) AS activeCompressed
-                  FROM sessions s`,
-            )
-            .all() as Array<{
-                sessionId: string;
-                title: string | null;
-                hostTitle: string | null;
-                label: string | null;
-                protocol: string | null;
-                origin: string | null;
-                status: string;
-                updatedAt: number;
-                statsJson: string;
-                metadataJson: string;
-                blocks: number;
-                firstTopic: string | null;
-                firstSummary: string | null;
-                activeCompressed: number | null;
-            }>;
-        return rows.map((r) => ({
-            sessionId: r.sessionId,
-            title: r.title ?? undefined,
-            hostTitle: r.hostTitle ?? undefined,
-            label: r.label ?? undefined,
-            protocol: r.protocol ?? undefined,
-            origin: r.origin ?? undefined,
-            status: r.status,
-            updatedAt: r.updatedAt,
-            statsJson: r.statsJson,
-            metadataJson: r.metadataJson,
-            blocks: r.blocks,
-            firstTopic: r.firstTopic,
-            firstSummary: r.firstSummary,
-            activeCompressedTokens: r.activeCompressed ?? 0,
-            egressRecords: 0,
-        }));
+        return this.db.readTransaction(() => {
+            const ids = this.db.prepare("SELECT rowid AS rowId FROM sessions ORDER BY rowid").all() as Array<{ rowId: number }>;
+            const stmt = this.db.prepare(`SELECT s.session_id AS sessionId, s.title, s.host_title AS hostTitle, s.label,
+                s.protocol, s.origin, s.status, s.updated_at AS updatedAt,
+                CASE WHEN json_valid(s.stats_json) THEN json_set(${WEB_STATS_JSON}, '$.costUsd',
+                    ${webJsonFields("s.stats_json", ["input", "cacheRead", "cacheWrite", "output"], "$.costUsd")}) ELSE '{}' END AS statsJson,
+                CASE WHEN json_valid(s.metadata_json) THEN ${WEB_METADATA_JSON} ELSE '{}' END AS metadataJson,
+                (SELECT COUNT(*) FROM blocks b WHERE b.session_id = s.session_id) AS blocks,
+                (SELECT COALESCE(SUM(json_extract(CASE WHEN json_valid(b.payload_json) THEN b.payload_json END, '$.compressedTokens')), 0)
+                  FROM blocks b WHERE b.session_id = s.session_id AND b.active = 1) AS activeCompressedTokens
+                FROM sessions s WHERE s.rowid = ?`);
+            // #7156: corrupt block payloads must neither hide historical sessions
+            // nor poison their compressed-token aggregate. Guard both SQL paths.
+            const hint = this.db.prepare(`WITH bl AS (
+                    SELECT b.session_id, b.ord,
+                        CASE WHEN json_valid(b.payload_json) THEN b.payload_json END AS payload
+                    FROM blocks b
+                )
+                SELECT substr(CAST(COALESCE(NULLIF(json_extract(payload, '$.topic'), ''),
+                        json_extract(payload, '$.summary')) AS BLOB), ?, 4096) AS chunk
+                FROM bl WHERE session_id = ?
+                    AND (json_extract(payload, '$.topic') IS NOT NULL OR json_extract(payload, '$.summary') IS NOT NULL)
+                ORDER BY ord LIMIT 1`);
+            const out: unknown[] = [];
+            for (const { rowId } of ids) {
+                const r = stmt.get(rowId) as Omit<WebSummaryRow, "firstTopic" | "firstSummary">;
+                out.push(map({
+                    ...r,
+                    title: r.title ?? undefined,
+                    hostTitle: r.hostTitle ?? undefined,
+                    label: r.label ?? undefined,
+                    protocol: r.protocol ?? undefined,
+                    origin: r.origin ?? undefined,
+                    // #B4 (KDD#25): a legacy instance never carries egress records —
+                    // the point-read SQL above does not select the column, so pin 0
+                    // (the row type requires a number, not undefined).
+                    egressRecords: 0,
+                    // Both list hints and subagent display titles use the same
+                    // 48-unit topicLeadFrom cap; retain enough for its ellipsis.
+                    // never export a full topic or summary.
+                    firstTopic: null,
+                    firstSummary: r.blocks > 0 ? this.webFirstBlockLead((offset) => {
+                        const row = hint.get(offset, r.sessionId) as { chunk: Uint8Array | null } | undefined;
+                        return row?.chunk ?? null;
+                    }) : null,
+                }));
+            }
+            return out;
+        });
+    }
+
+    private webFirstBlockLead(readChunk: (offset: number) => Uint8Array | null): string | null {
+        let lead = "", space = false;
+        // Byte chunks retain embedded NUL (SQLite text substr stops at NUL);
+        // streaming UTF-8 decoding keeps code points split across chunks whole.
+        const decoder = new TextDecoder();
+        for (let offset = 1; ; offset += 4096) {
+            const chunk = readChunk(offset);
+            const done = !chunk?.byteLength;
+            const text = done ? decoder.decode() : decoder.decode(chunk, { stream: true });
+            // Normalize incrementally so arbitrarily long leading/inter-word
+            // whitespace cannot hide the real hint or force a full text read.
+            for (const char of text) {
+                if (/\s/u.test(char)) {
+                    if (lead) space = true;
+                } else {
+                    if (space) lead += " ";
+                    lead += char;
+                    space = false;
+                    if (lead.length > 48) return lead;
+                }
+            }
+            if (done) return lead || null;
+        }
     }
 
     private getContent(hash: string): string | null {
@@ -4963,6 +5158,22 @@ export class UnifiedStore {
             | undefined;
         if (!row) return null;
         return Buffer.from(row.bytes).toString("utf8");
+    }
+
+    /** #7378: resolve a kv value_json — inline JSON, or a CAS ref whose payload
+     *  is fetched from the content CAS. A missing CAS blob (orphan) falls back
+     *  to the ref itself with a warning; it never throws, so a single corrupt
+     *  row cannot break the whole hydrate. */
+    private resolveKvValue(valueJson: string): unknown {
+        const parsed = JSON.parse(valueJson);
+        const hash = casRefOf(parsed);
+        if (hash === null) return parsed;
+        const content = this.getContent(hash);
+        if (content === null) {
+            loggerLog("warn", `[#7378] kv CAS blob missing for hash ${hash} — returning the ref as-is (orphan; the payload is lost)`);
+            return parsed;
+        }
+        return JSON.parse(content);
     }
 
     /** Scalar drift arbitration without reading or decoding block CAS views.
@@ -5099,6 +5310,20 @@ export class UnifiedStore {
         for (const r of rows) {
             if ((r.n as number) === 1) out.set(r.msg_id as string, r.seq as number);
         }
+        return out;
+    }
+
+    /** #7258: distinct live msg_ids (any generation count). Unlike seqByRaw,
+     *  multi-generation ids (edits that left several rows) are included —
+     *  they have live rows, so their byRaw entries are not orphans. */
+    liveMsgIds(sessionId: string): Set<string> {
+        const rows = this.db
+            .prepare(
+                "SELECT DISTINCT msg_id FROM messages WHERE session_id = ? AND retired_at IS NULL",
+            )
+            .all(sessionId) as Record<string, unknown>[];
+        const out = new Set<string>();
+        for (const r of rows) out.add(r.msg_id as string);
         return out;
     }
 

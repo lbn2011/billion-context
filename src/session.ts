@@ -1844,6 +1844,16 @@ export function cacheBlockContent(session: Session, blockId: string, content: Bl
 export function resetSessionCompression(session: Session): void {
     session.state = createInitialState();
     session.blockContents.clear();
+    // #5597-C (owner ruling B): this clear is AUTHORITATIVE — the live map can
+    // never re-materialize the entries again, so the persisted orphan journal
+    // must be REPLACED, not merged. The store cannot infer that from an empty
+    // plan (an ordinary save also carries no orphan entries while the live map
+    // is merely trimmed); the monotonic generation bump below is the explicit
+    // signal: a higher value than the stored row's generation means "drop the
+    // journal rows for this session". Ordinary saves leave it unchanged and
+    // keep the #6785/#4242 merge/survive semantics.
+    session.metadata.orphanJournalGeneration =
+        (typeof session.metadata.orphanJournalGeneration === "number" ? session.metadata.orphanJournalGeneration : 0) + 1;
     // The kernel contract ties the store to the state ('host resets the store
     // with the state'): a full rebase restarts refs at m00001, so old entries
     // would misattribute under reused numbers. contentStoreDirty + markDirty
@@ -1975,13 +1985,11 @@ export function preCompactionArchiveOf(session: Session): PreCompactionArchive {
 // byRaw/byRef are pruned to liveRawIds (stops the #390 additive leak).
 // nextIndex is left alone so a freed ref slot is never re-allocated onto a
 // retained tail's live tag.
-/** Synthetic byRaw key pinning a session's ref high-water mark. Its value is
- *  the highest ref this session must never re-allocate (refs the parent used
- *  before a fork/resume, or numbers freed by an archive prune); the kernel
- *  cursor (highestUsedIndex+1) then starts above it. Never a real message id
- *  (those are SHA-256 hex), so it matches no incoming message and has no
- *  byRef entry. */
-export const REF_FLOOR_RAW_ID = "bili:ref-floor";
+// #5589: defined in state-hydration.js so the storage rebuild seam can skip
+// the floor row without importing the session layer; re-exported for the
+// existing test importers.
+export { REF_FLOOR_RAW_ID } from "./state-hydration.js";
+import { REF_FLOOR_RAW_ID } from "./state-hydration.js";
 
 /** Raise `session`'s ref floor to at least `index` (no-op when its map
  *  already reaches that high). */
@@ -2040,7 +2048,7 @@ export function applyCompactionArchive(
  *  REF_FLOOR_RAW_ID (refs are never reused within a session, Kernel
  *  Contract). Shared by the announced archive path (#395) and the zombie
  *  reap (#2695). */
-function pruneRefsToLiveIds(
+export function pruneRefsToLiveIds(
     session: Session,
     liveRawIds: Set<string>,
     byRaw: Record<string, string>,

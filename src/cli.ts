@@ -56,7 +56,7 @@ import { hydrateRolloutIdentity } from "./rollout.js";
 import { hydrateAffinityUnified } from "./affinity-persist.js";
 import { resolveProxy } from "./upstream-proxy.js";
 import { runMcpStdio } from "./mcp.js";
-import { PLUGIN_AGENTS, isPluginAgent, pluginInstall, pluginRemove, pluginStatusAll, pluginUpdate, renderPluginList, warnActivePluginSessions, type LaneInstallSpec, type PluginAgent } from "./plugin-install.js";
+import { PLUGIN_AGENTS, codexInstallWithService, codexRemoveWithService, isPluginAgent, pluginInstall, pluginRemove, pluginStatusAll, pluginUpdate, renderPluginList, warnActivePluginSessions, type LaneInstallSpec, type PluginAgent } from "./plugin-install.js";
 import { applyProfileHome, materializeGitCopy, materializeVersionCopy, opencodeSlotDir, parseLaneSpec } from "./plugin-spec.js";
 import { runLaunch, runTestPi, isLaunchClient, type ClientName } from "./launcher.js";
 import { exportSession } from "./export.js";
@@ -67,6 +67,7 @@ import { listResolvedPacks } from "./compress-settings.js";
 import { renderJson, renderText, runDiff } from "./acp-cache-diff.js";
 import { fixDshLedgers, renderDoctorReport, renderLedgerFixReport, runDoctor } from "./doctor.js";
 import { VERSION, PACKAGE_NAME, BUILD_COMMIT, BUILD_INFO, buildLine, describeChannel } from "./version.js";
+import { disableProxyService, enableProxyService, installProxyService, proxyServiceStatus, removeProxyService, restartProxyService } from "./proxy-service/service.js";
 
 const HELP = `bili ${VERSION} — billion-context proxy
 
@@ -183,6 +184,9 @@ Usage:
                                     dsh's channel, host-owned copies are pointed
                                     at their host's updater — never overwritten
   bili plugin list                 show install status + installed (on-disk) version for every host
+  bili service install|status|restart|enable|disable|remove
+                                     manage the per-user logon proxy task (Windows Task
+                                     Scheduler / systemd --user)
   bili mcp                         run the bili MCP server standalone (stdio)
   bili plugin-register <id>        pre-bind a conversation to the plugin mode
                                     (--origin URL, --agent name)
@@ -259,7 +263,7 @@ Docs: https://github.com/ranxianglei/billion-context
 `;
 
 type Parsed = {
-    command: "start" | "update" | "pin" | "unpin" | "install" | "doctor" | "help" | "version" | "launch" | "test" | "export" | "plugin-register" | "mcp" | "plugin" | "acp-cache" | "sessions" | "storage" | "pack";
+    command: "start" | "update" | "pin" | "unpin" | "install" | "doctor" | "help" | "version" | "launch" | "test" | "export" | "plugin-register" | "mcp" | "plugin" | "acp-cache" | "service" | "sessions" | "storage" | "pack";
     client?: ClientName;
     clientArgs: string[];
     mitmDomains: string[];
@@ -280,6 +284,7 @@ type Parsed = {
     exportJsonl?: boolean;
     registerConversationId?: string;
     pluginAction?: "install" | "remove" | "update" | "list";
+    serviceAction?: "install" | "status" | "restart" | "enable" | "disable" | "remove";
     pluginAgent?: PluginAgent;
     pluginWithMcp?: boolean;
     /** Spec for `bili plugin install <agent> [spec]` (raw user string). */
@@ -326,6 +331,7 @@ export function parseArgs(argv: string[]): Parsed {
     let exportFull = false;
     let exportJsonl = false;
     let pluginAction: Parsed["pluginAction"];
+    let serviceAction: Parsed["serviceAction"];
     let pluginAgent: Parsed["pluginAgent"];
     let pluginWithMcp = false;
     let pluginSpec: string | undefined;
@@ -634,6 +640,15 @@ export function parseArgs(argv: string[]): Parsed {
         } else if (cmd === "export") {
             command = "export";
             exportSelector = positional[1];
+        } else if (cmd === "service") {
+            command = "service";
+            const action = positional[1];
+            if (action === "install" || action === "status" || action === "restart" || action === "enable" || action === "disable" || action === "remove") {
+                serviceAction = action;
+            } else {
+                console.error(`bili service: unknown action "${action ?? ""}" (try "bili service install|status|restart|enable|disable|remove")`);
+                process.exit(2);
+            }
         } else if (cmd === "plugin-register") {
             command = "plugin-register";
             registerConversationId = positional[1];
@@ -778,11 +793,11 @@ export function parseArgs(argv: string[]): Parsed {
 
     if (command === "plugin" && commandForce) pluginForce = true;
 
-    return { command, client, clientArgs, mitmDomains, overrides, updateVersion, updateForce, pinDuration, pinClear, installRef, installDuration, installStatusCmd, installForce, exportSelector, exportOutput, exportFull, exportJsonl, registerConversationId, pluginAction, pluginAgent, pluginWithMcp, pluginSpec, pluginForce, pluginHome, acpCacheDir, acpCacheLog, acpCacheNoLog, acpCacheSession, sessionsSub, sessionsTarget, sessionsNoVacuum, sessionsApply, sessionsRestoreTarget, storageDays, storageVacuum, storageDryRun, storageSub, storageKeep, storageFrom, jsonOutput, doctorJson, doctorFix, packAction, packSpec, packProject, packForce };
+    return { command, client, clientArgs, mitmDomains, overrides, updateVersion, updateForce, pinDuration, pinClear, installRef, installDuration, installStatusCmd, installForce, exportSelector, exportOutput, exportFull, exportJsonl, registerConversationId, pluginAction, serviceAction, pluginAgent, pluginWithMcp, pluginSpec, pluginForce, pluginHome, acpCacheDir, acpCacheLog, acpCacheNoLog, acpCacheSession, sessionsSub, sessionsTarget, sessionsNoVacuum, sessionsApply, sessionsRestoreTarget, storageDays, storageVacuum, storageDryRun, storageSub, storageKeep, storageFrom, jsonOutput, doctorJson, doctorFix, packAction, packSpec, packProject, packForce };
 }
 
 export async function main(): Promise<void> {
-    const { command, client, clientArgs, mitmDomains, overrides, updateVersion, updateForce, pinDuration, pinClear, installRef, installDuration, installStatusCmd, installForce, exportSelector, exportOutput, exportFull, exportJsonl, registerConversationId, pluginAction, pluginAgent, pluginWithMcp, pluginSpec, pluginForce, pluginHome, acpCacheDir, acpCacheLog, acpCacheNoLog, acpCacheSession, sessionsSub, sessionsTarget, sessionsNoVacuum, sessionsApply, sessionsRestoreTarget, storageDays, storageVacuum, storageDryRun, storageSub, storageKeep, storageFrom, jsonOutput, doctorJson, doctorFix, packAction, packSpec, packProject, packForce } = parseArgs(process.argv.slice(2));
+    const { command, client, clientArgs, mitmDomains, overrides, updateVersion, updateForce, pinDuration, pinClear, installRef, installDuration, installStatusCmd, installForce, exportSelector, exportOutput, exportFull, exportJsonl, registerConversationId, pluginAction, serviceAction, pluginAgent, pluginWithMcp, pluginSpec, pluginForce, pluginHome, acpCacheDir, acpCacheLog, acpCacheNoLog, acpCacheSession, sessionsSub, sessionsTarget, sessionsNoVacuum, sessionsApply, sessionsRestoreTarget, storageDays, storageVacuum, storageDryRun, storageSub, storageKeep, storageFrom, jsonOutput, doctorJson, doctorFix, packAction, packSpec, packProject, packForce } = parseArgs(process.argv.slice(2));
     // -c/--config fail-fast: a bare NAME that resolves to a missing
     // <configDir>/NAME.json names the typo + the available siblings instead of
     // silently starting on an empty config (see paths.ts for path behavior).
@@ -846,6 +861,20 @@ export async function main(): Promise<void> {
     }
     if (command === "mcp") {
         runMcpStdio();
+        return;
+    }
+    if (command === "service") {
+        const operations = {
+            install: installProxyService,
+            status: proxyServiceStatus,
+            restart: restartProxyService,
+            enable: enableProxyService,
+            disable: disableProxyService,
+            remove: removeProxyService,
+        } as const;
+        const result = await operations[serviceAction!]();
+        process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+        if (!result.ok) process.exitCode = 1;
         return;
     }
     if (command === "plugin") {
@@ -913,7 +942,11 @@ export async function main(): Promise<void> {
                         spec = { kind: "version", value: parsed.value };
                     }
                 }
-                console.log(pluginInstall(pluginAgent!, { withMcp: pluginWithMcp, spec }));
+                console.log(
+                    pluginAgent === "codex"
+                        ? await codexInstallWithService()
+                        : pluginInstall(pluginAgent!, { withMcp: pluginWithMcp, spec }),
+                );
             } catch (error) {
                 console.error(`bili plugin: ${error instanceof Error ? error.message : String(error)}`);
                 process.exit(1);
@@ -923,7 +956,10 @@ export async function main(): Promise<void> {
         if (pluginAction === "remove") {
             try {
                 // #2155: best-effort note about still-open client windows.
-                const removed = pluginRemove(pluginAgent!);
+                const removed =
+                    pluginAgent === "codex"
+                        ? await codexRemoveWithService()
+                        : pluginRemove(pluginAgent!);
                 const warn = await warnActivePluginSessions(pluginAgent!);
                 console.log(warn === "" ? removed : removed + "\n" + warn);
             } catch (error) {

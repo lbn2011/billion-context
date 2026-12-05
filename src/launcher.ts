@@ -80,7 +80,7 @@ function selfDistFile(name: string): string {
     return path.join(selfPackageRoot(), "dist", name);
 }
 import { nonEmpty, resolvePiHome, resolveOmpHome, resolveDshHome, resolveCodexHome, resolveCodexEffectiveView, loadClientConfig, collectModelWindows, collectModelMaxOutputs, type ClientConfig, type CodexConfig, resolveOpencodeConfigFile, readOpencodeConfigRoot, opencodePluginBaseDir, type OpencodeConfig, type OpencodeProvider, type HermesConfig, type HermesProvider, qoderIsCnSite, QODER_DEFAULT_MODEL_HOSTS, resolveTraeHome, readTraeConfig, TRAE_DEFAULT_MODEL_HOSTS, JCODE_DEFAULT_MODEL_HOSTS, type TraeConfig, resolveKimiHome, readKimiConfig, parseKimiToml, KIMI_DEFAULT_MODEL_HOSTS, QWEN_DEFAULT_MODEL_HOSTS, type KimiConfig, type KimiProvider, readOpencodeProjectLayer, type OpencodeProjectLayer, readMcodeConfig, resolveMcodeInstallDir, MCODE_DEFAULT_MODEL_HOSTS, type McodeConfig, discoverAiderArgUrls, AIDER_DEFAULT_MODEL_HOSTS, COPILOT_DEFAULT_MODEL_HOSTS, AMP_DEFAULT_MODEL_HOSTS, CRUSH_DEFAULT_MODEL_HOSTS, ZED_DEFAULT_MODEL_HOSTS, readZedConfig, resolveGooseDirs, readGooseConfig, type GooseConfig, type GooseDirs } from "./client-config.js";
-import { loadRoutes, resolveConfiguredContextLimit, lookupContextLimit, resolveNativeAttachExternal, resolveNativeAttachLanePriority, resolveNativeAttachPolicy, resolveNativeAttachUrl, resolveMitmDomains, resolveNonHttpProviders, resolveRecordedMitmDomains, resolveRecordedPassthrough, type ProviderRoutes } from "./config.js";
+import { loadRoutes, configFileEpoch, resolveConfiguredContextLimit, lookupContextLimit, resolveNativeAttachExternal, resolveNativeAttachLanePriority, resolveNativeAttachPolicy, resolveNativeAttachUrl, resolveMitmDomains, resolveNonHttpProviders, resolveRecordedMitmDomains, resolveRecordedPassthrough, type ProviderRoutes } from "./config.js";
 import { discoverMitmDomains } from "./discover.js";
 import { contextFromRegistry } from "./registry.js";
 import { parseLauncherModelWindows, parseLauncherModelMaxOutputs } from "./server/context-window.js";
@@ -177,6 +177,12 @@ type BaseClientName = "claude" | "codex" | "pi" | "omp" | "opencode" | "hermes" 
 
 const HEALTH_PATH = "/__bili/health";
 const HEALTH_POLL_INTERVAL_MS = 200;
+/** #4566(c): bounded re-probe window for a BUSY candidate (TCP alive, health
+ *  silent — event loop saturated in a large fold). A saturated loop recovers
+ *  within seconds; waiting it out yields a REAL health answer (watchdog state
+ *  included) instead of freezing the blind BUSY verdict. A wedge that never
+ *  answers keeps today's BUSY semantics — the window only bounds the wait. */
+const BUSY_GRACE_MS = 5_000;
 // Env knobs (envMillis contract, #1365): large stores (whole-DB pre-bind open,
 // #4939) and two lanes sharing one index.db (write-lock contention on cold
 // start) have been observed exhausting the fixed budget, kill-spawn looping
@@ -368,6 +374,9 @@ export interface LauncherDeps {
     /** #3654: registry view behind serving-twin adoption after exit code 3
      *  (default: discoverLiveInstances, instance.ts). */
     listAdoptCandidates?: () => ProxyInstanceFile[];
+    /** #4566(c): override of the BUSY-candidate grace window (default
+     *  BUSY_GRACE_MS) — tests drive it against a fake clock. */
+    busyGraceMs?: number;
     /** #5955: graceful termination REQUEST for an escalated wedged holder —
      *  POSIX SIGTERM (a saturated-but-yielding loop can still drain); win32
      *  has no graceful node signal, so the default no-ops and the caller goes
@@ -3561,12 +3570,18 @@ const DSH_BARE_ENTRY = "billion-context";
  *  - the client scanner's CJS resolve anchors inside dsh's install tree and
  *    only reaches a global npm prefix through NODE_PATH, which the launcher
  *    seeds with the same dir. The shim is a minimal package.json carrying the
- *  `dsh.client` declaration the scanner reads plus two SYMLINKS into bili's
+ *  `dsh.client` declaration the scanner reads plus SYMLINKS into bili's
  *  live dist — an auto-update that moves dist self-heals on the next launch.
+ *
+ *  #7643: the shim MUST also carry the real bundle declaration (`dsh.bundle.patch`):
+ *  dsh resolves a selected bundle installation-anchor-first, so this DSH_HOME
+ *  copy shadows the profile's installed package. A client-only shim therefore
+ *  made dsh reject the selected bundle as `not-bundle` and skip its patch
+ *  layer. Mirroring the published manifest keeps the shadow a valid bundle.
  *  Returns false when nothing was written (existing shims stay untouched). */
-export function writeDshClientShimFiles(shimDir: string, hostBundle: string, clientBundle: string, version: string, gateBundle?: string): boolean {
+export function writeDshClientShimFiles(shimDir: string, hostBundle: string, clientBundle: string, version: string, bundlePatch: string, gateBundle?: string): boolean {
     try {
-        if (!fs.existsSync(hostBundle) || !fs.existsSync(clientBundle)) return false;
+        if (!fs.existsSync(hostBundle) || !fs.existsSync(clientBundle) || !fs.existsSync(bundlePatch)) return false;
         // #3662: the always-on gate entry rides the same shim (a dangling
         // symlink would break its load, so it joins only when present).
         const hasGate = gateBundle !== undefined && fs.existsSync(gateBundle);
@@ -3581,11 +3596,15 @@ export function writeDshClientShimFiles(shimDir: string, hostBundle: string, cli
                 version,
                 type: "module",
                 exports: exportsMap,
-                dsh: { client: { platform: "web" } },
+                dsh: {
+                    bundle: { patch: "./dsh.bundle.patch.yml" },
+                    client: { platform: "web" },
+                },
             })}\n`,
         );
         fs.symlinkSync(hostBundle, path.join(shimDir, "index.js"));
         fs.symlinkSync(clientBundle, path.join(shimDir, "bundle.js"));
+        fs.symlinkSync(bundlePatch, path.join(shimDir, "dsh.bundle.patch.yml"));
         if (hasGate) fs.symlinkSync(gateBundle, path.join(shimDir, "gate.js"));
         return true;
     } catch {
@@ -3604,7 +3623,7 @@ export function writeDshClientShim(dshHome: string): boolean {
     try {
         version = JSON.parse(fs.readFileSync(path.join(selfPackageRoot(), "package.json"), "utf8")).version ?? version;
     } catch {}
-    return writeDshClientShimFiles(path.join(dshHome, "node_modules", "billion-context"), hostBundle, clientBundle, version, selfDistFile("agent/dsh-compaction-gate.js"));
+    return writeDshClientShimFiles(path.join(dshHome, "node_modules", "billion-context"), hostBundle, clientBundle, version, path.join(selfPackageRoot(), "dsh.bundle.patch.yml"), selfDistFile("agent/dsh-compaction-gate.js"));
 }
 
 /** #1590: entry name for the launcher's --patch overlay. The BARE package
@@ -4056,7 +4075,13 @@ interface HealthInfo {
      *  gate compares it against OUR version — absent on pre-#3544 builds, in
      *  which case the generation is unverifiable and no rotation happens. */
     version?: string;
-    /** Responder's OS pid from /__bili/health. #1753: the spawn-wait
+    /** #4705: the resident's BOOT-time config-file content epoch (absent on
+     *  pre-#4705 builds → unknown, no warning). Diffed against our own
+     *  configFileEpoch() at attach: a mismatch means the user edited the config
+     *  while this helper was alive, so its process-level settings stay inert until
+     *  a shutdown+respawn. */
+    configEpoch?: string;
+    /** #1753: the spawn-wait
      *  fallback uses this to verify the healthy responder on the preferred
      *  port is the child WE spawned (and not a foreign proxy squatting it). */
     pid?: number;
@@ -4087,12 +4112,13 @@ async function fetchHealthInfoDefault(origin: string, opts?: { noKeepAlive?: boo
             ...(opts?.noKeepAlive ? { headers: { connection: "close" } } : {}),
         });
         if (!res.ok) return undefined;
-        const data = (await res.json()) as { ok?: boolean; instanceId?: string; version?: unknown; pid?: unknown; auxProxy?: unknown; auxProxySource?: unknown; watchdog?: unknown };
+        const data = (await res.json()) as { ok?: boolean; instanceId?: string; version?: unknown; pid?: unknown; auxProxy?: unknown; auxProxySource?: unknown; configEpoch?: unknown; watchdog?: unknown };
         const info: HealthInfo = { ok: Boolean(data.ok), instanceId: typeof data.instanceId === "string" ? data.instanceId : undefined };
         if (typeof data.version === "string") info.version = data.version;
         if (typeof data.pid === "number") info.pid = data.pid;
         if (typeof data.auxProxy === "string" && data.auxProxy.length > 0) info.auxProxy = data.auxProxy;
         if (typeof data.auxProxySource === "string" && data.auxProxySource.length > 0) info.auxProxySource = data.auxProxySource;
+        if (typeof data.configEpoch === "string") info.configEpoch = data.configEpoch;
         if (data.watchdog && typeof data.watchdog === "object" && typeof (data.watchdog as { armed?: unknown }).armed === "boolean") {
             const wd = data.watchdog as { armed: boolean; watchers?: unknown };
             const watchers = Array.isArray(wd.watchers) ? wd.watchers.filter((w): w is number => typeof w === "number") : undefined;
@@ -4260,17 +4286,43 @@ function instanceCompatible(inst: ProxyInstanceFile, opts: LaunchOptions, codeFi
     return instanceShapeMismatch(inst, opts, foreignLanes);
 }
 
+/** #4705: attaching REUSES the resident's boot-time config — process-level opts
+ *  are cached from loadOptions() and never re-read, so a disk edit made while the
+ *  helper was alive stays inert until a shutdown+respawn. The resident's boot
+ *  epoch (health.configEpoch) vs our current one says whether the user's latest
+ *  edit is being shadowed. Returns an actionable warning, or undefined when there's
+ *  nothing to report: resident epoch absent (pre-#4705 build — unknown, not a
+ *  false positive), either side blank ("" sentinel — defensive; the live
+ *  configFileEpoch() never yields blank), or the two agree. */
+export function attachConfigDriftNote(residentEpoch: string | undefined, currentEpoch: string): string | undefined {
+    if (residentEpoch === undefined || residentEpoch === "" || currentEpoch === "") return undefined;
+    if (residentEpoch === currentEpoch) return undefined;
+    return "attached helper is serving STALE config — you edited your config file (billion-context.json or your BILI_CONFIG_FILE / -c target) after this helper started, so process-level settings (compress.*, providers table, subagentSplit, modelContextLimit, …) are NOT applied yet. Fix: stop this helper (POST /__bili/shutdown) and let the host respawn it, or save the config from the bili panel.";
+}
+
 /** #1232: every healthy live instance — not just the last writer of the
  *  single proxy-origin file. With per-lane proxies (#1225/#1231) that file
  *  points at whichever instance registered LAST, which may be another
  *  client's, so the attach decision unions the file view with the
  *  multi-instance registry (every instance self-registers on startup) and
  *  health-probes each candidate in parallel. */
+/** #4566(c): bounded re-probe config for BUSY candidates. `eligible` scopes
+ *  the wait to candidates THIS launch could attach to (compatible, own lane /
+ *  user zone / attachExternal, port policy) — an unrelated lane's saturated
+ *  proxy must not stall our bring-up. */
+interface BusyProbeConfig {
+    ms?: number;
+    now?: () => number;
+    sleep?: (ms: number) => Promise<void>;
+    eligible?: (inst: ProxyInstanceFile) => boolean;
+}
+
 async function probeLiveInstances(
     readInstance: () => ProxyInstanceFile | { origin: string } | undefined,
     fetchHealthInfo: (origin: string) => Promise<HealthInfo | undefined>,
     diag?: (msg: string) => void,
     isConnectable: (origin: string) => Promise<boolean> = tcpConnectable,
+    busy?: BusyProbeConfig,
 ): Promise<Array<{ inst: ProxyInstanceFile; health: HealthInfo | undefined }>> {
     const seen = new Map<string, ProxyInstanceFile>();
     const inst = readInstance();
@@ -4279,7 +4331,7 @@ async function probeLiveInstances(
     const checked = await Promise.all(
         [...seen.values()].map(async (c): Promise<{ inst: ProxyInstanceFile; health: HealthInfo | undefined } | undefined> => {
             if (!isPidAlive(c.pid)) { diag?.(`native-attach: drop ${c.origin} (pid ${c.pid}): owner process gone`); return undefined; }
-            const health = await fetchHealthInfo(c.origin);
+            let health = await fetchHealthInfo(c.origin);
             if (!health || !health.ok) {
                 // #3654: a refused connection and a saturated event loop both
                 // fail this probe — tell them apart in the log: connect-but-
@@ -4293,13 +4345,40 @@ async function probeLiveInstances(
                 // call, on lifecycle evidence. An ANSWERED probe that reports
                 // not-ok (instance draining) stays dropped.
                 if (health === undefined && (await isConnectable(c.origin))) {
-                    diag?.(`native-attach: keep ${c.origin} (pid ${c.pid}): health probe failed but TCP connect succeeded — instance is BUSY (event loop saturated), not dead (#3654/#4811)`);
-                    return { inst: c, health: undefined };
+                    // #4566(c): a saturated event loop recovers within seconds —
+                    // give an attach-eligible candidate a bounded chance to
+                    // answer before freezing the verdict. An answer during the
+                    // window falls through to the regular gates below with REAL
+                    // data (watchdog state included) instead of the blind BUSY
+                    // bypass; silence keeps today's BUSY semantics unchanged.
+                    if (busy !== undefined && busy.eligible?.(c) !== false) {
+                        const nowFn = busy.now ?? Date.now;
+                        const sleepFn = busy.sleep ?? ((ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms)));
+                        const deadline = nowFn() + (busy.ms ?? BUSY_GRACE_MS);
+                        while (nowFn() < deadline) {
+                            await sleepFn(HEALTH_POLL_INTERVAL_MS);
+                            const again = await fetchHealthInfo(c.origin);
+                            if (again !== undefined) { health = again; break; }
+                        }
+                        if (health === undefined && !(await isConnectable(c.origin))) {
+                            diag?.(`native-attach: drop ${c.origin} (pid ${c.pid}): died while silent — dead, not BUSY (#4566/#3654)`);
+                            return undefined;
+                        }
+                    }
+                    if (health !== undefined && !health.ok) {
+                        diag?.(`native-attach: drop ${c.origin} (pid ${c.pid}): health probe answered but reports not-ok`);
+                        return undefined;
+                    }
+                    if (health === undefined) {
+                        diag?.(`native-attach: keep ${c.origin} (pid ${c.pid}): health probe failed but TCP connect succeeded — instance is BUSY (event loop saturated), not dead (#3654/#4811)`);
+                        return { inst: c, health };
+                    }
+                } else {
+                    diag?.(health === undefined
+                        ? `native-attach: drop ${c.origin} (pid ${c.pid}): health probe failed`
+                        : `native-attach: drop ${c.origin} (pid ${c.pid}): health probe answered but reports not-ok`);
+                    return undefined;
                 }
-                diag?.(health === undefined
-                    ? `native-attach: drop ${c.origin} (pid ${c.pid}): health probe failed`
-                    : `native-attach: drop ${c.origin} (pid ${c.pid}): health probe answered but reports not-ok`);
-                return undefined;
             }
             if (health.instanceId !== undefined && health.instanceId !== c.instanceId) { diag?.(`native-attach: drop ${c.origin} (pid ${c.pid}): instance id mismatch (${c.instanceId} vs ${health.instanceId})`); return undefined; }
             return { inst: c, health };
@@ -5805,12 +5884,30 @@ export async function ensureProxyRunning(
     // candidates come from every live registry entry, not only the last
     // writer of the single proxy-origin file (that pointer can belong to
     // another client's per-lane proxy).
-    const probed = await probeLiveInstances(readInstance, fetchHealthInfo, attachDiag, deps?.isConnectable ?? tcpConnectable);
+    // #4566(c): only candidates THIS launch could attach to are worth waiting
+    // out — same predicate family as pickAttachable's BUSY branch (compatible,
+    // port policy, own lane / user zone / attachExternal).
+    const probed = await probeLiveInstances(readInstance, fetchHealthInfo, attachDiag, deps?.isConnectable ?? tcpConnectable, {
+        ms: deps?.busyGraceMs,
+        now,
+        sleep: sleepImpl,
+        eligible: (inst) =>
+            instanceCompatible(inst, opts, codeFingerprint, foreignLanes) === undefined
+            && !(opts.strictPort && inst.port !== opts.port)
+            && ((opts.lane !== undefined && inst.lane === opts.lane) || attachExternal || isUserZoneInstance(inst)),
+    });
     const existing = pickAttachable(probed, opts, codeFingerprint, attachExternal, attachPolicy, attachUrl, refusedLog, attachDiag, foreignLanes);
     if (existing) {
         // strictPort (#964) is enforced inside pickAttachable: the client
         // dials a STATIC url — attaching to a healthy proxy on a DIFFERENT
         // port would strand every request.
+        // #4705: this attach REUSES the resident's boot-time config — if the user
+        // edited the config file since this helper started, the new values are inert
+        // until a shutdown+respawn. Say so loudly instead of letting the edit read
+        // as "broken". The resident's boot epoch rides on its health probe.
+        const residentHealth = probed.find((c) => c.inst.origin === existing.origin)?.health;
+        const driftNote = attachConfigDriftNote(residentHealth?.configEpoch, configFileEpoch());
+        if (driftNote) attachDiag(driftNote);
         return attachTo(existing);
     }
     // #5103: an explicit attachUrl target that discovery FOUND but every gate
@@ -5991,7 +6088,36 @@ export async function ensureProxyRunning(
         : zoneLane !== undefined
           ? preferredPort(zoneLane)
           : await pickEphemeralPort(opts.host);
-    const settleZonePort = (settled: number): void => {
+    // #4566 (A1, owner decision 2026-10-26): the sticky zone pointer must not
+    // move under a LIVE same-lane bili. When our child had to ladder ABOVE the
+    // preferred port because a same-lane instance still serves it (a different
+    // build after a dist change / auto-update), recording the laddered port
+    // would strand every host pinned to the old origin AND split the sessions
+    // dir across two writers (#3923/#3959). The holder keeps serving until it
+    // exits (the stack restarts it once idle); the freed port is reclaimed —
+    // and the record converges back — by the next launch. A wedged holder
+    // (TCP alive, health silent, live pid) is protected too: busy ≠ dead
+    // (#3654); moving the lane around it ratchets the port forever, so the log
+    // names the pid to kill instead.
+    const zoneHoldCheck = async (settled: number): Promise<boolean> => {
+        if (zoneLane === undefined || settled <= port) return false;
+        const preferredOrigin = proxyOrigin(opts.host, port);
+        const marker = listRegistry().find((e) => e.port === port && e.lane === zoneLane && e.instanceId !== "" && isPidAlive(e.pid));
+        if (marker === undefined) return false;
+        const info = await fetchHealthInfo(preferredOrigin);
+        if (info?.ok && (info.pid === undefined || info.pid === marker.pid)) {
+            attachDiag(`[zone] lane "${zoneLane}" keeps sticky port ${port} — same-lane instance ${marker.instanceId.slice(0, 8)} (pid ${marker.pid}) still serves it; laddered port ${settled} is NOT recorded, the pointer converges when the holder exits (#4566)`);
+            return true;
+        }
+        if (await (deps?.isConnectable ?? tcpConnectable)(preferredOrigin)) {
+            attachDiag(`[zone] lane "${zoneLane}" keeps sticky port ${port} — same-lane instance ${marker.instanceId.slice(0, 8)} (pid ${marker.pid}) answers TCP but never /__bili/health (BUSY/wedged #3654); laddered port ${settled} is NOT recorded — kill ${marker.pid} to reclaim the port (#4566)`);
+            console.error(`bili: lane "${zoneLane}"'s sticky port ${port} is held by an unresponsive same-lane proxy (pid ${marker.pid}) — new launches land on ${settled} without moving the record; kill ${marker.pid} to reclaim ${port} (#4566)`);
+            return true;
+        }
+        return false;
+    };
+    const settleZonePort = async (settled: number): Promise<void> => {
+        if (await zoneHoldCheck(settled)) return;
         if (zoneLane !== undefined) (deps?.writeZonePort ?? writeZonePort)(zoneLane, settled);
     };
     if (!script) throw new Error("bili: cannot resolve launcher script path");
@@ -6042,6 +6168,23 @@ export async function ensureProxyRunning(
         // "child exited (code 0)" without the runtime path forced users to
         // guess WHICH program was actually spawned.
         const runtime = deps.nodeRuntime ?? resolveNodeRuntime();
+        // #4125: the port log is SHARED across spawns (append fd, size-based
+        // rotation only) — a zero-output failed child used to leave the
+        // PREVIOUS spawn's content behind, and every quoted sample misattributed
+        // it (observed: a week-old EADDRINUSE line quoted as the current
+        // failure's evidence). The header marks where THIS spawn's segment
+        // starts; advance spawnLogOffset past it so "N bytes since this spawn"
+        // counts only the child's own output (the header is launcher-written,
+        // not child output). Published BEFORE the spawn — like #707's starting
+        // marker — because a spawned child can write before a post-spawn
+        // append lands, which would push its earliest bytes (crash tails,
+        // listen lines) below the offset into "previous spawn" territory.
+        // childPid stays off the header (unknown pre-spawn); the child names
+        // itself in its own pid-tagged listen line (#4994).
+        try {
+            fs.appendFileSync(logPath, `\n=== bili spawn ${new Date(now()).toISOString()} launcherPid=${process.pid} port=${port} ===\n`);
+            spawnLogOffset = fs.statSync(logPath).size;
+        } catch { /* diagnostics only */ }
         try {
             child = spawnImpl(
                 runtime,
@@ -6099,6 +6242,9 @@ export async function ensureProxyRunning(
         // #1753: announce a healthy-but-foreign responder on the preferred port
         // at most once — silence would hide exactly the misroute this fix closes.
         let squatterAnnounced = false;
+        // #4125: same discipline for the PRIMARY settle branches (launchToken /
+        // registry-by-pid) — announce a contested claimed origin at most once.
+        let contestedAnnounced = false;
         child.on?.("exit", (...rest: unknown[]) => {
             childExit = {
                 code: typeof rest[0] === "number" ? rest[0] : null,
@@ -6212,21 +6358,17 @@ export async function ensureProxyRunning(
         const logTail = (): string => {
             try {
                 const size = fs.statSync(logPath).size;
-                // "0 bytes" alone cannot tell "child wrote nothing" from "output
+                // #4125/#4811: report bytes SINCE THIS SPAWN, not the whole
+                // shared file — a zero-output failed child must not be
+                // described by (or quoted from) a previous spawn's content.
+                // "0" still cannot tell "child wrote nothing" from "output
                 // rotated away" (rotatePortLogIfNeeded renames to .old before
                 // the fd is opened) — say which when the rotated half exists.
-                // Same honesty when the child appended NOTHING to a non-empty
-                // file: the bytes on disk then belong to an EARLIER spawn, and
-                // quoting them as this child's head is exactly the #4811
-                // misdirection (a shrunken file means rotation under us — the
-                // bytes left ARE ours, so the tail sample stands). The .old
-                // guard keeps that claim honest: if a rotation happened, the
-                // captured offset is untrustworthy and the sample path applies.
-                const rotatedFile = fs.existsSync(`${logPath}.old`);
-                const rotated = rotatedFile ? `; earlier output rotated to ${logPath}.old` : "";
-                if (size === 0) return `, ${size} bytes — EMPTY, the child produced no output of its own${rotated}`;
-                if (size === spawnLogOffset && !rotatedFile) return `, ${size} bytes — this child appended nothing of its own (earlier content stays on disk until rotation)`;
-                return `, ${size} bytes${rotated}${logHeadSample()}${logTailSample()}`;
+                const own = Math.max(0, size - spawnLogOffset);
+                const rotated = fs.existsSync(`${logPath}.old`) ? `; earlier output rotated to ${logPath}.old` : "";
+                return own <= 0
+                    ? `, ${own} bytes since this spawn — EMPTY, the child produced no output of its own (any earlier content in this shared file belongs to previous spawns)${rotated}`
+                    : `, ${own} bytes since this spawn${rotated}${logHeadSample()}${logTailSample()}`;
             } catch {
                 return "";
             }
@@ -6278,6 +6420,30 @@ export async function ensureProxyRunning(
             return { text: `last health probe failed with ${d}`, selfHealthy: false };
         };
 
+        // #4125: capture WHAT the planned port was doing at SPAWN time. The
+        // failure-time diagnosis (diagnosePort) only sees the END state; the
+        // start state separates "predecessor still draining/exiting on the
+        // port" from "child wedged on something unrelated" (e.g. a storage lock
+        // left by a forced exit) — the two read identically at the end, and in
+        // the field case the end state was plain ECONNREFUSED while the real
+        // story was the start state.
+        const initialPortNote = await (async (): Promise<string> => {
+            const origin = proxyOrigin(opts.host, port);
+            let info: HealthInfo | undefined;
+            let det: ProbeOutcome = { ok: false, detail: "probe error" };
+            try {
+                const [i, d] = await Promise.all([fetchHealthInfo(origin), fetchDetail(healthUrl(origin))]);
+                info = i;
+                det = d;
+            } catch { /* observability only — keep the generic clause */ }
+            if (info?.ok) return `healthy bili instance${info.pid !== undefined ? ` (pid ${info.pid})` : ""}`;
+            if (det.ok) return "foreign HTTP answer";
+            const d = det.detail ?? "unknown error";
+            if (/^(ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENETUNREACH|EPIPE)$/i.test(d)) return "nothing listening";
+            if (/^HTTP \d{3}$/.test(d)) return `${d} answer`;
+            if (/^timeout after \d+ms$/i.test(d) && (await (deps.isConnectable ?? tcpConnectable)(origin))) return "busy (TCP up, no health answer)";
+            return `probe failed (${d})`;
+        })();
         const deadline = now() + SPAWN_BUDGET_MS;
         // #2187: announce the phase boundary once — a live child past the
         // initial window is still being waited for, and the log is the only
@@ -6288,19 +6454,34 @@ export async function ensureProxyRunning(
             if (!slowStartNoticed && now() >= deadline - SLOW_START_GRACE_MS) {
                 slowStartNoticed = true;
                 console.error(
-                    `bili: spawned proxy not healthy after ${SPAWN_WAIT_MS}ms — child pid ${child.pid ?? "?"} is still starting up; extending wait to ${SPAWN_BUDGET_MS}ms total (${(await diagnosePort(true)).text}) (log: ${logPath}${logTail()})`,
+                    `bili: spawned proxy not healthy after ${SPAWN_WAIT_MS}ms — child pid ${child.pid ?? "?"} is still starting up; extending wait to ${SPAWN_BUDGET_MS}ms total (${(await diagnosePort(true)).text}; at spawn: ${initialPortNote}) (log: ${logPath}${logTail()})`,
                 );
             }
             await sleepImpl(HEALTH_POLL_INTERVAL_MS);
             const inst = readInstance();
             if (isProxyInstanceFile(inst) && inst.launchToken === launchToken) {
-                if (await probeHealth(inst.origin, fetchImpl)) {
+                // #4125: the same identity discipline as the preferred-port
+                // fallback below — a healthy answer at the origin the child
+                // CLAIMED is proof of our child only while it does not positively
+                // name a different pid. A foreign responder that took over that
+                // address must not be exported to the client as ours (one writer
+                // per copy, #991/#1225); absent pid info keeps legacy semantics.
+                const claimed = await fetchHealthInfo(inst.origin);
+                const healthy = claimed?.ok ?? (await probeHealth(inst.origin, fetchImpl));
+                if (healthy && (claimed?.pid === undefined || child.pid === undefined || claimed.pid === child.pid)) {
                     // #1660: settle the lane's sticky record on the port the
                     // child actually bound (preferred or laddered) so every
-                    // later launch of this lane tries it first.
-                    settleZonePort(inst.port);
+                    // later launch of this lane tries it first. #4566: a live
+                    // same-lane holder on the preferred port keeps the pointer.
+                    await settleZonePort(inst.port);
                     startOwnerHeartbeat(inst.origin, watchPid);
                     return { origin: inst.origin, port: inst.port, child, logPath };
+                }
+                if (healthy && claimed?.pid !== undefined && child.pid !== undefined && !contestedAnnounced) {
+                    contestedAnnounced = true;
+                    attachDiag(
+                        `bili: ${inst.origin} answers health (pid ${claimed.pid}) but this launcher's child is pid ${child.pid} — refusing to claim a contested origin (#4125)`,
+                    );
                 }
                 continue;
             }
@@ -6314,10 +6495,24 @@ export async function ensureProxyRunning(
             // the preferred-port fallback below, minus the port assumption.
             if (child.pid !== undefined) {
                 const mine = listRegistry().find((e) => e.pid === child.pid);
-                if (mine && mine.origin !== "" && (await probeHealth(mine.origin, fetchImpl))) {
-                    settleZonePort(mine.port);
-                    startOwnerHeartbeat(mine.origin, watchPid);
-                    return { origin: mine.origin, port: mine.port, child, logPath };
+                // #4125: same contested-origin discipline as the launchToken
+                // branch above — the registry record vouches for the pid, but a
+                // healthy answer at that origin naming a DIFFERENT pid is a
+                // foreign responder, not our child.
+                if (mine && mine.origin !== "") {
+                    const claimed = await fetchHealthInfo(mine.origin);
+                    const healthy = claimed?.ok ?? (await probeHealth(mine.origin, fetchImpl));
+                    if (healthy && (claimed?.pid === undefined || claimed.pid === child.pid)) {
+                        await settleZonePort(mine.port);
+                        startOwnerHeartbeat(mine.origin, watchPid);
+                        return { origin: mine.origin, port: mine.port, child, logPath };
+                    }
+                    if (healthy && claimed?.pid !== undefined && !contestedAnnounced) {
+                        contestedAnnounced = true;
+                        attachDiag(
+                            `bili: ${mine.origin} answers health (pid ${claimed.pid}) but this launcher's child is pid ${child.pid} — refusing to claim a contested origin (#4125)`,
+                        );
+                    }
                 }
             }
             // Fallback for a child that cannot write the instance file (broken
@@ -6337,7 +6532,7 @@ export async function ensureProxyRunning(
                 const preferredOrigin = proxyOrigin(opts.host, port);
                 const info = await fetchHealthInfo(preferredOrigin);
                 if (info?.ok && child.pid !== undefined && info.pid === child.pid) {
-                    settleZonePort(port);
+                    await settleZonePort(port);
                     startOwnerHeartbeat(preferredOrigin, watchPid);
                     return { origin: preferredOrigin, port, child, logPath };
                 }
@@ -6439,7 +6634,7 @@ export async function ensureProxyRunning(
             const detail = childExit.code !== null
                 ? `code ${childExit.code}${childExit.code === TWIN_ADOPT_EXIT_CODE ? " (twin-collision signal)" : ""}`
                 : childExit.signal ? `signal ${childExit.signal}` : "unknown reason";
-            throw new Error(`bili: proxy child exited before becoming healthy (${detail}) — ${(await diagnosePort(false)).text} (runtime: ${runtime}) (log: ${logPath}${logTail()})${failureHint()}`);
+            throw new Error(`bili: proxy child exited before becoming healthy (${detail}) — ${(await diagnosePort(false)).text} (at spawn: ${initialPortNote}) (runtime: ${runtime}) (log: ${logPath}${logTail()})${failureHint()}`);
         }
         // #4994: where THIS child says it bound, parsed from its own log
         // segment ([spawnLogOffset..end] — no other spawn's lines can answer;
@@ -6492,7 +6687,7 @@ export async function ensureProxyRunning(
             // Rung 1: the preferred port answers healthy with OUR child's pid —
             // the same identity proof the stale-record fallback trusts per-poll,
             // reached here because clobbered records starved it for the budget.
-            settleZonePort(port);
+            await settleZonePort(port);
             startOwnerHeartbeat(proxyOrigin(opts.host, port), watchPid);
             attachDiag(`bili: adopting our own healthy child (pid ${child.pid}) at ${proxyOrigin(opts.host, port)} after ${SPAWN_BUDGET_MS}ms — the instance handshake never matched but the health probe proves this child serves the port; keeping it instead of killing (#4994)`);
             return { origin: proxyOrigin(opts.host, port), port, child, logPath };
@@ -6504,7 +6699,7 @@ export async function ensureProxyRunning(
         if (bound) {
             const info = await fetchHealthInfo(bound.origin);
             if (info?.ok && info.pid === child.pid) {
-                settleZonePort(bound.port);
+                await settleZonePort(bound.port);
                 startOwnerHeartbeat(bound.origin, watchPid);
                 attachDiag(`bili: adopting our own healthy child (pid ${child.pid}) at ${bound.origin} after ${SPAWN_BUDGET_MS}ms — it bound ${bound.port} per its own listen line and answers health under our pid; keeping it instead of killing (#4994)`);
                 return { origin: bound.origin, port: bound.port, child, logPath };
@@ -6512,9 +6707,9 @@ export async function ensureProxyRunning(
         }
         killAbandonedChild(child);
         console.error(
-            `bili: killed spawned proxy (pid ${child.pid ?? "?"}) after ${SPAWN_BUDGET_MS}ms without health — ${diagnosis.text} (log: ${logPath}${logTail()})`,
+            `bili: killed spawned proxy (pid ${child.pid ?? "?"}) after ${SPAWN_BUDGET_MS}ms without health — ${diagnosis.text} (at spawn: ${initialPortNote}) (log: ${logPath}${logTail()})`,
         );
-        throw new Error(`bili: proxy did not become healthy within ${SPAWN_BUDGET_MS}ms — ${diagnosis.text} (runtime: ${runtime}) (log: ${logPath}${logTail()})${failureHint()}`);
+        throw new Error(`bili: proxy did not become healthy within ${SPAWN_BUDGET_MS}ms — ${diagnosis.text} (at spawn: ${initialPortNote}) (runtime: ${runtime}) (log: ${logPath}${logTail()})${failureHint()}`);
     } finally {
         if (claimed) clearStartingMarker(launchToken);
     }
@@ -7419,7 +7614,7 @@ export async function runLaunch(params: RunLaunchParams, deps: LauncherDeps = {}
         const usesProxyEnv = routes.httpsDomains.length > 0 || routes.httpEnvRoutes.length > 0;
         env = usesProxyEnv ? stripInheritedProxy(process.env) : stripInternalLauncherChannels(process.env);
         env.BILLION_CONTEXT_PROXY = origin;
-        env.DEEPSEEK_BASE_URL = wrapUpstream(origin, "https://api.deepseek.com");
+        env.DEEPSEEK_BASE_URL = wrapUpstream(origin, "https://api.deepseek.com/anthropic");
         if (usesProxyEnv) {
             const caBundle = resolveCombinedCaPath(process.env);
             env.HTTPS_PROXY = origin;

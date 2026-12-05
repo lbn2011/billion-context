@@ -71,6 +71,10 @@ export const LIVE_FILES = [
     // servers; every socket is listen(0), spawns are mocked, so the zone band
     // is belt-and-braces like #3890's — the entry is for the tripwire
     "tests/issue4811-dsh-busy-drop-selfheal.test.ts",
+    // #4936: spawns one-shot migrate-storage.ts children (no listening
+    // sockets — the unreachable-DSN gate tests never connect); tripwire-only
+    // entry like #3890's
+    "tests/storage-migrate-script.test.ts",
     // #4977: spawns real CLI children against listen(0) ports (zombie holds
     // the port; the ghost row binds it); zone band is belt-and-braces like
     // #4341's — the entry is for the SPAWN_RE tripwire
@@ -110,6 +114,11 @@ export const LIVE_FILES = [
     // #4612: spawns an idle node child as the "other live process" fixture;
     // binds no ports, mkdtemp-isolated per test
     "tests/issue4612-gc-online-guard.test.ts",
+    // #4566 part 2: settleZonePort/ensureProxyRunning rows drive a fully
+    // simulated world (mocked SpawnFn, temp zone file, squatted-port set);
+    // the only real spawn is spawnSync(node -e "") for a pid probe, so no
+    // zone band is needed — the entry is for the tripwire
+    "tests/issue4566-lane-port-sticky.test.ts",
     // #5487: spawns a one-shot sealer child (process.execPath) against its own
     // mkdtemp dir to exercise concurrent sealing; no sockets are bound, so no
     // zone port band is needed — the entry is for the SPAWN_RE tripwire alone
@@ -177,6 +186,21 @@ export const LIVE_FILES = [
     // children SIGKILL'd in t.after, so the zone band is irrelevant — the
     // entry is for the SPAWN_RE tripwire alone, like #5046/#4612.
     "tests/issue8167-lock-lifecycle.test.ts",
+    // MCP stdio children talk only to each case's listen(0) HTTP fixture;
+    // teardown reaps each child and closes its listener. No shared port or state.
+    "tests/mcp-initialize-metadata.test.ts",
+    // #6987: spawnSyncs one bare node child (--import tsx) that arms the real
+    // background quick_check (child-process scan) on a per-run mkdtemp fixture
+    // DB and process.exit()s mid-scan; the spawn is synchronous (blocks the
+    // shard runner while it runs), the child binds no port and does no network
+    // I/O, so no zone band is needed — the entry is for the tripwire alone,
+    // like #3890/#5114/#5940
+    "tests/issue6987-quickcheck-shutdown.test.ts",
+    // #4125: children, HTTP probes and the clock are injected; no real process
+    // or socket is created. The fixed 47891 port is only a temp log-file key,
+    // with cleanup between cases. Registration is for the SPAWN_RE comment hit;
+    // concurrency reviewed (#1248), and appending preserves existing zone slots.
+    "tests/issue4125-spawn-log-segment.test.ts",
 ];
 
 /** Band width per live file: the zone ladder drifts +1 per EADDRINUSE retry;

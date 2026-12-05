@@ -562,6 +562,17 @@ export function gcSettings(): GcSettings {
     };
 }
 
+// --- abuse audit lane (#2504; both switches default OFF) ---
+
+/** BILI_AUDIT_OFFLINE_ENABLED > audit.offline.enabled > false. Switch A of
+ *  the #2504 audit lane: metrics-only offline re-review of persisted session
+ *  files (boot scan + loopback admin readout). No alerts, no model calls. */
+export function auditOfflineEnabled(): boolean {
+    const envRaw = process.env.BILI_AUDIT_OFFLINE_ENABLED;
+    if (envRaw !== undefined) return envRaw === "1" || envRaw === "true";
+    return loadConfigFile().audit?.offline?.enabled === true;
+}
+
 // --- updater (was BILI_UPDATE_REGISTRY / BILI_UPDATE_CHECK_INTERVAL_MS env-only) ---
 
 /** BILI_UPDATE_REGISTRY > update.registry > undefined (caller applies normalizeRegistryBase). */
@@ -693,6 +704,24 @@ export function dshContextTabLabel(): string | undefined {
     const f = loadConfigFile().dsh?.contextTabLabel;
     const s = typeof f === "string" ? f.trim() : "";
     return s.length > 0 ? s : undefined;
+}
+
+/** BILI_DSH_KEEP_COMMAND_COMPACT > dsh.keepCommandCompact > false (#4872).
+ *  When ON, the #3354 load-time overlay disables ONLY
+ *  @deepseek-ai/dsh-compaction-basic and leaves
+ *  @deepseek-ai/dsh-command-compact armed: the explicit /compact command
+ *  survives, so third-party plugins bridging through the DSH-official
+ *  ctx.commands.find(agent, "compact") path keep working while bili owns
+ *  compression. A /compact-triggered compaction call still passes the #1729
+ *  wire guard — answered locally by #3733 authored compaction when the
+ *  session holds active blocks, refused otherwise — so no checkpoint lands
+ *  outside bili's knowledge. Default OFF = today's both-packages rule.
+ *  Resolved once at bili-native activation; changing it takes effect on the
+ *  next host restart (plugin-mode convention). */
+export function dshKeepCommandCompactEnabled(): boolean {
+    const envRaw = process.env.BILI_DSH_KEEP_COMMAND_COMPACT;
+    if (envRaw !== undefined) return !(envRaw.trim() === "0" || envRaw.trim().toLowerCase() === "false");
+    return loadConfigFile().dsh?.keepCommandCompact === true;
 }
 
 type PluginBypassOverride = "auto" | "on" | "off";

@@ -39,7 +39,7 @@ import type { Pool, PoolConnection, PoolOptions } from "mysql2/promise";
 import { mkdirSync, appendFileSync, readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { log as loggerLog } from "../logger.js";
-import { sha256Hex, rewriteArchiveLog, validateExtKey, serializeExtValue, assertKvValueSize } from "./store.js";
+import { sha256Hex, rewriteArchiveLog, validateExtKey, serializeExtValue, casRefOf, makeCasRef, EXT_VALUE_MAX_BYTES, assertKvValueSize } from "./store.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { identityOfStoredContent } from "./identity.js";
 import type { MessageContentStore } from "acp-kernel";
@@ -675,7 +675,15 @@ export class MysqlBackend implements StorageBackend {
     /** Atomic refcount-aware CAS insert-or-bump. */
     private async putContent(c: PoolConnection | Pool, content: string, precomputedHash?: string): Promise<string> {
         const bytes = Buffer.from(content, "utf8");
-        const hash = precomputedHash ?? sha256Hex(bytes);
+        // #7335: verify the caller-supplied digest against the bytes — the CAS
+        // key is what every reader resolves by, so a mismatched pair poisons
+        // the store (sqlite twin has the same guard).
+        const hash = sha256Hex(bytes);
+        if (precomputedHash !== undefined && precomputedHash !== hash) {
+            throw new Error(
+                `content CAS digest mismatch: caller supplied ${precomputedHash} but ${bytes.byteLength} bytes hash to ${hash} — refusing to persist an unverified row`,
+            );
+        }
         await c.query(
             "INSERT INTO content (hash, byte_len, refcount, algo, bytes) VALUES (?, ?, 1, 'sha256', ?) " +
                 "ON DUPLICATE KEY UPDATE refcount = refcount + 1",
@@ -798,6 +806,16 @@ export class MysqlBackend implements StorageBackend {
             // assignments left-to-right: inspect the OLD parent for the fork
             // point before assigning the parent, or first-time lineage loses
             // its fork point. Later metadata cannot reparent a cloned child.
+            // #5597-C: the orphan-journal generation must be read BEFORE the
+            // upsert overwrites metadata_json — after the write the surviving
+            // row already carries the incoming value and the clear never
+            // registers. Same transaction, same row, so this cannot race.
+            const [priorMetaRows] = (await c.query("SELECT metadata_json FROM sessions WHERE session_id = ?", [
+                s.sessionId,
+            ])) as unknown as Row[][];
+            const priorOrphanJournalGeneration = this.storedOrphanJournalGeneration(
+                priorMetaRows.length > 0 ? str(priorMetaRows[0].metadata_json) : null,
+            );
             await c.query(
                 `INSERT INTO sessions (session_id, parent_session_id, fork_point_seq, protocol, label, title, host_title, namespace, origin,
                    status, created_at, updated_at, next_block_id, next_run_id,
@@ -853,7 +871,15 @@ export class MysqlBackend implements StorageBackend {
             );
             // #6785 step 7: orphans ride the orphan_blocks table (the column
             // merges + migrates once, then retires) — same as the sqlite leg.
-            await this.applyOrphanBlocksOn(c, s.sessionId, s.orphansJson ?? null);
+            // #5597-C: an authoritative clear (generation bump) drops this
+            // session's journal rows before the merge.
+            await this.applyOrphanBlocksOn(
+                c,
+                s.sessionId,
+                s.orphansJson ?? null,
+                priorOrphanJournalGeneration,
+                input.orphanJournalGeneration ?? 0,
+            );
             // #6785 step 8: row-backed kstate fields (state_fields table).
             await this.applyStateFieldsOn(c, s.sessionId, input.stateFields ?? {});
             const batchTs = Date.now(); // #4313: one sample per save batch
@@ -1409,15 +1435,46 @@ export class MysqlBackend implements StorageBackend {
             }
             // #6785 step 7: the reaped-block journal lives in orphan_blocks
             // now (same merge semantics as the column did — incoming wins on
-            // key collision, trimmed entries survive).
-            await this.applyOrphanBlocksOn(c, sessionId, orphanContents.size > 0 ? JSON.stringify(Object.fromEntries(orphanContents)) : null);
+            // key collision, trimmed entries survive). #5597-C: a reap is not
+            // an authoritative clear, so both generations stay 0.
+            await this.applyOrphanBlocksOn(
+                c,
+                sessionId,
+                orphanContents.size > 0 ? JSON.stringify(Object.fromEntries(orphanContents)) : null,
+                0,
+                0,
+            );
         });
+    }
+
+    /** #5597-C: the persisted authoritative-clear generation (MySQL twin of
+     *  UnifiedStore.storedOrphanJournalGeneration) — absent/malformed reads 0. */
+    private storedOrphanJournalGeneration(metadataJson: string | null): number {
+        if (typeof metadataJson !== "string" || metadataJson.length === 0) return 0;
+        try {
+            const parsed = JSON.parse(metadataJson) as { orphanJournalGeneration?: unknown };
+            const value = parsed?.orphanJournalGeneration;
+            return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+        } catch {
+            return 0;
+        }
     }
 
     /** #6785 step 7 (MySQL twin of UnifiedStore.applyOrphanBlocks): merge
      *  legacy column ∪ incoming onto the orphan_blocks table, upsert each
-     *  entry, then retire the column. */
-    private async applyOrphanBlocksOn(c: PoolConnection | Pool, sessionId: string, incomingJson: string | null): Promise<void> {
+     *  entry, then retire the column. #5597-C: when `generation` exceeds
+     *  `priorGeneration` this is an authoritative clear — the session's
+     *  journal rows are dropped first so nothing survives the reset. */
+    private async applyOrphanBlocksOn(
+        c: PoolConnection | Pool,
+        sessionId: string,
+        incomingJson: string | null,
+        priorGeneration: number,
+        generation: number,
+    ): Promise<void> {
+        if (generation > priorGeneration) {
+            await c.query("DELETE FROM orphan_blocks WHERE session_id = ?", [sessionId]);
+        }
         const [col] = (await c.query("SELECT orphans_json FROM sessions WHERE session_id = ?", [sessionId])) as unknown as Row[][];
         const colRaw = col.length > 0 ? col[0].orphans_json : null;
         const hadColumn = colRaw !== null && colRaw !== undefined;
@@ -2481,12 +2538,51 @@ export class MysqlBackend implements StorageBackend {
         if (egressPlaneGateOn()) assertKvValueSize(namespace, key, value);
         validateExtKey(namespace, "namespace");
         validateExtKey(key, "key");
-        const valueJson = serializeExtValue(value);
+        const json = JSON.stringify(value);
+        if (json === undefined) {
+            throw new Error("[storage] extension values must be JSON-serializable (undefined/functions are not)");
+        }
+        // #7378: release the old CAS ref on overwrite (if any) so the refcount
+        // stays balanced — putContent bumps, releaseContent drops it.
+        const [oldRows] = (await this.pool.query(
+            "SELECT value_json FROM kv_store WHERE namespace = ? AND kv_key = ?",
+            [namespace, key],
+        )) as unknown as Row[][];
+        let oldCasHash: string | null = null;
+        if (oldRows.length > 0) {
+            try {
+                oldCasHash = casRefOf(JSON.parse(str(oldRows[0].value_json)));
+            } catch {
+                oldCasHash = null;
+            }
+        }
+        const valueJsonToStore =
+            Buffer.byteLength(json, "utf8") > EXT_VALUE_MAX_BYTES
+                ? makeCasRef(await this.putContent(this.pool, json))
+                : json;
         await this.pool.query(
             "INSERT INTO kv_store (namespace, kv_key, value_json, updated_at) VALUES (?, ?, ?, ?) " +
                 "ON DUPLICATE KEY UPDATE value_json = VALUES(value_json), updated_at = VALUES(updated_at)",
-            [namespace, key, valueJson, Date.now()],
+            [namespace, key, valueJsonToStore, Date.now()],
         );
+        if (oldCasHash !== null) {
+            await this.releaseContent(this.pool, oldCasHash);
+        }
+    }
+
+    /** #7378: resolve a kv value_json — inline JSON, or a CAS ref whose payload
+     *  is fetched from the content CAS. A missing CAS blob (orphan) falls back
+     *  to the ref itself with a warning; it never throws. */
+    private async resolveKvValue(valueJson: string): Promise<unknown> {
+        const parsed = JSON.parse(valueJson);
+        const hash = casRefOf(parsed);
+        if (hash === null) return parsed;
+        const content = await this.getContent(this.pool, hash);
+        if (content === null) {
+            loggerLog("warn", `[#7378] kv CAS blob missing for hash ${hash} — returning the ref as-is (orphan; the payload is lost)`);
+            return parsed;
+        }
+        return JSON.parse(content);
     }
 
     async getKv(namespace: string, key: string): Promise<unknown> {
@@ -2496,7 +2592,7 @@ export class MysqlBackend implements StorageBackend {
             "SELECT value_json FROM kv_store WHERE namespace = ? AND kv_key = ?",
             [namespace, key],
         )) as unknown as Row[][];
-        return rows.length === 0 ? undefined : JSON.parse(str(rows[0].value_json));
+        return rows.length === 0 ? undefined : this.resolveKvValue(str(rows[0].value_json));
     }
 
     async listKv(namespace?: string, keyPrefix?: string): Promise<{ namespace: string; key: string; value: unknown; updatedAt: number }[]> {
@@ -2517,16 +2613,33 @@ export class MysqlBackend implements StorageBackend {
             (where.length > 0 ? " WHERE " + where.join(" AND ") : "") +
             " ORDER BY namespace, kv_key";
         const [rows] = (await this.pool.query(sql, args)) as unknown as Row[][];
-        return rows.map((r) => ({ namespace: str(r.namespace), key: str(r.kv_key), value: JSON.parse(str(r.value_json)), updatedAt: num(r.updated_at) }));
+        return Promise.all(
+            rows.map(async (r) => ({ namespace: str(r.namespace), key: str(r.kv_key), value: await this.resolveKvValue(str(r.value_json)), updatedAt: num(r.updated_at) })),
+        );
+    }
+
+    /** #7378: release the CAS ref a kv row holds (if any) before it is deleted. */
+    private async releaseKvCasRef(valueJson: string | undefined): Promise<void> {
+        if (valueJson === undefined) return;
+        try {
+            const hash = casRefOf(JSON.parse(valueJson));
+            if (hash !== null) await this.releaseContent(this.pool, hash);
+        } catch {
+            /* unparseable row — nothing to release */
+        }
     }
 
     async deleteKv(namespace: string, key?: string): Promise<number> {
         validateExtKey(namespace, "namespace");
         if (key !== undefined) validateExtKey(key, "key");
         if (key === undefined) {
+            const [rows] = (await this.pool.query("SELECT value_json FROM kv_store WHERE namespace = ?", [namespace])) as unknown as Row[][];
+            for (const r of rows) await this.releaseKvCasRef(str(r.value_json));
             const [r] = (await this.pool.query("DELETE FROM kv_store WHERE namespace = ?", [namespace])) as unknown as [{ affectedRows: number }, unknown];
             return r.affectedRows;
         }
+        const [rows] = (await this.pool.query("SELECT value_json FROM kv_store WHERE namespace = ? AND kv_key = ?", [namespace, key])) as unknown as Row[][];
+        if (rows.length > 0) await this.releaseKvCasRef(str(rows[0].value_json));
         const [r] = (await this.pool.query("DELETE FROM kv_store WHERE namespace = ? AND kv_key = ?", [namespace, key])) as unknown as [{ affectedRows: number }, unknown];
         return r.affectedRows;
     }

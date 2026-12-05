@@ -13,7 +13,7 @@ export type { ProxyOptions } from "./config.js";
 import { loadNamedProviders, loadOptions, loadRoutes } from "./config.js";
 import { resetProxyCache } from "./upstream-proxy.js";
 import { withExitDeadline } from "./exit-deadline.js";
-import { effectivePromptCacheRouting, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveMessageTimestamps, resolveResignSettings } from "./config.js";
+import { configFileEpoch, effectivePromptCacheRouting, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveMessageTimestamps, resolveResignSettings } from "./config.js";
 import { contextFromRegistry, loadRegistry, peekRegistryContext, peekRegistryOutputLimit, peekRegistryPriceProfile } from "./registry.js";
 import { fetchWithTimeout, upstreamTimeoutMs } from "./fetch-util.js";
 import { getUpstreamConnectionStatus, resolveProxy, resolveProxyDecision, proxyDispatcher, type UpstreamProxyDecision } from "./upstream-proxy.js";
@@ -92,6 +92,7 @@ import { extractBillingAttributionBlock, extractSummaryFromSse, preflightCompres
 import { epochConfirmPending } from "./fold-reconcile.js";
 import { buildDecisionPrompt, buildDirectiveText, consumeFallback, DEFAULT_DECIDE_MAX_TOKENS, DECIDE_TIMEOUT_MS, extractDecisionText, ladderMode, parseDecision, recordDecision, resolveDecisionRange, type DecideConfig, type DecisionOutcome } from "./nudge-decide.js";
 import { gcConfigFromEnv, gcSessionFiles } from "./session-gc.js";
+import { runAuditOfflineScan } from "./audit-offline.js";
 import { countImagesInParsedBody, countImagesInRawBody, imageTokensInRawBody, imageTokensInParsedBody, resolveImageBilling, upstreamHost, type ResolvedImageBilling } from "./image-tokens.js";
 import { APIG_RESIGN_HEADER, APIG_RESIGN_CREDENTIAL_HEADER, APIG_RESIGN_SCHEME, KNOWN_SIGNATURE_SCHEMES, clearSignedRefusal, decodeApigCredential, flushResignPending, inboundSignedScheme, readPendingRefusals, recordSignedRefusal, resignApig, signedRefusal, unresolvedRefusals, type ApigCredential } from "./apig-resign.js";
 import { renderUI, handleConfigGet, handleConfigPut, handleSummaryCredentialPut, buildOverview, buildSessionList, buildSessionPage, buildSessionDetail, hiddenEmptyCount } from "./web/index.js";
@@ -139,6 +140,7 @@ import { handleAdminRoute } from "./server/admin.js";
 import { handle } from "./server/handle.js";
 import { bodyDumpEnabled, getUnrecognizedPathStats, isModelDiscoveryPath, logDumpFailure, logUnrecognizedPath } from "./server/observability.js";
 import {
+    auditOfflineEnabled,
     clientErrorBackstopMs as knobClientErrorBackstopMs,
     countTokensPassthrough as knobCountTokensPassthrough,
     exposureLogIntervalMs as knobExposureLogIntervalMs,
@@ -504,6 +506,11 @@ export interface EngineContext {
     log: (level: string, msg: string) => void;
     instanceId: string;
     instanceStartedAt: number;
+    /** #4705: config-file content epoch captured ONCE AT BOOT (never re-read — a
+     *  live read would always match the current file and make drift undetectable).
+     *  Served on /__bili/health; the launcher diffs it against its own epoch at
+     *  attach to surface stale-config instead of serving it silently. */
+    startupConfigEpoch: string;
     proxyWatchers: Set<number>;
     /** #3544: heartbeat opt-in liveness proof per watched pid (see watcherIsDead). */
     watcherLastSeen: Map<number, number>;
@@ -562,6 +569,8 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
     // (the chain check only compares against the other running instance).
     const instanceId = randomUUID();
     const instanceStartedAt = Date.now();
+    // #4705: boot-time config epoch — see EngineContext.startupConfigEpoch for why it must be captured here, not per call.
+    const startupConfigEpoch = configFileEpoch();
     // #2941: the bind happens BEFORE announceListening writes this instance's
     // identity files (pointer + registry entry), and the health route is
     // stateless — so between bind and registration a probe sees "healthy" for
@@ -650,6 +659,11 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
         }, gcCfg.intervalMs);
         gcTimer.unref?.();
     }
+    // #2504 switch A: metrics-only audit scan over persisted session files —
+    // fire-and-forget (never delays boot), counts-only log line, default OFF.
+    if (auditOfflineEnabled()) {
+        runAuditOfflineScan();
+    }
     // #405 (silent env knobs): the tunnel allowlist is security-relevant —
     // surface it at startup so a remote-client deployment shows WHY private
     // destinations pass or fail.
@@ -669,6 +683,7 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
         log,
         instanceId,
         instanceStartedAt,
+        startupConfigEpoch,
         proxyWatchers,
         initialWatcherPid,
         watcherLastSeen,
@@ -684,6 +699,7 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
         log,
         instanceId,
         instanceStartedAt,
+        startupConfigEpoch,
         proxyWatchers,
         watcherLastSeen,
         initialWatcherPid,
@@ -2061,6 +2077,15 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                         hbStreaks.delete(pid);
                         log("info", `[watchdog] pid ${pid} heartbeating again — clearing stale-heartbeat streak (#4994)`);
                     }
+                } else if (decision.heartbeatVeto) {
+                    // #4125: fresh beat vs failed existence probe — announce the
+                    // disagreement once per episode so the field can attribute
+                    // what the probe actually failed with (same errno clue as
+                    // the #3890 line below).
+                    if ((deadStreak.get(pid) ?? 0) === 0) {
+                        log("info", `[watchdog] kill-0 probe failed for pid ${pid} (code=${probe.errCode ?? "?"}) but its heartbeat beat recently — trusting the identity-anchored heartbeat, failure not counted (#4125/#3890)`);
+                    }
+                    deadStreak.delete(pid);
                 } else {
                     if (decision.streak === 1) {
                         // Field instrumentation (#3890): Windows collapses every
@@ -2427,6 +2452,41 @@ export function resolveKnownOutputCeiling(
     return peekRegistryOutputLimit(model, host);
 }
 
+// #2478 round 2: user-configured ABSOLUTE $/Mtok unit prices → kernel price
+// profile. When any *PerMtok field is valid (>0) absolute mode wins over the
+// w/r/q ratios; missing parts get the SAME fill-ins as models.dev rows
+// (w = cacheWrite ?? input, r = cacheRead ?? 0.1·w, q = output ?? 4·w), so a
+// config row and a registry row for identical prices produce identical stamps.
+// Absolute fields without a positive inputPerMtok cannot anchor the profile —
+// they fall back to ratio mode with a once-per-process warning instead of
+// silently dropping the user's numbers.
+type PriceProfileLike = { w?: number; r?: number; q?: number; inputPerMtok?: number; outputPerMtok?: number; cacheReadPerMtok?: number; cacheWritePerMtok?: number };
+const warnedAbsoluteProfileNoInput = { hit: false };
+export function absoluteProfileFromConfig(pp: PriceProfileLike | undefined): { profile: { w: number; r: number; q: number }; input: number; output?: number; cacheRead?: number; cacheWrite?: number } | undefined {
+    if (pp === undefined) return undefined;
+    const pos = (v: unknown): number | undefined => typeof v === "number" && Number.isFinite(v) && v > 0 ? v : undefined;
+    const input = pos(pp.inputPerMtok);
+    const output = pos(pp.outputPerMtok);
+    const cacheRead = pos(pp.cacheReadPerMtok);
+    const cacheWrite = pos(pp.cacheWritePerMtok);
+    if (input === undefined && (output !== undefined || cacheRead !== undefined || cacheWrite !== undefined)) {
+        if (!warnedAbsoluteProfileNoInput.hit) {
+            warnedAbsoluteProfileNoInput.hit = true;
+            loggerLog("warn", "[acp-price] compress.priceProfile sets absolute $/Mtok fields but no positive inputPerMtok — falling back to ratio mode (w/r/q); add inputPerMtok to price folds in real money");
+        }
+        return undefined;
+    }
+    if (input === undefined) return undefined;
+    const w = cacheWrite ?? input;
+    return {
+        profile: { w, r: cacheRead ?? 0.1 * w, q: output ?? 4 * w },
+        input,
+        ...(output !== undefined ? { output } : {}),
+        ...(cacheRead !== undefined ? { cacheRead } : {}),
+        ...(cacheWrite !== undefined ? { cacheWrite } : {}),
+    };
+}
+
 // #7: how long the shared-proxy watchdog stays up after its LAST watcher
 // died. Long enough for a second session's registration to land when the
 // spawner exits immediately after it starts; short enough that an abandoned
@@ -2520,16 +2580,26 @@ interface WatcherTickDecision {
     streak: number;
     /** Stale-while-alive streak after this tick (0 when the beat is fresh or removed). #4994. */
     hbStreak: number;
+    /** #4125: the probe failed but a FRESH heartbeat vouched for the pid — the failure was neither counted nor removing. */
+    heartbeatVeto?: boolean;
 }
 
-/** #3890/#4994: pure per-pid death-streak step. Each axis confirms
- *  independently over CONSECUTIVE agreeing ticks: a failed kill-0 probe
+/** #3890/#4994/#4125: pure per-pid death-streak step. Two axes confirm
+ *  independently over CONSECUTIVE agreeing ticks (#4994): a failed kill-0 probe
  *  increments its streak and only removes at confirmTicks; a stale-while-alive
  *  reading increments the heartbeat streak and only removes at
  *  heartbeatConfirmTicks. A live probe resets the kill-0 axis, a fresh beat
  *  resets the heartbeat axis, and a tick that disagrees with an axis breaks
  *  THAT axis's run (episodes never accumulate across interruptions). Legacy
- *  pids (no heartbeat record) keep kill-0-only semantics (#3544). */
+ *  pids (no heartbeat record) keep kill-0-only semantics (#3544). On top of
+ *  that, #4125: a FAILED probe on a pid whose last beat is still FRESH is
+ *  vetoed entirely — not counted, not removed — because the beat is
+ *  identity-anchored (only the true owner posts its own pid over loopback)
+ *  while kill-0 is an identity-blind existence check; disagreement resolves in
+ *  favor of the stronger proof. Field case: three consecutive transient
+ *  OpenProcess failures against a LIVE host burned the whole confirm window
+ *  and force-exited a healthy proxy mid-session; the same host pid then
+ *  re-armed fine on the replacement proxy, proving it never died. */
 export function tickWatchedPid(probe: PidProbe, lastSeen: number | undefined, nowMs: number, prevStreak: number | undefined, prevHbStreak: number | undefined, opts: { heartbeatGraceMs: number; confirmTicks: number; heartbeatConfirmTicks: number }): WatcherTickDecision {
     if (probe.alive) {
         const staleHeartbeat = watcherIsDead(true, lastSeen, nowMs, opts.heartbeatGraceMs);
@@ -2538,6 +2608,9 @@ export function tickWatchedPid(probe: PidProbe, lastSeen: number | undefined, no
         return hbStreak >= opts.heartbeatConfirmTicks
             ? { removed: true, staleHeartbeat: true, streak: 0, hbStreak: 0 }
             : { removed: false, staleHeartbeat: true, streak: 0, hbStreak };
+    }
+    if (lastSeen !== undefined && nowMs - lastSeen <= opts.heartbeatGraceMs) {
+        return { removed: false, staleHeartbeat: false, streak: 0, hbStreak: 0, heartbeatVeto: true };
     }
     const streak = (prevStreak ?? 0) + 1;
     return streak >= opts.confirmTicks

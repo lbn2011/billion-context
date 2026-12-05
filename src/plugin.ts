@@ -11,7 +11,7 @@ import { rebuildCoreFromLog } from "./storage/egress-serve.js";
 import { stampEgressSeqs } from "./server/egress-lane-io.js";
 import { cloneStoreForRefs } from "./store.js";
 import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, withSessionLock, type Session } from "./session.js";
-import { clientConversationHeader } from "./session-id.js";
+import { clientConversationHeader, stripSessPrefix } from "./session-id.js";
 import { buildContextView } from "./context-view.js";
 import { ABSORB_TOOL_NAME, BILI_ACP_TOOLS_ANTHROPIC, BILI_ACP_TOOLS_ANTHROPIC_NO_RANGE, BILI_ACP_TOOLS_OPENAI, BILI_ACP_TOOLS_OPENAI_NO_RANGE, BILI_ACP_TOOLS_RESPONSES_NO_RANGE, PROXY_TOOL_NAMES, READ_ORIGINAL_IMAGE_TOOL, READ_ORIGINAL_IMAGE_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_OPENAI, READ_ORIGINAL_IMAGE_TOOL_RESPONSES, RETRIEVE_TOOL_NAME, RULE_TOOL, RULE_TOOL_NAME, RULE_TOOL_OPENAI, RULE_TOOL_RESPONSES, SEARCH_CONTEXT_TOOL_NAME, absorbToolsFor, blockOpsTools, retrieveToolsFor, withAcpNotes, withAcpNotesOpenAI } from "./compress-tool.js";
 import { blockOpsEnabled, effectiveBlockOpsConfig } from "./acp-block-ops.js";
@@ -66,6 +66,7 @@ function tailLooksTerminal(tail: string, protocol: WireProtocol | "responses"): 
         /"type"\s*:\s*"response\.(?:completed|failed|incomplete)"/.test(tail);
 }
 import { degenerateTurnWarning, endsWithAnnouncement, endsWithDraftClose, requestExpectsProseSummary } from "./degenerate-turn.js";
+import type { ContinuationRetryHint } from "./degenerate-retry.js";
 import { getChangelog, latestChangelog, warmChangelogOnce } from "./web/changelog.js";
 import { warmBlogRefreshOnce } from "./web/blog-refresh.js";
 import { PANEL_BOX_FOOTER } from "./acp-panel.js";
@@ -1163,7 +1164,7 @@ export function handlePluginSessionName(payload: string, res: import("node:http"
 // arbitration; see tool-ring.ts). Wire-mode injection serves the kernel
 // constants directly, which never carried the param.
 
-export function handlePluginManifest(res: import("node:http").ServerResponse, config: Config, toolPrompts?: ToolPrompts): void {
+export function handlePluginManifest(res: import("node:http").ServerResponse, config: Config, toolPrompts?: ToolPrompts, maxToolDurationMs?: number): void {
     // #1192: hosts register whatever the manifest serves verbatim (pi/omp/dsh/
     // opencode native plugins, MCP shims), so advertising an opt-in tool this
     // proxy's config leaves disabled guarantees a rejected call the moment the
@@ -1242,7 +1243,10 @@ export function handlePluginManifest(res: import("node:http").ServerResponse, co
         // #2652: maxToolDurationMs = the budget's totalTimeoutMs ceiling, so agent-side
         // bridges size their compress-call HTTP wait to the real server bound instead of a
         // fixed constant. Absent when the chain is off (classic summaries commit locally).
-        capabilities: { ...(externalSummary ? { externalSummary: { enabled: true, summaryOptional: true, submittedSummary: "hint", maxToolDurationMs: externalSummaryMaxToolDurationMs(config) } } : {}), fork: { protocolVersion: 2, acceptsProtocolVersions: [1, 2], endpoint: "/__bili/plugin/fork", snapshotEndpoint: "/__bili/plugin/snapshot" } },
+        // #8156: the caller passes the max over ALL statically-known chains (global +
+        // every provider/model) when it has the raw cascade; the fallback reads the
+        // resolved global config only (test harnesses / embeds without route context).
+        capabilities: { ...(externalSummary ? { externalSummary: { enabled: true, summaryOptional: true, submittedSummary: "hint", maxToolDurationMs: maxToolDurationMs ?? externalSummaryMaxToolDurationMs(config) } } : {}), fork: { protocolVersion: 2, acceptsProtocolVersions: [1, 2], endpoint: "/__bili/plugin/fork", snapshotEndpoint: "/__bili/plugin/snapshot" } },
     }));
 }
 
@@ -2439,7 +2443,10 @@ export async function handlePluginTool(
         res.end(JSON.stringify({ ok: false, error: "invalid JSON body" }));
         return;
     }
-    const conversationId = typeof parsed.conversationId === "string" ? parsed.conversationId.trim() : "";
+    // #6433: normalize the zcode `sess_` prefix (sess_<uuid> → <uuid>) so an
+    // older shim or another client sending the prefixed form still resolves the
+    // bare-uuid session the proxy created from the model request header.
+    const conversationId = stripSessPrefix(typeof parsed.conversationId === "string" ? parsed.conversationId : undefined) ?? "";
     const tool = typeof parsed.tool === "string" ? parsed.tool : "";
     if (parsed.toolCallId !== undefined && (typeof parsed.toolCallId !== "string" || !parsed.toolCallId.trim() || parsed.toolCallId.length > 512)) return forkReply(res, 400, { ok: false, code: "INVALID_REQUEST", error: "toolCallId must be a non-empty string of at most 512 characters" });
     if (parsed.expectedRevision !== undefined && (typeof parsed.expectedRevision !== "string" || !/^[a-f0-9]{64}$/.test(parsed.expectedRevision))) return forkReply(res, 400, { ok: false, code: "INVALID_REQUEST", error: "expectedRevision must be a snapshot revision" });
@@ -2972,7 +2979,7 @@ export async function pipePluginChatWithStrip(
     protocol: WireProtocol,
     session?: Session,
     log?: (msg: string) => void,
-    refetch?: () => Promise<ReadableStream<Uint8Array> | null>,
+    refetch?: (hint?: ContinuationRetryHint) => Promise<ReadableStream<Uint8Array> | null>,
     upstreamOrigin?: string,
     // True when the outbound request carried the [ACP absorb] instruction:
     // the model may then answer with a tool call written as prose, and the
@@ -3009,6 +3016,11 @@ export async function pipePluginChatWithStrip(
     // #870 in-band stream error. Threaded from ProxyOptions.degenerateTurn
     // (compat.degenerateTurn / BILI_DEGENERATE_TURN).
     degenerateTurn?: "error" | "passthrough",
+    // #6433: session id for witness recording only — lets the non-plugin lane
+    // ring-record outbound tool calls (so the unbound shim's witness route can
+    // match) without passing the full session (which would turn on usage
+    // accounting and clobber lastInputTokens for title-gen / side calls).
+    witnessSessionId?: string,
 ): Promise<void> {
     let reader = stream.getReader();
     let decoder = new TextDecoder("utf-8");
@@ -3171,14 +3183,15 @@ export async function pipePluginChatWithStrip(
     const compressDeltaFrame = (index: number, partialJson: string): string =>
         `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: partialJson } })}\n\n`;
     const settleWitnesses = () => {
-        if (!session) return;
+        const sid = witnessSessionId ?? session?.id;
+        if (!sid) return;
         for (const tc of seenToolCalls.values()) {
             if (tc.name.length === 0) continue;
-            recordToolWitness(session.id, tc.name, tc.args);
+            recordToolWitness(sid, tc.name, tc.args);
             // #4580: the same observation carries the host's tool_use id —
             // ring it so a later tools/call stamped with that id routes to
             // THIS lane even when the shared MCP shim is bound elsewhere.
-            if (tc.id.length > 0) recordToolUseId(tc.id, session.id);
+            if (tc.id.length > 0) recordToolUseId(tc.id, sid);
         }
     };
     // Degenerate-turn retry (#732/#821 for this pipe). The first attempt's
@@ -3306,9 +3319,15 @@ export async function pipePluginChatWithStrip(
             : draftTail
               ? `[plugin] terminal turn ends with a compression-draft closing tag and no tool call; retrying${attemptNote} with a continuation nudge (#2303)`
               : `[plugin] degenerate terminal turn (no usable output); retrying${attemptNote} with a continuation nudge (#732/#821)`);
+        // #7440: an empty turn whose only output was a stripped render-tag echo
+        // gets the tag-forbidding nudge — the generic continuation push never
+        // mentions the tags, so the model repeats the echo and the retry dies
+        // too (the #870 loop). A stalled-tail turn delivered visible prose, so
+        // it keeps the generic push.
+        const hint: ContinuationRetryHint | undefined = !stalledTail && sawStrippedEcho ? { sawStrippedEcho: true } : undefined;
         let next: ReadableStream<Uint8Array> | null = null;
         try {
-            next = await refetch();
+            next = await refetch(hint);
         } catch (e) {
             log?.(`[plugin] degenerate-terminal retry failed (${e instanceof Error ? e.message : String(e)}); passing the empty turn through`);
             return false;
@@ -4642,7 +4661,7 @@ export async function pipePluginResponsesWithStrip(
     res: ServerResponse,
     session?: Session,
     log?: (msg: string) => void,
-    refetch?: () => Promise<ReadableStream<Uint8Array> | null>,
+    refetch?: (hint?: ContinuationRetryHint) => Promise<ReadableStream<Uint8Array> | null>,
     upstreamOrigin?: string,
     // See pipePluginChatWithStrip: whole-field tool-call emission drop,
     // gated on the request carrying the [ACP absorb] instruction (m00885).
@@ -4656,6 +4675,8 @@ export async function pipePluginResponsesWithStrip(
     // #7666: degenerate-terminal retry budget (compress.degenerateRetry.
     // maxAttempts, three-level resolved by the caller). See the chat-pipe twin.
     degenerateRetryMaxAttempts?: number,
+    // #6433: session id for witness recording only — see pipePluginChatWithStrip.
+    witnessSessionId?: string,
 ): Promise<void> {
     let reader = stream.getReader();
     let decoder = new TextDecoder("utf-8");
@@ -4719,15 +4740,16 @@ export async function pipePluginResponsesWithStrip(
     // function_call_arguments.done; both are accumulate-then-record at settle.
     const witnessedCalls = new Map<string, { name: string; args: string; named: boolean }>();
     const settleWitnesses = () => {
-        if (!session) return;
+        const sid = witnessSessionId ?? session?.id;
+        if (!sid) return;
         for (const [itemId, wc] of witnessedCalls) {
             if (!wc.named || wc.name.length === 0) continue;
-            recordToolWitness(session.id, wc.name, wc.args);
+            recordToolWitness(sid, wc.name, wc.args);
             // #4580: the map key is the output item's id (fc_…), i.e. the
             // host's per-call id — ring it for id-stamped tools/call routing.
             // Synthetic fallback keys ("oi:<index>") are never host-stamped;
             // skip them so cross-session index keys can't shadow real ids.
-            if (itemId.length > 0 && !itemId.startsWith("oi:")) recordToolUseId(itemId, session.id);
+            if (itemId.length > 0 && !itemId.startsWith("oi:")) recordToolUseId(itemId, sid);
         }
     };
     let sawReasoning = false;
@@ -5067,9 +5089,13 @@ export async function pipePluginResponsesWithStrip(
             : draftTail
               ? `[plugin] terminal turn ends with a compression-draft closing tag and no function call; retrying${attemptNote} with a continuation nudge (#2303)`
               : `[plugin] degenerate terminal turn (no visible output); retrying${attemptNote} with a continuation nudge (#732/#821)`);
+        // #7440: same as the chat-pipe twin — an empty turn whose only output
+        // was a stripped render-tag echo gets the tag-forbidding nudge; a
+        // stalled-tail turn delivered visible prose and keeps the generic push.
+        const hint: ContinuationRetryHint | undefined = !stalledTail && sawStrippedEcho ? { sawStrippedEcho: true } : undefined;
         let next: ReadableStream<Uint8Array> | null = null;
         try {
-            next = await refetch();
+            next = await refetch(hint);
         } catch (e) {
             log?.(`[plugin] degenerate-terminal retry failed (${e instanceof Error ? e.message : String(e)}); passing the empty turn through`);
             return false;
@@ -5525,6 +5551,10 @@ export async function pipePluginJson(
     // m00885: echoed (user-requested verbatim) emission spans survive.
     requestText?: string,
     reply?: HandoffReply,
+    // #6433: session id for witness recording only — lets the non-plugin JSON
+    // lane ring-record outbound tool calls (mirroring the SSE pipes) without
+    // passing the full session (which would turn on usage accounting).
+    witnessSessionId?: string,
 ): Promise<void> {
     // Also serves proxy-mode JSON responses that skipped compress injection
     // (#460 residual) — pass no session there so usage accounting stays off.
@@ -5593,7 +5623,11 @@ export async function pipePluginJson(
         // #1685: a non-streaming plugin response still carries the model's
         // complete tool calls — same witness feed as the SSE pipes, from the
         // one full-body parse this path already does. Observe-only (#1039).
-        if (session) recordJsonToolWitnesses(session.id, json, protocol);
+        // #6433: the non-plugin JSON lane passes no session (usage accounting
+        // stays off) but still ring-records via witnessSessionId, mirroring
+        // the SSE pipes, so the unbound shim's witness route can match.
+        const witnessSid = witnessSessionId ?? session?.id;
+        if (witnessSid) recordJsonToolWitnesses(witnessSid, json, protocol);
     } catch { /* non-JSON body — forward verbatim */ }
         // #2190: degenerate-close residue never trips RENDER_TAG_DETECT — check its shape too.
         // m00885: an absorb-instructed turn may answer with a whole-field

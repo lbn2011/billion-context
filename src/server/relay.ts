@@ -27,7 +27,7 @@ import { resolveCompress } from "../compress-settings.js";
 import { buildAbsorbSystemPrompt, buildCompressHybridSystemPrompt, buildCompressSystemPrompt, withMarkerIntegrityNote, withMcpDialectNote, withProjectAttribution, withSummaryBudgetNote } from "../compress-tool.js";
 import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
 import { joinResponsesSystemSections } from "../responses-system-sections.js";
-import { findRoute, resolveDeclaredProtocol, type ProxyOptions } from "../config.js";
+import { findRoute, findRouteKey, loadConfigFile, resolveDeclaredProtocol, resolveFirstContentDeadlines, type ProxyOptions } from "../config.js";
 import { makeContinuationRefetch } from "../degenerate-retry.js";
 import { dumpRejectedBody } from "../error-dump.js";
 import { conversationPromptSections, externalSummaryEnabled, messageTimestampSections } from "../external-summary-surface.js";
@@ -43,7 +43,7 @@ import { applyLaneCredential, laneCredential } from "../lane-credentials.js";
 import { getStore } from "../persist.js";
 import { CREDENTIAL_HEADER_RE, maskHeaderForLog, maskHeadersForLog, maskHostPortForDisplay, maskUrlForLog } from "../log-mask.js";
 import { createCommandcodeAdapter } from "../loop/adapter-commandcode.js";
-import { pickAdapter, runCompressLoop } from "../loop/index.js";
+import { pickAdapter, readFcSamples, runCompressLoop } from "../loop/index.js";
 import { ABSORB_INSTRUCTION_MARKER, containsToolCallXmlFragment } from "../loop/tag-echo-filter.js";
 import { dumpsDir } from "../paths.js";
 import { noteKnownAttachmentIds } from "../phantom-attachment.js";
@@ -2531,6 +2531,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                     reply,
                     hostOwnsTruncationRecovery,
                     degenerateRetryCfg?.maxAttempts,
+                    prepared.session?.id,
                 );
             } else {
                 await pipeThrough(toClient, res);
@@ -2560,6 +2561,11 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             // the main conversation (see pipePluginChatWithStrip docs).
             const p = prepared;
             const tagLog = (msg: string) => log("info", `[${p.session.id}] ${msg}`);
+            // #6433: pass the session id (not the full session) so the pipe can
+            // ring-record outbound tool calls for the unbound shim's witness
+            // route, while keeping usage accounting off (the full session would
+            // turn it on and clobber lastInputTokens for title-gen / side calls).
+            const witnessSid = p.session?.id;
             if (p.protocol === "responses") {
                 await pipePluginResponsesWithStrip(
                     responseBody,
@@ -2586,6 +2592,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                     reply,
                     hostOwnsTruncationRecovery,
                     degenerateRetryCfg?.maxAttempts,
+                    witnessSid,
                 );
             } else {
                 await pipePluginChatWithStrip(
@@ -2617,6 +2624,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                     hostOwnsTruncationRecovery,
                     degenerateRetryCfg?.maxAttempts,
                     opts.degenerateTurn,
+                    witnessSid,
                 );
             }
         } else if (
@@ -2628,7 +2636,10 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             // so a non-injected JSON response must not hand the model's echoes
             // back untouched. Same pipe as plugin mode; no session, so usage
             // accounting stays off for the same reason as above.
-            await pipePluginJson(responseBody, res, undefined, prepared.protocol, undefined, undefined, undefined, reply);
+            // #6433: pass the session id (not the full session) so the pipe can
+            // ring-record outbound tool calls for the unbound shim's witness
+            // route, mirroring the SSE branch above.
+            await pipePluginJson(responseBody, res, undefined, prepared.protocol, undefined, undefined, undefined, reply, prepared.session?.id);
         } else {
             await pipeThrough(responseBody, res);
         }
@@ -2794,9 +2805,18 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             // the loop has no access to the provider route table. Same billing
             // upstream expression as outboundPayloadBreakdown.
             const loopBillingUpstream = route?.rewrittenUrl ?? (/^https?:\/\//i.test(req.url ?? "") ? req.url ?? undefined : opts.upstream);
+            // #3254: model-content deadlines — three-level cascade (model >
+            // route > global network.*), resolved per request so config edits
+            // apply without a restart; absent uses the built-in ceiling, and
+            // an explicit zero exempts the selected phase.
+            // The Google wire carries its model in the PATH, not the body
+            // (prepared.google.model) — without the fallback the model tier
+            // could never match a Gemini-native request.
+            const fcRouteKey = findRouteKey(opts.routes, loopBillingUpstream) ?? (() => { if (!loopBillingUpstream) return "unknown"; try { return new URL(loopBillingUpstream).host; } catch { return loopBillingUpstream; } })();
+            const firstContentDeadline = resolveFirstContentDeadlines(opts.routes, loopBillingUpstream, (parsedReq as { model?: string }).model ?? prepared.google?.model, loadConfigFile().network, readFcSamples(prepared.session, fcRouteKey));
             const loop = runCompressLoop(
                 responseBody,
-                { core, config, messages: prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages, compressMessages: prepared.originalMessages, session: prepared.session, reply, log: ctx.log, proxyUrl, skippedProxy, upstreamOrigin: targetOrigin, protocol: prepared.protocol, textProtocol, debug: opts.debug, refreshFolded, separatorSlots: () => loopSeparatorSlots, visibilityMarkers, dumpSse: loopDumpDir ? (name, stream) => dumpStreamToFile(stream, loopDumpDir, name) : undefined, imageLearn: { host: upstreamHost(loopBillingUpstream), fp: `${imageBillingFor(opts, loopBillingUpstream)}:${imageTokenCapFor(opts, loopBillingUpstream)}` } },
+                { core, config, messages: prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages, compressMessages: prepared.originalMessages, session: prepared.session, reply, log: ctx.log, proxyUrl, skippedProxy, upstreamOrigin: targetOrigin, protocol: prepared.protocol, textProtocol, debug: opts.debug, refreshFolded, separatorSlots: () => loopSeparatorSlots, visibilityMarkers, dumpSse: loopDumpDir ? (name, stream) => dumpStreamToFile(stream, loopDumpDir, name) : undefined, imageLearn: { host: upstreamHost(loopBillingUpstream), fp: `${imageBillingFor(opts, loopBillingUpstream)}:${imageTokenCapFor(opts, loopBillingUpstream)}` }, firstContentDeadline, fcRouteKey },
                 parsedReq,
                 // #3280: egress goes out enveloped via wireTransform, so every
                 // round-2+ response comes back enveloped too — unwrap at the loop's

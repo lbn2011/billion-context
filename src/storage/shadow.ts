@@ -38,15 +38,15 @@ import { rebuildEgressKstateOverlay, type EgressBlockSnapshot } from "./egress-b
 import type { BlockView } from "../session.js";
 import { effectiveJsonWriterOff, egressPlaneGateOn, resolveStorageMode, resolveStorageWalJournalSizeLimit, unifiedSelectionIsSqlite, type StorageMode } from "../knobs.js";
 import { dataDirName } from "../paths.js";
-import { UnifiedStore, StorageIntegrityError, type CheckpointRow, type SessionSummaryRow, type WebSummaryRow } from "./store.ts";
+import { UnifiedStore, StorageIntegrityError, type CheckpointRow, type SessionAliasRow, type SessionSummaryRow, type WebSummaryRow } from "./store.ts";
 import path from "node:path";
 import { resolveBackendName, backendSelectionNotice, selectedBackendRaw, openBackend, type StorageBackend } from "./backend.ts";
 import { canonicalDigest, canonicalize, sha256 } from "./canonical.ts";
 import { sqliteCorruptionDetail } from "./sqlite-errors.ts";
 import { recordSidecarInstance, recordSidecarOpenFailure } from "./runtime-status.ts";
 import type { SqliteEngineName, SqliteEngineSource } from "./driver.ts";
-import type { MessageRow, BlockRow, SessionRow, RefRow, MessageRefContentRow, MessageIdContentRow } from "./store.js";
-import type { CoreMessage, MessageContentStore } from "acp-kernel";
+import type { MessageRow, BlockRow, SessionRow, RefRow, MessageRefContentRow, MessageIdContentRow, MessageIdReadMode } from "./store.js";
+import type { CompressionBlock, CoreMessage, MessageContentStore } from "acp-kernel";
 
 // True once quick_check proved this process's index corrupt. such a boot is
 // alarm-only by design (files stay put; the operator repairs/moves them by
@@ -681,7 +681,8 @@ export class UnifiedShadow {
             // #4216/#4242: the reap shape (blockContents without their
             // state.blocks entries) is now REPRESENTABLE — planIngest
             // journals the orphan contents into sessions.orphans_json and
-            // the store merges it in the same transaction, while the blocks
+            // the store records it authoritatively in the same transaction
+            // (#5589-C: replacement, not merge), while the blocks
             // stale-sweep drops the reaped rows. The old early-return here
             // froze every subsequent save for such sessions (rows stuck at
             // hours-old state, #4216). Normal ingest for everyone.
@@ -975,6 +976,7 @@ export class UnifiedShadow {
                 // getOrphanViews also unions any legacy column entries.
                 builder.addOrphanViews(store.getOrphanViews(id) ?? {});
                 builder.addStateFields(store.getStateFields(id) ?? {});
+                warnCorruptSkips(id, builder);
                 // The builder preserves every MERGE_STATE_FIELDS key; its
                 // generic state declaration only needs widening here.
                 const view = builder.finish();
@@ -1045,11 +1047,15 @@ export class UnifiedShadow {
                 }
                 if (fields.blockContents) {
                     const contents: NonNullable<ResidentFields["blockContents"]> = new Map();
+                    const corruptSkips: { table: "messages" | "blocks"; key: string; error: string }[] = [];
                     for (let offset = 0; ; offset += VIEW_READ_BATCH_SIZE) {
                         const page = store.getBlockContents(id, { limit: VIEW_READ_BATCH_SIZE, offset });
                         const blocks = Array.isArray(page) ? page : [];
-                        appendBlockContents(contents, blocks);
+                        appendBlockContents(contents, blocks, corruptSkips);
                         if (blocks.length < VIEW_READ_BATCH_SIZE) break;
+                    }
+                    if (corruptSkips.length > 0) {
+                        loggerLog("warn", `[storage] resident block contents degraded for ${id}: ${corruptSkips.length} unparseable row(s) skipped (${corruptSkips.map((s) => s.key).join(", ")})`);
                     }
                     mergeOrphanBlockContents(contents, JSON.stringify(store.getOrphanViews(id) ?? {}));
                     result.blockContents = contents;
@@ -1420,9 +1426,14 @@ export class UnifiedShadow {
 
     /** #6029: per-msg_id stored bodies — the restamp-proof twin of
      *  messageContentByRefNums (sync store only, like its sibling). */
-    messageContentByMsgIds(sessionId: string, msgIds: readonly string[]): MessageIdContentRow[] {
+    messageContentByMsgIds(sessionId: string, msgIds: readonly string[], mode?: MessageIdReadMode): MessageIdContentRow[] {
         if (this.sync === null || msgIds.length === 0) return [];
-        return this.sync.messageContentByMsgIds(sessionId, msgIds);
+        return this.sync.messageContentByMsgIds(sessionId, msgIds, mode);
+    }
+
+    sessionAliasRows(): SessionAliasRow[] {
+        if (this.sync === null) return [];
+        return this.sync.sessionAliasRows();
     }
 
     sessionSummaries(): SessionSummaryRow[] {
@@ -1443,6 +1454,15 @@ export class UnifiedShadow {
     seqByRaw(sessionId: string): Map<string, number> | null {
         if (this.sync === null) return null;
         return this.sync.seqByRaw(sessionId);
+    }
+
+    /** #7258: distinct live msg_ids (any generation count). Null when the
+     *  unified store is unavailable. Unlike seqByRaw, multi-generation ids
+     *  (edits) are included — they have live rows, so their byRaw entries
+     *  are not orphans. */
+    liveMsgIds(sessionId: string): Set<string> | null {
+        if (this.sync === null) return null;
+        return this.sync.liveMsgIds(sessionId);
     }
 
     /** #4316 PR3/3: live (non-retired) message row count. */
@@ -1471,10 +1491,12 @@ export class UnifiedShadow {
         return false;
     }
 
-    /** #2960 R2.2: web list rows (stats/metadata JSON + block aggregates). */
-    webSummaryRows(): WebSummaryRow[] {
+    /** Web summaries are projected before the next SQLite row is decoded. */
+    webSummaryRows(): WebSummaryRow[];
+    webSummaryRows<T>(map: (row: WebSummaryRow) => T): T[];
+    webSummaryRows(map?: (row: WebSummaryRow) => unknown): unknown[] {
         if (this.sync === null) return [];
-        return this.sync.webSummaryRows();
+        return map ? this.sync.webSummaryRows(map) : this.sync.webSummaryRows();
     }
 
     // ------------------------------------------------------------------
@@ -1677,6 +1699,7 @@ export class UnifiedShadow {
                     // #6785 step 7: same orphan-journal union on the async leg.
                     builder.addOrphanViews(await reader.getOrphanViews(id) ?? {});
                     builder.addStateFields(await reader.getStateFields(id) ?? {});
+                    warnCorruptSkips(id, builder);
                     return builder.finish() as LegacySessionLike;
                 });
                 if (!loaded) return null;
@@ -1904,6 +1927,25 @@ function warnTailGaps(id: string, view: { tailGaps?: number }): void {
     }
 }
 
+/** #7335: poison-row isolation report — unparseable rows the builder skipped
+ *  so a single corrupt row cannot abort the whole load (previously one bad
+ *  row threw out of finish(), the session was rebuilt from scratch and every
+ *  block and ref was discarded). */
+function warnCorruptSkips(
+    id: string,
+    builder: { skippedCorruptRows: { table: string; key: string; error: string }[] },
+): void {
+    const rows = builder.skippedCorruptRows;
+    if (rows.length > 0) {
+        loggerLog(
+            "warn",
+            `[storage] unified view degraded for ${id}: ${rows.length} unparseable row(s) skipped (${rows
+                .map((r) => `${r.table} ${r.key}: ${r.error}`)
+                .join("; ")}); the session loaded without them (#7335)`,
+        );
+    }
+}
+
 function shadowDigest(view: unknown): string {
     return canonicalDigest(view);
 }
@@ -1923,7 +1965,7 @@ interface DriftDiagnostics {
      *  converges the tables it owns; the sub-key names the actual residue. */
     stateKeys?: string[];
     /** First divergent lastMessages slot (or the length-mismatch index). */
-    tailSlot?: { index: number; expect: DriftSlotFingerprint; got: DriftSlotFingerprint; /** #5677: top-level field names whose values disagree (names only). */ fields?: string[] };
+    tailSlot?: { index: number; expect: DriftSlotFingerprint; got: DriftSlotFingerprint; /** #5677: top-level field names whose values disagree (names only). */ fields?: string[]; /** #5589: for object-typed divergent fields, the inner keys that disagree (wire schema names only, capped). */ nestedFields?: Record<string, string[]> };
 }
 
 /** Compare the replay by component, retaining only message fingerprints across batches. */
@@ -1975,11 +2017,28 @@ class BatchedViewVerification {
 
     addBlocks(rows: BlockRow[]): void {
         for (const row of rows) {
-            const payload = JSON.parse(row.payloadJson);
+            let payload: CompressionBlock;
+            try {
+                payload = JSON.parse(row.payloadJson);
+            } catch {
+                // #7335: a poisoned block row must not abort the whole save —
+                // mark drift so the comparison surfaces it loudly, and keep
+                // positional alignment for the slots that follow.
+                this.changed("state");
+                this.blockCount++;
+                continue;
+            }
             if (payload?.active === true) this.activeBlocks++;
             if (this.blockCount >= this.legacy.state.blocks.length || shadowDigest(payload) !== shadowDigest(this.legacy.state.blocks[this.blockCount])) this.changed("state");
             this.blockCount++;
-            this.compareContents(row.blockId, { one: row.one === null ? null : JSON.parse(row.one), full: JSON.parse(row.summary) });
+            try {
+                this.compareContents(row.blockId, { one: row.one === null ? null : JSON.parse(row.one), full: JSON.parse(row.summary) });
+            } catch {
+                // #7335: poisoned summary/one CAS row — the block slot above
+                // already compared; the unreadable text is drift, not a crash.
+                this.changed("blockContents");
+                this.remainingContents.delete(row.blockId);
+            }
             // A current block wins over an identically named journal entry.
             this.orphans.delete(row.blockId);
         }
@@ -1987,7 +2046,17 @@ class BatchedViewVerification {
 
     addMessages(rows: MessageRow[]): void {
         for (const row of rows) {
-            const raw = JSON.parse(row.content);
+            let raw: unknown;
+            try {
+                raw = JSON.parse(row.content);
+            } catch {
+                // #7335: a poisoned row must not abort the whole save — the
+                // verify-sample throw retried on every subsequent save until
+                // the store was cleaned. Skip it and mark drift so the
+                // comparison surfaces the disagreement loudly instead.
+                this.changed("messages");
+                continue;
+            }
             this.messages.set(row.seq, { sig: messageSignature(raw), raw });
         }
     }
@@ -2046,9 +2115,10 @@ class BatchedViewVerification {
                 this.changed(key);
                 if (key === "lastMessages" && expected && !this.tailSlot) {
                     const fields = diffFieldNames(expected[wantIndex], rec.raw);
+                    const nestedFields = diffNestedFieldKeys(expected[wantIndex], rec.raw, fields);
                     this.tailSlot = fields === undefined
                         ? { index, expect: want.slot, got: rec.sig.slot }
-                        : { index, expect: want.slot, got: rec.sig.slot, fields };
+                        : { index, expect: want.slot, got: rec.sig.slot, fields, ...(nestedFields ? { nestedFields } : {}) };
                 }
             }
             index++;
@@ -2140,6 +2210,39 @@ function diffFieldNames(a: unknown, b: unknown): string[] | undefined {
     return out.length > 0 ? out : undefined;
 }
 
+/** #5589: one level deeper than diffFieldNames — for each divergent top-level
+ *  field whose value is a PLAIN OBJECT on both legs, name the inner keys whose
+ *  canonicalized values disagree. Wire schema names only — values never leave
+ *  this function (same privacy contract as the #5677 field names). Bounded:
+ *  at most MAX_DRIFT_NESTED_KEYS inner keys per field, sorted. Fields absent on
+ *  one leg are NOT drilled (the top-level name already says "the sidecar
+ *  appeared/disappeared"); arrays are not drilled (index-level diffs are a
+ *  different shape). undefined when no field qualifies. */
+const MAX_DRIFT_NESTED_KEYS = 5;
+function diffNestedFieldKeys(a: unknown, b: unknown, fields: string[] | undefined): Record<string, string[]> | undefined {
+    if (!fields || !a || typeof a !== "object" || Array.isArray(a) || !b || typeof b !== "object" || Array.isArray(b)) return undefined;
+    const ao = a as Record<string, unknown>;
+    const bo = b as Record<string, unknown>;
+    const ser = (v: unknown): string | null => (v === undefined ? null : JSON.stringify(canonicalize(v)));
+    const out: Record<string, string[]> = {};
+    for (const f of fields) {
+        const av = ao[f];
+        const bv = bo[f];
+        if (av === null || typeof av !== "object" || Array.isArray(av) || bv === null || typeof bv !== "object" || Array.isArray(bv)) continue;
+        const aobj = av as Record<string, unknown>;
+        const bobj = bv as Record<string, unknown>;
+        const inner: string[] = [];
+        for (const k of [...new Set([...Object.keys(aobj), ...Object.keys(bobj)])].sort()) {
+            if (ser(aobj[k]) !== ser(bobj[k])) {
+                inner.push(k);
+                if (inner.length >= MAX_DRIFT_NESTED_KEYS) break;
+            }
+        }
+        if (inner.length > 0) out[f] = inner;
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+}
+
 // #3919: which dimensions disagree when the sampled verify detects drift —
 // the digest is a single hash and leaves classification to guesswork. Pure;
 // runs only on detected drift (rare). Fingerprints carry id/role/length/
@@ -2192,9 +2295,10 @@ export function describeViewDivergence(expectView: unknown, gotView: unknown): D
             const ea = index < et.length ? et[index] : null;
             const ga = index < gt.length ? gt[index] : null;
             const fields = diffFieldNames(ea, ga);
+            const nestedFields = diffNestedFieldKeys(ea, ga, fields);
             diagnostics.tailSlot = fields === undefined
                 ? { index, expect: fp(ea), got: fp(ga) }
-                : { index, expect: fp(ea), got: fp(ga), fields };
+                : { index, expect: fp(ea), got: fp(ga), fields, ...(nestedFields ? { nestedFields } : {}) };
         }
     }
     return diagnostics;
@@ -2205,8 +2309,10 @@ export function formatDriftDiagnostics(d: DriftDiagnostics): string {
     const parts = [`diverged: ${d.keys.length > 0 ? d.keys.join(",") : "<unknown>"}`];
     if (d.stateKeys) parts.push(`state: ${d.stateKeys.join(",")}`);
     if (d.tailSlot) {
-        const { index, expect: ex, got: go, fields } = d.tailSlot;
-        parts.push(`tail slot ${index}: expect ${ex.id}/${ex.role} len=${ex.length} sha=${ex.sha8}, got ${go.id}/${go.role} len=${go.length} sha=${go.sha8}${fields ? `; fields: ${fields.join(",")}` : ""}`);
+        const { index, expect: ex, got: go, fields, nestedFields } = d.tailSlot;
+        let suffix = fields ? `; fields: ${fields.join(",")}` : "";
+        if (nestedFields) suffix += `; ${Object.entries(nestedFields).map(([f, ks]) => `${f}: ${ks.join(",")}`).join("; ")}`;
+        parts.push(`tail slot ${index}: expect ${ex.id}/${ex.role} len=${ex.length} sha=${ex.sha8}, got ${go.id}/${go.role} len=${go.length} sha=${go.sha8}${suffix}`);
     }
     return " [" + parts.join("; ") + "]";
 }

@@ -129,19 +129,31 @@ Two lanes, same plugin (#941):
      alive when `bili-native` is disabled or kill-switched (#3662) —
      registers a cordis `internal/config` overlay (vendored from
      deshark42/dsh-compaction-basic-disable, MIT) that marks the preset's
-     `compaction-basic` and `command-compact` rows `disabled: true` while
+     `compaction-basic` rows — and `command-compact` rows unless
+     `dsh.keepCommandCompact` is set (#4872) — `disabled: true` while
      bili owns the lane, and the preset gate rows in the bundle patch make
      each Web preset wait for that overlay's service before it can register.
      Native
     auto-compaction is OFF in these profiles too (and `/compact` is
-    unavailable there — that is EXPECTED, not a bug (#4002): bili owns
-    compression on the lane, so the preset's compact command and its
-    auto-compaction are both stood down deliberately; there is no
-    re-enable switch by design (#3651/#3666), see configuration.md);
+    unavailable there by default — that is EXPECTED, not a bug (#4002):
+    bili owns compression on the lane, so the preset's compact command
+    and its auto-compaction are both stood down deliberately; there is
+     no re-enable switch for AUTO-compaction by design (#3651/#3666).
+     While the knob is unset, bili registers a visible `/compact` stub in
+     these profiles so a typed `/compact` is answered — never silently
+     demoted to a plain model message (#6814) — pointing at /acp and at
+     the knob. If you run third-party plugins bridging through the
+     DSH-official `ctx.commands.find(agent, "compact")` path and need the
+     explicit `/compact` command back, set `dsh.keepCommandCompact` (env
+     `BILI_DSH_KEEP_COMMAND_COMPACT`) — the overlay then disables only
+     compaction-basic, and a `/compact`-triggered call still passes the
+     #1729 wire guard; see configuration.md, #4872);
     ACP compression is unaffected. Since #4147 the overlay matches
     STRUCTURALLY — any entry whose resolved `config.plugins` nests
-    `compaction-basic`/`command-compact` rows gets them disabled, custom
-    and profile-local presets exactly like the factory ones (the four
+    `compaction-basic`/`command-compact` rows enters the rewrite (always
+    for compaction-basic, additionally for command-compact while
+    `dsh.keepCommandCompact` is unset, #4872), custom and profile-local
+    presets exactly like the factory ones (the four
     gate-row ids in `dsh.bundle.patch.yml` are ordering insurance for the
     factory roster, not the coverage boundary — a profile shipping other
     preset ids is covered by the structural walk). The one-time `[dsh-client]`
@@ -489,24 +501,33 @@ two small node scripts that do the work around the client:
    port until it re-reads. To avoid this structurally, pin `BILLION_CONTEXT_PROXY`
    at a resident proxy (`bili start`) and let every session attach to it
    (attach mode never touches a user-owned proxy).
-- **Known limitations:** ZCode's anti-fraud fingerprinting (#661) applies to
-  MITM-rebuilt bodies on `zcode.z.ai` login traffic — native mode does not
-  touch that surface (model traffic flows through the provider store, not the
-  GUI proxy); if you also run the GUI-proxy/MITM setup, keep the
-  `"mitm://zcode.z.ai": { "passthrough": true }` route. On v3.14+ builds,
+- **Known limitations:** ZCode's anti-fraud fingerprinting (#661) rejects
+  kernel-rebuilt bodies on `zcode.z.ai` — and it is the **model** endpoint
+  (`/api/v1/zcode-plan/anthropic/v1/messages`) that trips it, not just login
+  traffic. The two coding-plan families differ by endpoint, so their fate
+  differs: **bigmodel-series** (model endpoint `open.bigmodel.cn`, outside the
+  #661 scope) gets normal compression through the GUI cert-MITM setup, whereas
+  **zai-series** (model endpoint `zcode.z.ai`, inside the #661 scope) is
+  rejected `405 / code 3012 "request has been blocked due to unusual activity."`
+  on *any* kernel pass over the model traffic — even a round-trip that folds
+  nothing — so on zai-series accounts the GUI-proxy/MITM setup must keep the
+  `"mitm://zcode.z.ai": { "passthrough": true }` route, which yields
+  working-but-uncompressed traffic; there is currently no configuration that
+  both compresses and avoids the 405 for zai-series model traffic (#4593).
+  Native mode does not touch that surface (its model traffic flows through the
+  provider store, not the GUI proxy). Separately, on v3.14+ builds
   ClientRequestSigningV4 for coding-plan accounts rejects non-HTTPS origins at
-  model creation and derives its handshake path from origin alone (dropping
-  any /bili/ prefix), so a /bili/-wrapped baseURL fails with "Client signing
-  handshake requires HTTPS." (#1621). The conflict is hardcoded on the ZCode
+  model creation and derives its handshake path from origin alone (dropping any
+  /bili/ prefix), so a /bili/-wrapped baseURL fails with "Client signing
+  handshake requires HTTPS." (#1621). That conflict is hardcoded on the ZCode
   side, so native mode detects the v3.14+ store generation and skips the
-  rewrite entirely — it logs the reason and leaves traffic direct; use the GUI
-  cert-MITM setup for compression on these accounts until ZCode ships a signing
-  fix; once it does, set `BILI_ZCODE_SIGNING_FIXED=1` and they route again. Under the default
-  `route:"all"` only those accounts are skipped — every other provider on the
-  store keeps routing; the whole-store degrade (routing entirely off) now
-  only applies under `route:"plans"`, where the plan accounts ARE the signing
-  accounts. Pre-3.14 legacy-store clients are unaffected. Inert when
-  `BILLION_CONTEXT_PROXY` is set (attach mode owns the proxy) or
+  rewrite entirely — it logs the reason and leaves those accounts direct; once
+  ZCode ships its signing fix, set `BILI_ZCODE_SIGNING_FIXED=1` and they route
+  again. Under the default `route:"all"` only those accounts are skipped — every
+  other provider on the store keeps routing; the whole-store degrade (routing
+  entirely off) now only applies under `route:"plans"`, where the plan accounts
+  ARE the signing accounts. Pre-3.14 legacy-store clients are unaffected. Inert
+  when `BILLION_CONTEXT_PROXY` is set (attach mode owns the proxy) or
   `BILI_PROVIDER_REWRITES` is defined. Opt-out: `BILI_NATIVE_ZCODE=0`.
 
 ## WorkBuddy (Tencent desktop app)
@@ -536,32 +557,90 @@ the client's window through the existing launcher/runtime reporting mechanism
 or set the existing `compress.modelContextLimit`; the proxy's local cache is not
 evidence of another machine's configuration. Output headroom still applies.
 
-Codex is the one client a plugin install cannot make self-sufficient. The seam
-matrix explains why: claude has a `SessionStart` hook + managed settings block,
-zcode has a provider store whose `baseURL` can be rewritten — codex has neither.
-Its model traffic routes via environment variables only (`HTTPS_PROXY` /
-`SSL_CERT_FILE` — this is how `bili codex` works); the default
-ChatGPT-login provider has no config-file routing seam, and a managed
-`model_providers` block would force `env_key` API-key auth and **drop the
-subscription login**. An MCP server cannot inject env into its parent process,
-so the plugin can never route codex's own traffic. Three postures:
+Codex now has four distinct integration faces. `bili plugin install codex` writes
+the `[mcp_servers.bili]` block for ACP tools, adds a bili-owned Codex model route
+through `<loopback>/bili/<upstream>`, installs a `[[hooks.SessionStart]]` entry
+running `dist/codex/bootstrap-hook.js`, and writes the ACP skill to
+`~/.codex/skills/bili/SKILL.md`. For ordinary Codex configuration the route is
+the top-level `openai_base_url`. When the current
+Codex config is positively detected as CC Switch Direct, bili instead routes
+the active `[model_providers.<name>].base_url`, which Codex actually uses. It
+preserves the native Codex account and provider selection and never writes the
+CC Switch database. The route's target, previous value and exact written value
+are recorded in a bili sidecar; removal restores only the value that still
+exactly matches bili's record, and leaves later user edits intact. A foreign
+route or a provider field changed by CC Switch is reported as a conflict and
+left untouched. CC Switch may rewrite the field during provider/mode changes;
+bili does not run a watcher to compete with those writes.
 
 | Posture | What you get |
-|---|---|
-| `bili codex` (launcher) | Full zero-config: a self-managed lane proxy (#1660 zone, sticky port) + cert-MITM env injected into codex — tools *and* compression |
-| `bili plugin install codex` + a running bili + self-exported `HTTPS_PROXY` | Tools + compression for power users who manage their own env |
-| `bili plugin install codex` alone | The four tools appear in codex but no conversation is proxied, so there is nothing for them to act on; `tools/list` fails with -32003 (`bili proxy unreachable … — start bili or set BILI_MCP_PROXY`) when nothing is reachable |
+| --- | --- |
+| `bili codex` (launcher) | Managed lane proxy and cert-MITM; tools + compression |
+| `bili plugin install codex` | Native Codex model route + ACP tools + SessionStart hook + ACP skill |
 
-**Concurrent sessions (#3203).** Several `bili codex` launches may run at once in the same project directory with the same `CODEX_HOME`: each launch takes its own per-session overlay slot (`<CODEX_HOME>-bili-s<N>`, pool of 16) and its own lane proxy, so routing, MCP conversation binding, and compression state never cross between sessions. With the shared-state default (codex ≥ 0.147.0) both sessions' history lands in the ONE live state db in the real home and survives any exit order — see `BILI_CODEX_STATE_MODE` in configuration.md. Older binaries, or `BILI_CODEX_STATE_MODE=legacy`, keep one exclusive overlay per home: the second concurrent launch is refused with `BILI_OVERLAY_BUSY`.
+**Concurrent sessions (#3203).** Several `bili codex` launches may run at once in the same project directory with the same `CODEX_HOME`: each launch takes its own per-session overlay slot (`<CODEX_HOME>-bili-s<N>`, pool of 16) and its own lane proxy, so routing, MCP conversation binding, and compression state never cross between sessions. With the shared-state default (codex ≥ 0.147.0) both sessions' history lands in the ONE live state db in the real home and survives any exit order — see `BILI_CODEX_STATE_MODE` in CONFIGURATION.md. Older binaries, or `BILI_CODEX_STATE_MODE=legacy`, keep one exclusive overlay per home: the second concurrent launch is refused with `BILI_OVERLAY_BUSY`.
 
-The install writes a single `[mcp_servers.bili]` block into `~/.codex/config.toml`
-(command = node, args = dist/mcp.js). #1660 removed the install-time origin bake
-(#403: a baked URL went stale after drift/reboot and left the tools pointing at
-a dead port); the shell resolves the proxy at session start — env
-`BILI_MCP_PROXY` > the live-instance record (any lane's proxy, or a
-`bili start` daemon) > the 8787 user-zone default — so a drifted or rebooted
-proxy never strands a dead URL, and the shell simply attaches to whatever is
-alive. Session binding is headless: the launcher passes
+
+**Each face proves only itself.** The MCP block proves TOOLS, never that model
+traffic reaches bili. The hook is attach-only (it never spawns a proxy, and
+fails open) and reports this session's runtime to an already-running proxy. The
+skill only tells the model which ACP tools exist. Only the route face — plus an
+observed real request — says anything about compression. `bili plugin status`
+and `bili doctor` report all four separately, so a lane missing one of them can
+never read as a complete install.
+
+**Ownership of the hook and skill faces.** `[[hooks.SessionStart]]` is an ARRAY
+of tables, so a foreign entry (lean-ctx and friends live there) is a sibling,
+not a competitor: bili APPENDS its own entry, keeps every existing one, and
+refreshes/removes only the entry whose command names its own script. The same
+rule covers the skill: a same-named `SKILL.md` bili does not own is left alone.
+
+**The shape of bili's entry is load-bearing in two separate ways**, and each
+failure mode is different:
+
+- Codex deserializes `hooks` as a SEQUENCE, so the `[hooks.SessionStart]` +
+  `hooks = [{…}]` map form makes the whole config unloadable — and an unloadable
+  config takes the host down (observed on Codex Desktop, surfacing only an
+  unrelated-looking `AbsolutePathBuf deserialized without a base path in
+  model_catalog json`). This one is LOUD.
+- Each entry is a `MatcherGroup` — `{ matcher?, hooks = [ { type = "command",
+  command, timeout } ] }`. Handler fields written DIRECTLY on the entry are
+  unknown keys, so Codex drops them **silently**: the config loads, `codex mcp
+  list` succeeds, and the hook simply never registers. This one is SILENT, and a
+  load probe can never detect it — only Codex's own `hooks/list` app-server RPC
+  can.
+
+The installer refuses to write any shape known to fail either way, and upgrades
+an older flat entry it finds in place. `[features] hooks = true` is Codex's
+master switch for hook execution — when it is off, bili writes its entry and
+says so rather than editing a switch value the user set. Uninstall deletes only
+bili's own entry and file, and keeps the skill directory when the user has other
+files in it.
+
+`bili service install` registers a persistent per-user proxy service — a Task
+Scheduler logon task on Windows, a systemd user unit on Linux; other platforms
+report that the service is unsupported and the manual postures still work.
+`bili service status|restart|enable|disable|remove` manage it; failed
+registration is reported explicitly.
+When the proxy is down, Codex's configured URL remains loopback and requests
+fail at the local endpoint; there is no direct-upstream fallback. `bili doctor`
+reports `proxy-ready`, `configured`, `verified`, `bypassed`, or `unknown`.
+`verified` requires an observed Codex model request, while a healthy proxy or a
+written config alone cannot claim verification.
+
+CC Switch Direct is supported only at the current Codex config route layer:
+when Direct is positively detected, bili can wrap the active provider's
+`base_url` with reversible ownership. This is not integration with CC Switch's
+provider database or synchronization mechanism. Routing and Aggregation remain
+detection-only; discovery does not prove API-level compatibility. No CC Switch
+files are modified and bili does not install a competing watcher. ChatGPT subscription/Desktop integration stays
+`待完成/可实现`: the implementation does not read, copy, persist, or inject
+`auth.json`, cookies, or session tokens; Desktop MCP is separate from model
+routing, and official login channels remain intact.
+
+The MCP shell still resolves its proxy at session start — env `BILI_MCP_PROXY`
+> the live-instance record (any lane's proxy, or a `bili start` daemon) > the
+8787 user-zone default. Session binding is headless: the launcher passes
 `BILI_CONVERSATION_ID` at spawn time, and the plugin shell binds the next NEW
 session otherwise; per-call `conversation_id` overrides work as everywhere
 (#760). Codex ≥0.160 additionally stamps the real thread id on every
@@ -1124,7 +1203,18 @@ Per-fold P&L verdicts are priced by the optional `compress.priceProfile`
 request model's models.dev price row applies in absolute $/Mtok (kernel ratio
 defaults only for unresolvable models) — breakeven/PAID BACK therefore reflect
 your upstream's actual economics out of the box; override per provider for
-relays with custom markup (configuration.md, #1279).
+relays with custom markup (configuration.md, #1279); absolute `*PerMtok` unit
+prices in the same config win wholesale when your relay's real rates differ from
+the listing (#2478 round 2). Since #2478 the report also carries a **PRICED
+ECONOMICS** section whenever the session's last request resolved a models.dev
+row or used configured unit prices: gross saved / one-time cost (re-pay premium
++ summary output) / net in USD, each figure paired with its kernel token figure
+— user-configured ratio profiles are anchored to the resolved row's input price,
+absolute unit prices need no anchor; unresolvable models stay token-denominated.
+The web UI keeps tokens as the primary number on every face and adds a small ≈$
+line under the overview savings cards, the SAVED column and the detail card for
+priced sessions (list-price or configured-unit-price estimates, not actual
+billing).
 
 The same seam carries `/acp-rule` (#1251/#1399) — the human entry point to
 the persistent-rules feature (identical output to the `acp_rule` tool):

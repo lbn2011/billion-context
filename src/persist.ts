@@ -38,13 +38,13 @@ import { markDirty } from "./session.js";
 import { validCostUsd } from "./billing.js";
 import { mergeState } from "./state-hydration.js";
 import { restampRefsToLedger, restampContentStore } from "acp-kernel";
-import { LazyBlockContents, isDroppedContentStore, isDroppedMetadata, lazyContentStore, lazyMetadata, peekSession, sessionWeight } from "./session.js";
+import { LazyBlockContents, isDroppedContentStore, isDroppedMetadata, lazyContentStore, lazyMetadata, peekSession, sessionWeight, pruneRefsToLiveIds, REF_FLOOR_RAW_ID } from "./session.js";
 import type { Session, BlockContent, BlockView } from "./session.js";
 import { orphanContents, resolveStorageMode, UnifiedShadow, hadIntegrityQuickCheckFailure, type StorageMode } from "./storage/shadow.js";
 import { noteColdLoad } from "./attach-heartbeat.js";
 import { resolveBackendName } from "./storage/backend.js";
 import { toLegacyLike, type LegacySessionLike } from "./storage/ingest.js";
-import { sha256Hex, type CheckpointRow, type MessageRefContentRow, type MessageIdContentRow } from "./storage/store.js";
+import { sha256Hex, type CheckpointRow, type MessageRefContentRow, type MessageIdContentRow, type WebSummaryRow, type MessageIdReadMode } from "./storage/store.js";
 import { contentStoreOf } from "./store.js";
 import { CALIBRATION_PROVENANCE_TEXT_ONLY, type WireProtocol } from "./util.js";
 import { currentContextObservation, canonicalJson, cacheLedgerIsEmpty, CALIBRATION_CLAMP_MAX, CALIBRATION_CLAMP_MIN, CALIBRATION_SAMPLE_MAX, CALIBRATION_SAMPLE_MIN, CALIBRATION_SAMPLE_WINDOW, rebuildCacheLedgerFromUsageEvents } from "./cache-ledger.js";
@@ -1214,7 +1214,7 @@ export class SessionStore {
         if (!shadow) return;
         let rows;
         try {
-            rows = shadow.sessionSummaries();
+            rows = shadow.sessionAliasRows();
         } catch {
             return; // sidecar degraded mid-boot: background scan still covers it
         }
@@ -2029,6 +2029,7 @@ export class SessionStore {
         // arrivals keep minting counter refs until alignment (fresh numbers,
         // no collision), exactly like pre-alignment master. Envelope-only
         // loads (no rows) skip honestly via the guard inside.
+        this.tombstoneOrphanRefs(id, session);
         this.logColdLoad(id, "unified store", session, record.savedAt);
         return this.withEgressUsageReplay(session);
     }
@@ -2066,6 +2067,30 @@ export class SessionStore {
             this.log("warn", `[persist] egress usage replay failed for ${session.id} (${err instanceof Error ? err.message : String(err)}) — serving an empty ledger; new samples book fresh from this load`);
         }
         return session;
+    }
+
+    /** #7236/#7246: at cold load, tombstone orphan refs (raw ids present in
+     *  byRaw but with no backing message row in the unified store) into
+     *  deadRefs. The kernel's dead-ref snap path only fires for refs NOT in
+     *  byRef; orphan refs ARE in byRef so they never reach it and instead
+     *  throw BoundaryNotFoundError('consumed'), permanently blocking
+     *  compaction of any range that cites them. This is the host-side
+     *  complement to the kernel's own pruneRefsToLiveIds (which the #6057
+     *  remint path never triggers). Guard: unified store unavailable or no
+     *  rows → honest skip, never a guess. */
+    private tombstoneOrphanRefs(id: string, session: Session): void {
+        const refs = session.state.messageRefs;
+        if (!refs || Object.keys(refs.byRaw).length === 0) return;
+        const liveRawIds = this.unifiedLiveMsgIds(id);
+        if (liveRawIds === null || liveRawIds.size === 0) return;
+        const orphanIds = Object.keys(refs.byRaw).filter(
+            (rawId) => rawId !== REF_FLOOR_RAW_ID && !liveRawIds.has(rawId),
+        );
+        if (orphanIds.length === 0) return;
+        pruneRefsToLiveIds(session, liveRawIds, refs.byRaw, refs.byRef);
+        markDirty(session);
+        this.scheduleSave(session);
+        this.log("info", `[persist] tombstoned ${orphanIds.length} orphan ref(s) into deadRefs on cold load for ${id} (#7236)`);
     }
 
     /** #4316 PR3/3 (timing changed by #5608-D): one-time ref/ledger
@@ -2330,6 +2355,19 @@ export class SessionStore {
         if (!this.shadow || this.shadow.stats.disabled) return null;
         try {
             return this.shadow.seqByRaw(id);
+        } catch {
+            return null;
+        }
+    }
+
+    /** #7258: distinct live msg_ids (any generation count). Unlike
+     *  unifiedSeqByRaw, multi-generation ids (edits) are included — they
+     *  have live rows, so their byRaw entries are not orphans. Null when the
+     *  unified store is unavailable. */
+    unifiedLiveMsgIds(id: string): Set<string> | null {
+        if (!this.shadow || this.shadow.stats.disabled) return null;
+        try {
+            return this.shadow.liveMsgIds(id);
         } catch {
             return null;
         }
@@ -2661,10 +2699,11 @@ export class SessionStore {
      *  ref drifted off its index-time number; msg_id is invariant across restamps.
      *  Null when the unified store is unavailable — callers keep their legacy
      *  "missing" posture and never guess. */
-    unifiedMessageContentByIds(sessionId: string, msgIds: readonly string[]): MessageIdContentRow[] | null {
+    unifiedMessageContentByIds(sessionId: string, msgIds: readonly string[], mode?: MessageIdReadMode): MessageIdContentRow[] | null {
         if (!this.shadow || this.shadow.stats.disabled) return null;
+        if (mode === "fold-original" && !this.shadow.readsUnified) return null;
         try {
-            return this.shadow.messageContentByMsgIds(sessionId, msgIds);
+            return this.shadow.messageContentByMsgIds(sessionId, msgIds, mode);
         } catch {
             return null; // sidecar degraded mid-call: treat as unavailable
         }
@@ -2726,18 +2765,15 @@ export class SessionStore {
         return this.shadow.mode === "full" ? "authoritative" : "reconcile";
     }
 
-    /** #2960 R2.2 / #3199: web list rows — stats/metadata JSON + block
-     *  aggregates from one SQL. Full mode serves them as the authoritative
-     *  answer; shadow mode (#3199) serves them as a BASELINE the caller must
-     *  reconcile against the JSON tree (see webSummaryBaseline) — shadow rows
-     *  may lag files never yet recorded, and ghost rows must be dropped there.
-     *  Null → the web falls back to the bounded disk index walk. */
-    unifiedWebSummaries(): import("./storage/store.js").WebSummaryRow[] | null {
+    /** Project each SQLite row before retaining it. Full mode is authoritative;
+     * shadow callers reconcile with files. Network/legacy stores keep the
+     * bounded disk walk (null), including when the sidecar read fails. */
+    unifiedWebSummaries<T>(map: (row: WebSummaryRow) => T): T[] | null {
         if (this.webSummaryBaseline() === null) return null;
         const shadow = this.shadow;
         if (!shadow) return null;
         try {
-            return shadow.webSummaryRows();
+            return shadow.webSummaryRows(map);
         } catch (e) {
             // #7156: this catch used to swallow the error silently — a corrupt
             // payload_json made the panel show "0 historical sessions" with NO

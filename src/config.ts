@@ -139,12 +139,31 @@ export type ProviderRoute = {
      *  - `max: <number>` — clamp the applied factor to ≤ max (e.g. `1` =
      *    allow deflation learning only, never inflation). Must be > 0 and ≤ 4
      *    (higher is inert anyway — the publication clamp already caps at 4).
-     *  Invalid values reject the config load loudly (strict #1909 discipline). */
+      *  Invalid values reject the config load loudly (strict #1909 discipline). */
     calibration?: { disabled?: boolean; max?: number };
     /** #3376: idle prompt-cache keepalive overrides for this route (per-field
      *  deepest wins over the global `cacheKeepalive`; env still wins over
      *  both). See {@link CacheKeepaliveSettings}. */
     cacheKeepalive?: CacheKeepaliveSettings;
+    /** #3254 level-2 (global → provider → model cascade): per-route in-request
+     *  model-content deadline. When armed, EVERY upstream attempt of the
+     *  compression loop must see MODEL CONTENT (text/reasoning delta, tool
+     *  call, thinking-family block) within `firstContentTimeoutMs` of the
+     *  response headers; relay pings / SSE keep-alive comments never count —
+     *  they are exactly what hid the 775s stall. On fire the loop aborts the
+     *  live upstream stream and exits with an in-band protocol-native error
+     *  (context intact; the host/client retry ladder takes over) instead of
+     *  letting a stalled-but-alive stream ride the client's own content
+     *  watchdog. Absent everywhere uses the 720000ms built-in ceiling;
+     *  explicit 0 disables the phase AT THIS LEVEL (falls back to nothing,
+     *  not to the lower level). Invalid values reject the config load loudly
+     *  (strict #1909 discipline). See contentGapTimeoutMs for the mid-stream
+     *  phase. */
+    firstContentTimeoutMs?: number;
+    /** #3254 level-2: inter-content deadline — re-armed on every model content
+     *  event after the first (mid-stream stalls included). Unset inherits the
+     *  resolved firstContentTimeoutMs value. Same levels/semantics. */
+    contentGapTimeoutMs?: number;
 };
 export type ProviderRoutes = Record<string, ProviderRoute>; // key = upstream URL prefix (the /bili/<this> string)
 
@@ -201,6 +220,10 @@ export type ModelEntry = {
     /** #3376 per-model idle-cache-keepalive override — the deepest config
      *  tier (env > model > provider > global) for that model's snapshots. */
     cacheKeepalive?: CacheKeepaliveSettings;
+    /** #3254 level-3 (deepest): per-model overrides of the provider route's
+     *  model-content deadlines. Same semantics as the route-level fields. */
+    firstContentTimeoutMs?: number;
+    contentGapTimeoutMs?: number;
 };
 
 /** User-facing compression tuning. Configurable at three levels — global
@@ -719,8 +742,15 @@ export type CompressSettings = {
      *  unset profile yields byte-identical reports to pre-#1279 behavior. The
      *  last request's effective value is stamped onto the session and used by
      *  every report face. Merged sub-field-wise across the three levels like
-     *  `absorb`. */
-    priceProfile?: { w?: number; r?: number; q?: number };
+     *  `absorb`. [#2478] Also accepts optional ABSOLUTE $/Mtok fields
+     *  (`inputPerMtok` / `outputPerMtok` / `cacheReadPerMtok` /
+     *  `cacheWritePerMtok`): when any is present the profile resolves as
+     *  absolute prices instead of ratios, with the same kernel-convention
+     *  fill-ins as models.dev rows (`w = cacheWrite ?? input`,
+     *  `r = cacheRead ?? 0.1 × w`, `q = output ?? 4 × w`) — absolute mode wins
+     *  over `w`/`r`/`q`, and requires a positive `inputPerMtok` (anything else
+     *  falls back to ratio mode with a one-time warning). */
+    priceProfile?: { w?: number; r?: number; q?: number; inputPerMtok?: number; outputPerMtok?: number; cacheReadPerMtok?: number; cacheWritePerMtok?: number };
     /** [#1921] Fold-state reconciliation — how the proxy reacts when the
      *  resent history no longer contains a folded message's content-hash id
      *  (client restart/resume re-serialized the history, formatting churn on
@@ -1246,10 +1276,11 @@ export type ProxyOptions = {
  *  `allowDshCompaction` escape hatch was REMOVED (#3651) — dsh native
  *  compaction is now refused unconditionally by the #1729 wire guard on every
  *  lane, and a landed checkpoint durably shadows the raw history
- *  (irreversible), so no opt-in remains. The one live key is
- *  `authoredCompaction` (#3723/#3901). Leftover removed keys still sit in old
- *  files: the section stays RECOGNIZED so they don't trip the unknown-key
- *  warning, and each is ignored with a once-per-process deprecation note
+ *  (irreversible), so no opt-in remains. Live keys: `authoredCompaction`
+ *  (#3723/#3901), `contextTab` + `contextTabLabel` (#4237),
+ *  `keepCommandCompact` (#4872). Leftover removed keys still sit in old files:
+ *  the section stays RECOGNIZED so they don't trip the unknown-key warning,
+ *  and each is ignored with a once-per-process deprecation note
  *  (warnRemovedDshAllowKey). */
 interface DshFileSettings {
     /** #3723/#3901: bili-authored compaction answers (ON by default since
@@ -1271,6 +1302,13 @@ interface DshFileSettings {
      *  rename exists for machines where another plugin occupies the same name
      *  (dsh-context ships its own "上下文"). */
     contextTabLabel?: string;
+    /** #4872: keep @deepseek-ai/dsh-command-compact ENABLED under the #3354
+     *  load-time overlay (only compaction-basic gets disabled), restoring the
+     *  explicit /compact command for third-party plugins bridging through
+     *  ctx.commands.find(agent, "compact"). Default OFF = today's both-
+     *  packages rule. Env BILI_DSH_KEEP_COMMAND_COMPACT wins; resolved at
+     *  bili-native activation (next host restart). */
+    keepCommandCompact?: boolean;
 }
 
 /** The routing fields a provider entry can carry — exactly what
@@ -1789,6 +1827,11 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
     const host = rawHost === "localhost" ? "127.0.0.1" : rawHost;
     const upstream = (env.ACP_UPSTREAM ?? fileConfig.upstream ?? "https://api.anthropic.com").replace(/\/$/, "");
     const routes = loadRoutes(env);
+    // #3254: the global network.* deadline tier is not covered by route
+    // parsing — validate it at startup too (a broken safety bound must not
+    // boot silently disabled).
+    parseDeadlineMs("network.firstContentTimeoutMs", fileConfig.network?.firstContentTimeoutMs);
+    parseDeadlineMs("network.contentGapTimeoutMs", fileConfig.network?.contentGapTimeoutMs);
     const namedProviders = loadNamedProviders(env);
     warnAbsorbPluginDivergences(routes, fileConfig.compress?.absorb);
     warnCcrPluginDivergences(routes, fileConfig.compress);
@@ -2098,6 +2141,12 @@ export interface RolloutFileConfig {
     features?: Record<string, RolloutFeatureOverride | boolean | number>;
 }
 
+/** Host-only extras of the global `compress` block (outside the three-level
+ *  kernel merge). Must ride parseCompressSettings' return type: the web-UI
+ *  save path writes the PARSED result back, so an unlisted field is silently
+ *  dropped on an unchanged save. */
+type CompressFileExtras = { injectTool?: boolean; injectNudge?: boolean; timeoutSeconds?: number | null };
+
 /** Shape of the optional JSON config file. All fields optional — the file is a
  *  pure override layer; anything unset falls through to defaults. */
 type FileConfig = {
@@ -2143,10 +2192,11 @@ type FileConfig = {
     upstreamProxyMode?: string;
     logFile?: string;
     /** Global compression block (level 1 of 3). Holds the injection toggles
-     *  (`injectTool` / `injectNudge`, honored globally) plus the tuning fields
-     *  (see CompressSettings), overridden per-field by provider- and model-level
-     *  `compress`. */
-    compress?: CompressSettings & { injectTool?: boolean; injectNudge?: boolean };
+     *  (`injectTool` / `injectNudge`) plus #2524's client-side compress hard
+     *  timeout (`timeoutSeconds`, seconds; 0/null = disabled), both honored
+     *  globally only, plus the tuning fields (see CompressSettings),
+     *  overridden per-field by provider- and model-level `compress`. */
+    compress?: CompressSettings & CompressFileExtras;
     promptCache?: { routing?: string };
     /** #3376: global idle prompt-cache keepalive block (level 1 of 2);
      *  per-provider overrides live at `providers[url].cacheKeepalive`.
@@ -2472,6 +2522,22 @@ type FileConfig = {
         proxyKeepAliveMaxMs?: number;
         /** Post-response close linger budget (#1982; was env-only BILI_POST_RESPONSE_LINGER_MS; default 5000). */
         postResponseLingerMs?: number;
+        /** #3254 global in-request model-content deadline (level 1 of the
+         *  global → provider → model cascade): no MODEL CONTENT (text/reasoning
+         *  delta, tool call, thinking-family block) within this many ms of the
+         *  response headers → the compression loop aborts the live upstream
+         *  stream and exits with an in-band protocol-native error (context
+         *  intact; the client's retry ladder takes over) instead of letting a
+         *  stalled-but-alive stream ride the client's content watchdog. Relay
+         *  pings / SSE keep-alive comments never count. Deliberately FILE-ONLY
+         *  (no env layer): the per-route cascade needs a file shape env cannot
+         *  express. 0 = explicitly disabled; default unset = feature off
+         *  (byte-identical legacy). Invalid values reject loudly (strict
+         *  #1909), unlike the lenient numeric siblings above. */
+        firstContentTimeoutMs?: number;
+        /** #3254 inter-content phase: re-armed on every model content event;
+         *  unset inherits firstContentTimeoutMs (see that field for levels). */
+        contentGapTimeoutMs?: number;
         /** Opt-in plain-HTTP trust for private networks (#2984): when true, private hosts
          *  (RFC1918, 127/8, link-local, ULA, *.local/.lan/.internal) may be admitted over
          *  plaintext by the #2585 gates — agent-registry intake and the summary-endpoint
@@ -2547,6 +2613,15 @@ type FileConfig = {
         residentMaxBytes?: number;
         hardMaxBytes?: number;
         gc?: { enabled?: boolean; maxAgeDays?: number; maxTokens?: number; intervalMs?: number };
+    };
+    /** Abuse audit lane (#2504, owner-approved 2026-10-09). Operator-side
+     *  forensic lane over persisted session material; every switch defaults
+     *  OFF and nothing here ever alters request behavior (bypass-only). */
+    audit?: {
+        /** Switch A: metrics-only offline re-review of persisted session
+         *  files — boot scan + loopback admin readout (`GET /__bili/audit/offline`).
+         *  No alerts, no model calls, counts only. Env BILI_AUDIT_OFFLINE_ENABLED. */
+        offline?: { enabled?: boolean };
     };
     /** Plugin-surface knobs (#2017). `snapshotCapBytes` caps the raw
      *  wire-history snapshot retained per plugin session for the public
@@ -2686,6 +2761,8 @@ const KNOWN_TOP_LEVEL_KEYS = new Set([
     "cacheKeepalive",
     // #6003 phase 2: user-registerable egress body-rewrite pipeline.
     "egressTransforms",
+    // #2504 audit lane:
+    "audit",
 ]);
 
 // Every field parseCompressSettings accepts — hint source for misplaced keys:
@@ -2700,7 +2777,7 @@ const COMPRESS_SETTING_FIELDS = new Set([
     "cacheLedgerLinesMax", "foldMaxOrder", "foldFastResendDelta",
     "outputHeadroomMaxPct", "tiers", "protectedLatestTools", "protectedTools",
     "neverPreserveRecentTools", "preserveRecentTools",
-    "visibilityMarkers", "messageTimestamps", "rules", "injectTool", "injectNudge",
+    "visibilityMarkers", "messageTimestamps", "rules", "injectTool", "injectNudge", "timeoutSeconds",
     "acknowledgePromptsRisk", "absorb", "blockOps", "ccr", "search",
     "prompts", "promptPack", "reasoningGuard", "outputSteering", "priceProfile",
     "reconcile", "streamSummary", "externalSummary",
@@ -2855,9 +2932,9 @@ function warnRemovedDshAllowKey(obj: Record<string, unknown>): void {
     const d = obj.dsh;
     if (d !== null && typeof d === "object" && !Array.isArray(d)) {
         // authoredCompaction (#3723/#3901), contextTab + contextTabLabel
-        // (#4237) are the LIVE keys in the section — everything else found
-        // here is removed/unknown and gets named.
-        const live = new Set(["authoredCompaction", "contextTab", "contextTabLabel"]);
+        // (#4237), keepCommandCompact (#4872) are the LIVE keys in the section
+        // — everything else found here is removed/unknown and gets named.
+        const live = new Set(["authoredCompaction", "contextTab", "contextTabLabel", "keepCommandCompact"]);
         for (const key of Object.keys(d as Record<string, unknown>)) if (!live.has(key)) hits.push(`dsh.${key}`);
     }
     hits.sort();
@@ -3263,7 +3340,7 @@ export function parseRouteEntry(v: unknown): ProviderRoute | undefined {
     // is the KEY in the providers map (identical to the /bili/<url> string),
     // so it is NOT repeated inside the value.
     if (v && typeof v === "object" && !Array.isArray(v)) {
-        const obj = v as { models?: Record<string, ModelEntry>; proxy?: string; compressProtocol?: string; protocol?: unknown; compress?: CompressSettings; cacheKeepalive?: unknown; compat?: { roles?: unknown; dropFields?: unknown }; passthrough?: boolean; direct?: boolean; imageBilling?: unknown; imageTokenCap?: unknown; calibration?: unknown; baseUrl?: unknown; api?: unknown; apiKeyEnv?: unknown; credentialRef?: unknown };
+        const obj = v as { models?: Record<string, ModelEntry>; proxy?: string; compressProtocol?: string; protocol?: unknown; compress?: CompressSettings; cacheKeepalive?: unknown; compat?: { roles?: unknown; dropFields?: unknown }; passthrough?: boolean; direct?: boolean; imageBilling?: unknown; imageTokenCap?: unknown; calibration?: unknown; firstContentTimeoutMs?: unknown; contentGapTimeoutMs?: unknown; baseUrl?: unknown; api?: unknown; apiKeyEnv?: unknown; credentialRef?: unknown };
         const route: ProviderRoute = { models: obj.models };
         if (typeof obj.proxy === "string") route.proxy = obj.proxy;
         if (obj.compressProtocol === "marker" || obj.compressProtocol === "tools") route.compressProtocol = obj.compressProtocol;
@@ -3293,6 +3370,17 @@ export function parseRouteEntry(v: unknown): ProviderRoute | undefined {
         if (imageTokenCap !== undefined) route.imageTokenCap = imageTokenCap;
         const calibration = parseCalibrationPolicy(obj.calibration);
         if (calibration) route.calibration = calibration;
+        // #3254: model-content deadlines — strict like calibration (a silently
+        // dropped safety bound would leave the stall invisible again). Model
+        // entries used to pass through raw; validate their copies too.
+        route.firstContentTimeoutMs = parseDeadlineMs("providers entry firstContentTimeoutMs", obj.firstContentTimeoutMs);
+        route.contentGapTimeoutMs = parseDeadlineMs("providers entry contentGapTimeoutMs", obj.contentGapTimeoutMs);
+        for (const [modelName, entry] of Object.entries(obj.models ?? {})) {
+            if (!entry || typeof entry !== "object") continue;
+            const me = entry as Record<string, unknown>;
+            parseDeadlineMs(`providers entry models.${modelName}.firstContentTimeoutMs`, me.firstContentTimeoutMs);
+            parseDeadlineMs(`providers entry models.${modelName}.contentGapTimeoutMs`, me.contentGapTimeoutMs);
+        }
         // #2336 lane credential override. Only parsed for NON-recipe-shaped
         // entries: a dialing recipe (baseUrl/api present) validates its own
         // credential fields in parseNamedProviderRecipe, and letting this
@@ -3420,6 +3508,99 @@ export function parseCacheKeepaliveSettings(v: unknown): CacheKeepaliveSettings 
     return Object.keys(out).length > 0 ? out : undefined;
 }
 
+// #3254: strict validator shared by the load-time route parsing and the
+// per-request resolver (the global network.* tier bypasses load-time parsing,
+// so a typo there must still reject loudly instead of silently disabling the
+// safety bound). 0 is a valid value — it means "disabled" at its level.
+export function parseDeadlineMs(fieldPath: string, value: unknown): number | undefined {
+    if (value === undefined) return undefined;
+    if (typeof value === "number" && Number.isInteger(value) && value >= 0) return value;
+    throw new Error(`[acp-config] ${fieldPath} must be a non-negative integer number of milliseconds (got ${JSON.stringify(value)})`);
+}
+
+// #3254: three-level cascade (model > provider route > global network.*) for
+// the model-content deadlines. An explicit 0 wins AT ITS LEVEL (disables that
+// phase, no fall-through) AND overrides the built-in default — it is the opt-out
+// escape hatch for legitimately-slow routes. An ABSENT field falls back to the
+// built-in out-of-the-box default below (the feature is ON by default, #3254
+// round-3 "开箱即用"). contentGapTimeoutMs inherits the resolved initial ceiling
+// when left absent.
+/** #3254 round-3 out-of-the-box default (owner directive): when no tier sets a
+ *  value, each phase defaults to this bound instead of staying off. Chosen at
+ *  the conservative end of the candidate band — high enough not to false-kill
+ *  legitimate long prefills, still under the codex-webui client's ~780s content
+ *  watchdog so bili acts first with a clean logged error rather than the client
+ *  killing opaquely. SINGLE named constant: retuning the default is one line. */
+export const FC_BUILTIN_DEFAULT_MS = 720_000;
+/** #3254 follow-up (owner point 5): per-route adaptive refinement of the
+ *  deadlines. Each route's HEALTHY first-content durations are sampled into
+ *  session metadata as requests complete cleanly; once a route accumulates
+ *  enough samples its deadline stops being a guess and hugs its own normal
+ *  water level. */
+export const FC_ADAPTIVE_MIN_SAMPLES = 8;
+/** Per-route sample window (oldest evicted past this). */
+export const FC_ADAPTIVE_WINDOW = 32;
+/** Adaptive floor: a warm route's deadline is never tightened below this, so a
+ *  fast route doesn't get an absurdly tight bound. */
+export const FC_ADAPTIVE_FLOOR_MS = 120_000;
+
+export function fcP95(values: number[]): number {
+    const sorted = [...values].sort((a, b) => a - b);
+    return sorted[Math.max(0, Math.min(sorted.length - 1, Math.ceil(0.95 * sorted.length) - 1))];
+}
+
+/** Clamp 3 × p95(samples) into [FLOOR, ceiling]: never tighter than FLOOR on a
+ *  warm route, never looser than the effective ceiling (built-in or explicit).
+ *  The ceiling FOLLOWS the resolved value instead of a hardcoded cap — otherwise
+ *  a cold route running at e.g. 720s would discontinuously drop to ≤600s once it
+ *  warms up (#3254 round-3 point ③). Returns undefined while the route is still
+ *  cold (fewer than MIN_SAMPLES). */
+export function adaptiveDeadlineMs(samples: number[] | undefined, ceilingMs: number): number | undefined {
+    if (!samples || samples.length < FC_ADAPTIVE_MIN_SAMPLES) return undefined;
+    return Math.min(Math.max(3 * fcP95(samples), FC_ADAPTIVE_FLOOR_MS), ceilingMs);
+}
+
+export interface FirstContentDeadlines {
+    initialMs?: number;
+    gapMs?: number;
+    /** Which source produced each phase's value — lands in the fire log so
+     *  config→adaptive cutover never changes the log format (#3254 point 5).
+     *  "builtin" = the out-of-the-box default (no tier set a value). */
+    initialSource?: "config" | "adaptive" | "builtin";
+    gapSource?: "config" | "adaptive" | "builtin";
+}
+
+export function resolveFirstContentDeadlines(
+    routes: ProviderRoutes,
+    upstreamUrl: string | undefined,
+    model: string | undefined,
+    globals: { firstContentTimeoutMs?: unknown; contentGapTimeoutMs?: unknown } | undefined,
+    samples?: { init: number[]; gap: number[] },
+): FirstContentDeadlines | undefined {
+    const route = findRoute(routes, upstreamUrl);
+    const entry = model ? route?.models?.[model] : undefined;
+    const initialRaw = parseDeadlineMs("firstContentTimeoutMs", entry?.firstContentTimeoutMs ?? route?.firstContentTimeoutMs ?? globals?.firstContentTimeoutMs);
+    const gapRaw = parseDeadlineMs("contentGapTimeoutMs", entry?.contentGapTimeoutMs ?? route?.contentGapTimeoutMs ?? globals?.contentGapTimeoutMs);
+    // ABSENT → built-in default (feature ON by default, #3254 round-3); EXPLICIT
+    // 0 → phase off, overriding the built-in (opt-out escape hatch). A gap left
+    // absent inherits the initial ceiling and adapts on its own gap samples.
+    const initialCeiling = initialRaw === undefined ? FC_BUILTIN_DEFAULT_MS : initialRaw;
+    const gapCeiling = gapRaw === undefined ? initialCeiling : gapRaw;
+    const out: FirstContentDeadlines = {};
+    if (initialCeiling > 0) {
+        const adaptive = adaptiveDeadlineMs(samples?.init, initialCeiling);
+        out.initialMs = adaptive !== undefined ? adaptive : initialCeiling;
+        out.initialSource = adaptive !== undefined ? "adaptive" : (initialRaw === undefined ? "builtin" : "config");
+    }
+    if (gapCeiling > 0) {
+        const adaptive = adaptiveDeadlineMs(samples?.gap, gapCeiling);
+        out.gapMs = adaptive !== undefined ? adaptive : gapCeiling;
+        const baseSource = gapRaw === undefined ? (initialRaw === undefined ? "builtin" : "config") : "config";
+        out.gapSource = adaptive !== undefined ? "adaptive" : baseSource;
+    }
+    return out.initialMs !== undefined || out.gapMs !== undefined ? out : undefined;
+}
+
 function parseStreamErrorShape(value: unknown): "protocol" | "completion" {
     return value === "completion" ? "completion" : "protocol";
 }
@@ -3445,10 +3626,10 @@ export function parseUpstreamProxyMode(value: string | undefined): UpstreamProxy
     return value === "manual" || value === "auto" ? value : "direct";
 }
 
-export function parseCompressSettings(v: unknown): (CompressSettings & { injectTool?: boolean; injectNudge?: boolean }) | undefined {
+export function parseCompressSettings(v: unknown): (CompressSettings & CompressFileExtras) | undefined {
     if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
     const obj = v as Record<string, unknown>;
-    const out: CompressSettings = {};
+    const out: CompressSettings & CompressFileExtras = {};
     if (obj.externalSummary !== undefined) {
         try { out.externalSummary = parseExternalSummaryChain(obj.externalSummary); }
         catch (error) {
@@ -3620,6 +3801,16 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
             if (typeof obj[key] !== "boolean") ok = false;
             else (out as Record<string, unknown>)[key] = obj[key];
         }
+    }
+    // #2524: hard timeout (seconds) for the compress tool call — enforced by
+    // the agent-side extension (shared.forwardTool), not the kernel; honored
+    // at the global level only. Positive caps the call; 0/null explicitly
+    // disables even the built-in backstop; unset keeps the built-in cap.
+    if ("timeoutSeconds" in obj) {
+        const v = obj.timeoutSeconds;
+        if (v === null) out.timeoutSeconds = null;
+        else if (typeof v === "number" && Number.isFinite(v) && v >= 0) out.timeoutSeconds = v;
+        else ok = false;
     }
     if ("acknowledgePromptsRisk" in obj) {
         if (typeof obj.acknowledgePromptsRisk !== "boolean") ok = false;
@@ -3804,7 +3995,7 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
         } else {
             const ppo = pp as Record<string, unknown>;
             const cleaned: NonNullable<CompressSettings["priceProfile"]> = {};
-            for (const key of ["w", "r", "q"] as const) {
+            for (const key of ["w", "r", "q", "inputPerMtok", "outputPerMtok", "cacheReadPerMtok", "cacheWritePerMtok"] as const) {
                 if (!(key in ppo)) continue;
                 const v = ppo[key];
                 if (typeof v !== "number" || !Number.isFinite(v) || v < 0) { ok = false; continue; }

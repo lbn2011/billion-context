@@ -6,7 +6,7 @@ import { fileNameMatchesId, getStore, isValidRecord, _resetStoreForTest, relPath
 import { flatFileNameFor } from "acp-kernel/persist";
 import type { WebSummaryRow } from "../storage/store.js";
 import { renderHandoff } from "../export.js";
-import { buildSessionCacheReport } from "../cache-ledger.js";
+import { buildSessionCacheReport, formatPriceSourceLine, parsePriceSourceStamp, summarizePricedFolds } from "../cache-ledger.js";
 import { resolveBillingPrice, savedUsdFromFolds, validCostUsd } from "../billing.js";
 
 /** Shape of a resolved price row — taken via ReturnType so this module never
@@ -14,6 +14,7 @@ import { resolveBillingPrice, savedUsdFromFolds, validCostUsd } from "../billing
  *  gate: ResolvedBillingPrice itself stays module-private there). */
 type LivePrice = NonNullable<ReturnType<typeof resolveBillingPrice>>;
 import { keepaliveStatusFor, type KeepaliveStatus } from "../cache-keepalive.js";
+import type { PriceProfile } from "acp-kernel";
 import { METADATA_FOLD_COVERAGE } from "../fold-reconcile.js";
 import { markdownToHtml } from "./markdown.js";
 import { displaySessionTitle, firstBlockTopicLead } from "../session-title.js";
@@ -25,14 +26,13 @@ import { readdirSync, statSync } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
 import * as path from "node:path";
 
-/** #1420/#1937: read-only session browsing for the web UI. Merges the LIVE
- *  in-memory pool (bounded — evicted sessions are gone) with the on-disk
- *  corpus. #1937: the disk side is a BOUNDED SUMMARY INDEX — a directory walk
- *  over metadata only, per-file summaries cached by (mtime,size,price), and
- *  sequential decode of changed/new files whose parsed records are discarded
- *  right after extraction. List/overview paths never construct or retain full
- *  Session objects, so resident memory stays O(#sessions × ~1KB) regardless of
- *  total corpus bytes; a single admin request's peak is one decoded file. */
+/** #1420/#1937: read-only session browsing merges the live pool with a compact
+ * disk summary index. Legacy files are decoded sequentially and discarded
+ * after extraction. SQLite projects only summary inputs and reduces each row
+ * before reading the next; block previews cross into JS in bounded chunks.
+ * List/overview memory is O(session count × summary size + one projected row
+ * or decoded file), not total archive bytes. Filtering still scans the compact
+ * index; SQLite still reads/parses source JSON, so latency scales with corpus. */
 
 // #5796: the host-side conversation surface (dsh session file, agent
 // transcripts) grows without bound — bili compression shrinks what is SENT to
@@ -183,6 +183,18 @@ interface WebSessionSummary {
     /** #3376: idle prompt-cache keepalive snapshot state — live sessions only
      *  (the snapshot lives in memory and dies with the process). */
     keepalive?: KeepaliveStatus;
+    /** #2478: priced P&L in USD — Σ (S−σ)×requestsAfter at the cache-read rate,
+     *  converted through the session's price source. Present only when the
+     *  session has folds AND a usable price source (a models.dev stamp, or
+     *  configured input-ratio profile with an input-price anchor). */
+    grossSavedUsd?: number;
+    /** #2478: Σ one-time fold costs in USD ((w−r)·T re-pay premium + q·σ summary
+     *  output − r·S read-back credit), kernel ΔC₁ math. */
+    oneTimeCostUsd?: number;
+    /** #2478: grossSavedUsd − oneTimeCostUsd; may be negative. */
+    netSavedUsd?: number;
+    /** #2478: human-readable price provenance for tooltips/sub-lines. */
+    priceSource?: string;
 }
 
 interface WebOverview {
@@ -212,6 +224,16 @@ interface WebOverview {
      *  grossSavedTotal whose accrual has stopped (host shadowed the covered
      *  bytes outside bili's knowledge, #2193/#2202). 0 when none. */
     coverageLostFrozenTotal: number;
+    /** #2478: priced totals in USD across PRICED fold-sessions only — present
+     *  (all six) iff at least one session is priced, else absent so faces can
+     *  keep the token-denominated display. The unpriced* siblings keep the
+     *  mixed-caliber remainder visible next to the dollar figures. */
+    netSavedUsdTotal?: number;
+    grossSavedUsdTotal?: number;
+    oneTimeCostTotal?: number;
+    pricedSessions?: number;
+    unpricedGrossTokens?: number;
+    unpricedNetTokens?: number;
     /** Σ genuinely-new missed tokens across ledger sessions (decomposeSample). */
     missNewTotal: number;
     /** #4899: Σ per-session USD spend (only priced sessions contribute). */
@@ -457,12 +479,14 @@ function liveCoveredPaths(dir: string): Set<string> {
  *  views always read the file, and any activity re-ingests the row. */
 const SHADOW_ROW_STALE_WINDOW_MS = 5 * 60 * 1000;
 
+type WebSummaryClaim = Pick<WebSummaryRow, "sessionId" | "protocol" | "origin" | "updatedAt"> & { summary: WebSessionSummary };
+
 /** #3199: basename → freshest unified row claiming that filename. Session
  *  filenames derive from the session id (sha256 prefix), so row→file needs no
  *  stat and no decode — the walk's own basenames are the join key (the same
  *  three candidates liveCoveredPaths builds per live id). */
-function rowClaimsByBasename(rows: WebSummaryRow[]): Map<string, WebSummaryRow> {
-    const claims = new Map<string, WebSummaryRow>();
+function rowClaimsByBasename(rows: WebSummaryClaim[]): Map<string, WebSummaryClaim> {
+    const claims = new Map<string, WebSummaryClaim>();
     for (const r of rows) {
         const candidates = [
             relPathFor(r.sessionId, r.protocol, r.origin),
@@ -545,13 +569,16 @@ async function refreshIndex(): Promise<void> {
         };
         const covered = liveCoveredPaths(dir);
         // #3199: shadow mode adopts fresh unified rows instead of decoding the
-        // files they describe — cold-start cost drops from "decode the whole
-        // corpus" to one SQL + one stat per file. Full mode never walks here
+        // files they describe — cold-start cost drops from envelope decoding
+        // to projected SQLite reads + one stat per file. Full mode never walks here
         // (its rows are authoritative); legacy has no rows; both keep the
         // plain decode path below.
-        let claims: Map<string, WebSummaryRow> | null = null;
+        let claims: Map<string, WebSummaryClaim> | null = null;
         if (store.webSummaryBaseline() === "reconcile") {
-            const rows = store.unifiedWebSummaries();
+            const rows = store.unifiedWebSummaries((row) => ({
+                sessionId: row.sessionId, protocol: row.protocol, origin: row.origin,
+                updatedAt: row.updatedAt, summary: summaryFromRow(row),
+            }));
             if (rows !== null) claims = rowClaimsByBasename(rows);
         }
         for (const f of files) {
@@ -563,7 +590,7 @@ async function refreshIndex(): Promise<void> {
             }
             const claim = claims?.get(path.basename(f.abs));
             if (claim && f.mtimeMs - claim.updatedAt <= SHADOW_ROW_STALE_WINDOW_MS) {
-                const summary = summaryFromRow(claim);
+                const summary = claim.summary;
                 next.set(f.abs, { abs: f.abs, mtimeMs: f.mtimeMs, size: f.size, savedAt: claim.updatedAt, summary, priceKey: priceKey(summary, true) });
                 continue;
             }
@@ -663,7 +690,7 @@ interface SummarySource {
     meta: { protocol?: string; upstreamOrigin?: string; label?: string; title?: string; hostTitle?: string };
     stats: { requests: number; tokensSaved: number; inputTokens: number; cachedTokens: number; outputTokens: number; contextTokens: number; contextTokensSource?: "usage" | "estimate"; lastUsageGradeTokens?: number; lastInputTokensSource?: "usage" | "estimate" | "overflow-arm"; contextEstimateTokens?: number; contextEstimateCalibrated?: boolean; costUsd?: { input: number; cacheRead: number; cacheWrite: number; output: number } };
     metadata: Record<string, unknown>;
-    state: { blocks: Array<{ topic?: string; summary: string; active?: boolean; compressedTokens?: number }> };
+    state: { blocks: Array<{ topic?: string; summary: string; active?: boolean; compressedTokens?: number }>; blockCount?: number };
     lastSeen: number;
     restored?: boolean;
 }
@@ -767,24 +794,16 @@ function summaryFromRecord(rec: unknown): WebSessionSummary {
     return summaryOf(source, false);
 }
 
-/** #2960 R2.2: build the same SummarySource the disk index builds, but from
- *  a unified-index row — no envelope file decode. The synthetic blocks array
- *  carries: length = ALL blocks count (summaryOf's `blocks` field), entry [0]
- *  = the first block's topic/summary lead plus the ACTIVE-block compressed
- *  token sum (blocksSaved floor), remaining entries inactive fillers that
- *  summaryOf skips for both derivation and the firstBlockHint `.find`. */
-function summaryFromRow(row: import("../storage/store.js").WebSummaryRow): WebSessionSummary {
+/** The database already counted blocks and summed active compressed tokens.
+ * Carry those aggregates without allocating one synthetic object per block. */
+function summaryFromRow(row: WebSummaryRow): WebSessionSummary {
     let stats: Record<string, unknown> = {};
     let metadata: Record<string, unknown> = {};
     try { stats = JSON.parse(row.statsJson) as Record<string, unknown>; } catch { /* malformed: empty like a missing field */ }
     try { metadata = JSON.parse(row.metadataJson) as Record<string, unknown>; } catch { /* same */ }
-    const blocks = Array.from(
-        { length: row.blocks },
-        (_, i) =>
-            i === 0 && (row.firstTopic !== null || row.firstSummary !== null)
-                ? { topic: row.firstTopic ?? undefined, summary: row.firstSummary ?? "", active: true, compressedTokens: row.activeCompressedTokens }
-                : { summary: "", active: false },
-    );
+    const blocks = row.blocks > 0
+        ? [{ topic: row.firstTopic ?? undefined, summary: row.firstSummary ?? "", active: true, compressedTokens: row.activeCompressedTokens }]
+        : [];
     const source: SummarySource = {
         id: row.sessionId,
         meta: {
@@ -809,7 +828,7 @@ function summaryFromRow(row: import("../storage/store.js").WebSummaryRow): WebSe
             costUsd: validCostUsd(stats.costUsd),
         },
         metadata,
-        state: { blocks },
+        state: { blocks, blockCount: row.blocks },
         lastSeen: row.updatedAt,
         restored: true,
     };
@@ -944,6 +963,33 @@ function summaryOf(s: SummarySource, live: boolean): WebSessionSummary {
     } else if (!hasFolds && livePrice !== undefined && tokensSaved > 0) {
         savedUsd = savedUsdGross = (tokensSaved * livePrice.input) / 1e6;
     }
+    // #2478: real-money P&L mirroring /acp-cache's PRICED ECONOMICS — same raw
+    // fold fields, same effective-profile merge as buildSessionCacheReport,
+    // same source-stamp validation. Unpriced sessions stay token-only.
+    let grossSavedUsd: number | undefined, oneTimeCostUsd: number | undefined, netSavedUsd: number | undefined, priceSource: string | undefined;
+    if (hasFolds) {
+        const ppRaw = s.metadata["cachePriceProfile"];
+        let pw: number | undefined, pr: number | undefined, pq: number | undefined;
+        if (ppRaw !== null && typeof ppRaw === "object" && !Array.isArray(ppRaw)) {
+            const pp = ppRaw as Record<string, unknown>;
+            if (typeof pp.w === "number" && Number.isFinite(pp.w) && pp.w >= 0) pw = pp.w;
+            if (typeof pp.r === "number" && Number.isFinite(pp.r) && pp.r >= 0) pr = pp.r;
+            if (typeof pp.q === "number" && Number.isFinite(pp.q) && pp.q >= 0) pq = pp.q;
+        }
+        const eff: Required<PriceProfile> = { w: pw ?? 1, r: pr ?? 0.1, q: pq ?? 4 };
+        const src = parsePriceSourceStamp(s.metadata["cachePriceSource"]);
+        const priced = summarizePricedFolds(
+            (led?.folds ?? []).map((f) => ({ S: f.S ?? 0, sigma: f.sigma ?? 0, T: f.T ?? 0, requestsAfter: f.requestsAfter ?? 0 })),
+            eff,
+            src,
+        );
+        if (priced !== undefined) {
+            grossSavedUsd = priced.grossUsd;
+            oneTimeCostUsd = priced.oneTimeUsd;
+            netSavedUsd = priced.netUsd;
+            priceSource = formatPriceSourceLine(priced.source);
+        }
+    }
     // Dollar face of the hit-rate miss buckets: genuinely-new content bills at
     // the input rate; compression/TTL repays are cache reads.
     const missUsd = hasLedger && livePrice !== undefined && ((agg?.agg?.nc ?? 0) + (agg?.agg?.cr ?? 0) + (agg?.agg?.tr ?? 0)) > 0
@@ -1018,7 +1064,7 @@ function summaryOf(s: SummarySource, live: boolean): WebSessionSummary {
         cachedTokens,
         outputTokens,
         cacheHitPct: hitPct(inputTokens, cachedTokens),
-        blocks: s.state.blocks.length,
+        blocks: s.state.blockCount ?? s.state.blocks.length,
         ...(typeof s.metadata.effectiveContextLimit === "number" ? { contextWindow: s.metadata.effectiveContextLimit } : {}),
         ...(selfHeal ? { selfHeal } : {}),
         ...(autoModeForge ? { autoModeForge } : {}),
@@ -1038,6 +1084,7 @@ function summaryOf(s: SummarySource, live: boolean): WebSessionSummary {
         ...(missUsd !== undefined
             ? { missSplitUsd: { n: Math.round(missUsd.n * 1e4) / 1e4, c: Math.round(missUsd.c * 1e4) / 1e4, x: Math.round(missUsd.x * 1e4) / 1e4 } }
             : {}),
+        ...(netSavedUsd !== undefined ? { grossSavedUsd, oneTimeCostUsd, netSavedUsd, ...(priceSource !== undefined ? { priceSource } : {}) } : {}),
         ...(hasFolds && coverageLostFolds > 0 ? { coverageLostFolds, coverageLostFrozenTokens } : {}),
         ...(hasLedger ? { newContent: agg?.agg?.nc ?? 0, compRepay: agg?.agg?.cr ?? 0, ttlRepay: agg?.agg?.tr ?? 0 } : {}),
         ...(typeof agg?.agg?.input === "number" && agg.agg.input > 0
@@ -1073,16 +1120,16 @@ export function hiddenEmptyCount(): number { return lastHiddenEmpty; }
 async function mergedSummaries(): Promise<WebSessionSummary[]> {
     const out = new Map<string, WebSessionSummary>();
     // #2960 R2.2 / #3199: full mode serves the disk side from the unified index
-    // alone (one SQL — no walk, no decode; sessions whose JSON file vanished
+    // alone (compact per-row projection, no file decode; vanished JSON files
     // stay listed). Shadow RECONCILES the rows against the tree inside
     // refreshIndex (fresh rows adopted without decode; stale/unrecorded files
     // decoded; ghost rows dropped because only files produce entries). Legacy
     // keeps the plain bounded file walk.
     let fromRows = false;
     if (getStore().webSummaryBaseline() === "authoritative") {
-        const rows = getStore().unifiedWebSummaries();
+        const rows = getStore().unifiedWebSummaries(summaryFromRow);
         if (rows !== null) {
-            for (const r of rows) out.set(r.sessionId, summaryFromRow(r));
+            for (const r of rows) out.set(r.id, r);
             fromRows = true;
         }
     }
@@ -1190,6 +1237,10 @@ export async function buildOverview(): Promise<WebOverview> {
     let missUsdN = 0, missUsdC = 0, missUsdX = 0, hasMissUsd = false;
     let coverageLostFoldTotal = 0, coverageLostFrozenTotal = 0;
     let pbSpent = 0, pbSaved = 0, pbTurns = 0, hasPayback = false;
+    // #2478: priced (USD) vs unpriced (token) split of the fold sessions —
+    // faces show $ when any session is priced and keep the token remainder.
+    let grossSavedUsdTotal = 0, netSavedUsdTotal = 0, oneTimeCostTotal = 0, pricedSessions = 0;
+    let unpricedGrossTokens = 0, unpricedNetTokens = 0;
     let missNewTotal = 0, missCompTotal = 0, missTtlTotal = 0, missInputTotal = 0;
     const protoMap = new Map<string, { protocol: string; sessions: number; requests: number; inputTokens: number; cachedTokens: number; savedNet: number; folds: number; missNew: number; missComp: number; missTtl: number; missInput: number; savedUsd: number; hasSavedUsd: boolean }>();
     for (const s of all) {
@@ -1268,6 +1319,15 @@ export async function buildOverview(): Promise<WebOverview> {
             summaryCostTotal += s.summaryCost ?? 0;
             coverageLostFoldTotal += s.coverageLostFolds ?? 0;
             coverageLostFrozenTotal += s.coverageLostFrozenTokens ?? 0;
+            if (s.netSavedUsd != null) {
+                pricedSessions += 1;
+                grossSavedUsdTotal += s.grossSavedUsd ?? 0;
+                netSavedUsdTotal += s.netSavedUsd;
+                oneTimeCostTotal += s.oneTimeCostUsd ?? 0;
+            } else {
+                unpricedGrossTokens += s.grossSaved;
+                unpricedNetTokens += s.netSaved ?? 0;
+            }
         } else if (s.tokensSaved > 0) {
             // Pre-tagging sessions: their local estimate counts toward the compressed side only.
             grossSavedTotal += s.tokensSaved;
@@ -1304,6 +1364,7 @@ export async function buildOverview(): Promise<WebOverview> {
             ? { missSplitUsdTotal: { n: Math.round(missUsdN * 1e4) / 1e4, c: Math.round(missUsdC * 1e4) / 1e4, x: Math.round(missUsdX * 1e4) / 1e4 } }
             : {}),
         hasMoneyData,
+        ...(pricedSessions > 0 ? { grossSavedUsdTotal, netSavedUsdTotal, oneTimeCostTotal, pricedSessions, unpricedGrossTokens, unpricedNetTokens } : {}),
         missNewTotal,
         missCompTotal,
         missTtlTotal,
