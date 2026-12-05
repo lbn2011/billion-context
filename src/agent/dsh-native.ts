@@ -2905,7 +2905,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // sent (the proxy-side exact-match gate stays as defense in depth).
         const target = sessionModelTargetOf(ctx) ?? globalModelTarget(modelInfo.services);
         refreshModelInfo(register.base, target);
-        const headers: Record<string, string> = { "x-bili-plugin": "dsh", "x-bili-plugin-conversation": sid };
+        const headers: Record<string, string> = { "x-bili-plugin": "dsh", "x-bili-plugin-conversation": sid, "x-bili-plugin-cwd": process.cwd() };
         // #6880: the declared purpose rides its own header (ASCII-gated like
         // the model header below — an odd value degrades to no header, and
         // the server falls back to its content heuristics). Post-#6883 this is

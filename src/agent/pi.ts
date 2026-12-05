@@ -1866,6 +1866,7 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
                     if (agent === "pi" && proxyBase !== undefined && await probeIncrementalTurns(proxyBase)) {
                         headers[INCREMENTAL_TURN_MARKER_HEADER] = "1";
                     }
+                    headers["x-bili-plugin-cwd"] = process.cwd();
                     const window = ctx.model?.contextWindow;
                     if (typeof window === "number" && Number.isFinite(window) && window > 0) {
                         headers["x-bili-plugin-context-window"] = String(Math.floor(window));
