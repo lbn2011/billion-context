@@ -1282,7 +1282,15 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         } catch {
             // fs hiccup: report the running version only, never fail the 404
         }
-        res.writeHead(404, { "content-type": "application/json" });
+        // #7057: a browser probe (the dsh context tab) sends an Origin header;
+        // without an echo the browser refuses to surface this 404 body and the
+        // panel reports "Failed to fetch" instead of the readable error. The
+        // request already passed the trusted-origin gate above, so echoing is
+        // purely about making the error legible — no new origin is admitted.
+        const notFoundHeaders: Record<string, string> = { "content-type": "application/json" };
+        const probeOrigin = req.headers.origin;
+        if (typeof probeOrigin === "string" && probeOrigin.length > 0) notFoundHeaders["access-control-allow-origin"] = probeOrigin;
+        res.writeHead(404, notFoundHeaders);
         res.end(JSON.stringify({ error: { type: "not_found", message: "no such management endpoint", version: VERSION, commit: BUILD_COMMIT, diskVersion, stale } }));
         return;
     }
