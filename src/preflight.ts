@@ -613,35 +613,47 @@ export function estimateRawBodyTokens(parsed: unknown, protocol?: WireProtocol):
  *  oversized content" is actively misleading for a 55.2 MiB body whose
  *  messages[] is only 1.44 MiB. Same walk + same exclusions as
  *  estimateRawBodyTokens, split on the TOP-LEVEL field, so `total` always
- *  equals estimateRawBodyTokens(parsed, protocol) exactly for the same protocol. */
+ *  equals estimateRawBodyTokens(parsed, protocol) exactly for the same protocol.
+ *
+ *  #6876: the Responses lane carries the conversation in a top-level `input`
+ *  field (not `messages`), so it previously landed in the opaque `other`
+ *  bucket — the fuse refused a 1.07M-token Responses body as "other ~1,045,895"
+ *  with no way to see that the mass was the conversation + accumulated
+ *  `encrypted_content` (reasoning/compaction state blobs). `input` is now a
+ *  named bucket, and `encryptedContent` reports the `encrypted_content` leaves
+ *  inside it (a subset of `input`, diagnostics only — never part of `total`).
+ *  Privacy-safe: sizes only, no field contents. */
 export interface RawBodyBreakdown {
     total: number;
     messages: number;
     tools: number;
     system: number;
+    input: number;
     other: number;
     /** #6844: per-top-level-field token counts inside the `other` bucket,
      *  descending by tokens — the field dominating `other` is the actionable
      *  signal in a measured-doom 413 (which host-attached field is metered).
      *  Empty when `other` is empty. */
     otherTop: Array<{ field: string; tokens: number }>;
+    encryptedContent: number;
 }
 
 export function estimateRawBodyBreakdown(parsed: unknown, protocol?: WireProtocol): RawBodyBreakdown {
-    const buckets: [number, number, number, number] = [0, 0, 0, 0]; // messages, tools, system, other
+    const buckets: [number, number, number, number, number] = [0, 0, 0, 0, 0]; // messages, tools, system, input, other
     const foreign = protocol === undefined ? undefined : FOREIGN_CONVERSATION_FIELDS[protocol];
     const otherByField = new Map<string, number>();
+    let encryptedContent = 0;
     const pending: [unknown, string | undefined, number, string | undefined][] = [];
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
             if (foreign?.has(k)) continue; // #6828: the other protocol's conversation field
             if (MODEL_HIDDEN_BODY_KEYS.has(k)) continue;
             if (isNonModelTopLevelKey(k)) continue;
-            const bucket = k === "messages" ? 0 : k === "tools" ? 1 : k === "system" ? 2 : 3;
-            pending.push([v, k, bucket, bucket === 3 ? k : undefined]);
+            const bucket = k === "messages" ? 0 : k === "tools" ? 1 : k === "system" ? 2 : k === "input" ? 3 : 4;
+            pending.push([v, k, bucket, bucket === 4 ? k : undefined]);
         }
     } else {
-        pending.push([parsed, undefined, 3, undefined]);
+        pending.push([parsed, undefined, 4, undefined]);
     }
     while (pending.length > 0) {
         const [value, key, bucket, field] = pending.pop()!;
@@ -649,7 +661,8 @@ export function estimateRawBodyBreakdown(parsed: unknown, protocol?: WireProtoco
             if (!key || !NON_TEXT_BODY_KEYS.has(key)) {
                 const tokens = defaultCountTokens(value);
                 buckets[bucket] += tokens;
-                if (bucket === 3 && field !== undefined) otherByField.set(field, (otherByField.get(field) ?? 0) + tokens);
+                if (key === "encrypted_content" && bucket === 3) encryptedContent += tokens;
+                if (bucket === 4 && field !== undefined) otherByField.set(field, (otherByField.get(field) ?? 0) + tokens);
             }
             continue;
         }
@@ -662,11 +675,13 @@ export function estimateRawBodyBreakdown(parsed: unknown, protocol?: WireProtoco
         }
     }
     return {
-        total: buckets[0] + buckets[1] + buckets[2] + buckets[3],
+        total: buckets[0] + buckets[1] + buckets[2] + buckets[3] + buckets[4],
         messages: buckets[0],
         tools: buckets[1],
         system: buckets[2],
-        other: buckets[3],
+        input: buckets[3],
+        other: buckets[4],
+        encryptedContent,
         otherTop: [...otherByField.entries()].map(([field, tokens]) => ({ field, tokens })).sort((a, b) => b.tokens - a.tokens),
     };
 }

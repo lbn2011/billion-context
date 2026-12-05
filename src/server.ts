@@ -4010,17 +4010,25 @@ interface MeasuredOutbound {
 // #5000 item 3: dimension clause for the measured-doom messages — which part
 // of the body carries the mass, so "trim the oversized content" tells the
 // operator WHERE (a 55.2 MiB #5000 body with 1.44 MiB of messages[] means the
-// mass is tools[], not a giant paste). #6844: `other` is a catch-all bucket —
-// when it is non-empty the clause also names the top-level field dominating
-// it, so the operator sees WHICH host-attached field is being metered without
-// manual arithmetic (the incident's 88%-`other` body took a body dump to
-// attribute).
+// mass is tools[], not a giant paste). #6844: `other` names its dominant
+// top-level field so the operator can identify host-attached mass.
+// #6876: name the Responses `input` bucket and its `encrypted_content`
+// sub-mass. Chat bodies keep the four-bucket clause; sizes only, no contents.
 export function measuredBreakdownClause(b: RawBodyBreakdown): string {
     const top = b.otherTop[0];
     const other = b.other > 0 && top
         ? `other ~${b.other.toLocaleString("en-US")} (top field: ${top.field} ~${top.tokens.toLocaleString("en-US")})`
         : `other ~${b.other.toLocaleString("en-US")}`;
-    return `messages ~${b.messages.toLocaleString("en-US")} · tools[] ~${b.tools.toLocaleString("en-US")} · system ~${b.system.toLocaleString("en-US")} · ${other}`;
+    const parts = [
+        `messages ~${b.messages.toLocaleString("en-US")}`,
+        `tools[] ~${b.tools.toLocaleString("en-US")}`,
+        `system ~${b.system.toLocaleString("en-US")}`,
+    ];
+    if (b.input > 0) {
+        parts.push(`input ~${b.input.toLocaleString("en-US")}` + (b.encryptedContent > 0 ? ` (enc ~${b.encryptedContent.toLocaleString("en-US")})` : ""));
+    }
+    parts.push(other);
+    return parts.join(" · ");
 }
 
 export function measuredOutbound(prepared: { body: string | Buffer; parsedBody?: unknown; protocol?: WireProtocol }): MeasuredOutbound | undefined {
