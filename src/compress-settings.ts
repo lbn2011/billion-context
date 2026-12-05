@@ -181,13 +181,15 @@ interface SurfaceResolution {
 
 function packResolver(
     dirs?: { projectDir?: string; userDirs?: readonly string[] },
+    includeProject?: boolean,
 ): ReturnType<typeof createPackResolver> {
     // #5319: host-shipped packs sit between the user dirs and the kernel
     // builtin registry — same-name user/project files still win, and the
     // kernel registry itself stays untouched (Kernel Boundary: adding a pack
     // must not require a kernel/** change).
     return createPackResolver([
-        createDirPackSource("project", dirs?.projectDir ?? path.join(process.cwd(), ".billion-context", "packs")),
+        // #2529: an untrusted pi project cannot shadow trusted pack sources.
+        ...(includeProject === false ? [] : [createDirPackSource("project", dirs?.projectDir ?? path.join(process.cwd(), ".billion-context", "packs"))]),
         ...(dirs?.userDirs ?? [path.join(configDir(), "packs")]).map((dir) => createDirPackSource("user", dir)),
         shippedPacksSource,
         builtinSource,
@@ -204,15 +206,16 @@ function packResolver(
 export function resolveCompressSurfaceDetailed(
     s: CompressSettings,
     dirs?: { projectDir?: string; userDirs?: readonly string[] },
+    includeProject?: boolean,
 ): SurfaceResolution {
     const name = s.promptPack;
     if (typeof name !== "string" || name === "default" || !isValidPackName(name)) return { surface: {}, packName: "default" };
-    const resolver = packResolver(dirs);
+    const resolver = packResolver(dirs, includeProject);
     const pack = resolver.resolve(name);
     if (!pack) {
         if (!warnedUnknownPack.has(name)) {
             warnedUnknownPack.add(name);
-            loggerLog("warn", `[compress] promptPack "${name}" not found (project/user/builtin); using default surface`);
+            loggerLog("warn", `[compress] promptPack "${name}" not found (${includeProject === false ? "user/shipped/builtin" : "project/user/shipped/builtin"}); using default surface`);
         }
         return { surface: {}, packName: "default" };
     }
@@ -230,8 +233,19 @@ export function listResolvedPacks(
 export function resolveCompressSurface(
     s: CompressSettings,
     dirs?: { projectDir?: string; userDirs?: readonly string[] },
+    includeProject?: boolean,
 ): PackSurface {
-    return resolveCompressSurfaceDetailed(s, dirs).surface;
+    return resolveCompressSurfaceDetailed(s, dirs, includeProject).surface;
+}
+
+// #2529: gate the PROJECT pack source per request. Only the plugin-mode pi lane
+// is gated — it stamps x-bili-project-trusted from ctx.isProjectTrusted(), so a
+// non-"1" value fails closed (project packs skipped). Other lanes, and pi in
+// wire/launcher mode where no such header exists, keep today's behavior; those
+// modes lack a trust channel to gate on (residual, see #2529).
+export function piProjectPacksAllowed(agent: string | undefined, trustedHeader: string | undefined): boolean {
+    if (agent !== "pi") return true;
+    return trustedHeader === "1";
 }
 
 /** True when a CompressSettings carries at least one configured field (i.e. it
