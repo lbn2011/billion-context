@@ -17,10 +17,9 @@ const server = http.createServer((req, res) => {
     });
 });
 server.listen(0, "127.0.0.1", () => {
-    // Publish atomically: the parent polls for existence, so a create-then-fill
-    // sequence lets it read an EMPTY file (port 0). Write a temp name, then
-    // rename — rename is atomic on POSIX, so the parent sees either nothing or
-    // the full port string, never a half-written one.
+    // Publish atomically (tmp + rename): the parent polls this file's
+    // existence, so a create-then-write gap lets it read an empty file and
+    // parse it as port 0.
     const portFile = `${out}.port`;
     writeFileSync(`${portFile}.tmp`, String(server.address().port));
     renameSync(`${portFile}.tmp`, portFile);

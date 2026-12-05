@@ -7,28 +7,33 @@ import type { PinRecord } from "./update-pin.js";
 const PACKAGE_NAME_CONST = "billion-context";
 
 // The proxy's own identity, read from package.json at runtime — works in both
-// dev (tsx: src/** → repo root) and bundled (tsup: dist/**/*.js → package
-// root). Walks UP from the module's directory so nested entries (dist/agent/*)
-// resolve too, and accepts only the package named "billion-context" so an
-// unrelated ancestor package.json (monorepo roots, stray copies) can never
-// supply a foreign version/name. Single source for the CLI banner, the /acp
-// panel header, and the acp_status surface-meta host line.
+// dev (tsx: src/version.ts → ../package.json) and bundled (tsup: dist/*.js →
+// ../package.json). Single source for the CLI banner, the /acp panel header,
+// and the acp_status surface-meta host line.
+/** The package root this running copy loads from (the directory holding its
+ *  package.json). Flat dist entries sit at dist/<entry>.js (one level up);
+ *  subdirectory bundles (dist/agent/*.js) need one more level — the flat
+ *  assumption made every subdirectory entry report VERSION="dev". */
+export function pkgRoot(): string | undefined {
+    const here = fileURLToPath(import.meta.url);
+    for (const rel of ["..", "../.."]) {
+        try {
+            readFileSync(path.join(path.dirname(here), rel, "package.json"));
+            return path.resolve(path.dirname(here), rel);
+        } catch {
+            // try the next candidate, then undefined
+        }
+    }
+    return undefined;
+}
+
 function readPkgField(field: string, fallback: string): string {
-    try {
-        let dir = path.dirname(fileURLToPath(import.meta.url));
-        for (let i = 0; i < 6; i++) {
-            let parsed: unknown;
-            try {
-                parsed = JSON.parse(readFileSync(path.join(dir, "package.json"), "utf8"));
-            } catch {
-                dir = path.dirname(dir);
-                continue;
-            }
-            if (parsed !== null && typeof parsed === "object" && (parsed as Record<string, unknown>).name === PACKAGE_NAME_CONST) {
-                const v = (parsed as Record<string, unknown>)[field];
-                return typeof v === "string" ? v : fallback;
-            }
-            dir = path.dirname(dir);
+    const root = pkgRoot();
+    if (root !== undefined) {
+        try {
+            return (JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"))[field] as string) ?? fallback;
+        } catch {
+            // fall through to the fallback
         }
         return fallback;
     } catch {
@@ -38,6 +43,9 @@ function readPkgField(field: string, fallback: string): string {
 
 export const VERSION = readPkgField("version", "dev");
 export const PACKAGE_NAME = readPkgField("name", "billion-context");
+// #5647: which install is actually serving — /__bili/health reports it so a
+// report can't cite the wrong build when CLI and running instance skew.
+export const INSTALL_PATH = pkgRoot();
 
 // #8131 / KDD #26: the package root as seen from an arbitrary importing
 // module. Walks UP from that file until package.json appears (bounded)

@@ -830,8 +830,8 @@ export function createAnthropicAdapter(requestBody: Record<string, unknown>, ori
             return buildToolUseBlock(clientIndex++, call);
         },
 
-        emitMarker(toolName, result, outcome) {
-            return buildTextBlock(clientIndex++, buildVisibilityMarker(toolName, result, outcome));
+        emitMarker(toolName, result, failed) {
+            return buildTextBlock(clientIndex++, buildVisibilityMarker(toolName, result, failed));
         },
 
         emitCompletion(opts?: EmitCompletionOpts) {

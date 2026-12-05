@@ -28,8 +28,9 @@
 import type { CoreMessage, CompressionBlock } from "../../kernel/src/types.js";
 import type { BlockView } from "../session.js";
 import { refToIndex } from "../../kernel/src/refs.js";
-import { sha256Hex, type BlockRow, type IngestSessionInput, type MessageRow, type RefRow, type SessionRow } from "./store.js";
-import { isEmptyStateValue, splitKstate } from "./slim.js";
+import { sha256Hex, normalizeMessageRole, type BlockRow, type CcrEntryRow, type IngestSessionInput, type MessageRow, type RefRow, type SessionRow } from "./store.js";
+import { CcrLedgerRow, hydrateSlimCcrStore, isEmptyStateValue, slimCcrEnvelope, splitKstate } from "./slim.js";
+import { log as loggerLog } from "../logger.js";
 import { splitMediaContent, identityOfStoredContent } from "./identity.js";
 
 /**
@@ -268,7 +269,7 @@ export function planIngest(session: LegacySessionLike): IngestPlan {
         ingestSerializations.count++;
         const parsed = JSON.parse(raw) as { role: string; contentType?: string };
         const split = splitMediaContent(raw);
-        const entry = { msgId: m.id, content: split.content, hash: split.hash, role: parsed.role, kind: parsed.contentType ?? "message", media: split.media };
+        const entry = { msgId: m.id, content: split.content, hash: split.hash, role: normalizeMessageRole(parsed.role), kind: parsed.contentType ?? "message", media: split.media };
         // #4390: the cross-save JOIN key is the POSITION-INDEPENDENT identity
         // (stored-bytes serialization minus id/wireIndex). content_hash stays
         // the byte-faithful CAS key; only the join moves to identity.
@@ -426,7 +427,7 @@ export function planIngestDelta(
             content: split.content,
             hash: split.hash,
             identity: identityOfStoredContent(split.content),
-            role: parsed.role,
+            role: normalizeMessageRole(parsed.role),
             kind: parsed.contentType ?? "message",
             ref: byRawRef[m.id] ?? null,
             ...(split.media.length > 0 ? { media: split.media } : {}),
@@ -598,6 +599,11 @@ function finishPlan(
         if (!knownBlockIds.has(blockId)) orphanEntries[blockId] = { one: view.one, full: view.full };
     }
     const orphansJson = Object.keys(orphanEntries).length > 0 ? JSON.stringify(orphanEntries) : null;
+    // #5589-C × #6785: NO block rows at all means the live view is complete
+    // authority over the journal — a null/empty journal is an authoritative
+    // clear, not a trimmed live map. Blocks present ⇒ the map may be
+    // LazyBlockContents-trimmed and the journal merges (#4216/#4242).
+    const orphansAuthoritative = session.state.blocks.length === 0;
 
     const deadRefs = (session.state.deadRefs ?? []).map((ref, ord) => ({
         ord,
@@ -666,6 +672,7 @@ function finishPlan(
         createdAt: session.createdAt,
         updatedAt: session.lastSeen,
         orphansJson,
+        orphansAuthoritative,
         nextBlockId: session.state.nextBlockId,
         nextRunId: session.state.nextRunId,
         metaJson: JSON.stringify(session.meta),
@@ -726,7 +733,7 @@ interface LegacyViewRows {
         tailJson: string;
         orphansJson?: string | null;
     };
-    messages: { seq: number; msgId: string; ref: string | null; content: string }[];
+    messages: { seq: number; msgId: string; ref: string | null; content: string; ts?: number | null }[];
     blocks: { blockId: string; summary: string; one: string | null; payloadJson: string }[];
     deadRefs: { ord: number; ref: string }[];
     refs: { ord: number; rawId: string; ref: string }[];
@@ -868,9 +875,13 @@ export class LegacyViewBuilder {
 
     /** #6785 step 8: the unbounded CompressionState field rows (state_fields
      *  table). Call AFTER constructing, BEFORE finish(); rows overlay the
-     *  column values (legacy sessions have no rows → column serves). */
+     *  column values (legacy sessions have no rows → column serves).
+     *  Applied immediately (idempotent — finish() re-applies): callers that
+     *  feed messages before the state fields (cold-view stamping, #6818)
+     *  must see the row-backed values at addMessages time. */
     addStateFields(fields: Record<string, string>): void {
         this.stateFieldsRows = fields;
+        this.applyStateFieldsRows();
     }
 
     /** #6785 step 8: apply the row-backed state fields OVER the column
@@ -910,13 +921,26 @@ export class LegacyViewBuilder {
     }
 
     addMessages(rows: LegacyViewRows["messages"]): void {
+        const stamps = this.state.tsStamps;
         for (const m of rows) {
-            try {
-                this.messagesBySeq.set(m.seq, JSON.parse(m.content) as CoreMessage);
-            } catch (err) {
-                this.skippedCorruptRows.push({ table: "messages", key: `seq=${m.seq}`, error: String(err) });
+            const message = JSON.parse(m.content) as CoreMessage;
+            // The column also carries a batch-time fallback for pre-feature
+            // messages. Only the existing kernel ledger proves a real stamp.
+            if (stamps && typeof stamps === "object" && !Array.isArray(stamps) && Object.hasOwn(stamps, message.id)) {
+                const stamp: unknown = Reflect.get(stamps, message.id);
+                if (typeof stamp !== "number" || !Number.isSafeInteger(stamp) || stamp < 0 || m.ts !== stamp || (message.ts !== undefined && message.ts !== stamp)) {
+                    throw new Error("Stored message timestamp conflicts with durable kernel provenance");
+                }
+                message.ts = stamp;
             }
+            this.messagesBySeq.set(m.seq, message);
         }
+    }
+
+    /** #6785 step 6: the ccr_entries ledger (CAS content) that backs a slim
+     *  ccr_json envelope — finish() hydrates the store from these rows. */
+    addCcrEntries(rows: readonly CcrLedgerRow[]): void {
+        this.ccrRows = rows;
     }
 
     /** #6785 step 7: the merged orphan journal (orphan_blocks table ∪
@@ -976,9 +1000,12 @@ export class LegacyViewBuilder {
 /** Compatibility wrapper for callers that already hold all rows. */
 export function loadLegacyView(rows: LegacyViewRows, stateFieldsRows?: Record<string, string> | null, orphanViews?: Record<string, { one: unknown; full: unknown }>): LegacyView {
     const builder = new LegacyViewBuilder(rows.session, rows.refs, rows.deadRefs);
+    // #6818: row-backed state fields (tsStamps) must be effective BEFORE
+    // addMessages — the per-message provenance check reads state.tsStamps.
+    if (stateFieldsRows) builder.addStateFields(stateFieldsRows);
     builder.addBlocks(rows.blocks);
     builder.addMessages(rows.messages);
-    if (stateFieldsRows) builder.addStateFields(stateFieldsRows);
+    if (ccrRows) builder.addCcrEntries(ccrRows);
     if (orphanViews !== undefined) builder.addOrphanViews(orphanViews);
     return builder.finish();
 }

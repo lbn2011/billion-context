@@ -266,25 +266,12 @@ export const WIRE_RULES: readonly WireRule[] = [
             'bili #6636 production 400 (dsh-fish-soul TTS through bili 0.1.213, Xiaomi MiMo mimo-v2.5-tts over an OpenAI-compatible /chat/completions endpoint): the plugin sends {model, messages:[user, assistant], audio:{format:"mp3",voice:"mimo_default"}, stream:false} with no tools; bili injected the FUNCTION_ACP_TAGS_TIMESTAMPED system prompt as messages[0] plus an <acp> prefix on every message, and the upstream answered 400 "messages[0] system role is not allowed for TTS model". Control experiment in the issue: the same messages undecorated return 200 with audio. Repair: isAudioOutputCall (src/server/side-request.ts) routes tool-less audio requests through the #388 verbatim side passthrough, so neither the system prompt nor the tags are ever injected. The validator keys on the `audio` field, not the model name — the shape, not the spelling, is what makes the call a TTS request.',
     },
     {
-        // Landed as WC-023 on the feature branch; master's #5432 took WC-023,
-        // #5998 took WC-024, and #6636 took WC-025 first, so this rule
-        // renumbers to WC-026 on rebase (its call-side mirror takes WC-027).
-        id: "WC-026",
-        wire: "responses",
-        summary:
-            "an output item (function_call_output / custom_tool_call_output / tool_search_output) whose call_id matches no call item in the same input array is unrecoverable upstream — strict Responses backends 400 the whole request with 'No tool call found for tool output <id>' and every later turn re-fails until restart; bili drops such orphaned outputs at the wire boundary (dropOrphanToolOutputs, src/tool-pair-order.ts)",
-        provenance:
-            "bili #5670 production 400 (Codex 0.166 + DeepSeek via Magpie, bili 0.1.208/0.1.212/master): Codex's new tool_search_call/tool_search_output pair was absent from src/tool-pair-order.ts, and a compression round dropped a tool_search_call while keeping its output (invariant-judge: I2 mid-history-drop x39); DeepSeek answered invalid_request_error 'No tool call found for tool output with call_id call_00_...' and the session was stuck on that model until restart. Second observation (2026-11-19, Codex Desktop behind a Responses gateway, provider unstated): HTTP 400 'No tool call found for tool search output with call_id <redacted>' — the same constraint with the item type name interpolated into the message; corroborates the shape, does not locate the historical loss. The error string mirrors OpenAI's own validation shape, so the constraint is enforced for the whole responses wire, not a DeepSeek-only lane.",
-    },
-    {
-        // Landed as WC-024 on the feature branch; renumbers to WC-027 on
-        // rebase (see the WC-026 note above).
         id: "WC-027",
-        wire: "responses",
+        wire: "google",
         summary:
-            "a call item (function_call / custom_tool_call / tool_search_call) whose call_id matches no output item anywhere in the same input array is unrecoverable upstream — strict Responses backends 400 the whole request with 'No tool output found for tool call <id>' (#766's production error string). The only legal output-less call is an in-flight one, which structurally sits in the trailing run of the array (calls and post-call reasoning only). bili completes such mid-history orphans with an honest synthesized lost-output result at the wire boundary (completeOrphanToolCalls, src/tool-pair-order.ts)",
+            'in a conversation that carries thoughtSignatures, a model content holding functionCall parts must carry a signature on some part — Gemini 3+ validates that the FIRST functionCall of each model content is signed (parallel siblings never are) and 400s the request otherwise; a fold that covers the signed head of a parallel batch while a protected sibling survives must not forward the sibling as an unsigned leading call',
         provenance:
-            "bili #5670 production evidence (Codex 0.166 + DeepSeek via Magpie): the invariant-judge log cited in the issue flagged 'I1 violation: mid-history-rewrite @118 — inbound[118] tool-result#call_94ffd9dc... absent from outbound frozen prefix' — a compression round dropped the OUTPUT while the CALL survived, the mirror of WC-026's shape. One compression bug thus produces two distinct unshippable requests. The rejecting error string is #766's production 400 text, so the constraint holds for the whole responses wire, not one provider lane.",
+            'production 400 on bili 0.1.214 / acp-kernel 0.0.198, Antigravity (agy 1.5.8) lane, gemini-4-carbon-high: after a compress covering the signed read_file head of a 3-call parallel batch (read_file signed, manage_task x2 unsigned) with the last manage_task call/result pair protected, every request answered "Function call is missing a thought_signature in functionCall parts ... function call default_api:manage_task" (sticky across retries and cold reloads). Repair: kernel/src/wire/google.ts signLeadingFunctionCall stamps Google\'s documented bypass value "skip_thought_signature_validator" on the unsigned leading call of a fully unsigned model content; this validator is the tripwire on every outbound Google body',
     },
 ];
 
@@ -861,6 +848,19 @@ function validateGoogleBody(body: unknown, model?: string): string[] {
                     out.push(`WC-018 contents[${i}].parts[${j}]: plain text part follows a functionResponse part — Vertex rejects user content ending on a model turn (#3159)`);
                 }
             });
+        });
+    }
+    // WC-027: Gemini 3+ requires the leading functionCall of every model
+    // content to be signed; judged only in conversations that carry
+    // signatures, and satisfied by a signature on any part of that content.
+    if (!claudeWire && Array.isArray(body.contents) && JSON.stringify(body.contents).includes('"thoughtSignature"')) {
+        body.contents.forEach((content, i) => {
+            if (!isPlainObject(content) || content.role !== "model" || !Array.isArray(content.parts)) return;
+            const parts = content.parts.filter(isPlainObject);
+            const head = parts.findIndex((part) => part.functionCall !== undefined);
+            if (head < 0) return;
+            const signed = parts.some((part) => typeof part.thoughtSignature === "string" && part.thoughtSignature.length > 0);
+            if (!signed) out.push(`WC-027 contents[${i}].parts[${head}]: leading functionCall of a model content carries no thoughtSignature — Gemini 3+ 400s "Function call is missing a thought_signature"`);
         });
     }
     if (!Array.isArray(body.tools)) return out;

@@ -294,6 +294,30 @@ test("invalid external configuration arms the breaker and recovers when repaired
     }, (_req, res) => { success(res); });
 });
 
+test("oversized range names the offending range and suggested split in the refusal (#6945)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "bili-summary-6945-"));
+    const path = join(root, "config.json");
+    const previous = process.env.BILI_CONFIG_FILE;
+    process.env.BILI_CONFIG_FILE = path;
+    try {
+        // A small contextWindow makes the tightest input budget small, so the
+        // fixture's range exceeds it and the diagnostic fires. The credential
+        // does not resolve, so every candidate is a placeholder that throws —
+        // the batch fails and the refusal carries the oversized diagnostic.
+        const externalSummary = { enabled: true, targets: [{ name: "small", protocol: "responses", url: "http://127.0.0.1:1/small", model: "summary-small", credentialRef: "secret:small", contextWindow: 2048, outputTokens: 128 }] };
+        const ctx = context(externalSummary);
+        const result = await applyConfiguredCompression(args(ctx, SUMMARY), ctx);
+        assert.equal(result.outcome, "refused", result.text);
+        assert.ok(result.text.includes("oversized"), `expected the oversized diagnostic in: ${result.text}`);
+        assert.ok(result.text.includes("split ≥"), `expected a suggested split count in: ${result.text}`);
+        assert.ok(result.text.includes("tightest target input budget"), `expected the budget mention in: ${result.text}`);
+    } finally {
+        if (previous === undefined) delete process.env.BILI_CONFIG_FILE;
+        else process.env.BILI_CONFIG_FILE = previous;
+        rmrf(root);
+    }
+});
+
 test("SSE framing overhead does not consume the summary content budget", async () => {
     const text = "s".repeat(2000);
     await fixture(async (_base, externalSummary) => {
@@ -455,7 +479,7 @@ test("dead-end restamped refs keep the specific superseded-ref refusal without a
     }, (_req, res) => { calls++; success(res); });
 });
 
-test("revision changes during generation discard results instead of committing a stale fold", async () => {
+test("real conversation change during generation discards results instead of committing a stale fold", async () => {
     let session: Session;
     await fixture(async (_base, externalSummary) => {
         const ctx = context(externalSummary); session = ctx.session;
@@ -463,7 +487,38 @@ test("revision changes during generation discard results instead of committing a
         assert.equal(result.outcome, "refused");
         assert.match(result.text, /session changed/);
         assert.equal(ctx.session.state.blocks.length, 0);
+    }, (_req, res) => {
+        session.state.messageRefs.byRaw["new-message"] = "m00999";
+        session.state.messageRefs.byRef["m00999"] = "new-message";
+        success(res);
+    });
+});
+
+test("bookkeeping markDirty during generation does not discard a succeeded summary", async () => {
+    let session: Session;
+    await fixture(async (_base, externalSummary) => {
+        const ctx = context(externalSummary); session = ctx.session;
+        const result = await applyConfiguredCompression(args(ctx), ctx);
+        assert.equal(result.outcome, "applied", result.text);
+        assert.equal(ctx.session.state.blocks.length, 1);
     }, (_req, res) => { markDirty(session); success(res); });
+});
+
+test("failed batch reports actionable cause even when session changed during generation", async () => {
+    let session: Session;
+    await fixture(async (_base, externalSummary) => {
+        const ctx = context(externalSummary); session = ctx.session;
+        const result = await applyConfiguredCompression(args(ctx), ctx);
+        assert.equal(result.outcome, "refused");
+        assert.match(result.text, /all configured external summary candidates failed/);
+        assert.doesNotMatch(result.text, /session changed/);
+        assert.equal(ctx.session.state.blocks.length, 0);
+    }, (_req, res) => {
+        markDirty(session);
+        res.statusCode = 400;
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ error: { message: "model not found" } }));
+    });
 });
 
 test("caller cancellation leaves no fold and does not dispatch the backup", async () => {

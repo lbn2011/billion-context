@@ -1514,7 +1514,7 @@ curl -s -X POST -H 'content-type: application/json' -d '{"enabled":true}' \
 }
 ```
 
-配方包含：`baseUrl`（必须 HTTPS，本地开发可用回环 HTTP；拒绝内嵌凭据、代理递归路径与任意 query 参数）；`api`（`openai` | `anthropic` | `responses` | `google` 四选一，决定线上协议并从 `baseUrl` 推导请求路径）；恰好一个凭据引用 —— `apiKeyEnv: "变量名"`（调用时读环境变量）或 `credentialRef: "名字"`（通过 Web UI 存储的值）；以及 `models` 表，每个模型可设 `contextWindow`（默认 128000）、`outputTokens`（默认 `min(8192, 窗口/4)`）、`stream`（默认 false）。配方也可以像 URL 条目一样拆成 `recipe`/`bind` 路由形态；具名条目未绑定时对路由不生效（routing-inert）。推理模型会把输出预算先花在思考上、之后才写摘要文本：`outputTokens` 太小时调用以 `finish_reason=length` 结束且 body 为空，该目标每次尝试都失败——给推理目标一个大的 `outputTokens`（预期摘要长度的数倍），或把非推理模型放在链的前面（#6885）。
+配方包含：`baseUrl`（必须 HTTPS，本地开发可用回环 HTTP；拒绝内嵌凭据、代理递归路径与任意 query 参数）；`api`（`openai` | `anthropic` | `responses` | `google` 四选一，决定线上协议并从 `baseUrl` 推导请求路径；宿主写入的带后缀值 `openai-completions` / `anthropic-messages` 作为 `openai` / `anthropic` 的别名被接受）；恰好一个凭据引用 —— `apiKeyEnv: "变量名"`（调用时读环境变量）或 `credentialRef: "名字"`（通过 Web UI 存储的值）；以及 `models` 表，每个模型可设 `contextWindow`（默认 128000）、`outputTokens`（默认 `min(8192, 窗口/4)`）、`stream`（默认 false）。配方也可以像 URL 条目一样拆成 `recipe`/`bind` 路由形态；具名条目未绑定时对路由不生效（routing-inert）。
 
 每条链最多 16 个目标。通过 Web API 保存启用的链时会校验每个引用可解析（未知 provider 或 model → HTTP 400）。运行时遇到不可解析的引用会记录一次警告并禁用整条链直至修复 —— 绝不会回退用主模型写摘要。`secret:` 值单独存储在私有的 `billion-context.json.summary-credentials.json` 文件中，不随主 JSON 配置下发，配置 API 也不会返回。Windows 上请用仅管理员的 ACL 保护该文件及其父目录；确认没有代理进程在写存储后，残留的 `.lock` 文件需手工删除。总预算由全部目标与压缩入口共享；取消或会话状态变化会丢弃已生成但未落盘的结果。代理端插件桥（dsh / pi / opencode / codex MCP）会把每次 `compress` 调用的 HTTP 等待时间设为 `totalTimeoutMs` 加少量开销余量 —— 启动时从代理学习得到 —— 因此调高该预算不会再让长折叠被隐藏的 60 秒客户端超时截断（#2652）。生效方式：通过 Web UI 保存本块会热应用到运行中的进程；**直接编辑配置文件**不会被监视——需要 `POST /__bili/config/reload`（或下次重启）才生效，且从下一个请求开始（#6885）。
 
@@ -1522,7 +1522,7 @@ curl -s -X POST -H 'content-type: application/json' -d '{"enabled":true}' \
 
 与 budget 的交互：一个批次能达到的折叠速率由池能容纳的并发数（`concurrency`）和每次调用的时限（`targetTimeoutMs`）共同决定 —— 单看 budget 并不能解释结果。池饱和不会表现为可见错误：批次还在排队就耗尽总时限的话，会被整体丢弃为 `batch=deadline` 且没有任何尝试记录（`attempts=[]`），折叠过程也会就地停止而不是继续排在拥塞后面。对 auto-fold 而言这被当作暂时的调度拥塞而**非**链路故障：不会触发下文所述的 10 分钟退避，下一个回合会在（有望已排空的）池子上重试。如果你看到这些日志行、而直接调用目标却很快成功，说明瓶颈是池而不是超时。
 
-deadline 语义（#4833、#6885）：`targetTimeoutMs` 限制的是**每一次单独派发**——即使链上只有一个目标，一次慢调用也不能吃掉整个 `totalTimeoutMs`。批次 deadline 是**共享池**：回退顺序里的每个目标拿到 `min(targetTimeoutMs, 剩余池 ÷ 剩余目标数)`，所以慢的早期目标在自己的公平份额处超时、下一个目标拿到剩余预算（快速失败会把份额还给池子）——修复前每个目标都拿全新窗口，早期目标吃掉整池、后面的目标被饿到零（25s/50s 默认下三目标长 payload 链 100% 失败：t0 25s + t1 25s = 总预算，t2 根本没派发出去）。某个 deadline 到期时，在途的这次尝试会被中止且**不会重试**：有界重试循环（`attempt 1/3`）只对瞬时 provider 判定（429/5xx/风控 body 标记）和 fail-fast 网络死亡重新派发；deadline 中止会立即终结该次尝试。失败日志会标明是哪只时钟到期：每次尝试的 warn 行携带来源——`target-timeout`、`batch-deadline`，或真正的下游取消时的 `client-abort`——外加安全诊断（已耗时、实际生效的预算、协议/流式模式、payload 字节数、输入 token 估计与输出字符上限），`completed N/M range(s)` 行记录每个尝试的明细（`attempts=[t0:timeout (target-timeout 25000ms (elapsed 25002ms))]`）；当一次 `compress` 整体失败时，同样的诊断也会进入工具结果。大上下文场景取值建议：非流式摘要在收到任何字节之前就要付完整生成延迟，所以 `targetTimeoutMs` 必须覆盖你最大预期输入下的处理 + 完整生成时间——几十万 token 在较慢端点上经常超过默认的 25 秒。若大折叠出现 `target-timeout`，应调高 `targetTimeoutMs`（并保持 `totalTimeoutMs` 至少为 `targetTimeoutMs × 回退深度`，让每个目标都拿到真实窗口——25s/50s 默认下两个慢目标之后第三个目标什么都拿不到，#6885），而不是直接禁用整条链。
+deadline 语义（#4833）：`targetTimeoutMs` 限制的是**每一次单独派发**——即使链上只有一个目标，一次慢调用也不能吃掉整个 `totalTimeoutMs`（回退顺序里的每个目标都拿到自己全新的 `targetTimeoutMs` 窗口，全部从共享的总预算里扣）。省略 `totalTimeoutMs` 时，它默认为 `targetTimeoutMs × 目标数`（下限 50 秒默认值，上限 600 秒），让每个顺序目标都拿到完整窗口 —— 单独写 `targetTimeoutMs: 90000` 不再拒绝整个 `compress` 段（#7100）。某个 deadline 到期时，在途的这次尝试会被中止且**不会重试**：有界重试循环（`attempt 1/3`）只对瞬时 provider 判定（429/5xx/风控 body 标记）和 fail-fast 网络死亡重新派发；deadline 中止会立即终结该次尝试。失败日志会标明是哪只时钟到期：每次尝试的 warn 行携带来源——`target-timeout`、`batch-deadline`，或真正的下游取消时的 `client-abort`——外加安全诊断（已耗时、实际生效的预算、协议/流式模式、payload 字节数、输入 token 估计与输出字符上限），`completed N/M range(s)` 行记录每个尝试的明细（`attempts=[t0:timeout (target-timeout 25000ms (elapsed 25002ms))]`）；当一次 `compress` 整体失败时，同样的诊断也会进入工具结果。大上下文场景取值建议：非流式摘要在收到任何字节之前就要付完整生成延迟，所以 `targetTimeoutMs` 必须覆盖你最大预期输入下的处理 + 完整生成时间——几十万 token 在较慢端点上经常超过默认的 25 秒。若大折叠出现 `target-timeout`，应调高 `targetTimeoutMs`（并保持 `totalTimeoutMs` 足以容纳你预期的回退深度），而不是直接禁用整条链。
 
 两个可选旋钮可把这条链升级为**代理驱动的自动折叠器**（`autoFold`）：`"autoFold": true` 后代理不再等模型调压缩工具 —— 原本只守溢出窗口的零模型折叠引擎同样会在转发前把对话折到 `autoFoldTargetTokens`（默认：模型窗口的一半）以下，范围由内核选定、摘要由外部链完成。主模型完全看不到 nudge，也不会把思考预算花在起草压缩方案上。该旋钮随整链替换语义生效，且只在链本身启用时才起作用——在链未启用（或省略 `enabled`）时设置任一旋钮均无效，并会记录一次警告而非静默失效；`autoFoldTargetTokens` 必须是 `[8192, 10000000]` 内的整数。失败时 fail-open：链在折叠时出错则照常转发请求，退避 10 分钟内暂停自动折叠并恢复经典 advisory nudge。一个例外（#2662）：若零进展完全由队列丢弃造成——批次已提交但因共享池饱和、没有任何一次摘要调用真正派发——则不触发退避（那是调度拥塞而非链故障），auto-fold 在下一轮直接重试。按路由武装的注意项：目标值会被 clamp 到每条路由各自的有效溢出线（窗口减去已证实的完成量预留），且只有 clamp 后的目标严格低于该线时 growth folding 才武装——显式设置的 `autoFoldTargetTokens` 若 ≥ 某条路由的溢出线，auto-fold 在该路由上就是惰性的（只在 overflow 时折叠）。代理到达该状态时会记录一条一次性警告并写明两个数值（#4543）；若同一个全局目标要同时服务宽窗口与窄窗口路由，请把它设到你想武装的最窄路由之下。运行以中文为主的长会话的运维还应把这条链作为「会话中途换模型引发的折叠损失放大」（#1921/#3301/#3849）的缓解手段：auto-fold 武装后，pre-forward 折叠发生在单轮历史重放把载荷推过窗口之前，而不是第一次上游拒绝之后。
 
@@ -1893,6 +1893,17 @@ ACP 原生 agent（当前为 `pi` 扩展）会在每个进程内向代理上报�
   { "providers": { "https://your-relay.example": { "compress": { "outputSteering": { "enabled": true, "verbosityLevel": 3 } } } } }
   ```
 
+#### `nudgeLowEffort`
+
+- **类型：** `boolean`
+- **默认值：** `false`
+- **状态：** EXPERIMENTAL（可选开启）
+- **说明：** 削减模型在"写压缩摘要"那一轮烧掉的 *思考* token。思考型模型恰好在这一轮会花掉一大笔 reasoning 预算（issue #853 实测约 9.5k reasoning token），且按输出计费、流式即产生费用。开启后，每个压缩 nudge 回合的**第一个**响应会把其已存在的 effort 字段钳制到 wire 下限——复用 `outputSteering` 的"只降不升"下限（Anthropic `thinking.budget_tokens` 下限 1024、Gemini `generationConfig.thinkingConfig.thinkingBudget` 下限 128、OpenAI `reasoning_effort` → `low`、Responses `reasoning.effort` → `low`）。**一次性**：下一个请求即恢复正常 effort；模型若延后、连续多轮重复收到同一 nudge 不会重复钳制，但之后新的 nudge 回合会再次钳制。只降不升——绝不注入客户端未发送的 effort 字段、绝不抬高取值，也不可能击穿 prompt 缓存（effort 是消息前缀之外的请求参数）。与 `outputSteering.enabled` 相互独立（输出侧压缩关闭时同样生效）。四条 wire 均适用；v1 仅全局层。代价：降低思考可能削弱模型判断"是否要延后压缩"（"现在在干活，稍后再说"）的能力，请关注每次命中钳制时打印的 `[nudge-low-effort]` 日志行。默认关闭——不开启则行为逐字节不变。见 issue #1640。
+  ```jsonc
+  // 全局开启
+  { "compress": { "nudgeLowEffort": true } }
+  ```
+
 #### `stripImages` — 已移除
 
 - **类型：** ~~`boolean`~~ / **`stripImagesKeepRecent`** ~~`number`~~ — 已移除（2026-10，#2607/#2640 后续）
@@ -2044,6 +2055,7 @@ ACP 原生 agent（当前为 `pi` 扩展）会在每个进程内向代理上报�
 | `maxContextLimit` | provider（第 2 层） | `"70%"` |
 | `emergencyThresholdPercent` | 模型（第 3 层） | `"90%"` |
 | `nudgeGrowthTokens` | 全局（第 1 层） | `50000` |
+| `nudgeLowEffort` | 全局（第 1 层） | `false` |
 | `preserveRecentMessages` | provider（第 2 层） | `8` |
 | `modelContextLimit` | 模型（第 3 层） | `180000` |
 | `tiers` | 全局（第 1 层） | `true` |
@@ -2353,9 +2365,10 @@ ACP 原生 agent（当前为 `pi` 扩展）会在每个进程内向代理上报�
 | `BILI_SESSION_WARM_MAX` | 有界启动（#2803）：监听前启动时最多预加载的最近保存会话数（默认 `0` = 不预热，受 `sessions.max` 封顶）；更早的状态按需重载。设为如 `8` 可恢复对最近集的热加载。文件侧对应：`sessions.warmMax`。 |
 | `BILI_SESSION_WARM_MAX_BYTES` | 启动预热集的解码字节预算（#2803；默认 `67108864` = 64 MiB）。计的是**解码后**尺寸而非磁盘压缩字节，zstd 归档无法绕过内存上限。单文件超预算则永不预热。文件侧对应：`sessions.warmMaxBytes`。 |
 | `BILI_SESSION_RESIDENT_MAX_BYTES` | 常驻会话估算字节的软目标（#2803；默认 `4294967296` = 4 GiB，#5779 从 512 MiB 提高）。活跃/in-flight 状态不受此限制（字节预算约束的是空闲缓存而非活跃负载）；超出目标时空闲状态随请求完成回落磁盘。文件侧对应：`sessions.residentMaxBytes`。 |
+| `BILI_SESSION_RESIDENT_HARD_MAX_BYTES` | 单会话驻留内存估算的硬上限（#4788，决策 #4792 D1-A）。存在原因：上方池软上限只能把**其他**空闲会话移出内存来保预算——只有一个长命会话时无从逐出，单个会话因此涨出约 2 GiB 工作集（#4788 基线，入站仅 58 MiB）。该上限单独约束一个会话：每当一次请求结束且该轮保存已被证明落盘，会话自身的驻留估算（与 `GET /__bili/memory` 同一数字）与上限比较；超限时，可丢弃字段——已折叠块的原文、元数据账本、原始消息尾巴超出有界视图的部分——即使会话被池逐出豁免也强制回写磁盘，并每分钟记一条警告。不丢任何数据：每个被卸字段首次使用时由一次**窄盘读**重新物化（只读该字段，不是整条记录）。以落盘保存为门的丢弃在每个请求边界本来就会运行；该上限决定何时对超限的单点会话点名。默认：等于池软上限（`4294967296` = 4 GiB，#5779 从 512 MiB 提高）；可调低（如 `53687091` = 64 MiB）给繁忙长会话设个人天花板。`0` 关闭上限检查。压缩状态（`state`）按设计保持驻留（每轮都热）；自 #4788 二期起媒体内容存储在保存被证明落盘后**可以**卸载（`sessions.contentStorePin` 将其钉回）。已知局限（#5474，由 #5403 symptom 1 报告）：保存持续失败/落后于当前修订版时磁盘证明门可能一直关着——此时上限告警照常触发但实际什么都没卸。文件孪生：`sessions.hardMaxBytes`。 |
 | `BILI_PUBLIC_SNAPSHOT_CAP_BYTES` | 为公开 fork API 按插件会话保留的原始 wire 历史快照的大小上限（字节，#2017）。序列化快照超限的插件会话不再可 fork —— `GET /__bili/plugin/snapshot` 与 `POST /__bili/plugin/fork` 以 `409` fail-closed 并注明原因 —— 而不是永久保留无上限的原始历史副本。上限在每次插件模型请求时重新评估：会话缩回上限内（fork 裁剪后或宿主缩短历史）即恢复可 fork。默认 `104857600`（100 MiB）；`0` 完全停用留存（所有会话不可 fork，已有快照在下一次请求时丢弃）。文件孪生键：`plugin.snapshotCapBytes`。 |
 | `BILI_SESSIONS_DIR` | 会话持久化目录（默认 XDG data 目录）。文件键：`sessions.dir`。 |
-| `BILI_SESSION_GC` | 过期会话文件清理（#1082）为**可选开启**：设 `1`/`true`/`on` 启用 —— 默认关闭，因为会话文件是用户数据（可导出、可续聊），不应有静默删除策略。启用后，扫描（启动 + 每小时）只在**两个条件同时满足**时删除一个文件：年龄超过 `BILI_SESSION_GC_MAX_AGE_DAYS`，并且"小"到无损 —— 该会话**从未被压缩过**（零折叠块）且最近一次请求体 ≤ 下述 token 上限，这样继续对话只损失一次冷重建（用客户端自己的历史重建），别无其他。安全边界：被压缩过的会话永不删除（其摘要无法无损重建）；内存中仍持有的会话会被跳过，除非该会话自上次落盘后一直空闲；不可读/损坏的文件原地保留；每次删除逐条写审计日志（路径、大小、年龄），另有一次非空扫描的汇总日志；只触碰会话目录；清空后的协议子目录一并删除。注意 resident 守卫是进程内的：共享 `BILI_SESSIONS_DIR` 但不落盘的另一实例（如 `BILI_PERSIST=0`）不会刷新文件 mtime，其仍活跃的会话文件可能老化被扫 —— 代价同样是有限的一次冷重建，且有年龄门兜底。 |
+| `BILI_SESSION_GC` | 过期会话文件清理（#1082）为**可选开启**：设 `1`/`true`/`on` 启用 —— 默认关闭，因为会话文件是用户数据（可导出、可续聊），不应有静默删除策略。启用后，扫描（启动 + 每小时）只在**两个条件同时满足**时删除一个文件：年龄超过 `BILI_SESSION_GC_MAX_AGE_DAYS`，并且"小"到无损 —— 该会话**从未被压缩过**（零折叠块）且最近一次请求体 ≤ 下述 token 上限，这样继续对话只损失一次冷重建（用客户端自己的历史重建），别无其他。安全边界：被压缩过的会话永不删除（其摘要无法无损重建）；内存中仍持有的会话会被跳过，除非该会话自上次落盘后一直空闲；不可读/损坏的文件原地保留；每次删除逐条写审计日志（路径、大小、年龄），另有一次非空扫描的汇总日志；只触碰会话目录与 `<state>/retrieve/` 下的 CCR 导出树（#4699）：每会话的图片溢出目录、每会话的文本导出目录，以及 #4699 之前直接落在 `retrieve/` 下的扁平 `<ref>.txt` 文件——全部是「重新 retrieve / 重新溢出即可再生」的纯缓存；清空后的协议子目录一并删除。注意 resident 守卫是进程内的：共享 `BILI_SESSIONS_DIR` 但不落盘的另一实例（如 `BILI_PERSIST=0`）不会刷新文件 mtime，其仍活跃的会话文件可能老化被扫 —— 代价同样是有限的一次冷重建，且有年龄门兜底。CCR 内容存储（#1097）与会话共享生命周期（#1180）：`<hash>.content-store.json` 伴随文件随其会话文件一起删除；孤儿伴随文件（会话文件已不存在）超过年龄门后被清扫；不可读的伴随文件会连同其会话文件一起保留（绝不猜测）。 |
 | `BILI_SESSION_GC_MAX_AGE_DAYS` | 会话文件成为清理候选的最小年龄（天，默认 `7`）。必须远超任何合理续聊窗口：文件删除后同会话再续聊，消息编号会从 m00001 重新分配，而续聊 agent 的转录里可能还引用着旧编号（内核契约：编号永不复用）。 |
 | `BILI_SESSION_GC_MAX_TOKENS` | 清理资格的大小上限（token 数，默认 `1000000` = 1M，#1082 owner 拍板）。按**解码后**的上下文判断，绝不看文件字节数（加密/zstd 文件在盘上小得多）：记录了最近一次请求体 token 估算值（`rawInputTokens`，每轮记录）时以它为准；未记录的旧文件用 `stats.contextTokens`；伴随的内容存储占用（#1097：唯一内容经内核 CJK-aware `defaultCountTokens` 计数，与 `rawInputTokens` 同一估算器，#1180）叠加其上，防止小会话携带大存储钻过上限。仅适用于从未被压缩过的会话 —— 含折叠块的文件无论多大都保留，因为其摘要无法从重新发送中无损重建。 |
 | `BILI_SESSION_GC_INTERVAL_MS` | 后台清理扫描间隔（毫秒，默认 `3600000` = 1 小时）。启动时会先扫一次。 |
@@ -2906,6 +2919,32 @@ billion-context 把每个会话的压缩状态持久化为会话目录（默认 
 2. **不要同步该目录。** 确认 OneDrive（或 Dropbox / Google Drive 等）没有同步 `%USERPROFILE%\.local\share\billion-context\`。若它位于同步文件夹下，用 `BILI_SESSIONS_DIR`（或配置键 `sessions.dir`）把它迁到非同步路径。
 
 高频 persist 写入否则会在每一轮反复触发实时扫描 —— 这正是产生 `EPERM` 写失败的原因。目录加入排除项后，告警即止。
+
+### Windows：把持久化数据挪出系统盘（#4699）
+
+Windows 上所有默认根目录都落在系统盘的 `%USERPROFILE%` 下：配置 `%USERPROFILE%\.config\`、数据（会话）`%USERPROFILE%\.local\share\`、缓存 `%USERPROFILE%\.cache\`、状态（日志 + 检索导出）`%USERPROFILE%\.local\state\`。长会话会把这些目录撑得相当大——几百 MB 的会话文件加上 `<state>\retrieve\` 导出是常见体量。这里**刻意不做** `%LOCALAPPDATA%` 特判：它和默认位置在同一个卷上，换过去一字节也省不出来。要真正挪出系统盘，用环境变量把各根指到别的卷：
+
+| 环境变量 | 挪动对象 | 默认值 |
+|---------|---------|--------|
+| `XDG_CONFIG_HOME` | 配置目录（bili 用 `<值>\billion-context`） | `%USERPROFILE%\.config` |
+| `XDG_DATA_HOME` | 数据目录（会话在 `<值>\billion-context\sessions`） | `%USERPROFILE%\.local\share` |
+| `XDG_CACHE_HOME` | 缓存目录 | `%USERPROFILE%\.cache` |
+| `XDG_STATE_HOME` | 状态目录（日志 + `<值>\billion-context\retrieve\` 导出） | `%USERPROFILE%\.local\state` |
+| `BILI_SESSIONS_DIR` | 会话目录本身——必须指到**叶子目录** | `<数据目录>\sessions` |
+
+实测配方（PowerShell；按用户设一次，之后经 bili 启动客户端即可）：
+
+```powershell
+[Environment]::SetEnvironmentVariable('XDG_STATE_HOME',    'F:\billion-context\state',  'User')
+[Environment]::SetEnvironmentVariable('XDG_DATA_HOME',     'F:\billion-context\data',   'User')
+[Environment]::SetEnvironmentVariable('XDG_CACHE_HOME',    'F:\billion-context\cache',  'User')
+[Environment]::SetEnvironmentVariable('XDG_CONFIG_HOME',   'F:\billion-context\config', 'User')
+[Environment]::SetEnvironmentVariable('BILI_SESSIONS_DIR', 'F:\billion-context\data\billion-context\sessions', 'User')
+```
+
+实测踩坑：`BILI_SESSIONS_DIR` 覆盖的是**叶子**会话目录而不是父目录——把它指到 `F:\billion-context\data` 时，会话会静默落到 `F:\billion-context\data\sessions`，不报错。请用上面的完整叶子路径。另外这些是进程级 XDG 变量：同一环境里启动的其他 XDG 感知工具也会跟着走。
+
+已有数据**不会自动迁移**：想保留历史就把旧目录树拷到新根（旧会话在原路径仍可续聊）。#4699 之后的检索导出布局为 `<state>\retrieve\<会话>\<ref>.txt`——每会话一个子目录，两个会话再也不会互相覆盖同号 ref；更早的扁平 `<state>\retrieve\<ref>.txt` 文件仍可读取，超过年龄门后由 GC 清扫。
 
 ### Windows:node 运行时被打了 Low 完整性标签(NTFS mandatory integrity)(#5154)
 

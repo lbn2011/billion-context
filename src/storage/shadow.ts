@@ -37,7 +37,8 @@ import { rebuildEgressKstateOverlay, type EgressBlockSnapshot } from "./egress-b
 import type { BlockView, RefHistoryCollision } from "../session.js";
 import { effectiveJsonWriterOff, egressPlaneGateOn, resolveStorageMode, resolveStorageWalJournalSizeLimit, unifiedSelectionIsSqlite, type StorageMode } from "../knobs.js";
 import { dataDirName } from "../paths.js";
-import { UnifiedStore, StorageIntegrityError, type CheckpointRow, type SessionAliasRow, type SessionSummaryRow, type WebSummaryRow } from "./store.ts";
+import { UnifiedStore, StorageIntegrityError, type CheckpointRow, type SessionSummaryRow, type WebSummaryRow } from "./store.ts";
+import { StorageSchemaFloorError } from "./schema.ts";
 import path from "node:path";
 import { resolveBackendName, backendSelectionNotice, selectedBackendRaw, openBackend, type StorageBackend } from "./backend.ts";
 import { canonicalDigest, canonicalize, sha256 } from "./canonical.ts";
@@ -197,11 +198,18 @@ export const INGEST_FAILURE_ESCALATION_STEPS: readonly number[] = [100, 1000, 10
  *    unified-full mode it may hold the only copy of recent session state.
  * Empty elsewhere: every field instance of this failure domain is win32-x64
  * (#3338/#3385/#3788/#3823/#4614), and Linux/macOS causes (permissions, disk
- * full) are too varied to hint at usefully.
+ * full) are too varied to hint at usefully. The NO-ENGINE failure is the one
+ * platform-independent exception: one line — "requires Node.js 22+" (owner
+ * 2026-10-31: the error only needs to say Node.js 22 or newer).
  * #5103: also applied to INGEST-time failures (noteIngestFailure) — the same
  * OS-refusal class surfaces after a successful open, so those warnings carry
  * this hint too. */
 export function sqliteOpenFailureHint(err: string): string {
+    // #4343-era no-engine failure (any platform): one actionable line is all
+    // it needs — owner 2026-10-31: "报错只需要说 需要 nodejs 22 以上即可".
+    if (/no SQLite engine available/i.test(err)) {
+        return "requires Node.js 22 or newer";
+    }
     if (process.platform !== "win32") return "";
     if (/unable to open database file/i.test(err)) {
         return ` (win32: the OS refused to open the file — check the Node runtime's integrity label FIRST (icacls "<path-to-node.exe>"; a Low label is refused by Windows integrity control even with correct ACLs, #5154), then antivirus/Defender locking the sessions dir, OneDrive placeholder files under the profile dir, or a path over 260 chars; if the label is clean, exclude %USERPROFILE%\\.local\\share\\${dataDirName()}\\ from antivirus real-time scanning; deleting the file will not clear a lock)`;
@@ -557,6 +565,24 @@ export class UnifiedShadow {
                 integrityQuickCheckFailed = true; // proven-corrupt: operator hand-fix only — no in-process auto-retry
                 return null;
             }
+            // #5788: the store's reader floor is above this build — a newer
+            // build migrated it with a non-additive change this build cannot
+            // read. Refuse (same bucket as CANTOPEN/readonly — the file is
+            // NOT corrupt, it is newer). The generic tail below must NOT
+            // apply here: "move index.db aside to force a fresh rebuild"
+            // would DESTROY the newer build's data, so the floor error gets
+            // its own line naming the real remediation (upgrade bili, or
+            // restore a pre-upgrade backup). The explicit legacy opt-out is
+            // offered like the other environment-refusals — the JSON
+            // envelopes keep being written and stay the load path.
+            if (err instanceof StorageSchemaFloorError) {
+                loggerLog(
+                    "error",
+                    `[storage] unified sidecar refused to open ${dir}/index.db (${errStr}) — REFUSING TO START (owner policy 2026-10-30: NO degradation in any case — upgrade bili to a build that can read this store, or restore a pre-upgrade index.db{,-wal,-shm} backup, or set BILI_STORAGE_UNIFIED=legacy explicitly to serve JSON-only)`,
+                );
+                recordSidecarOpenFailure(errStr);
+                throw err;
+            }
             // Deleting the index cannot fix a no-engine failure (the engine is
             // missing from the process, not from the file), so the deletion
             // hint below must not be offered for those shapes.
@@ -567,9 +593,7 @@ export class UnifiedShadow {
             // two manual moves for the shapes that CAN be fixed by hand, and
             // the loud log line carries the file path + the exact reason.
             const hint = sqliteOpenFailureHint(errStr);
-            const tail = /no SQLite engine available/i.test(errStr)
-                ? ""
-                : hint !== "" ? `; ${hint}` : "; check file/OS state (CANTOPEN/readonly) or move index.db{,-wal,-shm} aside after backing up to force a fresh rebuild";
+            const tail = hint !== "" ? `; ${hint}` : "; check file/OS state (CANTOPEN/readonly) or move index.db{,-wal,-shm} aside after backing up to force a fresh rebuild";
             loggerLog(
                 "error",
                 `[storage] unified sidecar failed to open ${dir}/index.db (${errStr}) — REFUSING TO START (owner policy 2026-10-30: NO degradation in any case — fix the environment or set BILI_STORAGE_UNIFIED=legacy explicitly to serve JSON-only${tail})`,
@@ -642,6 +666,20 @@ export class UnifiedShadow {
             return shadow;
         } catch (err) {
             const errStr = String(err);
+            // #5788: the library's reader floor is above this build — a
+            // newer build migrated it with a non-additive change this build
+            // cannot read. Refuse with the real remediation (upgrade bili /
+            // restore a pre-upgrade backup) instead of the generic
+            // "fix the connection" line, which would mislead the operator
+            // into thinking the DSN is at fault.
+            if (err instanceof StorageSchemaFloorError) {
+                loggerLog(
+                    "error",
+                    `[storage] mysql backend refused to open (${errStr}) — REFUSING TO START (no degradation in any case, 2026-10-30 owner policy); upgrade bili to a build that can read this library, or restore a pre-upgrade backup`,
+                );
+                recordSidecarOpenFailure(errStr);
+                throw err;
+            }
             loggerLog("error", `[storage] mysql backend failed to open (${errStr}) — REFUSING TO START (no degradation in any case, 2026-10-30 owner policy); fix the connection or unset storage.backend`);
             recordSidecarOpenFailure(errStr);
             throw err;
@@ -872,6 +910,12 @@ export class UnifiedShadow {
                     // tail slot through the exact full path (divergence
                     // window bounded to ≤ VERIFY_EVERY_INGESTS saves).
                     this.sync.clearIngestWatermark(legacy.id);
+                    // #6325: the per-column "unchanged" cache is now
+                    // untrustworthy too — without clearing it the heal's full
+                    // re-ingest would skip the diverged columns and the drift
+                    // would persist. Re-arm the full write alongside the
+                    // watermark clear.
+                    this.sync.clearLastWrittenColumns(legacy.id);
                     loggerLog("error", `[storage] unified shadow DIGEST DRIFT for ${legacy.id}: unified replay != legacy load view${repeat ? " (repeat: consecutive sampled drift — the views are not converging)" : ""}${diagnosis} — dropped the ingest watermark, the next save re-ingests the full tail`);
                 } else {
                     this.stats.verifyOk++;
@@ -972,14 +1016,16 @@ export class UnifiedShadow {
                     builder.addBlocks(blocks);
                     if (blocks.length < VIEW_READ_BATCH_SIZE) break;
                 }
+                // #6818: row-backed state fields (tsStamps) must be effective
+                // BEFORE addMessages — the per-message provenance check reads
+                // state.tsStamps at feed time.
+                builder.addStateFields(store.getStateFields(id) ?? {});
                 for (let offset = 0; offset < builder.messageSeqs.length; offset += VIEW_READ_BATCH_SIZE) {
                     builder.addMessages(store.getMessages(id, { seqs: builder.messageSeqs.slice(offset, offset + VIEW_READ_BATCH_SIZE) }));
                 }
                 // #6785 step 7: the orphan journal now lives in orphan_blocks;
                 // getOrphanViews also unions any legacy column entries.
                 builder.addOrphanViews(store.getOrphanViews(id) ?? {});
-                builder.addStateFields(store.getStateFields(id) ?? {});
-                warnCorruptSkips(id, builder);
                 // The builder preserves every MERGE_STATE_FIELDS key; its
                 // generic state declaration only needs widening here.
                 const view = builder.finish();
@@ -1264,8 +1310,8 @@ export class UnifiedShadow {
         return this.sync.backupInto(dstPath);
     }
 
-    gc(opts: { archiveAfterDays: number; archiveDir: string; vacuum?: "full" | "incremental" }): { archived: number; contentRowsDeleted: number } {
-        if (this.sync === null) return { archived: 0, contentRowsDeleted: 0 };
+    gc(opts: { archiveAfterDays: number; archiveDir: string; vacuum?: "full" | "incremental" }): { archived: number; contentRowsDeleted: number; skipped: number } {
+        if (this.sync === null) return { archived: 0, contentRowsDeleted: 0, skipped: 0 };
         return this.sync.gc(opts);
     }
 
@@ -1548,6 +1594,11 @@ export class UnifiedShadow {
     // AND full mode — extension state is side-table substrate (like
     // checkpoints), not part of the legacy load path.
     // ------------------------------------------------------------------
+
+    withSessionExtTransaction<T>(action: () => T): T {
+        if (this.sync === null) throw new Error('Synchronous extension transaction unavailable');
+        return this.sync.withSessionExtTransaction(action);
+    }
 
     setSessionExt(sessionId: string, key: string, value: unknown): void {
         if (this.sync === null) return;
@@ -1896,13 +1947,15 @@ export class UnifiedShadow {
                         builder.addBlocks(blocks);
                         if (blocks.length < VIEW_READ_BATCH_SIZE) break;
                     }
+                    // #6818: row-backed state fields (tsStamps) must be effective
+                    // BEFORE addMessages — the per-message provenance check reads
+                    // state.tsStamps at feed time.
+                    builder.addStateFields(await reader.getStateFields(id) ?? {});
                     for (let offset = 0; offset < builder.messageSeqs.length; offset += VIEW_READ_BATCH_SIZE) {
                         builder.addMessages(await reader.getMessages(id, { seqs: builder.messageSeqs.slice(offset, offset + VIEW_READ_BATCH_SIZE) }));
                     }
                     // #6785 step 7: same orphan-journal union on the async leg.
                     builder.addOrphanViews(await reader.getOrphanViews(id) ?? {});
-                    builder.addStateFields(await reader.getStateFields(id) ?? {});
-                    warnCorruptSkips(id, builder);
                     return builder.finish() as LegacySessionLike;
                 });
                 if (!loaded) return null;
@@ -1993,8 +2046,8 @@ export class UnifiedShadow {
         return this.viaAsync(false, () => this.deleteCheckpoint(cpId), () => this.backend!.deleteCheckpoint(cpId));
     }
 
-    gcAsync(opts: { archiveAfterDays: number; archiveDir: string; vacuum?: "full" | "incremental" }): Promise<{ archived: number; contentRowsDeleted: number }> {
-        return this.viaAsync({ archived: 0, contentRowsDeleted: 0 }, () => this.gc(opts), () => this.enqueue(() => this.backend!.gc(opts)));
+    gcAsync(opts: { archiveAfterDays: number; archiveDir: string; vacuum?: "full" | "incremental" }): Promise<{ archived: number; contentRowsDeleted: number; skipped: number }> {
+        return this.viaAsync({ archived: 0, contentRowsDeleted: 0, skipped: 0 }, () => this.gc(opts), () => this.enqueue(() => this.backend!.gc(opts)));
     }
 
     restoreArchivedAsync(sessionId: string, opts: { archiveDir: string }): Promise<{ ok: boolean; reason?: string }> {
@@ -2345,15 +2398,13 @@ class BatchedViewVerification {
                 continue;
             }
             const wantIndex = index - offset;
-            let core = expected?.[wantIndex];
-            // serializeForStore writes an explicit event time to messages.ts and
-            // omits it from the content bytes. Verify both against their own columns.
-            if (core?.ts !== undefined && core.ts === rec.ts) {
-                core = { ...core };
-                delete core.ts;
-            }
-            const want = core === undefined ? undefined : messageSignature(core);
-            if (want !== undefined && want.digest !== rec.sig.digest) {
+            const message = expected !== undefined && wantIndex >= 0 && wantIndex < expected.length ? expected[wantIndex] : undefined;
+            const stamp = message?.ts;
+            const body = message && typeof stamp === "number" ? { ...message, ts: undefined } : message;
+            const want = message !== undefined ? messageSignature(body) : undefined;
+            // Ingest stores kernel timestamps separately; historical unstamped bodies use a batch-time fallback.
+            const stampMatches = typeof stamp !== "number" || stamp === rec.ts;
+            if (want !== undefined && (want.digest !== rec.sig.digest || !stampMatches)) {
                 this.changed(key);
                 if (key === "lastMessages" && expected && !this.tailSlot) {
                     const fields = diffFieldNames(expected[wantIndex], rec.raw);
@@ -2399,7 +2450,7 @@ function missingSlot(): DriftSlotFingerprint {
     return { id: "-", role: "-", length: 0, sha8: "-" };
 }
 
-/** #6351: the two legs hold the same message in DIFFERENT media representations.
+/** #6356: the two legs hold the same message in DIFFERENT media representations.
  *
  *  Rows are written media-SPLIT (`planIngest` -> `splitMediaContent`: an
  *  `imageBase64` payload and every >=2 KiB data URL become `{"$media":hash}`

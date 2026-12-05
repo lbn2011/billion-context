@@ -278,7 +278,9 @@ test("[grounding:g1] ref cursor mechanics pinned to assignRefs/allocateFreeRef",
     assert.equal(res.map.byRaw["q1"], "m00006", "smallest free >= nextIndex");
     assert.equal(highestUsedIndex(res.map), 6);
   }
-  // pre-existing binding untouched; a stale cursor cannot reopen issued ref space
+  // pre-existing binding untouched; the #5485 floor clamps the cursor above the
+  // highest issued ref, so a gap below the highest issued is skipped (a pruned
+  // number is never reissued) rather than claimed
   {
     const existing = emptyRefMap();
     existing.byRaw["a"] = "m00005";
@@ -286,7 +288,7 @@ test("[grounding:g1] ref cursor mechanics pinned to assignRefs/allocateFreeRef",
     const res = assignRefs([msg("a"), msg("q")], { existing, nextIndex: 4 });
     assert.equal(res.map.byRaw["a"], "m00005", "existing untouched");
     assert.equal(res.newlyAssigned, 1, "existing message consumes no number");
-    assert.equal(res.map.byRaw["q"], "m00006", "fresh ref stays above every issued number despite a stale cursor");
+    assert.equal(res.map.byRaw["q"], "m00006", "floor: cursor clamped to highest issued + 1; gap below is skipped");
     assert.equal(res.nextIndex, 7);
   }
   // BLOCKED consumes no number

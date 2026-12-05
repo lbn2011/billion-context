@@ -1,6 +1,21 @@
-import type { CoreMessage } from "acp-kernel";
+import {
+    applyRetrieve,
+    buildStoredPlaceholder,
+    contentStoreStats,
+    createContentStore,
+    DEFAULT_CCR_CONFIG,
+    noteRetrieval,
+    RETRIEVE_TOOL_NAME,
+    type Config as KernelConfig,
+    type CoreMessage,
+    type MessageContentStore,
+    type RetrievalExport,
+} from "acp-kernel";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, utimesSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { log as loggerLog } from "./logger.js";
-import { stateDir } from "./paths.js";
+import { retrievalExportDir } from "./paths.js";
 import { getStore } from "./persist.js";
 import type { CompressSettings } from "./config.js";
 import { ccrRetrievalTtlMs as knobCcrRetrievalTtlMs } from "./knobs.js";
@@ -225,8 +240,10 @@ function resolveStoredCitation(session: Session, requested: string): { ref: stri
  *  count hit/miss, and return the framed original IN THE TOOL RESULT ITSELF
  *  (GHSA jc6g v2: untrusted data rides back at the trust tier it came from,
  *  never as a host-synthesized system message). Originals at or above the
- *  inline threshold are exported to <stateDir>/retrieve/<ref>.txt and the
- *  tool result carries a file pointer the model reads with its file tool.
+ *  inline threshold are exported to <stateDir>/retrieve/<session>/<ref>.txt
+ *  (per-session partition — refs are per-session numbers, a flat layout
+ *  collides across sessions, #4699) and the tool result carries a file
+ *  pointer the model reads with its file tool.
  *  A hallucinated ref costs one tool call by design. */
 export function executeRetrieve(args: Record<string, unknown>, session: Session): ProxyToolResult {
     session.stats.retrieveCalls = (session.stats.retrieveCalls ?? 0) + 1;
@@ -236,19 +253,7 @@ export function executeRetrieve(args: Record<string, unknown>, session: Session)
         session.stats.retrieveMisses = (session.stats.retrieveMisses ?? 0) + 1;
         return toolFail(`[${retrieveToolName(session)} FAILED: ref (an mNNNNN id) is required]`);
     }
-    const citation = resolveStoredCitation(session, requested);
-    if ("error" in citation) {
-        session.stats.retrieveMisses = (session.stats.retrieveMisses ?? 0) + 1;
-        return toolFail("[" + retrieveToolName(session) + " FAILED: " + citation.error + "]");
-    }
-    const { ref, raw } = citation;
-    const store = contentStoreOf(session);
-    const entry = store.byRef[ref];
-    if (raw !== undefined && entry && entry.rawId !== raw) {
-        session.stats.retrieveMisses = (session.stats.retrieveMisses ?? 0) + 1;
-        return toolFail("[" + retrieveToolName(session) + " FAILED: stored content for " + ref + " belongs to a different message. Open the whole block for its original text.]");
-    }
-    const result = applyRetrieve({ store, ref, exportDir: retrievalExportDir() });
+    const result = applyRetrieve({ store: contentStoreOf(session), ref, exportDir: retrievalExportDir(session.id) });
     if (!result.ok) {
         session.stats.retrieveMisses = (session.stats.retrieveMisses ?? 0) + 1;
         loggerLog("info", `[ccr] retrieve ${ref}: miss (${result.reason})`);
@@ -272,19 +277,22 @@ export function executeRetrieve(args: Record<string, unknown>, session: Session)
     return receipt;
 }
 
-/** Host side of the kernel RetrievalExport effect: exports land under
- *  <stateDir>/retrieve/<ref>.txt with 0600 (folded conversation content is
- *  not world-readable on multi-user hosts), parents created on demand.
- *  Content-addressed by ref, so a repeated retrieve rewrites identical
- *  bytes (idempotent; the kernel already deduped by content). */
-function retrievalExportDir(): string {
-    return join(stateDir(), "retrieve");
-}
-
+/** Host side of the kernel RetrievalExport effect: writes the export file
+ *  (path comes from retrievalExportDir(session.id), #4699) with 0600 (folded
+ *  conversation content is not world-readable on multi-user hosts), parents
+ *  created on demand. Addressed by session + ref, so a repeated retrieve
+ *  rewrites identical bytes (idempotent; the kernel already deduped by
+ *  content). */
 function writeRetrievalExport(exported: RetrievalExport): boolean {
+    const dir = dirname(exported.path);
     try {
-        mkdirSync(dirname(exported.path), { recursive: true });
+        mkdirSync(dir, { recursive: true });
         writeFileSync(exported.path, exported.text, { encoding: "utf8", mode: 0o600 });
+        // Overwriting an existing file does NOT touch its parent dir's mtime —
+        // and the GC age gate (#4699) reads exactly that mtime. Without this,
+        // a live session that only re-retrieves the same refs would age out and
+        // get its export dir swept while still active. Refresh it explicitly.
+        utimesSync(dir, new Date(), new Date());
         return true;
     } catch (e) {
         loggerLog("warn", `[ccr] retrieve export write failed (${exported.path}): ${String(e)}`);

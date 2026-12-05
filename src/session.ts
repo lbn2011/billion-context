@@ -564,6 +564,10 @@ export type Session = {
          *  (metadata.billingPrice). Absent while no price resolves — the UI
          *  shows tokens only, never fabricated dollars. */
         costUsd?: { input: number; cacheRead: number; cacheWrite: number; output: number };
+        /** #5647: raw token counts that flowed while NO price resolved for
+         *  the session — excluded from costUsd by construction. Nonzero means
+         *  costUsd understates spend ("unknown"), it does not mean free. */
+        unpricedTokens?: { input: number; cacheRead: number; cacheWrite: number; output: number };
         /** Approximate tokens saved by compression (legacy/rough — kept for
          *  backward compat with old session files, not shown in UI). */
         tokensSaved: number;
@@ -1385,11 +1389,18 @@ export function truncatedUpstreamOf(session: Session): { at: number; protocol: s
 /** Stamp a pending aborted-turn re-anchor; call from the plugin pipe's
  *  client-abort path AFTER settleUsage has landed whatever the interrupted
  *  stream reported (the request's input size — the partial output itself
- *  never reports). A zero/unknown meter carries no information: skip. */
+ *  never reports). A zero/unknown meter carries no information: skip. An
+ *  ESTIMATE-grade/unprovenanced meter carries FALSE information (#5500
+ *  family): a char-bound arm would delay the re-anchor ~4x — the absorb
+ *  never sees the calibrated meter cross it — and #5415 would bank phantom
+ *  growth debt (anchor − reference) into the nudge cadence, so those are
+ *  skipped too. */
 export function noteAbortedTurn(session: Session): void {
-    if (!Number.isFinite(session.stats.lastInputTokens) || session.stats.lastInputTokens <= 0) return;
+    const st = session.stats;
+    const trustworthy = st.lastInputTokensSource === "usage" || st.lastInputTokensSource === "overflow-arm";
+    if (!trustworthy || !Number.isFinite(st.lastInputTokens) || st.lastInputTokens <= 0) return;
     session.transient ??= {};
-    session.transient.abortReanchor = { anchor: session.stats.lastInputTokens, at: Date.now() };
+    session.transient.abortReanchor = { anchor: st.lastInputTokens, at: Date.now() };
 }
 
 /** Consume a pending aborted-turn re-anchor if — and only if — the meter has
@@ -2159,6 +2170,13 @@ export function isCompressionDisabled(session: Session): boolean {
  *  arrays (parse failures) never clobber a good snapshot. */
 export function snapshotMessages(session: Session, messages: CoreMessage[]): void {
     if (messages.length > 0) {
+        // Raw persistence shares these cores with plugin/decomposition
+        // snapshots. Carry the kernel's authoritative first-seen metadata
+        // before any debounced writer can choose its later batch timestamp.
+        for (const message of messages) {
+            const ts = session.state.tsStamps?.[message.id];
+            if (ts !== undefined) message.ts = ts;
+        }
         session.lastMessages = messages;
         session.lastMessagesFolded = false;
         delete session.metadata.handoffResponse;

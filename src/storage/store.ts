@@ -190,6 +190,13 @@ export interface SessionRow {
      *  the entry, blockContents keeps the text). Served via loadLegacyView
      *  merge into blockContents; never resurrects state.blocks. */
     orphansJson?: string | null;
+    /** #5589-C × #6785: explicit authoritative-clear marker. planIngest sets
+     *  this when the session carries NO state.blocks at all — the live view is
+     *  then complete authority over the journal, so entries absent from
+     *  orphansJson are ghosts and are DELETED instead of merged. Absent/false
+     *  keeps #6785's merge/survive semantics (a live session's map may be
+     *  trimmed by LazyBlockContents, so absence is not evidence of death). */
+    orphansAuthoritative?: boolean;
 }
 
 export interface MessageRow {
@@ -222,6 +229,20 @@ export interface MessageRow {
      *  on, so a client head-truncation (wireIndex shift) no longer re-mints
      *  the surviving generation. Optional for direct callers. */
     identity?: string;
+}
+
+/** #4407: a client-view entry can carry NO `role` field at all (the dsh
+ *  raw-tail ingest persists roleless boundary/compaction-replay entries). The
+ *  messages.role column is TEXT NOT NULL and node:sqlite refuses an undefined
+ *  bind (TypeError "cannot be bound to SQLite parameter N"), so the planner
+ *  must project every roleless entry onto a defined string. The value is
+ *  metadata-only: every wire/render/recovery path reparses the verbatim
+ *  content bytes and drops non-string-role rows, so this sentinel never reaches
+ *  a model request — it exists so one bad row lands instead of latching the
+ *  whole unified store off via the #4341 consecutive-failure amplifier. */
+const UNSET_MESSAGE_ROLE = "unknown";
+export function normalizeMessageRole(role: unknown): string {
+    return typeof role === "string" ? role : UNSET_MESSAGE_ROLE;
 }
 
 /** #4738: one stored message addressed by its mNNNNN ref number — the web
@@ -746,6 +767,18 @@ export class UnifiedStore {
      * prepared once stays valid until close(). */
     private releaseDecrement: ReturnType<SqliteDatabase["prepare"]> | null = null;
     private releaseDelete: ReturnType<SqliteDatabase["prepare"]> | null = null;
+    /** #6325: per-session last-written SHA-256 of the four large sessions
+     *  columns (metadata/kstate/tail/ccr). ingestSession hashes the incoming
+     *  bytes and skips the rewrite of any column whose hash matches — a
+     *  steady-state delta save used to push the full ~13 MB overflow-page
+     *  chain through the WAL every turn even when only the small tail/stats
+     *  columns changed. Hashes (not full bytes) keep the cache 128 B/session
+     *  instead of ~13 MB; the hash cost is the same O(bytes) as a byte
+     *  comparison. In-memory by design: a fresh process has no entry, so the
+     *  first save after boot conservatively full-writes (no stale-column risk
+     *  on restart). The sampled digest drift path clears the entry to re-arm
+     *  the full write, so a foreign-writer heal still converges. */
+    private lastWrittenColumns: Map<string, { metadataHash: string; kstateHash: string; tailHash: string; ccrHash: string }> = new Map();
 
     private constructor(db: SqliteDatabase, engine: SqliteEngineName, engineSource: SqliteEngineSource, lockPath: string | null, foreignLockHolder: { pid: number } | null, dbPath: string) {
         this.db = db;
@@ -1394,27 +1427,18 @@ export class UnifiedStore {
      *  only ever INSERT/UPDATE, never DELETE within a session. The legacy
      *  orphans_json column migrates onto the table on first ingest and is
      *  then cleared, so the column stops growing and stops being re-written
-     *  on every save. Returns null: the column is deprecated.
-     *  #5597-C (owner ruling B): the ONE exception to "never DELETE" is an
-     *  authoritative clear — a native-compaction rebase bumps the session's
-     *  orphanJournalGeneration (resetSessionCompression), and a value above
-     *  the persisted row's generation drops this session's journal rows
-     *  before the merge. An ordinary save cannot express a clear (its plan
-     *  may simply omit trimmed entries), so a plain empty plan still merges. */
-    private applyOrphanBlocks(sessionId: string, incomingJson: string | null, generation: number): null {
-        const prior = this.db.prepare("SELECT metadata_json FROM sessions WHERE session_id = ?").get(sessionId) as
-            | { metadata_json: string | null }
-            | undefined;
-        if (generation > this.storedOrphanJournalGeneration(prior?.metadata_json ?? null)) {
-            this.db.prepare("DELETE FROM orphan_blocks WHERE session_id = ?").run(sessionId);
-        }
+     *  on every save. Returns null: the column is deprecated. */
+    private applyOrphanBlocks(sessionId: string, incomingJson: string | null, authoritative = false): null {
         const existing = this.db
             .prepare("SELECT block_id, one_json, full_json FROM orphan_blocks WHERE session_id = ?")
             .all(sessionId) as { block_id: string; one_json: string | null; full_json: string }[];
         const rowMap = new Map(existing.map((r) => [r.block_id, r]));
         const all: Record<string, unknown> = {};
         const col = this.getOrphansJson(sessionId);
-        if (col !== null) {
+        // #5589-C: on an authoritative clear the incoming set REPLACES the
+        // journal; the legacy column is stale by definition (the session has
+        // no block rows at all) so it must not be merged back in.
+        if (col !== null && !authoritative) {
             try {
                 const parsed = JSON.parse(col) as Record<string, unknown>;
                 if (parsed && typeof parsed === "object") Object.assign(all, parsed);
@@ -1438,6 +1462,15 @@ export class UnifiedStore {
             const row = rowMap.get(blockId);
             if (row && row.one_json === oneJson && row.full_json === fullJson) continue;
             upsert.run(sessionId, blockId, oneJson, fullJson);
+        }
+        if (authoritative) {
+            // #5589-C (#5501-family ruling): an authoritative clear must not
+            // latch a ghost-journal drift — drop rows the incoming set does
+            // not carry. #6785's merge path below is untouched for ordinary
+            // saves, where the live map may be trimmed.
+            const keep = new Set(Object.keys(all));
+            const del = this.db.prepare("DELETE FROM orphan_blocks WHERE session_id = ? AND block_id = ?");
+            for (const r of existing) if (!keep.has(r.block_id)) del.run(sessionId, r.block_id);
         }
         if (col !== null) {
             // Only the legacy migration step writes; steady-state columns are
@@ -1771,6 +1804,10 @@ export class UnifiedStore {
             // non-armed sessions have no egress op log either).
             return this.ingestCoreSessionOnly(s, input, opts);
         }
+        // #6325: the four large-column hashes, computed inside the transaction
+        // (after the delta branch re-points s.tailJson) and hoisted here so the
+        // post-commit Map update reuses them instead of re-hashing.
+        let colHashes: { metadataHash: string; kstateHash: string; tailHash: string; ccrHash: string } | null = null;
         const runIngest = (): boolean => this.db.transaction((): boolean => {
             let messages: MessageRow[];
             let watermark: number | null;
@@ -1975,9 +2012,68 @@ export class UnifiedStore {
                         for (const rm of retiredMedia) this.releaseContent(rm.media_hash);
                     }
                 }
+                // #4392 facet C: a genuine content rewrite under a STABLE client id
+                // mints a NEW identity (content-derived, identity.ts), so remap gave the
+                // fresh generation a new seq while the prior same-msg_id generation stayed
+                // resident. The sweep above retires such stale generations only when
+                // opts.completeLog === true; envelope renders (completeLog-less) skip it,
+                // so the stale row rides every replay forever (permanent DIGEST DRIFT +
+                // unbounded growth; #4769 subagent-id-sharing is the common trigger).
+                // Retire prior same-msg_id generations whose identity is absent from THIS
+                // ingest — targeting only msg_ids actively present here (their superseding
+                // generation is in the render), so unlike the global sweep pruned renders
+                // stay safe. Same retire-not-delete + media-ref discipline as above; lane
+                // sessions excluded (#3248 positional audit floor).
+                if (opts?.completeLog !== true && !this.hasLaneExt(s.sessionId)) {
+                    const incomingByIdMsgId = new Map<string, Set<string>>();
+                    for (const m of messages) {
+                        const ident = m.identity ?? identityOfStoredContent(m.content);
+                        let set = incomingByIdMsgId.get(m.msgId);
+                        if (!set) {
+                            set = new Set();
+                            incomingByIdMsgId.set(m.msgId, set);
+                        }
+                        set.add(ident);
+                    }
+                    const activeMsgIds = [...incomingByIdMsgId.keys()];
+                    if (activeMsgIds.length > 0) {
+                        const ph = activeMsgIds.map(() => "?").join(", ");
+                        const priorRows = this.db
+                            .prepare(`SELECT seq, msg_id, identity FROM messages WHERE session_id = ? AND msg_id IN (${ph}) AND retired_at IS NULL`)
+                            .all(s.sessionId, ...activeMsgIds) as { seq: number; msg_id: string; identity: string }[];
+                        for (const row of priorRows) {
+                            if (incomingByIdMsgId.get(row.msg_id)?.has(row.identity)) continue; // unchanged / superseding gen present in render
+                            this.db.prepare("UPDATE messages SET retired_at = ? WHERE session_id = ? AND seq = ? AND retired_at IS NULL").run(Date.now(), s.sessionId, row.seq);
+                            const retiredMedia = this.db
+                                .prepare("SELECT media_hash FROM message_media WHERE session_id = ? AND seq = ?")
+                                .all(s.sessionId, row.seq) as { media_hash: string }[];
+                            this.db.prepare("DELETE FROM message_media WHERE session_id = ? AND seq = ?").run(s.sessionId, row.seq);
+                            for (const rm of retiredMedia) this.releaseContent(rm.media_hash);
+                        }
+                    }
+                }
             }
             // Lineage belongs to the first parent, including its nullable fork
             // point. Later metadata must not reparent or mix the stored pair.
+            // #6325: per-column change detection for the four large JSON
+            // columns — a steady-state delta save rewrites only what changed
+            // instead of pushing the full ~13 MB overflow-page chain through
+            // the WAL every turn. Hashes (not full bytes) keep the cache
+            // 128 B/session; hashing is the same O(bytes) as a byte compare.
+            // s.tailJson was already re-pointed by the delta branch above, so
+            // the hashes see exactly the bytes the upsert is about to write.
+            // No entry (first save after boot) → all changed → the
+            // conservative full write.
+            const lastCols = this.lastWrittenColumns.get(s.sessionId);
+            const metadataHash = sha256Hex(s.metadataJson);
+            const kstateHash = sha256Hex(s.kstateJson);
+            const tailHash = sha256Hex(s.tailJson);
+            const ccrHash = sha256Hex(s.ccrJson ?? "");
+            colHashes = { metadataHash, kstateHash, tailHash, ccrHash };
+            const metadataChanged = lastCols === undefined || lastCols.metadataHash !== metadataHash;
+            const kstateChanged = lastCols === undefined || lastCols.kstateHash !== kstateHash;
+            const tailChanged = lastCols === undefined || lastCols.tailHash !== tailHash;
+            const ccrChanged = lastCols === undefined || lastCols.ccrHash !== ccrHash;
             this.db
                 .prepare(
                     `INSERT INTO sessions (session_id, parent_session_id, fork_point_seq, protocol, label, title, host_title, namespace, origin,
@@ -2000,35 +2096,30 @@ export class UnifiedStore {
                        next_block_id = excluded.next_block_id,
                        next_run_id = excluded.next_run_id,
                        meta_json = excluded.meta_json,
-                       -- 2026-11-21 (#7156 incident): an ENVELOPE import must never
-                       -- REGRESS the stored lifetime counters. The envelope's stats
-                       -- come from whichever process last rendered it — a degraded
-                       -- zero-copy instance carries only its own few requests, so a
-                       -- blind overwrite replaced a 1563-request/169M-token row with
-                       -- {"requests":2}. Counters are lifetime-monotonic within a
-                       -- lineage, so a smaller incoming total names a partial or
-                       -- foreign lineage: keep the stored row. Organic saves keep
-                       -- the blind overwrite — the live writer IS the counter.
-                       stats_json = CASE
-                           WHEN @statsGuard = 1
-                                AND json_valid(sessions.stats_json)
-                                AND json_valid(excluded.stats_json)
-                                AND json_extract(excluded.stats_json, '$.requests') IS NOT NULL
-                                AND json_extract(sessions.stats_json, '$.requests')
-                                    >= json_extract(excluded.stats_json, '$.requests')
-                           THEN sessions.stats_json
-                           ELSE excluded.stats_json
-                       END,
-                       metadata_json = CASE WHEN metadata_json IS excluded.metadata_json THEN sessions.metadata_json ELSE excluded.metadata_json END,
-                       kstate_json = CASE WHEN kstate_json IS excluded.kstate_json THEN sessions.kstate_json ELSE excluded.kstate_json END,
-                        tail_json = excluded.tail_json,
-                        -- #7755: CCR removed — the ingest no longer writes ccr_json
-                        -- (it is always NULL now). Never overwrite an existing value
-                        -- on update: pre-#7755 envelopes stay intact in the DB (owner
-                        -- ruling: existing data is neither migrated, read, nor
-                        -- destroyed). New sessions insert NULL (the INSERT leg).
-                        ccr_json = sessions.ccr_json,
-                        last_ingested_seq = excluded.last_ingested_seq,
+                        -- 2026-11-21 (#7156 incident): an ENVELOPE import must never
+                        -- REGRESS the stored lifetime counters. The envelope's stats
+                        -- come from whichever process last rendered it — a degraded
+                        -- zero-copy instance carries only its own few requests, so a
+                        -- blind overwrite replaced a 1563-request/169M-token row with
+                        -- {"requests":2}. Counters are lifetime-monotonic within a
+                        -- lineage, so a smaller incoming total names a partial or
+                        -- foreign lineage: keep the stored row. Organic saves keep
+                        -- the blind overwrite — the live writer IS the counter.
+                        stats_json = CASE
+                            WHEN @statsGuard = 1
+                                 AND json_valid(sessions.stats_json)
+                                 AND json_valid(excluded.stats_json)
+                                 AND json_extract(excluded.stats_json, '$.requests') IS NOT NULL
+                                 AND json_extract(sessions.stats_json, '$.requests')
+                                     >= json_extract(excluded.stats_json, '$.requests')
+                            THEN sessions.stats_json
+                            ELSE excluded.stats_json
+                        END,
+                          metadata_json = CASE WHEN @metadataChanged THEN excluded.metadata_json ELSE sessions.metadata_json END,
+                          kstate_json = CASE WHEN @kstateChanged THEN excluded.kstate_json ELSE sessions.kstate_json END,
+                          tail_json = CASE WHEN @tailChanged THEN excluded.tail_json ELSE sessions.tail_json END,
+                          ccr_json = CASE WHEN @ccrChanged THEN excluded.ccr_json ELSE sessions.ccr_json END,
+                       last_ingested_seq = excluded.last_ingested_seq,
                        -- #6780: no same-value skip here (or for the #6325 columns): an unchanged
                        -- OVERFLOW blob (a JSON column big enough to spill onto overflow pages) is
                        -- copied onto fresh pages whenever ANY column of this row changes, so a
@@ -2057,14 +2148,16 @@ export class UnifiedStore {
                     kstateJson: s.kstateJson,
                     tailJson: s.tailJson,
                     ccrJson: s.ccrJson,
+                    metadataChanged: metadataChanged ? 1 : 0,
+                    kstateChanged: kstateChanged ? 1 : 0,
+                    tailChanged: tailChanged ? 1 : 0,
+                    ccrChanged: ccrChanged ? 1 : 0,
                     statsGuard: opts?.envelopeImport === true ? 1 : 0,
                     lastIngestedSeq: watermark,
                     // #4216/#4242: orphan journal rides the normal upsert with
                     // MERGE semantics (existing entries survive — LazyBlockContents
                     // means the live map may not carry trimmed entries).
-                    // #5597-C: except an authoritative clear (generation bump),
-                    // which drops this session's journal rows first.
-                    orphansJson: this.applyOrphanBlocks(s.sessionId, s.orphansJson ?? null, input.orphanJournalGeneration ?? 0),
+                    orphansJson: this.applyOrphanBlocks(s.sessionId, s.orphansJson ?? null, s.orphansAuthoritative === true),
                 });
 
             // #6785 step 8: row-backed kstate fields ride the same tx (the
@@ -2097,11 +2190,19 @@ export class UnifiedStore {
                     existing.identity === (m.identity ?? identityOfStoredContent(m.content)) &&
                     existing.content_hash === (m.contentHash ?? sha256Hex(m.content))) continue;
                 const hash = this.putContent(m.content, m.contentHash);
-                const res = this.db
-                    .prepare(
-                        "INSERT OR IGNORE INTO messages (session_id, seq, msg_id, ref, ref_num, role, kind, content_hash, identity, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    )
-                    .run(s.sessionId, m.seq, m.msgId, m.ref, m.refNum, m.role, m.kind, hash, m.identity ?? identityOfStoredContent(m.content), typeof m.ts === "number" ? m.ts : batchTs);
+                let res;
+                try {
+                    res = this.db
+                        .prepare(
+                            "INSERT OR IGNORE INTO messages (session_id, seq, msg_id, ref, ref_num, role, kind, content_hash, identity, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        )
+                        .run(s.sessionId, m.seq, m.msgId, m.ref ?? null, m.refNum ?? null, normalizeMessageRole(m.role), m.kind ?? "message", hash, m.identity ?? identityOfStoredContent(m.content), typeof m.ts === "number" ? m.ts : batchTs);
+                } catch (err) {
+                    // #4407: node:sqlite reports only an opaque "cannot be bound
+                    // to SQLite parameter N" — rethrow with the row identity so
+                    // the degrade relay names which session/seq/msg_id failed.
+                    throw new Error(`messages insert failed session_id=${s.sessionId} seq=${m.seq} msg_id=${m.msgId}: ${err instanceof Error ? err.message : String(err)}`);
+                }
                 if (res.changes === 0) {
                     // Idempotent re-receipt: the CAS row is still referenced
                     // by the existing message row — undo our refcount bump.
@@ -2693,6 +2794,12 @@ export class UnifiedStore {
             // skip writing them.
             if (!ok) this.stateFieldCache.delete(s.sessionId);
         }
+        // #6325: record the hashes this process just committed so the next
+        // save can skip the unchanged large columns. Only on success — a
+        // rolled-back transaction wrote nothing, so the last-written state
+        // must stay as it was. colHashes is null when the delta guards
+        // bailed before the upsert (nothing written) — same guard as ok.
+        if (ok && colHashes) this.lastWrittenColumns.set(s.sessionId, colHashes);
         if (ok) this.maybeCheckpointWal();
         return ok;
     }
@@ -3695,6 +3802,18 @@ export class UnifiedStore {
         this.db.prepare("UPDATE sessions SET last_ingested_seq = NULL WHERE session_id = ?").run(sessionId);
     }
 
+    /** #6325: drop the per-column last-written cache for one session so its
+     *  next save full-writes all four large columns. The sampled digest drift
+     *  path calls this: the stored view has PROVEN to diverge from the live
+     *  one (a foreign writer or a below-watermark rewrite), so the in-memory
+     *  "unchanged" verdict is no longer trustworthy — re-arming the full
+     *  write is what makes the existing watermark-clear heal converge
+     *  (without it the heal's full re-ingest would skip the very columns that
+     *  diverged and the drift would persist). */
+    clearLastWrittenColumns(sessionId: string): void {
+        this.lastWrittenColumns.delete(sessionId);
+    }
+
     /** #3248 lane-ownership probe for the message sweep (#3285): every ext
      *  key the incremental lane persists is "inc:"-prefixed, so any such key
      *  marks a session whose messages table the lane consumes positionally. */
@@ -3957,6 +4076,10 @@ export class UnifiedStore {
             // released hashes (see collectZeroRefIn) — never the whole table.
             this.collectZeroRefIn(refs);
         });
+        // #6325: the session row is gone — its last-written entry is dead. Drop
+        // it so the in-memory map stays bounded to live sessions (a re-created
+        // session id re-ingests through the INSERT leg, which full-writes anyway).
+        this.clearLastWrittenColumns(sessionId);
     }
 
     /** #3928: per-session logical footprint for ls/rm. Inline payloads and
@@ -4153,8 +4276,9 @@ export class UnifiedStore {
      *  a crash mid-append leaves at most one truncated line which the
      *  restore reader skips), then swept with the deleteSession refcount
      *  discipline. Unlike deleteSession the sessions row survives as a
-     *  tombstone (status 'archived', label intact — the web list keeps
-     *  showing it) and the conversations identity binding survives (identity
+     *  tombstone (status 'archived', label intact, runtime payload columns
+     *  reset to schema defaults — #4991; the web list keeps showing it) and
+     *  the conversations identity binding survives (identity
      *  is forever; a restore must land on the same session id). Pinned
      *  checkpoints keep their rows + refs. Idempotent: an already-archived
      *  session is a no-op returning the log path. The six fastpath v6 plane
@@ -4271,7 +4395,15 @@ export class UnifiedStore {
                 }
             }
             this.db.prepare("DELETE FROM session_ext WHERE session_id = ?").run(sessionId);
-            this.db.prepare("UPDATE sessions SET status = 'archived' WHERE session_id = ?").run(sessionId);
+            // #4991: the row bodies are gone — reset the runtime payload
+            // columns to their schema defaults so the tombstone stops
+            // carrying the pre-archive state (field: 30.3 MiB of dead
+            // kstate/meta/tail/stats across 161 archived sessions). Restore
+            // is unaffected: the archive line carries the full pre-wipe row
+            // (`session: row` above) and restoreArchived re-inserts it
+            // verbatim. The id counters (next_block_id/next_run_id/
+            // last_ingested_seq) stay intact — they must never be re-issued.
+            this.db.prepare("UPDATE sessions SET status = 'archived', meta_json = '{}', stats_json = '{}', metadata_json = '{}', kstate_json = '{}', tail_json = '{}', ccr_json = NULL, orphans_json = NULL WHERE session_id = ?").run(sessionId);
             for (const hash of rel) this.releaseContent(hash);
             // #4796 follow-up: scoped collection (see collectZeroRefIn) —
             // the reported count is what THIS archive collected.
@@ -4377,7 +4509,7 @@ export class UnifiedStore {
                 // #4313: ts passes through when present (NULL on older dumps).
                 const stored = typeof m.content_hash === "string" ? dump.content[m.content_hash] : undefined;
                 const identity = typeof m.identity === "string" && m.identity !== "" ? m.identity : stored !== undefined ? identityOfStoredContent(stored) : "";
-                insMsg.run(sessionId, m.seq, m.msg_id, m.ref ?? null, m.ref_num ?? null, m.role, m.kind ?? "message", m.content_hash, identity, typeof m.retired_at === "number" ? m.retired_at : null, typeof m.ts === "number" ? m.ts : null);
+                insMsg.run(sessionId, m.seq, m.msg_id, m.ref ?? null, m.ref_num ?? null, normalizeMessageRole(m.role), m.kind ?? "message", m.content_hash, identity, typeof m.retired_at === "number" ? m.retired_at : null, typeof m.ts === "number" ? m.ts : null);
             }
             const insMedia = this.db.prepare("INSERT OR IGNORE INTO message_media (session_id, seq, media_hash) VALUES (?, ?, ?)");
             for (const mm of (dump as { mediaMaps?: Record<string, unknown>[] }).mediaMaps ?? []) insMedia.run(sessionId, mm.seq, mm.media_hash);
@@ -4416,6 +4548,13 @@ export class UnifiedStore {
                     sess.lastIngestedSeq ?? null, sess.orphansJson ?? null, sessionId,
                 );
         });
+        // #6325: this restore writes the four large columns directly (bypassing
+        // ingestSession's per-column change-detection), so the stored bytes no
+        // longer match the last-written map — a later ingest of the pre-restore
+        // live state would be seen as "unchanged" and skipped, leaving the
+        // restored (archived) bytes in place. Clear the entry so the next save
+        // conservatively full-writes every column, same as the drift-heal path.
+        this.clearLastWrittenColumns(sessionId);
         // Drop the restored session's line(s) from the JSONL. #6317: a
         // pre-fix failed archive can leave more than one line; restore now
         // already used the newest match and removes all matches, warning when
@@ -4559,7 +4698,7 @@ export class UnifiedStore {
      *  on an unconverted legacy (auto_vacuum=INCREMENTAL) file; on the #8215
      *  default 0-layout it is a no-op — reclamation there is the offline
      *  full rewrite only. */
-    gc(opts: { archiveAfterDays: number; archiveDir: string; now?: number; vacuum?: "full" | "incremental" }): { archived: number; contentRowsDeleted: number } {
+    gc(opts: { archiveAfterDays: number; archiveDir: string; now?: number; vacuum?: "full" | "incremental" }): { archived: number; contentRowsDeleted: number; skipped: number } {
         // #4612: full VACUUM is an O(db-size) atomic rewrite under the exclusive
         // write lock with no intermediate progress. Running it against a db that
         // another live process is writing starves that process until its storage
@@ -4575,6 +4714,7 @@ export class UnifiedStore {
         }
         const now = opts.now ?? Date.now();
         let archived = 0;
+        let skipped = 0;
         let contentRowsDeleted = 0;
         if (opts.archiveAfterDays > 0) {
             const cutoff = now - opts.archiveAfterDays * 86_400_000;
@@ -4589,6 +4729,14 @@ export class UnifiedStore {
                 if (this.isEgressOnSession(s.session_id)) continue;
                 const r = this.archiveSession(s.session_id, { archiveDir: opts.archiveDir });
                 if (r.ok) archived++;
+                // #4991: a soft failure used to vanish here — the sweep
+                // reported success-only counts and exit 0. A stale candidate
+                // that did not archive (e.g. concurrently deleted between
+                // select and sweep) is counted and logged, not swallowed.
+                else {
+                    skipped++;
+                    loggerLog("warn", `[#4991] gc: ${s.session_id} skipped — archiveSession: ${r.reason ?? "unknown"}`);
+                }
                 if (r.contentRowsDeleted) contentRowsDeleted += r.contentRowsDeleted;
             }
         }
@@ -4619,7 +4767,7 @@ export class UnifiedStore {
         } else if (opts.vacuum === "incremental") {
             this.vacuum("incremental");
         }
-        return { archived, contentRowsDeleted };
+        return { archived, contentRowsDeleted, skipped };
     }
 
     /** #4796: batched zero-ref CAS collection — the working half of the fix
@@ -4755,6 +4903,10 @@ export class UnifiedStore {
     // namespace are non-empty printable strings <= 256 chars; the JSON
     // payload is capped so a runaway caller cannot balloon index.db.
     // ------------------------------------------------------------------
+
+    withSessionExtTransaction<T>(action: () => T): T {
+        return this.db.transaction(action);
+    }
 
     setSessionExt(sessionId: string, key: string, value: unknown): void {
         validateExtKey(sessionId, "session id");
@@ -5363,7 +5515,7 @@ export class UnifiedStore {
             checks++;
             const parsed = JSON.parse(m.content) as { id?: string; role?: string; contentType?: string };
             if (parsed.id !== m.msgId) return fail(`messages[${m.seq}].msg_id`, `${m.msgId} vs ${String(parsed.id)}`);
-            if (parsed.role !== m.role) return fail(`messages[${m.seq}].role`, `${m.role} vs ${String(parsed.role)}`);
+            if (normalizeMessageRole(parsed.role) !== m.role) return fail(`messages[${m.seq}].role`, `${m.role} vs ${String(parsed.role)}`);
             if ((parsed.contentType ?? "message") !== m.kind) {
                 return fail(`messages[${m.seq}].kind`, `${m.kind} vs ${String(parsed.contentType)}`);
             }

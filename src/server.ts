@@ -13,7 +13,7 @@ export type { ProxyOptions } from "./config.js";
 import { isMcpBiliCompress, loadNamedProviders, loadOptions, loadRoutes } from "./config.js";
 import { resetProxyCache } from "./upstream-proxy.js";
 import { withExitDeadline } from "./exit-deadline.js";
-import { configFileEpoch, effectivePromptCacheRouting, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveMessageTimestamps, resolveResignSettings } from "./config.js";
+import { effectivePromptCacheRouting, findRoute, findRouteKey, lookupContextLimit, pendingCompressValidationError, resolveConfiguredContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveMessageTimestamps, resolveResignSettings } from "./config.js";
 import { contextFromRegistry, loadRegistry, peekRegistryContext, peekRegistryOutputLimit, peekRegistryPriceProfile } from "./registry.js";
 import { fetchWithTimeout, readReplayErrorBody, upstreamTimeoutMs } from "./fetch-util.js";
 import { egressSummary, getUpstreamConnectionStatus, resolveProxy, resolveProxyDecision, proxyDispatcher, type UpstreamProxyDecision } from "./upstream-proxy.js";
@@ -104,7 +104,8 @@ import { reapOrphanBlocks } from "./orphan-gc.js";
 import { conflictScanEnabled, isDesignBenign, scanClientPlugins, sniffScanClient } from "./thirdparty-scan.js";
 import { clearConflictEvents, recordConflict, summarizeConflicts } from "./conflict-watch.js";
 import { getStore, setGlobalSessionCommitListener } from "./persist.js";
-import { log as loggerLog, configureLogger, getLogPath, closeLogger, isStreamWriteError, isBenignSocketRaceError, isUpstreamTerminated, describeUpstreamTerminated, enterSessionContext, muteStderrLeg, onFileLegLive, shouldMuteStderrLegAfterFileLive, logTimestamp, setAbortOrigin, getAbortOrigin, abortMidStreamLine } from "./logger.js";
+import { sqliteOpenFailureHint } from "./storage/shadow.js";
+import { log as loggerLog, configureLogger, getLogPath, closeLogger, isStreamWriteError, isBenignSocketRaceError, enterSessionContext, muteStderrLeg, onFileLegLive, shouldMuteStderrLegAfterFileLive, logTimestamp } from "./logger.js";
 import { kernelWarnSink } from "./kernel-warn-channel.js";
 import { configureLogRetention } from "./log-retention.js";
 import { configFile, defaultLogFile, sessionsDir, stateDir } from "./paths.js";
@@ -216,7 +217,7 @@ export function warnDroppedOpenaiParts(parsed: unknown, sessionId: string, log: 
     if (warnedWireDropKeys.size > WARNED_WIREDROP_KEY_CAP) {
         warnedWireDropKeys.delete(warnedWireDropKeys.values().next().value as string);
     }
-    log("warn", `[${sessionId}] wire codec will drop ${report.count} non-user content part(s) with unrecognized type(s) [${report.types.join(", ")}] (first at message #${report.firstIndex}) — kernel 0.0.85+ preserves all user-message parts (DeepSeek Files API refs included, #1205/#1188) and mid-conversation system/developer messages ride verbatim (#4166), but parts riding assistant/tool messages and the leading system/developer run still reduce to text-only`);
+    log("warn", `[${sessionId}] wire codec will drop ${report.count} non-user content part(s) with unrecognized type(s) [${report.types.join(", ")}] (first at message #${report.firstIndex}) — kernel 0.0.85+ preserves all user-message parts (DeepSeek Files API refs included, #1205/#1188) and mid-conversation system/developer messages ride verbatim (#4166); image_url parts riding assistant/tool messages are now archived under their message ref — decompress({ imageRef }) recovers the pixels (#5489) — while every other dropped part type still reduces to text-only`);
 }
 
 // #1284: upstream targets already warned about a "not a model conversation →
@@ -593,6 +594,12 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
     // Configure the tee logger (file + stderr) BEFORE any logging so the very
     // first line (persist status) lands in the file too.
     const filePath = configureLogger(opts.logFile ?? defaultLogFile());
+    // #7100: the compress-config rejection was recorded in loadOptions (before
+    // configureLogger, so its own warn never reached the file) — log it now
+    // that the logger is live so a dropped compress block is observable in
+    // bili.log; the API surfaces carry the reason on demand.
+    const compressError = pendingCompressValidationError();
+    if (compressError) loggerLog("warn", compressError);
     // #2864: launcher-spawned children have stderr redirected to
     // %TEMP%/bili-proxy-<port>.log (raw append fd, no rotation) — with the
     // file leg live that pipe is a pure unbounded duplicate of bili.log
@@ -671,7 +678,10 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
     try {
         await getStore().ready();
     } catch (e) {
-        log("error", `[storage] refusing to start: ${String(e)}`);
+        const msg = String(e);
+        // same one-line actionable hint as the shadow.ts refusal above — owner
+        // 2026-10-31: on a no-engine failure this line must say "Node.js 22+"
+        log("error", `[storage] refusing to start: ${msg}${sqliteOpenFailureHint(msg)}`);
         process.exit(1);
     }
     loadConversations();
@@ -2418,6 +2428,9 @@ export type Prepared = {
      *  it. */
     codexBoundary?: { requested: boolean; messages: CoreMessage[] };
     responsesProjection?: ResponsesProjection;
+    /** Keep Codex HTTP and WS initial and internal-loop replays in the same
+     * conservative egress representation. */
+    codexResponsesReplay?: boolean;
     anthropicSystem?: AnthropicRequestBody["system"];
     /** #2189: the client's billing-attribution block captured from the INBOUND
      *  anthropic system (pre-anchor). Preflight summary calls must carry it —
@@ -3346,7 +3359,7 @@ export function diagTagSummary(messages: CoreMessage[], sessionId: string, strat
     return `[${sessionId}] processTurn: ${messages.length} msgs, renderTags=${strategy}, ${textTagged} text tagged, ${toolTagged} tool tagged${expectNote ? ` (${expectNote})` : ""}`;
 }
 
-export function diagNudge(turn: { nudge?: { shouldInject: boolean; reason: string; contextUsage: number; tier: number | null; breakdown?: Record<string, number> } | null }, sessionId: string, tokenCount: number, limit: number, model: string | undefined, willInject: boolean, decidePending = false, surfaceOff?: string): string {
+export function diagNudge(turn: { nudge?: { shouldInject: boolean; reason: string; contextUsage: number; tier: number | null; breakdown?: Record<string, number>; compressibleRanges?: { startRef: string; endRef: string; tokens: number }[] } | null }, sessionId: string, tokenCount: number, limit: number, model: string | undefined, willInject: boolean, decidePending = false, surfaceOff?: string): string {
     const n = turn.nudge;
     if (!n) return `[${sessionId}] nudge: unavailable`;
     const b = n.breakdown ?? {};
@@ -3356,6 +3369,14 @@ export function diagNudge(turn: { nudge?: { shouldInject: boolean; reason: strin
     const interval = b["nudgeGrowthTokens"] ?? 0;
     const pendingT1 = b["pendingT1"] ?? 0;
     const ref = b["growthReference"] ?? 0;
+    // #6720: the offered range list itself — "the model saw this list and didn't
+    // fold it all" was previously unverifiable (only pendingT1 was logged). Cap
+    // at 4 ranges so a long list doesn't bloat the line; the full list is in the
+    // nudge text the model receives.
+    const ranges = n.compressibleRanges ?? [];
+    const rangesTag = ranges.length > 0
+        ? `, ranges=[${ranges.slice(0, 4).map((r) => `${r.startRef}–${r.endRef}(${r.tokens})`).join(", ")}${ranges.length > 4 ? `, +${ranges.length - 4} more` : ""}]`
+        : "";
     // "INJECT" only when the nudge actually reaches the upstream payload. When
     // armed but suppressed by config/mode, say so explicitly so the log never
     // lies about delivery (#451, same class as #413). #3004: when the
@@ -3370,24 +3391,7 @@ export function diagNudge(turn: { nudge?: { shouldInject: boolean; reason: strin
     // the observed top-level tools so the next omnibus rename is greppable here
     // (`surface=off(top-level=[...])`) instead of arriving as a user incident.
     const offTag = surfaceOff ? `, ${surfaceOff}` : "";
-    // #5928: a meter reading of 0 means unmeasured, not empty — say so on the
-    // line itself (absent whenever tokenCount > 0, so normal turns stay
-    // byte-identical).
-    const baselineTag = tokenCount === 0 ? ", baseline=unknown" : "";
-    return `[${sessionId}] nudge ${inject}: usage=${pct} (${tokenCount}/${limit}), growth=${growth}/${floor} (ref=${ref}, interval=${interval}), pendingT1=${pendingT1}/${interval}${baselineTag}${modelTag}${offTag}, reason="${n.reason.slice(0, 120)}"`;
-}
-
-// #5928: log level for the nudge diagnostic line above. A blind meter
-// (tokenCount === 0) leaves decideNudge structurally idle for that turn; when
-// a foldable backlog already sits at/over its T1 threshold this is an
-// actionable state that must not hide in an info line (#5928's 473K forward
-// idled exactly like this). Injecting or small-backlog turns stay info.
-export function nudgeDiagLogLevel(tokenCount: number, n: { shouldInject: boolean; breakdown?: Record<string, number> } | null | undefined): "info" | "warn" {
-    if (tokenCount !== 0 || n === null || n === undefined || n.shouldInject) return "info";
-    const b = n.breakdown ?? {};
-    const interval = b["nudgeGrowthTokens"] ?? 0;
-    const pendingT1 = b["pendingT1"] ?? 0;
-    return interval > 0 && pendingT1 >= interval ? "warn" : "info";
+    return `[${sessionId}] nudge ${inject}: usage=${pct} (${tokenCount}/${limit}), growth=${growth}/${floor} (ref=${ref}, interval=${interval}), pendingT1=${pendingT1}/${interval}${rangesTag}${modelTag}${offTag}, reason="${n.reason.slice(0, 120)}"`;
 }
 
 // Zero-baseline sessions are judged conservatively ONLY when they arrived
@@ -3572,6 +3576,24 @@ export function effectiveTokenCount(session: Session, msgs: CoreMessage[], inbou
         const fallback = staleSmallAnchorFallback(session.stats, grade);
         if (fallback !== null) return { tokens: fallback, source: "estimate" };
         return { tokens: grade, source: "usage" };
+    }
+    // #5500 (round 3): a CYCLE-STALE demotion means a usage-grade anchor exists
+    // but the last send's report hasn't settled yet — one lost/absent report
+    // (stream abort, client cancel, flaky upstream) must not hand the meter
+    // the char-count bound: inflating the decision value ~2–4× crosses the
+    // kernel's DESTRUCTIVE emergency-truncate band (0.95×window) on sessions
+    // whose MEASURED size sits safely under it, and the clips LATCH until the
+    // next successful fold (#3939 ③), destroying delivered tool output. Ride
+    // the billing-caliber estimate of that send instead (contextEstimateTokens,
+    // k̂-scaled where provenance matches) — the same replacement reading
+    // staleSmallAnchorFallback returns for its own demotion class (#1595).
+    // Capped by the current payload's own upper bound so a mis-calibrated k̂
+    // can never exceed today's fail-closed worst case. Anchor-less sessions
+    // (no usage-grade source at all) skip this branch and keep #728's
+    // fail-closed bound below: there is nothing fresher to prefer.
+    if (anchorStale) {
+        const scaled = session.stats.contextEstimateTokens ?? 0;
+        if (scaled > 0) return { tokens: Math.min(scaled, raw), source: "estimate" };
     }
     // #553: zero-baseline ANCHOR-LESS anonymous sessions (prefix-affinity
     // mints/forks/reloads) fall back to the raw-history upper bound — see the
@@ -4921,7 +4943,16 @@ export async function preflightCompressIfNeeded(
     // every overflow 400 stamps overflowArmTokens (relay.ts window branch or
     // the unparseable-window fallback), which demotes the next request back
     // to the evidence-judged chain (#4185 test 4 pins this bounded form).
-    const trustedForward = !anonymous && hasUpstreamReality && evidenceOriginMatch && evidenceModelMatch && statedWall <= 0;
+    // m10 integration ruling (#5501-C2 × #7537): the identity fast path exists
+    // to convert ESTIMATE-based doom — a conversation whose local size estimate
+    // may be inflated (the #7537 incident: 948K estimated vs 229K billed). A
+    // LONE open turn carries no history to mis-estimate: the payload is the
+    // current request itself, and a provider-MEASURED baseline already over
+    // this wall proves it cannot fit. That is a real wall: the fast path must
+    // not convert it (#5500 control: "C2 did not soften real walls").
+    const loneOpenTurn = prepared.originalMessages.length <= 1;
+    const measuredRealWall = !anonymous && hasUpstreamReality && evidenceSource === "usage" && loneOpenTurn;
+    const trustedForward = !anonymous && hasUpstreamReality && evidenceOriginMatch && evidenceModelMatch && statedWall <= 0 && !measuredRealWall;
     if (hasUpstreamReality && !anonymous && !trustedForward) {
         log("info", `[${session.id}] identity fast path demoted: upstream reality ~${session.stats.lastInputTokens} tok (${evidenceSource}) exists on ${maskUrlForLog(baselineOrigin ?? "unprovenanced")} (model ${evidenceModel ?? "unknown"}) but this request routes to ${maskUrlForLog(currentOrigin ?? "unknown")} (model ${typeof model === "string" && model !== "" ? model : "unknown"})${statedWall > 0 ? " and the overflow wall is already stated" : ""} — the protection chain judges this payload`);
     }
@@ -5844,7 +5875,8 @@ export async function preflightCompressIfNeeded(
     // a local refusal: the summary relay itself is down (non-deterministic
     // exhaustion → 502) or the relay hit an upstream 429 (→ 503).
     if (f?.kind === "exhausted" && f.deterministic && !payloadFitsWindow) {
-        if (statedWall > 0) {
+        if (statedWall > 0 || measuredRealWall) {
+            const provenWall = statedWall > 0 ? statedWall : session.stats.lastInputTokens;
             // Evidence-based refusal — the one local 413 that survives the
             // #7537 estimate-refusal ruling: the UPSTREAM itself proved this
             // wall (a stated overflow number, or its own 400/413 arming at
@@ -5854,7 +5886,7 @@ export async function preflightCompressIfNeeded(
             // local estimate (#3461/#496/#767/#857) — re-forwarding unchanged
             // bytes would only re-burn the wire and re-teach the same wall.
             noteLocalRefusal(session, currentOrigin, model, limit);
-            log("warn", `[${session.id}] preflight fail-fast 413 (retryable=false): deterministic size exhaustion against a PROVEN window (~${statedWall.toLocaleString("en-US")} tok upstream evidence; local estimate ~${Math.round(result.payloadEstimate)} tok after ${result.compressedRanges} fold(s), window ${limit}) — refusing locally; estimate-based refusals are gone (#7537) but this one is upstream evidence (#3461/#496)`);
+            log("warn", `[${session.id}] preflight fail-fast 413 (retryable=false): deterministic size exhaustion against a PROVEN window (~${provenWall.toLocaleString("en-US")} tok ${statedWall > 0 ? "upstream-stated" : "provider-measured baseline"} evidence; local estimate ~${Math.round(result.payloadEstimate)} tok after ${result.compressedRanges} fold(s), window ${limit}) — refusing locally; estimate-based refusals are gone (#7537) but this one is upstream evidence (#3461/#496)`);
             return failFast(413, f?.detail ?? "the payload still exceeds the window after preflight compression — the upstream has already proved this wall and nothing more can fold", false, result.compressedRanges > 0 ? foldedCalibratedSize : undefined, result.rangesRemaining);
         }
         const fwdMsgs = outbound.processedMessages.length > 0 ? outbound.processedMessages : outbound.originalMessages;

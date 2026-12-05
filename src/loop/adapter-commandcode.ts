@@ -213,6 +213,7 @@ export function createCommandcodeAdapter(
                         yield { kind: "meta", chunk: lineBuf(line) } as ParsedStreamEvent;
                     }
                     yield { kind: "done", finishReason: finalFinishReason ?? "stop", thinking: sawReasoning, ...(sawRealToolCall ? { suppressCompletion: true } : {}) } as ParsedStreamEvent;
+                    return;
                 } else if (type === "error") {
                     const message = typeof ev.message === "string" ? ev.message
                         : typeof ev.error === "string" ? ev.error
@@ -245,10 +246,10 @@ export function createCommandcodeAdapter(
             return lineBuf(JSON.stringify({ type: "tool-call", toolCallId: call.callId, toolName: call.name, input }));
         },
 
-        emitMarker(toolName, result, outcome) {
+        emitMarker(toolName, result, failed) {
             // The base openai marker is SSE-framed; on this wire the marker
             // rides as prose inside a text-delta (WC-5).
-            return lineBuf(JSON.stringify({ type: "text-delta", text: buildVisibilityMarker(toolName, result, outcome) }));
+            return lineBuf(JSON.stringify({ type: "text-delta", text: buildVisibilityMarker(toolName, result, failed) }));
         },
 
         emitCompletion(opts?: EmitCompletionOpts): Buffer {

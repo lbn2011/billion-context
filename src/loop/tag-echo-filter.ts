@@ -192,6 +192,27 @@ const LONE_CLOSE = new RegExp("\x3c\\/" + NAME + "(?=[\\s>])[^<>]{0,32}>");
 // likely shredded normal text than echo. Risk profile unchanged — the gate
 // still requires the valid acplike open AND the single-bare-ref body.
 const DEGEN_PAIR = new RegExp("\x3c" + NAME + "(?:\\s[^<>]*)?>\\s*m\\d{4,}\\s*\x3c\\/[^<>]{1,32}>", "g");
+// #7570: a render tag whose body is a LEADING refs run followed by prose — the
+// model imitated the ref payload and appended its own answer INSIDE the tag
+// (`<acp …>m01912 你好</acp>`). The #1720 doctrine ("content that is not
+// refs-only is prose wearing tags: the tags go, the content stays") strips the
+// outer tags but preserves the WHOLE body, so the imitated leading ref leaks
+// into the client-visible text. The leading ref run is the imitated payload
+// (the kernel's render form is ref-first); the prose after it is the model's
+// own words and stays. A refs-only body is PAIRED's job (strips whole); a body
+// with NO leading ref (prose-first) is genuine prose wearing tags and stays
+// whole. Whole-text: the pair dies with its leading ref, the prose survives.
+const REF_PROSE_PAIR = new RegExp("\x3c" + NAME + "(?:\\s[^<>]*)?>\\s*" + REFS_RUN + "\\s+([^<>]+?)\\s*\x3c\\/" + NAME + ">");
+// Streaming twin of REF_PROSE_PAIR: strip a leading refs run (and its
+// separator) from a body being RELEASED as prose. The prose must be non-empty
+// (a refs-only body is PAIRED's job) and angle-bracket-free (a body with
+// nested tags is re-adjudicated by the main loop, not stripped here). The two
+// forms agree byte-for-byte so whole-text and streaming stay split-invariant.
+const REF_PROSE_BODY = new RegExp("^\\s*" + REFS_RUN + "\\s+([^<>]+?)\\s*$");
+function stripLeadingRefRun(body: string): string {
+    const m = REF_PROSE_BODY.exec(body);
+    return m !== null ? m[1] : body;
+}
 // #2348: the self-closing render-tag imitation: <name …/> and the bare <name/>.
 // The kernel never emits it (its emitter is paired-form only); the model
 // truncates the shape mid-way. It is a COMPLETE unit — the '/' before '>'
@@ -225,7 +246,7 @@ const SELF_CLOSE = new RegExp("\x3c" + NAME + "(?:\\s[^<>]*)?\\/>");
 // ref): a dead unit NEVER consumes the whitespace around it (it is content),
 // in either mode, so chunk-split parity needs no cross-push whitespace
 // memory.
-const PARTIAL_TAIL = new RegExp("(\x3c" + NAME + "\\s[^<>]*|\x3c" + NAME + "\\s*=\\s*[^<>]*|\x3c\\/" + NAME + "(?:\\s[^<>]{0,32})?|\x3c\\/?[aAcCpPiI]*(?:\/)?|(?<![\\w>])\\s*" + REFS_RUN + "\\s*\x3c[^<>]*|(?<![\\w>])\\s*" + REFS_RUN + "(?:\\s*(?:[\\u2013\\u2014,\\-]\\s*)?(?:m\\d{0,3})?)?\\s*|(?<![\\w>])\\s*m\\d{0,3})$");
+const PARTIAL_TAIL = new RegExp("(\x3c" + NAME + "\\s[^<>]*|\x3c" + NAME + "\\s*=\\s*[^<>]*|\x3c\\/" + NAME + "(?:\\s[^<>]{0,32})?|\x3c\\/?[aAcCpPiI]*(?:\/)?|\x3c\\/[aA][cC][pP][a-zA-Z_]{0,32}|(?<![\\w>])\\s*" + REFS_RUN + "\\s*\x3c[^<>]*|(?<![\\w>])\\s*" + REFS_RUN + "(?:\\s*(?:[\\u2013\\u2014,\\-]\\s*)?(?:m\\d{0,3})?)?\\s*|(?<![\\w>])\\s*m\\d{0,3}|\x3c\/\uFF5C(?:\uFF5C(?:D(?:S(?:M(?:L(?:\uFF5C(?:\uFF5C[^<>]{0,32})?)?)?)?)?)?)?)$");
 // An unterminated render-tag opening at the end of a string: \x3c<name> plus
 // attrs, no \x3e — a truncated imitation, never prose (triggers use \x3cacp_).
 // The mangled \x3c<name>=… form counts too: once the `=` is there the tail is
@@ -235,6 +256,42 @@ const TRUNC_OPEN = new RegExp("\x3c" + NAME + "\\s[^<>]*$|\x3c" + NAME + "\\s*=\
 // plus truncated attrs — a truncated imitation close, never prose. Mirrors
 // TRUNC_OPEN on the close side.
 const TRUNC_CLOSE = new RegExp("\x3c\\/" + NAME + "(?:\\s[^<>]{0,32})?$");
+// #7163: mangled render-tag names that drift BEYOND the acplike letter-mutation
+// set — the field-attested shapes carry a DIGIT or HYPHEN inside the name
+// (`ac1-K`, `a1p`, `ac-p`) or append EXTRA letters/underscores to the acp stem
+// (`acpute_summary`, `acpsummary`, `acpx`). The kernel never emits any of these
+// (its emitter is the paired `<acp tokens=… type=… [time=…]>mNNNNN</acp>` form),
+// so a close/open carrying one is a model imitation by definition. Two shapes:
+// (a) a close whose name is the acp stem plus extra letters/underscores — no
+// legitimate HTML element is ever named `acp…`, so the whole close dies in
+// place; (b) a close OR open that carries an ACP-specific attribute (`tokens=`,
+// `type=`, `time=`) — those attribute names are ACP-protocol-only, never in
+// real HTML, so an attrs-bearing tag with a non-acplike name is echo markup
+// regardless of how the name drifted. The name class stays bounded (≤32) and
+// the attribute must be quoted, so prose like `see m00022</p>` or a genuine
+// `<div tokens="5">`-free document is untouched. Runs in the whole-text pass
+// right after the lone open/close passes; the streaming path reuses the same
+// sources (see stripPass + the flush normalization below).
+//
+// (a) is EXACT ENUMERATION of the field-attested extra-letter shapes, NOT a
+// character-class generalization (#2190 round-3 decontamination): a class like
+// `acp[a-zA-Z_]+` would also swallow the kernel's own `acp_*` text-protocol
+// tags (`</acp_status>`, `</acp_search>`, `</acp_compress>`, `</acp_decompress>`,
+// `</acp_tool_call>` — all `acp` + underscore + word) and real prose words
+// that share the `acp` stem (`acpipe`, #2190 golden). Both are pinned to pass
+// through untouched, so only the attested mangled names are enumerated; a new
+// shape earns inclusion the same way the acplike drift names do (clean
+// attestation → residue audit).
+const MANGLED_EXTRA_NAMES = [
+    "[aA][cC][pP][xX]",
+    "[aA][cC][pP][sS][uU][mM][mM][aA][rR][yY]",
+    "[aA][cC][pP]_[sS][uU][mM][mM][aA][rR][yY]",
+    "[aA][cC][pP][uU][tT][eE]_[sS][uU][mM][mM][aA][rR][yY]",
+];
+const MANGLED_EXTRA_CLOSE = new RegExp("\x3c\\/(?:" + MANGLED_EXTRA_NAMES.join("|") + ")\x3e", "g");
+const ACP_ATTR = "(?:[tT][oO][kK][eE][nN][sS]|[tT][yY][pP][eE]|[tT][iI][mM][eE])";
+const MANGLED_ATTR_CLOSE = new RegExp("\x3c\\/[^<>]{1,32}\\s[^<>]*" + ACP_ATTR + "=\"[^\x3c\x3e\"]*\"[^<>]*\x3e", "g");
+const MANGLED_ATTR_OPEN = new RegExp("\x3c[a-zA-Z0-9_-]{1,16}\\s[^<>]*" + ACP_ATTR + "=\"[^\x3c\x3e\"]*\"[^<>]*\x3e", "g");
 
 // #2348 v4 corpus (owner EMIT-COUNTS): the `</ap` missing-`>` family (213
 // ref-adjacent hits, 4th most common attested shape) ends a turn with a bare
@@ -243,8 +300,9 @@ const TRUNC_CLOSE = new RegExp("\x3c\\/" + NAME + "(?:\\s[^<>]{0,32})?$");
 // </word — so the rule drops [ref][truncated close] together instead of
 // leaving an orphan residue like the acplike-named case does. ASCII names
 // ≤32 mirror the §4 close-name class minus non-ASCII breadth (unattested
-// without the final >); the $ anchor keeps mid-text occurrences visible.
-const TRUNC_REF_CLOSE = new RegExp("m\\d{4,}\\s*\\x3c\\/([a-zA-Z]{0,32})$");
+// without the final >), digits included (#8280: </a0 is the same truncated
+// shape as </ap); the $ anchor keeps mid-text occurrences visible.
+const TRUNC_REF_CLOSE = new RegExp("m\\d{4,}\\s*\\x3c\\/([a-zA-Z0-9]{0,32})$");
 
 // #2862: a DEAD ref-close unit — a refs run glued to a close-tag head whose
 // \x3e never arrives (no terminator within the 32 non-angle window that
@@ -253,33 +311,16 @@ const TRUNC_REF_CLOSE = new RegExp("m\\d{4,}\\s*\\x3c\\/([a-zA-Z]{0,32})$");
 // mNNNNN directly against \x3c/word, so once a tag-echo is attested in the
 // same response the ref + unterminated close head are dead markup TOGETHER,
 // while the prose after the head is content and survives. The name class is
-// the open ASCII set ([a-zA-Z]{0,32}, TRUNC_REF_CLOSE width): #2190's census
-// showed the close-name drift set is open (ap/ck/ak/fullwidth …). Two
-// lookaheads keep live closes out: a letter means the name is still growing
-// (the longer match owns it), and \x3e within the LONE_CLOSE window means the
+// the open ASCII set ([a-zA-Z0-9]{0,32}, TRUNC_REF_CLOSE width): #2190's census
+// showed the close-name drift set is open (ap/ck/ak/fullwidth …), and #8280
+// attested a digit-bearing name (</a0) the letters-only class half-matched,
+// leaving the digit behind as residue. Two lookaheads keep live closes
+// out: a letter or digit means the name is still growing (the longer
+// match owns it), and \x3e within the LONE_CLOSE window means the
 // close terminates — those belong to the existing close rules. The
 // [\w>] lookbehind mirrors ORPHAN_REF_CLOSE: word-adjacent runs (xm01233) and
 // runs right after a tag terminator (\x3e, #644) are not this unit.
-const DEAD_REF_CLOSE = new RegExp("(?<![\\w>])" + REFS_RUN + "\\s*\\x3c\\/[a-zA-Z]{0,32}(?![a-zA-Z])(?![^\\x3c\\x3e]{0,32}\\x3e)", "g");
-// #5195: opener-less render-tag residue — the model echoes a render tag but
-// drops the <name head, leaving `[attrs] > <ref-run>` (optionally + a close,
-// which LONE_CLOSE peels separately). Every observed leak carries
-// type="text">mNNNNN; the anchor attr (type="text" / tokens=N) plus a ref
-// glued to the terminator is never prose (the ref-adjacency gate). Attr runs
-// are bounded to 3 pre/post tokens — a real render tag carries ~2 — which keeps
-// backtracking flat and rejects prose that merely mentions an attr. Whole-text:
-// applied AFTER lone-open/mangled-open so an INTACT <name …> opener is already
-// gone and this fires only on genuinely opener-less residue (protects #644,
-// whose opener LONE_OPEN removes first, leaving no attrs>ref span behind).
-const ATTR_TOKEN = "[A-Za-z_][A-Za-z0-9._-]*=\"[^\"]*\"";
-const OPENERLESS_ANCHOR = "(?:type=\"text\"|tokens=\"\\d+\")";
-const OPENERLESS_ATTRS = "(?:" + ATTR_TOKEN + "[ \\t]*){0,3}";
-// Whitespace-preserving by design (#644 doctrine): the drop never consumes the
-// space around it, so a chunk boundary landing on that space cannot flip the
-// verdict — whole-text and streaming agree on the residual whitespace.
-const OPENERLESS_REF_SRC =
-    "(?<![\\w])" + OPENERLESS_ATTRS + OPENERLESS_ANCHOR + "(?:[ \\t]*" + ATTR_TOKEN + "){0,3}" + "[ \\t]*>[ \\t]*" + REFS_RUN;
-const OPENERLESS_REF = new RegExp(OPENERLESS_REF_SRC, "g");
+const DEAD_REF_CLOSE = new RegExp("(?<![\\w>])" + REFS_RUN + "\\s*\\x3c\\/[a-zA-Z0-9]{0,32}(?![a-zA-Z0-9])(?![^\\x3c\\x3e]{0,32}\\x3e)", "g");
 // The wrapped-turn imitation: the model opens a render tag and writes its
 // payload where the attributes are still open, so the attribute list runs into
 // a `<` instead of ending at its `>`. The recorded shape (architect session
@@ -656,6 +697,16 @@ function looseCloseEnd(s: string): number {
 // both modes agree on where the span dies. The termination still routes
 // through drop(), i.e. the existing [tag-echo] warn callback (owner §4(b)).
 const DEGEN_CLOSE_NAME = /^[^<>]{1,32}>/;
+// #7683: DeepSeek's tool-call template delimiter (the DSML pipe, fullwidth
+// U+FF5C wrapping "DSML") leaks into visible prose when the model emits its own
+// template tokens as text instead of structured tool calls — the serving layer
+// fails to parse them and returns them as text. The close form `</｜｜DSML｜｜name>`
+// is a complete tag (has both `</` and `>`), so it dies in place. The name is a
+// short tool word (invoke/calls/parameter); {0,32} mirrors the LONE_CLOSE
+// close-side bound. The DSML pipe is fullwidth (U+FF5C), a different code point
+// from the ASCII pipe (U+007C), so it cannot appear in legitimate prose.
+const DSML_PIPE = "\uFF5C\uFF5CDSML\uFF5C\uFF5C";
+const DSML_CLOSE = new RegExp("\x3c\\/" + DSML_PIPE + "[^<>]{0,32}>");
 // Single bare ref, exactly one (#2190 DEGEN_PAIR body rule); standalone const so
 // this stays valid when the master REF_* token constants churn (#2025 stack compat, #2229).
 const SINGLE_REF_BODY = /^\s*m\d{4,}\s*$/;
@@ -733,7 +784,8 @@ export interface TagEchoFilterStats {
 
 export interface TagEchoFilter {
     push(delta: string): string;
-    flush(): string;
+    /** A framing event may drain pending text while the same field remains open. */
+    flush(fieldEnded?: boolean): string;
     dropped(): boolean;
     /** True while the filter holds a partial-tag tail that a later push may complete. */
     pending(): boolean;
@@ -867,18 +919,19 @@ function stripPass(text: string, dropToolCallEmission: boolean, requestText: str
     }
     out = out
         .replace(new RegExp(PAIRED.source, "g"), "")
+        // #7570: a ref+prose body dies with its leading ref (the imitated
+        // payload), the prose survives — BEFORE the lone passes, which would
+        // strip the tags alone and leak the ref into the body.
+        .replace(new RegExp(REF_PROSE_PAIR.source, "g"), "$1")
         .replace(DEGEN_PAIR, "")
         .replace(new RegExp(SELF_CLOSE.source, "g"), "")
         .replace(new RegExp(LONE_OPEN.source, "g"), "")
         .replace(new RegExp(MANGLED_OPEN.source, "g"), "")
         .replace(new RegExp(LONE_CLOSE.source, "g"), "")
-    // #5195: opener-less render-tag residue ([attrs incl type="text"/tokens=N]
-    // > ref-run). Runs AFTER lone-open/mangled-open above so an INTACT <name …>
-    // opener is already gone — this fires only on genuinely opener-less residue
-    // and cannot disturb #644 (whose opener LONE_OPEN removes first, leaving no
-    // attrs>ref span). A trailing close, when present, was already peeled by
-    // LONE_CLOSE above, so this drops just the attrs>ref half.
-    out = out.replace(OPENERLESS_REF, "");
+        .replace(MANGLED_EXTRA_CLOSE, "")
+        .replace(MANGLED_ATTR_CLOSE, "")
+        .replace(MANGLED_ATTR_OPEN, "")
+        .replace(new RegExp(DSML_CLOSE.source, "g"), "")
     // #2862: dead ref-close units (ref + unterminated close head, mid-text or
     // at EOF). Position matters twice: BEFORE the truncate passes — TRUNC_CLOSE
     // eats the \x3c/name tail first and would leave the bare ref behind (the
@@ -961,6 +1014,7 @@ export function stripAcpTags(text: string, dropToolCallEmission = false, request
 export function normalizeEchoArtifacts(text: string): string {
     if (
         !containsRenderTagText(text) &&
+        !containsDsmlCloseText(text) &&
         !containsMarkerLineText(text) &&
         !containsBiliInternalText(text)
     ) {
@@ -1023,6 +1077,18 @@ export function containsRenderTagText(s: string): boolean {
     if (RENDER_TAG_DETECT.test(s)) return true;
     RENDER_SHAPE_GATE.lastIndex = 0;
     return RENDER_SHAPE_GATE.test(s);
+}
+
+// #7683: whole-text pre-check for the DSML orphan close (DSML_CLOSE): the
+// non-streaming / event-level strip gates disjoin family probes to decide
+// whether stripAcpTags has work to do, and a DSML-only payload trips none of
+// the acplike probes — without this the whole-text paths leak the very shape
+// the streaming machine drops. Escape-tolerant like RENDER_TAG_DETECT: the
+// raw-body gate sites (plugin non-stream, responses event strings) see the
+// provider-serialized form where \x3c may ride as \u003c.
+const DSML_CLOSE_DETECT = new RegExp("\\\\u003c\\/" + DSML_PIPE + "[^<>]{0,32}(?:>|\\\\u003e)|\x3c\\/" + DSML_PIPE + "[^<>]{0,32}>");
+export function containsDsmlCloseText(s: string): boolean {
+    return DSML_CLOSE_DETECT.test(s);
 }
 
 // #2190: post-audit shape check — a bare ref immediately followed by ANY close
@@ -1107,8 +1173,10 @@ export function mayStartBareRefHead(s: string): boolean {
 export function mayStartRenderTag(s: string): boolean {
     // MANGLED_OPEN carries its own ">" (PARTIAL_TAIL only sees unterminated
     // tails), so it is tested directly: a chunk with a complete mangled open
-    // must engage the machine to drop it.
-    return RENDER_TAG_DETECT.test(s) || MANGLED_OPEN.test(s) || PARTIAL_TAIL.test(s);
+    // must engage the machine to drop it. DSML_CLOSE is likewise a complete
+    // tag (has both `</` and `>`), so it is tested directly rather than via
+    // PARTIAL_TAIL (#7683).
+    return RENDER_TAG_DETECT.test(s) || MANGLED_OPEN.test(s) || DSML_CLOSE.test(s) || PARTIAL_TAIL.test(s);
 }
 
 // #2190: a BROADER ambiguous head, used by the streaming gate and the filter's
@@ -1472,7 +1540,7 @@ function tailHoldLen(s: string): number {
     return Math.max(m ? m[0].length : 0, h ? h[0].length : 0);
 }
 
-export function createBiliArtifactFilter(onDrop?: (snippet: string) => void): TagEchoFilter {
+export function createBiliArtifactFilter(onDrop?: (snippet: string) => void): TagEchoFilter & { noteForwarded(text: string): void } {
     let buf = "";
     // True line-head knowledge across chunk boundaries (#5900): buf[0] sits at
     // a line head only where the stream started or the last consumed byte was
@@ -1481,6 +1549,13 @@ export function createBiliArtifactFilter(onDrop?: (snippet: string) => void): Ta
     // atLineStart).
     let atLineStart = true;
     let proseEmitted = false;
+    // The plugin's fast path forwards settled text without scanning it for
+    // artifacts again. Only the visible field position affects the next push.
+    const noteForwarded = (text: string) => {
+        if (!text.length) return;
+        if (!proseEmitted && /\S/.test(text)) proseEmitted = true;
+        atLineStart = text.endsWith("\n");
+    };
     let swallowing = false;
     let holdingLine = false;
     let droppedAny = false;
@@ -1513,8 +1588,7 @@ export function createBiliArtifactFilter(onDrop?: (snippet: string) => void): Ta
                 return;
             }
             parts.push(text);
-            if (/[^\s]/.test(text)) proseEmitted = true;
-            atLineStart = text.endsWith("\n");
+            noteForwarded(text);
         };
         let openHeld = false;
         for (;;) {
@@ -1600,8 +1674,12 @@ export function createBiliArtifactFilter(onDrop?: (snippet: string) => void): Ta
         return out;
     };
     return {
+        noteForwarded,
         push: process,
-        flush(): string {
+        flush(fieldEnded = true): string {
+            // A sibling tool or progress frame can drain tails mid-field. A
+            // confirmed header still claims this block/line on the next delta.
+            if (!fieldEnded && (swallowing || holdingLine)) return "";
             let out = "";
             if (swallowing) {
                 if (buf.length > 0) drop(buf);
@@ -1624,6 +1702,7 @@ export function createBiliArtifactFilter(onDrop?: (snippet: string) => void): Ta
                 buf = "";
                 holdingLine = false;
             }
+            noteForwarded(out);
             outputChars += out.length;
             return out;
         },
@@ -1689,13 +1768,21 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
     /** #6034 (option E): delivered on EVERY drop (the one-shot notices above
      *  only reach the first) — does this dropped artifact leave interior
      *  bytes behind that a consumer's answer ledger must count as markup
-     *  (true: a session-start open whose body verdict is still open, and a
-     *  close that releases its prose body), or does the artifact die whole /
+     *  (true: a word-preceded bare opening — the #2769 wrap shape, whose
+     *  released prefix IS the span's interior (#7862) — and a close that
+     *  releases its prose body), or does the artifact die whole /
      *  release content (false: complete refs-only units, dead orphans, a
-     *  refs-only close, discarded payloads)? Default false; only the sites
-     *  below that provably leave or release interior pass true. */
-    const recordDrop = (snippet: string, duringDrain = false, leavesInterior = false) => {
-        onDropVerdict?.(leavesInterior);
+     *  refs-only close, discarded payloads, an attributes-bearing opening —
+     *  a complete tag quote releases nothing after itself)? Default false;
+     *  only the sites below that provably leave or release interior pass
+     *  true. A drop with deliverVerdict=false touches no verdict at all:
+     *  the DSML close (#7683) is self-contained but is NOT an acplike span
+     *  resolution — it cannot close a pending acplike open, so it must not
+     *  carry the span-resolution "false" that would disarm a mangled-close's
+     *  "suspect markup" arming (the unclosed-echo retry tests in
+     *  plugin-empty-turn-retry pin that direction). */
+    const recordDrop = (snippet: string, duringDrain = false, leavesInterior = false, deliverVerdict = true) => {
+        if (deliverVerdict) onDropVerdict?.(leavesInterior);
         droppedAny = true;
         if (duringDrain) {
             if (onDrop && !drainNoticed) {
@@ -1710,9 +1797,9 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
         }
     };
     /** One self-contained artifact resolved by a single drop call. */
-    const drop = (snippet: string, duringDrain = false, leavesInterior = false) => {
+    const drop = (snippet: string, duringDrain = false, leavesInterior = false, deliverVerdict = true) => {
         dropCount += 1;
-        recordDrop(snippet, duringDrain, leavesInterior);
+        recordDrop(snippet, duringDrain, leavesInterior, deliverVerdict);
     };
     /** Any drop inside a live swallow session — the session counts once. */
     const dropSwallowSpan = (snippet: string, duringDrain = false, leavesInterior = false) => {
@@ -1864,7 +1951,12 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                             buf = combined.slice(span.end);
                         } else {
                             dropSwallowSpan(combined.slice(span.start, span.end), false, true);
-                            buf = inner + combined.slice(span.end);
+                            // #7570: the released body's LEADING ref run is the
+                            // imitated payload (kernel render form is ref-first)
+                            // and dies with the tags; the prose after it is the
+                            // model's own words and stays. A prose-first body
+                            // (no leading ref) is released whole (#1720).
+                            buf = stripLeadingRefRun(inner) + combined.slice(span.end);
                         }
                     }
                     swallowed = "";
@@ -1983,8 +2075,17 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
             // drop it in place, no swallow (a following close dies via
             // LONE_CLOSE on its own).
             const g = MANGLED_OPEN.exec(buf);
+            // #7163: mangled render-tag names beyond the acplike letter set —
+            // digit/hyphen names (ac1-K, a1p) and acp-stem+extra-letters closes
+            // (acpute_summary). Complete units, dropped in place like LONE_CLOSE.
+            const ec = MANGLED_EXTRA_CLOSE.exec(buf);
+            const ac = MANGLED_ATTR_CLOSE.exec(buf);
+            const ao = MANGLED_ATTR_OPEN.exec(buf);
+            // #7683: an orphan DSML close (DeepSeek's tool-call template
+            // delimiter leaking as text) is a complete tag — drop it in place.
+            const d = DSML_CLOSE.exec(buf);
             let m: RegExpExecArray | null = null;
-            for (const cand of [p, s, o, c, r, g, dp]) {
+            for (const cand of [p, s, o, c, r, g, ec, ac, ao, d]) {
                 if (cand && (m === null || cand.index < m.index)) m = cand;
             }
             // An opening whose attribute list never terminates (see
@@ -2136,7 +2237,14 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                     continue;
                 }
                 swallowSessionCounted = false;
-                recordDrop(m[0], false, true);
+                // #7862: an attributes-bearing opening is a complete kernel
+                // tag quote — the frame's released bytes precede it, so they
+                // are the model's prose, not the span's interior (the interior
+                // of a span that does resolve with a body re-arms at its close).
+                // A BARE opening reached here only as the #2769 wrap shape (its
+                // LONE_OPEN head is word-preceded, so the released prefix IS the
+                // span's own interior) — that one keeps the frame armed.
+                recordDrop(m[0], false, bare);
                 // An odd number of quotes means the opening's attribute list
                 // never closed: the model wrapped its turn inside the value (the
                 // sibling shape opens with such a value and then runs into a `<`,
@@ -2158,6 +2266,12 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                 swallowReleases = !wrapped && !toolTyped;
                 swallowBareOpen = bare;
                 swallowed = "";
+            } else if (m === d) {
+                // #7683: the DSML close drops without a verdict (see
+                // recordDrop) — it is not an acplike span resolution, so its
+                // drop must not disarm a mangled-close's "suspect markup"
+                // arming earlier in this frame.
+                drop(m[0], false, false, false);
             } else {
                 drop(m[0]);
             }
@@ -2672,9 +2786,9 @@ export function createBareRefHeadFilter(onDrop?: (snippet: string) => void): Tag
 export function composeStreamFilters(a: TagEchoFilter, b: TagEchoFilter): TagEchoFilter {
     return {
         push: (delta: string) => b.push(a.push(delta)),
-        flush: () => {
-            const tail = a.flush();
-            return tail === "" ? b.flush() : b.push(tail) + b.flush();
+        flush: (fieldEnded) => {
+            const tail = a.flush(fieldEnded);
+            return tail === "" ? b.flush(fieldEnded) : b.push(tail) + b.flush(fieldEnded);
         },
         dropped: () => a.dropped() || b.dropped(),
         pending: () => a.pending() || b.pending(),

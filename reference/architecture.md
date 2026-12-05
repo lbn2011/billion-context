@@ -77,6 +77,7 @@ billion-context/
 │   ├── upstream-proxy.ts         # undici ProxyAgent routing (explicit-direct vs no-preference, SOCKS reject)
 │   ├── fetch-util.ts             # Capped body reads, timeout/replay helpers (knob-resolved)
 │   ├── request-body-budget.ts   # 接收、解压、发送字节预算与大请求名额
+│   ├── codex-ws-replay.ts        # conservative Codex Responses replay egress normalization
 │   ├── fetch-transport.ts        # AsyncLocalStorage fetch-transport override (withFetchTransport)
 │   ├── content-encoding.ts       # gzip/deflate decode + decompression-bomb guard (413)
 │   ├── wire-body.ts              # Trailing-user-turn append on assembled wire bodies
@@ -344,6 +345,7 @@ billion-context/
 │   ├── identity-mcode.ts         # Identity harvest source: mcode (MiniMax Code) runtime sqlite (#5825)
 │   ├── identity-qwen.ts          # Identity harvest source: qwen-code transcript, opt-in join key (#5825)
 │   ├── identity-sources.ts       # Identity source registry barrel: one import registers every lane (#5825)
+│   ├── incremental-first-seen.ts # Incremental first-seen timestamp journal: ACK only after the save commits
 │   ├── incremental-lane.ts       # Incremental-turn server lane: delta acks via x-bili-applied-seq (#3248)
 │   ├── inline-engine.ts          # In-process compression engine behind the pseudo-origin (#3278)
 │   ├── inline-ws.ts              # Loopback-only WS bridge for the inline engine (#3278)

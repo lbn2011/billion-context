@@ -32,7 +32,7 @@ import {
   isMessageProtectedWithPairing,
 } from "./protected.js";
 import { isToolMessage } from "./message-kind.js";
-import { projectUnit, collectCoverage } from "./unit-projection.js";
+import { projectUnit, collectCoverage, buildProjectionShared } from "./unit-projection.js";
 import {
   appendMediaRefsSection,
   collectFoldMediaRefs,
@@ -757,7 +757,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
             ? `None of the ${input.ranges.length} requested range(s) resolved — at least one endpoint is unknown to this session${unknownEndpoints.size > 0 ? `, failing endpoints: ${[...unknownEndpoints].join(", ")}` : ""}. Refs are per-session snapshots, assigned once when a message is first rendered; no compress reassigns them. An unknown ref is usually a stale artifact from an earlier generation (switching model or upstream mid-conversation starts a fresh session whose refs restart at m00001, and a native-compaction rebase resets them the same way) or a typo — but a number at or below the highest allocated ref may also simply be an unallocated gap: the ref space is sparse. ${diagnostics} Do not probe for valid numbers. Run acp_status, then call the compress tool again using only the refs it reports.`
             : consumedRanges.length > 0
               ? danglingRefs.length > 0
-                ? `Requested range(s) cannot be anchored (e.g. ${firstConsumed!.startRef}..${firstConsumed!.endRef}): refs ${danglingRefs.join(", ")} are known to this session but no longer back any visible or folded message — the client rewrote or dropped those messages (an edit reissues a new ref; host-native compaction or a bulk history rewrite drops them outright), and no active block covers them. These refs are now recorded as DEAD: no range that includes them can compress now or later, whatever the neighbors. Do not retry this range in any form — run acp_status and target only the live refs it reports. ${diagnostics}`
+                ? `Requested range(s) cannot be anchored (e.g. ${firstConsumed!.startRef}..${firstConsumed!.endRef}): refs ${danglingRefs.join(", ")} are known to this session but no longer back any visible or folded message — the client rewrote or dropped those messages (an edit reissues a new ref; host-native compaction or a bulk history rewrite drops them outright), and no active block covers them. These refs are now recorded as DEAD: no range that includes them can compress while they stay dead — the record lifts only if the client restores those messages to the visible history — whatever the neighbors. Do not retry this range in any form — run acp_status and target only the live refs it reports. ${diagnostics}`
                 : `Requested range(s) already compressed (e.g. ${firstConsumed!.startRef}..${firstConsumed!.endRef}) — ${coverDetail}${refoldDetail}. Nothing new to compress in that window. ${diagnostics} Continue the task, or run acp_status and target one of the CURRENT compressible ranges it reports.${tierActionHint(input.config, state)}`
               : countedRanges > 0
                 ? `Total compressible content too small (${totalRangeTokens} tokens across ${countedRanges} range(s), min ${input.config.compress.minCompressRange}). Combine more messages into your range(s) to meet the threshold.${refoldSuffix(okBlockedReasons)}`
@@ -1065,6 +1065,10 @@ export function createCore(ports: Ports = {}): CompressionCore {
     state.stats.compressionCount += blocksCreated;
     state.stats.tokensCompressed += tokensCompressed;
 
+    // #6720: tokens of the last tier-1 offer this fold left unharvested — set
+    // only on a partial tier-1 fold, rendered into the receipt below.
+    let remainingPending: number | undefined;
+
     if (blocksCreated > 0) {
       // #3769: record where THIS fold starts so the next processTurn sweeps
       // orphan failures at/after it cache-neutrally, leaving orphans before it
@@ -1091,6 +1095,20 @@ export function createCore(ports: Ports = {}): CompressionCore {
           state.pendingOrphanSweepMinRef === undefined
             ? foldStartRef
             : Math.min(state.pendingOrphanSweepMinRef, foldStartRef);
+        // #6116: upper bound of the same window. Every message in history at
+        // apply time carries a ref <= this frontier; the successful call and
+        // any later same-turn calls only get refs on the next assignRefs pass,
+        // so they land strictly above it and survive the sweep with their
+        // failure feedback intact (under-sweep is safe; over-sweep is not).
+        // Running MAX mirrors the min side's running MIN across folds that
+        // commit before one consuming turn.
+        const frontier = highestUsedIndex(state.messageRefs);
+        if (frontier > 0) {
+          state.pendingOrphanSweepMaxRef =
+            state.pendingOrphanSweepMaxRef === undefined
+              ? frontier
+              : Math.max(state.pendingOrphanSweepMaxRef, frontier);
+        }
       }
       // Compress succeeded: clear the growth baseline so the next turn
       // re-establishes it at the new (lower) token count. Without this the
@@ -1105,27 +1123,31 @@ export function createCore(ports: Ports = {}): CompressionCore {
       // tracked — a fresh cadence starts from a clean slate.
       state.nudge.absorbedDebt = 0;
       state.nudge.absorbCount = 0;
-      // T1 harvest-stall measurement (#5698): compare what this fold actually
-      // reclaimed against the raw mass the last T1 nudge offered. A
-      // distillation fold (new tier >= 2 block) clears the flag regardless of
-      // ratio — progress on the higher tiers by definition; otherwise a
-      // harvest below STALL_HARVEST_RATIO latches the flag so decideNudge stops
-      // spending slots re-firing the unresponsive channel. Consume-once
-      // either way; no-op calls (blocksCreated === 0) leave the armed value in
-      // place, so only real folds count as evidence.
-      const producedDistillation = state.blocks.some(
-        (b) => !preFoldBlockIds.has(b.blockId) && b.tier >= 2,
-      );
-      const armedT1Pending = state.nudge.lastT1FirePending;
-      state.nudge.lastT1FirePending = undefined;
-      // Absent-only storage (#5698): "no stall" is the ABSENCE of the key, never a stored
-      // false — a stored false would serialize into every measured session's snapshot
-      // and drift the persistence goldens for zero information.
-      if (!producedDistillation && armedT1Pending !== undefined && armedT1Pending > 0) {
-        if (tokensCompressed / armedT1Pending < STALL_HARVEST_RATIO) state.nudge.t1HarvestStall = true;
-        else delete state.nudge.t1HarvestStall;
-      } else if (producedDistillation) {
-        delete state.nudge.t1HarvestStall;
+      // #5698: T1 harvest-stall accounting (consume-once). The tier-1 fire
+      // banked its offered pending; this fold answers it. A distill (any new
+      // block above tier 1) proves the distillation channel delivers — clear
+      // the stall. A message-shaped fold harvesting < STALL_HARVEST_RATIO of
+      // the offered pending is partial compliance: the T1 channel is not
+      // draining while the block pile keeps growing (#5671 treadmill) — set
+      // the stall so arbitration can route to mass-qualified distillation.
+      const distilled = state.blocks
+        .filter((b) => !preFoldBlockIds.has(b.blockId))
+        .some((b) => (b.tier ?? 1) > 1);
+      const firePending = state.nudge.lastT1FirePending;
+      if (distilled) {
+        state.nudge.t1HarvestStall = false;
+        state.nudge.partialFoldReinjectArmed = false;
+        state.nudge.lastT1FirePending = undefined;
+      } else if (firePending !== undefined && firePending > 0) {
+        const partial = tokensCompressed < STALL_HARVEST_RATIO * firePending;
+        state.nudge.t1HarvestStall = partial;
+        // #6720: arm the one-shot re-inject on a partial fold so the next
+        // processTurn re-offers T1 without waiting for the full growth floor.
+        state.nudge.partialFoldReinjectArmed = partial;
+        if (partial) {
+          remainingPending = Math.max(0, firePending - tokensCompressed);
+        }
+        state.nudge.lastT1FirePending = undefined;
       }
       // A successful compression is by definition viable progress — restart
       // the terminal-floor streak so the escape signal can only fire again
@@ -1159,6 +1181,11 @@ export function createCore(ports: Ports = {}): CompressionCore {
         // nothing — surface the no-op class so the host renders the
         // success-shaped receipt instead of "FAILED: no blocks created".
         ...(blocksCreated === 0 && errors.length === 0 ? { noop: true } : {}),
+        // #6720: surface the unharvested remainder of a partial tier-1 fold so
+        // the receipt says "you left X" instead of a done-shaped receipt.
+        ...(remainingPending !== undefined
+          ? { remainingPending }
+          : {}),
       },
     };
   }
@@ -1490,7 +1517,9 @@ const assignRefsNode: PipelineNode = {
     const refResult = assignRefs(io.messages, {
       existing: io.state.messageRefs,
       nextIndex: highestUsedIndex(io.state.messageRefs) + 1,
-      isProtected: blockedFn,
+      isProtected: protectedFn,
+      // Ephemeral retrieval injections never consume a ref slot.
+      shouldSkip: (m) => m.id.startsWith(RETRIEVED_ID_PREFIX),
       deadRefs: io.state.deadRefs,
     });
     // #3939 ②/#3805: a BLOCKED→numeric migration mints the ref NOW but the
@@ -1583,6 +1612,7 @@ const hideCompressCallsNode: PipelineNode = {
       io.state,
       io.messages,
       ctx.config.isCompressTool,
+      ctx.config.strandedProtectedPredecessor,
     );
     // #3769: fold the newly-swept orphans into the persistent monotonic set so
     // they stay hidden across turns/restarts/upgrades, then consume the fold
@@ -1591,6 +1621,8 @@ const hideCompressCallsNode: PipelineNode = {
     const patch: Partial<CompressionState> = {
       hiddenOrphanRefs: hidden.hiddenOrphanRefs,
       pendingOrphanSweepMinRef: undefined,
+      // #6116: the window bound is one-shot with the marker it bounds.
+      pendingOrphanSweepMaxRef: undefined,
     };
     if (hidden.newlySweptCallIds.length > 0) {
       patch.sweptOrphanCallIds = [
@@ -1693,6 +1725,7 @@ const nudgeNode: PipelineNode = {
       config: ctx.config,
       state: io.state,
       messages: io.messages,
+      applyView: io.effects.applyView ?? io.effects.originalMessages ?? io.messages,
       recommendation: io.effects.recommendation,
       countTokens: ctx.countTokens,
     });
@@ -1773,6 +1806,11 @@ const nudgeNode: PipelineNode = {
       // against this number to detect a non-draining T1 channel.
       if (nudge.tier === 1 && nudge.breakdown) {
         stamped.lastT1FirePending = nudge.breakdown.pendingT1;
+      }
+      // #6720: a displayed tier-1 nudge consumes the one-shot re-inject — the
+      // model got its re-offer, so disarm; the next partial fold re-arms it.
+      if (nudge.tier === 1) {
+        stamped.partialFoldReinjectArmed = false;
       }
     }
 
@@ -2480,6 +2518,7 @@ interface NudgeInput {
   config: Config;
   state: CompressionState;
   messages: CoreMessage[];
+  applyView: CoreMessage[];
   recommendation?: Recommendation;
   countTokens: (t: string) => number;
 }
@@ -2525,6 +2564,8 @@ function pendingByTier(
   recommendation: Recommendation | undefined,
   countTokens: (t: string) => number,
   minCompressRange: number,
+  messages: CoreMessage[],
+  config: Config,
 ): Record<number, { pending: number; targetBlocks: CompressionBlock[] }> {
   const out: Record<
     number,
@@ -2543,8 +2584,39 @@ function pendingByTier(
   // foldable targets — counting them here would nudge distillation ranges the
   // apply side refuses.
   const active = activeBlocks(state).filter((b) => !b.retired);
-  const t1 = active.filter((b) => b.tier === 1);
-  const t2 = active.filter((b) => b.tier === 2);
+  if (active.length === 0) {
+    out[2] = { pending: 0, targetBlocks: [] };
+    out[3] = { pending: 0, targetBlocks: [] };
+    return out;
+  }
+  const coverage = collectCoverage(state);
+  const shared = buildProjectionShared(messages, state, config);
+  const protectedRefs = computeProtectedRefs(messages, state, config, countTokens);
+  const eligible = (blocks: CompressionBlock[]): CompressionBlock[] => {
+    if (blocks.length === 0) return blocks;
+    const valid = (candidates: CompressionBlock[]): boolean => {
+      try {
+        const projection = projectUnit({
+          messages, state, config, preExistingCoverage: coverage,
+          protectedMessageIds: protectedRefs, shared,
+          startRef: candidates[0]!.blockId,
+          endRef: candidates[candidates.length - 1]!.blockId,
+        });
+        return projection.fatal === null && projection.consumedBlockIds.length > 0;
+      } catch {
+        return false;
+      }
+    };
+    if (valid(blocks)) return blocks;
+    // Bound fallback projections: each can scan the history. A later turn can
+    // reconsider the full span after the selected block is distilled.
+    for (const block of blocks.slice(0, 8)) {
+      if (valid([block])) return [block];
+    }
+    return [];
+  };
+  const t1 = eligible(active.filter((b) => b.tier === 1));
+  const t2 = eligible(active.filter((b) => b.tier === 2));
   out[2] = {
     pending: t1.reduce((s, b) => s + countTokens(b.summary), 0),
     targetBlocks: t1,
@@ -2613,6 +2685,25 @@ function decideNudge(input: NudgeInput): NudgeDecision {
     input.tokenCountSource === "estimate" &&
     config.nudge.requireUsageSampleForPressure !== false &&
     estimateHoldStreak <= maxEstimateHoldRounds;
+  // #6762: a FAILED tool result at the tail means the model's LAST action just
+  // failed. A pressure-band nudge fired this round would push the model to
+  // compress, and the failure context (the error message, the failed command)
+  // is the first thing a fold drops — the model then "forgets" the error and
+  // retries blindly. Hold the pressure-band injection for THIS round only: the
+  // nudge re-arms on the next turn (self-recovering), so a session that keeps
+  // failing still gets its nudge on the first non-failure turn. Pressure-band
+  // only — the growth band has a cadence and does not re-fire every turn, so
+  // the "re-fires on a failed turn" pathology is pressure-specific. The sidecar
+  // survives the pre-nudge transforms (crush/absorb-prompt/filter spread the
+  // message object; none append a new tail message), so the last element is
+  // the original failed tool result.
+  const lastMsg = input.messages[input.messages.length - 1];
+  const toolFailureHold =
+    pressure &&
+    lastMsg !== undefined &&
+    lastMsg.role === "tool" &&
+    lastMsg.contentType === "tool-result" &&
+    lastMsg.toolIsError === true;
 
   const baseline = state.nudge.lastPerMessageNudgeTokens;
   const hadPendingNudge = state.nudge.lastNudgeShownTokens > 0;
@@ -2642,6 +2733,8 @@ function decideNudge(input: NudgeInput): NudgeDecision {
     rec,
     countTokens,
     config.compress.minCompressRange,
+    input.applyView,
+    config,
   );
 
   // Tier arbitration. Emergency (usage >= emergencyThresholdPct) ignores tier
@@ -2798,7 +2891,8 @@ function decideNudge(input: NudgeInput): NudgeDecision {
     if (
       best !== null &&
       bestPending >= minPressureBenefit &&
-      !pressureDeferredNoSample
+      !pressureDeferredNoSample &&
+      !toolFailureHold
     ) {
       injectedTier = best;
       stallEscalated = t1HarvestStall && best !== 1;
@@ -2950,6 +3044,31 @@ function decideNudge(input: NudgeInput): NudgeDecision {
           : `ESCALATION T2 distill: usage ${Math.round(usage * 100)}% in the escalation band (>= ${Math.round((config.nudge.maxContextLimitPct - 0.05) * 100)}%), ${tiers[2]!.targetBlocks.length} tier-1 blocks (${t2Pen} tokens) >= half of T1 threshold ${halfT1} (T1 effective ${t1Eff}, T3 ${t3Pen})`;
     }
   }
+  // #6720: partial-fold re-inject. The last tier-1 fold was PARTIAL (armed the
+  // one-shot flag in applyCompression) and it left >= half the T1 threshold on
+  // the table. Re-offer T1 on THIS request without waiting for the full growth
+  // floor — the ratchet (#6720) is exactly the wait: each partial fold's
+  // remainder rides along, the tail grows 10-20K by the next nudge, and the
+  // post-fold floor rises monotonically. Not gated on usage: a low-usage long
+  // session (1M window, usage <= 24%) never crosses minContextLimitPct, so the
+  // first-sight/backlog bypasses never fire and the remainder would stall for
+  // a full growth interval every round. At most one re-inject per partial fold:
+  // the flag is cleared when the re-injected nudge is displayed (nudge-stamp
+  // node) or by a compliant full fold; an ignored re-offer keeps
+  // lastNudgeShownTokens set so the normal growth gate re-asserts and this
+  // never loops on an unresponsive session. Sits AFTER the escalation band so
+  // the band's distill targeting wins when it has a target (a compliant
+  // distill fold clears the flag); the re-inject covers the band-without-target
+  // and non-band cases.
+  if (
+    injectedTier === null &&
+    !pressure &&
+    state.nudge.partialFoldReinjectArmed === true &&
+    t1Eff >= 0.5 * tierThresholds[1]
+  ) {
+    injectedTier = 1;
+    injectedReason = `T1 partial-fold re-inject: last fold left ${t1Eff} pending (>= 50% of ${tierThresholds[1]}) — re-offering without the full ${growthFloor} growth wait, usage ${Math.round(usage * 100)}%`;
+  }
 
   const shouldInject = injectedTier !== null;
   if (shouldInject && firstSightMassReady) {
@@ -2968,6 +3087,9 @@ function decideNudge(input: NudgeInput): NudgeDecision {
   } else if (pressure && pressureDeferredNoSample) {
     const label = emergencyOverride ? "EMERGENCY" : "OVER-LIMIT";
     reason = `${label}: usage ${Math.round(usage * 100)}% but the meter reading is estimate-grade (no billing sample landed this cycle, max pending ${maxPending}) — pressure injection held (estimate round ${estimateHoldStreak} of ${maxEstimateHoldRounds}) until a usage-grade reading decides or the estimate-hold backstop elapses; hard-overflow backstop unaffected`;
+  } else if (pressure && toolFailureHold) {
+    const label = emergencyOverride ? "EMERGENCY" : "OVER-LIMIT";
+    reason = `${label}: usage ${Math.round(usage * 100)}% but the latest tool result FAILED — pressure injection held this round so the model handles the failure first (max pending ${maxPending}); the nudge re-arms on the next turn`;
   } else if (pressure) {
     const label = emergencyOverride ? "EMERGENCY" : "OVER-LIMIT";
     reason =
@@ -3067,6 +3189,7 @@ function decideNudge(input: NudgeInput): NudgeDecision {
       overLimit: overLimit ? 1 : 0,
       emergencyOverride: emergencyOverride ? 1 : 0,
       pressureDeferredNoSample: pressureDeferredNoSample ? 1 : 0,
+      toolFailureHold: toolFailureHold ? 1 : 0,
       escalationBand: escalationBand ? 1 : 0,
       estimateHoldStreak,
       minPressureBenefit,
@@ -3155,6 +3278,7 @@ export function cloneState(state: CompressionState): CompressionState {
       ? [...state.sweptOrphanCallIds]
       : undefined,
     pendingOrphanSweepMinRef: state.pendingOrphanSweepMinRef,
+    pendingOrphanSweepMaxRef: state.pendingOrphanSweepMaxRef, // #6116 (sweep window upper bound)
     deadRefs: state.deadRefs ? [...state.deadRefs] : undefined,
     lastPassIds: state.lastPassIds ? [...state.lastPassIds] : undefined,
     // #4797: the one-time ledger-alignment gate must survive the fold clone

@@ -35,17 +35,9 @@ import { autoFoldEngaged, autoFoldFloor, externalSummaryEnabled, growthFoldingAr
 import { filterDeadRanges } from "../dead-ranges.js";
 import { detectGenerationBoundary } from "../generation-boundary.js";
 import { attachSubagentSessions } from "../subagent-sessions.js";
-import { estimateCoreMessages, estimateCoreMessagesUpper, extractBillingAttributionBlock, systemExcludingBilling } from "../preflight.js";
-import { conflictClientOf, dshNativeCompactionWitness, recordConflict } from "../conflict-watch.js";
-import {
-    anthropicSystemCacheControlCount,
-    anthropicToolsCacheControlCount,
-    anthropicToolsCarryCacheControl,
-    clientCarriesGlobalCacheScope,
-    computeAnthropicMessageMarks,
-    pinClientMessageMarks,
-    stampSystemWithinAnthropicBudget,
-} from "../loop/cache-control.js";
+import { estimateCoreMessages, estimateCoreMessagesUpper, extractBillingAttributionBlock } from "../preflight.js";
+import { dshNativeCompactionWitness, recordConflict } from "../conflict-watch.js";
+import { anthropicToolsCarryCacheControl, computeAnthropicMessageMarks, countAnthropicSystemCacheControls, countAnthropicToolsCacheControls, countAnthropicUnharvestedMessageCacheControls, pinClientMessageMarks, stampAnthropicSystemCacheControl } from "../loop/cache-control.js";
 import { reconcileSystemAnchor } from "../system-anchor.js";
 import { isStrictReasoningEcho, modelIdOf } from "../strict-echo.js";
 import { logRawStripCounts, markerArtifactCount, stripRawStage } from "../marker/engine.js";
@@ -680,13 +672,13 @@ export async function prepareAnthropic(
         // STABLE message — ephemeral tails (retrievals/sysNotes/nudge/id note)
         // never carry a breakpoint. Client-managed controls (message blocks,
         // tools entries — WC-010's combined budget) pass through untouched.
-        const clientSystemMarks = anthropicSystemCacheControlCount(parsed.system);
-        const clientToolMarks = anthropicToolsCacheControlCount(parsed.tools);
-        const reservedNonMsgMarks = clientSystemMarks + clientToolMarks;
-        const globalScopePresent = clientCarriesGlobalCacheScope(parsed.tools, parsed.system, combinedClientControls);
-        const pureClientManaged = !pluginMode && (combinedClientControls.size > 0 || anthropicToolsCarryCacheControl(parsed.tools));
-        const hasActiveFold = session.state.blocks.some((b) => b.active);
-        anthropicCacheMarks = pureClientManaged
+        // #7988: client marks on unharvested-but-verbatim-re-emitted block
+        // types (image / redacted_thinking / unknown) are invisible to the
+        // harvested map yet ride the outbound bytes — they suppress our
+        // stamps too, or a proxy 5m mark can precede a client 1h mark in
+        // tools→system→messages order and 400 the session (sticky).
+        const unharvestedMarks = countAnthropicUnharvestedMessageCacheControls(parsed.messages);
+        anthropicCacheMarks = cacheControls.size > 0 || unharvestedMarks > 0 || anthropicToolsCarryCacheControl(parsed.tools)
             ? undefined
             : computeAnthropicMessageMarks(
                 processedMessages as { id?: string; contentType?: string }[],
@@ -701,9 +693,22 @@ export async function prepareAnthropic(
         // remaining 4-breakpoint budget in proxy mode so mid-history stays stable.
         const clientManaged = anthropicCacheMarks === undefined && !pluginMode;
         if (clientManaged) {
-            const messageCap = Math.max(0, 4 - reservedNonMsgMarks);
-            const liveIds = new Set(processedMessages.map((m) => m.id).filter((id): id is string => typeof id === "string" && id.length > 0));
-            clientCacheControls = pinClientMessageMarks(combinedClientControls, liveIds, session, messageCap);
+            // #7988: the unharvested marks are re-emitted verbatim (absent
+            // from the merged map) but still spend WC-010's 4-breakpoint
+            // budget — count them here.
+            const messageCap = Math.max(0, 4 - countAnthropicSystemCacheControls(parsed.system) - countAnthropicToolsCacheControls(parsed.tools) - unharvestedMarks);
+            const liveOrder = processedMessages.map((m) => m.id).filter((id): id is string => typeof id === "string" && id.length > 0);
+            // #7992: the verbatim marks' wire positions — a rawAnthropicBlock
+            // core re-emits its own block (mark included) and its map entry,
+            // if any, never rides the wire; the ttl-ordering repair must see
+            // these to find the last 1h. Set for EVERY raw-block id (value
+            // possibly undefined) so an unmarked raw block also shadows a
+            // pinned map entry that would otherwise read as a phantom 1h.
+            const verbatimMarks = new Map<string, unknown>();
+            for (const m of processedMessages as BiliMessage[]) {
+                if (m.rawAnthropicBlock) verbatimMarks.set(m.id, (m.rawAnthropicBlock as { cache_control?: unknown }).cache_control);
+            }
+            clientCacheControls = pinClientMessageMarks(cacheControls, new Set(liveOrder), session, messageCap, liveOrder, verbatimMarks);
         } else {
             clientCacheControls = combinedClientControls;
         }

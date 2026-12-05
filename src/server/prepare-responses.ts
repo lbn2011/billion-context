@@ -16,6 +16,8 @@ import { applyDecisionReasoningPolicy, buildDecisionPrompt, buildDirectiveText, 
 import { excludeDeadRefRanges } from "../acp-status.js";
 import { applyFoldTaintToTurn } from "../fold-taint.js";
 import { mergeAdjacentConfigurationUpdates, patchResponsesInputWithToolImages as patchResponsesInput, responsesToCoreWithToolImages as responsesToCore } from "../responses-tool-output.js";
+import { normalizeCodexResponsesEgressInput } from "../codex-ws-replay.js";
+import { isCodexWsReplayTransport } from "../fetch-transport.js";
 import { dropWhitespaceResponsesMessages, normalizeResponsesMessageItems, sanitizeResponsesInputIds } from "../loop/adapter-responses.js";
 import { METADATA_LAST_RESPONSES_MODE, noteCanonicalSystemFingerprint, reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
 import { buildAnchoredView, maybeSnapshotView, noteAnchoredRender, SnapshotAnchorFallbackError, wsAnchoredPayload } from "./snapshot-render.js";
@@ -955,9 +957,14 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // usage we mint here must not read as an empty context: fall back to
         // estimating the payload itself when lastInputTokens is stale/zero.
         // The reply honors parsed.stream (JSON body when not streaming).
+        // #5500 family (kill-at-reader): an ESTIMATE-grade/unprovenanced arm is
+        // char-bound (~4x tokens) while est is chars/4 — the scales don't
+        // cancel, so a poisoned scalar would inflate the minted input_tokens
+        // and codex's recomputed ledger until the next real report. Only a
+        // trustworthy scalar keeps precedence over the raw-body estimate.
+        const anchorGradeOk = session.stats.lastInputTokensSource === "usage" || session.stats.lastInputTokensSource === "overflow-arm";
         const est = defaultCountTokens(typeof parsed.input === "string" ? parsed.input : JSON.stringify(parsed.input ?? ""));
-        const total = Math.max(session.stats.lastInputTokens, est, 1);
-        const usage = { inputTokens: total, outputTokens: 0, totalTokens: total };
+        const total = Math.max(anchorGradeOk ? session.stats.lastInputTokens : 0, est, 1);
         codexForge = compactForm === "trigger"
             ? {
                 kind: "trigger",
@@ -976,9 +983,16 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
     // can leave a tool-call run without its reasoning item. Repair BEFORE the
     // sentinel sees the array (a normalized body must not fire its own canary).
     if (Array.isArray(rebuiltInput)) rebuiltInput = normalizeStrictEchoResponsesInput(rebuiltInput, isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed)), log, sessionId);
-    // #5534: Responses-wire twin — function_call.arguments carries the same
-    // tool-call core text; custom_tool_call.input stays free-form.
-    if (Array.isArray(rebuiltInput)) rebuiltInput = hardenResponsesFunctionCallArguments(rebuiltInput, log, sessionId);
+    // codexResponsesReplay: the Codex WS lane is caught by isCodexWsReplayTransport();
+    // the second disjunct is the Codex HTTP lane (a non-Codex WS client carries no
+    // Codex host headers, so it never matches this branch).
+    const codexResponsesReplay = isCodexWsReplayTransport() || (
+        !pluginMode
+        && req.headers["x-bili-plugin"] === undefined && isCodexHost(req.headers)
+    );
+    if (codexResponsesReplay && Array.isArray(rebuiltInput)) {
+        rebuiltInput = normalizeCodexResponsesEgressInput(rebuiltInput) as ResponseInputItem[];
+    }
     const rebuilt: ResponsesRequestBody = { ...parsed, input: rebuiltInput, tools: toolsOut };
     warnResponsesReasoningPairs(Array.isArray(rebuiltInput) ? rebuiltInput : [], log, sessionId);
     if (!isCompactionTrigger) {
@@ -1081,6 +1095,7 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         judgeBaseline,
         ...(separatorManifest !== undefined ? { separatorManifest } : {}),
         responsesProjection,
+        codexResponsesReplay,
         // Plugin envelope ack (4-lane): the client anchors its NEXT turn on
         // this ack (op_seq + element count) — unparseable/absent → re-create.
         responseExtraHeaders: (() => {

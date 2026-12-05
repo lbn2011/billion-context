@@ -452,34 +452,15 @@ export type CompressSettings = {
      *  Deepest level wins PER FIELD across global → provider → model, like
      *  every other compress field. */
     postComPressTail?: boolean;
-    /** #1997: master switch for throughput-adaptive nudge cadence. When true,
-     *  the fixed {@link nudgeGrowthTokens} step is replaced by an adaptive step
-     *  derived from the session's recent per-call input throughput — large
-     *  per-call arrivals widen it (fewer interruptions during bulk file/log
-     *  reads), small arrivals narrow it (leaner folds during quiet interactive
-     *  work). Clamped to [nudgeGrowthMin, nudgeGrowthMax]; until three samples
-     *  exist it falls back to the clamped {@link nudgeGrowthTokens} seed.
-     *  Default unset/false → the static {@link nudgeGrowthTokens} behavior is
-     *  byte-for-byte unchanged. */
-    nudgeAdaptive?: boolean;
-    /** #1997: lower clamp (tokens) for the adaptive nudge step. Consulted only
-     *  when {@link nudgeAdaptive} is enabled. Default 10000. */
-    nudgeGrowthMin?: number;
-    /** #1997: upper clamp (tokens) for the adaptive nudge step. Consulted only
-     *  when {@link nudgeAdaptive} is enabled. Default 200000. */
-    nudgeGrowthMax?: number;
-    /** #5030: idle timeout (ms) of the decision side call. Default 15000 —
-     *  raise it for providers whose full-context side calls prefill >15 s
-     *  even on a cache hit (measured 25–60 s at 200–450k tokens). Must be > 0. */
-    nudgeDecisionTimeoutMs?: number;
-    /** #5030: what the decision side call does with host-stamped reasoning
-     *  knobs. "strip" (default): delete them (#3004 behavior). "follow":
-     *  keep them — the side call obeys the thinking effort configured on
-     *  the host for this model. "off": delete, then explicitly disable
-     *  reasoning in the protocol-native way (reasoning_effort "none" etc.)
-     *  so default-thinking models cannot burn the budget on hidden
-     *  reasoning. */
-    nudgeDecisionReasoning?: "strip" | "follow" | "off";
+    /** #1640 PR#1: on the FIRST turn of a compression-nudge episode, clamp the
+     *  request's thinking/effort parameter down to the wire floor for that one
+     *  request (restore on the next). Targets the summary-writing turn — the
+     *  model thinks less while folding — without touching the prefix cache
+     *  (effort is a request param, not message bytes). Clamp-only + floor-
+     *  preserving (reuses the output-steering lowering); default OFF and
+     *  honored at the GLOBAL compress level in v1 (per-provider/model scoping
+     *  is a planned follow-up). */
+    nudgeLowEffort?: boolean;
     /** Trailing messages never offered for compression
      *  (kernel `preserveRecentMessages`). */
     preserveRecentMessages?: number;
@@ -538,9 +519,10 @@ export type CompressSettings = {
     protectedLatestTools?: string[];
     /* (durable virtual paths) dsh lanes project their durable-state TEXT
      *  carriers to `durable/<name>` identities (#2446 family: skill catalog,
-     *  mcp catalog, agents-md baseline, runtime-context snapshot), so the
+     *  mcp catalog, agents-md baseline, runtime-context snapshot, in-history
+     *  system-prompt update), so the
      *  same pattern machinery governs them: `"durable/*"` keeps the LATEST
-     *  instance of every carrier (all four are cumulative snapshots — the
+     *  instance of every carrier (all five are cumulative snapshots — the
      *  older catalogs/baselines fold away). The agents-md carrier is the one
      *  exception to "one identity per carrier": its mid-session REVISIONS
      *  (`Updated|Additional instructions from:` / `Instructions removed:`)
@@ -902,19 +884,23 @@ export type UpstreamProxyMode = "auto" | "manual" | "direct";
  *  strands the session in the preflight fail-fast loop while a too-large
  *  one self-heals on the first upstream overflow (#852). */
 const CONTEXT_LIMIT_TABLE: Array<{ match: RegExp; limit: number }> = [
+    // #6433: the 5.x-generation Claude line (and Opus 4.6+) serves 1M NATIVELY —
+    // no context-Nm beta header or [Nm] suffix required. The #1321 tier-gate
+    // assumed every claude-* id was 200K-standard (1M beta-gated), which held
+    // for the 4.x line but is stale for these: capping them back to 200K fires
+    // a spurious preflight + deep fold + cold cache on a request that already
+    // fit (reporter field evidence: claude-fable-5-2 forwarded 282K cleanly).
+    // Listed BEFORE the generic claude- row so both the fallback lookup and the
+    // tier-gate standard resolve to 1M (the cap becomes a no-op). Genuinely
+    // beta-gated ids (Sonnet 4.x, Opus ≤4.5, Haiku) fall through to the 200K row.
+    { match: /^claude-(opus-4-[6-9]|opus-5|sonnet-5|fable-|mythos-)/i, limit: 1_000_000 },
     { match: /^claude-/i, limit: 200_000 },
     { match: /^gpt-5/i, limit: 400_000 },
     { match: /^gpt-4\.1/i, limit: 1_000_000 },
     { match: /^gpt-4o/i, limit: 128_000 },
     { match: /^gpt-4-turbo/i, limit: 128_000 },
     { match: /^o[13]-/i, limit: 200_000 },
-    // Antigravity (CloudCode) model line: gemini-4-* plus the
-    // orchestrator/agent/worker/latest/lite ids served on cloudcode-pa.googleapis.com
-    // all carry the 1M window (#6963) — the 200K fallback clamped
-    // maxOutputTokens to the 4K floor at ~168K input and stranded turns at ~227K.
-    { match: /^gemini-4/i, limit: 1_048_576 },
-    { match: /^gemini-(?:pro|flash)-(?:orchestrator|worker|agent|latest|lite)/i, limit: 1_048_576 },
-    { match: /^gemini-3/i, limit: 1_048_576 },
+    { match: /^gemini-[34]/i, limit: 1_048_576 },
     { match: /^gemini-2\.5/i, limit: 1_000_000 },
     { match: /^gemini-1\.5/i, limit: 1_000_000 },
     { match: /^glm-4\.6/i, limit: 128_000 },
@@ -926,6 +912,13 @@ const CONTEXT_LIMIT_TABLE: Array<{ match: RegExp; limit: number }> = [
     { match: /^minimax/i, limit: 204_800 },
     { match: /^qwen/i, limit: 200_000 },
     { match: /^kimi/i, limit: 200_000 },
+    // StepFun step-5 line serves a 1M window (field evidence #5500: an nvidia_nim
+    // deployment of stepfun-ai/step-5-preview enforces max_input_tokens=1048576
+    // and its models registry lists contextWindow=1048576). The miss used to fall
+    // to the 2e5 env default → 150K effective window, stranding step-family
+    // sessions in the preflight fail-fast loop (#852 doctrine: too-large guesses
+    // self-heal on first upstream overflow, too-small ones strand).
+    { match: /^step-/i, limit: 1_048_576 },
     { match: /^llama-/i, limit: 200_000 },
 ];
 
@@ -1686,6 +1679,15 @@ export interface NamedProviderRecipe {
 
 const NAMED_PROVIDER_RECIPE_FIELDS = ["baseUrl", "api", "apiKeyEnv", "credentialRef", "models"] as const;
 
+/** DSH (and its Magpie integration) writes suffixed api values on provider
+ *  recipes ("anthropic-messages" / "openai-completions"); accept them as
+ *  aliases for the canonical wire names so the recipe is not skipped whole
+ *  (a skipped recipe drops its provider routing → "no adapter registered"). */
+const NAMED_PROVIDER_API_ALIASES: Record<string, NamedProviderRecipe["api"]> = {
+    "anthropic-messages": "anthropic",
+    "openai-completions": "openai",
+};
+
 /** Parse one named-entry recipe. THROWS on an invalid shape — the web save
  *  path surfaces it as a 400; loadNamedProviders catches and warns instead
  *  (a broken recipe disables its chain references loudly, never the proxy). */
@@ -1695,7 +1697,9 @@ export function parseNamedProviderRecipe(value: unknown): NamedProviderRecipe {
     const unknownKeys = Object.keys(obj).filter((key) => ![...NAMED_PROVIDER_RECIPE_FIELDS, "bind", "compactionOptIn"].includes(key));
     if (unknownKeys.length > 0) throw new Error(`unknown recipe fields on named provider entry [${unknownKeys.join(", ")}] — routing fields need "bind"; credentials must use apiKeyEnv/credentialRef`);
     if (typeof obj.baseUrl !== "string" || !obj.baseUrl.trim() || obj.baseUrl.length > 2048) throw new Error("recipe baseUrl must be a non-empty string");
-    if (obj.api !== "anthropic" && obj.api !== "openai" && obj.api !== "responses" && obj.api !== "google") throw new Error(`recipe api must be one of: anthropic, openai, responses, google (got ${JSON.stringify(obj.api)})`);
+    if (typeof obj.api !== "string") throw new Error(`recipe api must be one of: anthropic, openai, responses, google (got ${JSON.stringify(obj.api)})`);
+    const api = NAMED_PROVIDER_API_ALIASES[obj.api] ?? obj.api;
+    if (api !== "anthropic" && api !== "openai" && api !== "responses" && api !== "google") throw new Error(`recipe api must be one of: anthropic, openai, responses, google (got ${JSON.stringify(obj.api)})`);
     if (obj.apiKeyEnv !== undefined && (typeof obj.apiKeyEnv !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(obj.apiKeyEnv))) throw new Error("recipe apiKeyEnv must be an environment variable name");
     if (obj.credentialRef !== undefined && (typeof obj.credentialRef !== "string" || !validSummaryCredentialName(obj.credentialRef))) throw new Error("recipe credentialRef must be a secret-store credential name");
     if (obj.apiKeyEnv !== undefined && obj.credentialRef !== undefined) throw new Error("recipe carries both apiKeyEnv and credentialRef — pick one");
@@ -1711,7 +1715,7 @@ export function parseNamedProviderRecipe(value: unknown): NamedProviderRecipe {
         if (knobs.stream !== undefined && typeof knobs.stream !== "boolean") throw new Error(`recipe model "${id}" stream must be a boolean`);
         models[id] = { ...(knobs.contextWindow !== undefined ? { contextWindow: knobs.contextWindow } : {}), ...(knobs.outputTokens !== undefined ? { outputTokens: knobs.outputTokens } : {}), ...(knobs.stream !== undefined ? { stream: knobs.stream } : {}) };
     }
-    return { baseUrl: obj.baseUrl.trim().replace(/\/+$/, ""), api: obj.api, ...(obj.apiKeyEnv !== undefined ? { apiKeyEnv: obj.apiKeyEnv } : {}), ...(obj.credentialRef !== undefined ? { credentialRef: obj.credentialRef } : {}), models };
+    return { baseUrl: obj.baseUrl.trim().replace(/\/+$/, ""), api, ...(obj.apiKeyEnv !== undefined ? { apiKeyEnv: obj.apiKeyEnv } : {}), ...(obj.credentialRef !== undefined ? { credentialRef: obj.credentialRef } : {}), models };
 }
 
 /** True when the entry carries recipe fields (used to re-scope the inert
@@ -1957,6 +1961,17 @@ export function isMcpBiliCompress(toolName: string): boolean {
             toolName.slice(MCP_BILI_TOOL_PREFIX.length) === "compress");
 }
 
+// #5864: twin of server.ts hasSignedThinkingBlock (#1658/#1960 doctrine) — a
+// signed Anthropic thinking/redacted_thinking core must never be stranded as
+// the final block of its assistant message. hideConsumedCompressCalls uses it
+// to keep a preceding compress pair visible instead of hiding it. Structural
+// param (only the two wire fields it reads) so it stays assignable to the
+// kernel's (msg: CoreMessage) => boolean Config field.
+export function isStrandedProtectedPredecessor(m: { contentType?: string; thinkingSignature?: string; rawAnthropicBlock?: unknown }): boolean {
+  if (m.contentType === "reasoning") return typeof m.thinkingSignature === "string" && m.thinkingSignature.length > 0;
+  return (m.rawAnthropicBlock as { type?: unknown } | undefined)?.type === "redacted_thinking";
+}
+
 export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions {
     // --- Source 1: JSON config file (~/.config/billion-context/billion-context.json) ---
     // The canonical, user-editable config. Loaded first so env vars below can
@@ -2100,7 +2115,7 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
         modelContextLimit,
         // #2578: host-side extension of the kernel's bare-name hard protection
         // to the MCP-prefixed forms of bili's own tools.
-        kernelConfig: { ...defaultConfig(modelContextLimit), isToolProtected: isMcpBiliHardProtected, isCompressTool: isMcpBiliCompress },
+        kernelConfig: { ...defaultConfig(modelContextLimit), isToolProtected: isMcpBiliHardProtected, isCompressTool: isMcpBiliCompress, strandedProtectedPredecessor: isStrandedProtectedPredecessor },
         compress: {
             ...(fileConfig.compress ?? {}),
             injectTool: (env.ACP_COMPRESS_TOOL ?? (fileConfig.compress?.injectTool === false ? "0" : "1")) !== "0",
@@ -2580,9 +2595,10 @@ type FileConfig = {
      };
     /** Unified SQLite storage sidecar (#2671). `storage.unified` selects the
      *  whole-lane mode ("legacy" | "shadow" | "full"); env
-     *  BILI_STORAGE_UNIFIED wins over this file value, absent/invalid falls
-     *  back to "legacy". Resolved at store construction (lane boot) — hot
-     *  edits apply on the next restart, not mid-session. */
+     *  BILI_STORAGE_UNIFIED wins over this file value; an invalid spelling
+     *  degrades to "legacy", but absent everywhere defaults to "full" (#3818
+     *  flip). Resolved at store construction (lane boot) — hot edits apply
+     *  on the next restart, not mid-session. */
     storage?: {
         unified?: string;
         /** NOTE: `storage.snapBase` (enabled/cohorts/cutEveryKUserTurns, the
@@ -2978,11 +2994,17 @@ function dedupeDomains(list: string[]): string[] {
 // above; keep it in sync when adding fields there.
 const KNOWN_TOP_LEVEL_KEYS = new Set([
     "port", "host", "upstream", "providersPath", "providers", "proxy",
+    // #7483: FileConfig.modelEndpointPatterns (consumed by parseModelEndpointPatterns,
+    // src/config.ts + src/model-endpoints.ts) was missing here and warned as unknown.
+    "modelEndpointPatterns",
     "modelContextLimit", "sessionHeader", "log", "debug", "dumpSse",
     "passthrough", "autoUpdate", "autoRestartOnUpdate", "updateTag",
     "advisoryCheck", "advisoryUrl", "releaseNotesCheck", "releaseNotesUrl", "remoteAnnouncementsUrl",
     "upstreamProxy", "upstreamProxyMode",
     "logFile", "compress", "promptCache", "mitm", "maskHosts",
+    // #7483: FileConfig.snapshot (consumed by src/server/snapshot-render.ts shadow) was
+    // missing here and warned as unknown.
+    "snapshot",
     "subagentSplit", "personaSplit", "forkAdoption", "affinitySimhash", "resumeInheritance",
     "chainContentDetection", "chainEgressStamp", "stableSystemAnchor", "degenerateRetry",
     "rollout",
@@ -3907,18 +3929,35 @@ export function parseUpstreamProxyMode(value: string | undefined): UpstreamProxy
     return value === "manual" || value === "auto" ? value : "direct";
 }
 
-export function parseCompressSettings(v: unknown): (CompressSettings & CompressFileExtras) | undefined {
+// #7100: the pending compress-config rejection. parseCompressSettings runs in
+// loadOptions → loadConfigFile, which is BEFORE configureLogger — a log here
+// never reaches the file (logPath is still undefined). Record the error and
+// let the server log it once after the logger is live; /__bili/status and
+// /__bili/config surface it so the dropped block is observable on demand.
+let compressValidationError: string | undefined;
+
+export function pendingCompressValidationError(): string | undefined {
+    return compressValidationError;
+}
+
+export function parseCompressSettings(v: unknown): (CompressSettings & { injectTool?: boolean; injectNudge?: boolean }) | undefined {
+    // #7100: reset on every parse — a reload that removes the externalSummary
+    // block (or the whole compress section) must not leave a stale rejection
+    // visible in /__bili/status. Only a freshly-seen invalid block re-arms it.
+    compressValidationError = undefined;
     if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
     const obj = v as Record<string, unknown>;
     const out: CompressSettings & CompressFileExtras = {};
     if (obj.externalSummary !== undefined) {
-        try { out.externalSummary = parseExternalSummaryChain(obj.externalSummary); }
+        try {
+            out.externalSummary = parseExternalSummaryChain(obj.externalSummary);
+        }
         catch (error) {
             // Keep the "unparseable values reject the whole compress block"
             // contract, but make the rejection VISIBLE with the specific
             // reason — silently dropping the block also reverts custom
             // prompts/knobs to defaults, which must never pass unnoticed.
-            loggerLog("warn", `[config] compress.externalSummary is invalid (${error instanceof Error ? error.message : String(error)}); ignoring the whole compress section`);
+            compressValidationError = `[config] compress.externalSummary is invalid (${error instanceof Error ? error.message : String(error)}); ignoring the whole compress section`;
             return undefined;
         }
     }
@@ -4128,6 +4167,10 @@ export function parseCompressSettings(v: unknown): (CompressSettings & CompressF
     if ("rules" in obj) {
         if (typeof obj.rules !== "boolean") ok = false;
         else out.rules = obj.rules;
+    }
+    if ("nudgeLowEffort" in obj) {
+        if (typeof obj.nudgeLowEffort !== "boolean") ok = false;
+        else out.nudgeLowEffort = obj.nudgeLowEffort;
     }
     // Injection toggles are file-level fields (FileConfig.compress) honored by
     // loadOptions via `=== false`; the web UI shows them from the raw file

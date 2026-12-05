@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
-import { collectBlockContent, countMessageTokens, defaultCountTokens, formatRanges, formatTagTime, hideConsumedCompressCalls, indexToRef, parseBoundary, viableRanges, type CompressionCore, type Config, type CompressionBlock, type CompressibleRange, type CoreMessage, type CompressionState, type NudgeDecision, type CompressParseDiagnostics, refToIndex } from "acp-kernel";
-import { loadConfigFile, resolveMessageTimestamps } from "./config.js";
+import { collectBlockContent, countMessageTokens, defaultCountTokens, formatRanges, formatTagTime, hideConsumedCompressCalls, indexToRef, parseBoundary, storeCoveredOriginals, viableRanges, type CompressionCore, type Config, type CompressionBlock, type CompressibleRange, type CoreMessage, type CompressionState, type NudgeDecision, type CompressParseDiagnostics, refToIndex } from "acp-kernel";
+import { isMcpBiliCompress, isStrandedProtectedPredecessor, loadConfigFile, resolveMessageTimestamps } from "./config.js";
 import { excludeDeadRefRanges, handleAcpStatus, liveCompressionRanges } from "./acp-status.js";
 import { filterDeadRanges } from "./dead-ranges.js";
 import { handleAcpCache, prefixTokensBeforeRef, recordCacheFoldsFromBlocks } from "./cache-ledger.js";
@@ -12,9 +12,9 @@ import { executeSearchContextTarget, resolveDecompress } from "./decompress-shar
 import { ONE_CALL_HINT } from "acp-kernel";
 import { drainPendingRetrievals } from "./store.js";
 import { recordThreadTail } from "./server/thread-tracking.js";
-import { storedTailViewStatus } from "./persist.js";
-import { imagePlaceholdersForSummary } from "./image-note.js";
-import { containsBareRefHeadText, containsBiliInternalText, containsEchoResidue, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, stripAssistantProse } from "./loop/tag-echo-filter.js";
+import { peekStoredTailView } from "./persist.js";
+import { restorableImagePlaceholders } from "./image-note.js";
+import { containsBiliInternalText, containsDsmlCloseText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, stripAcpTags } from "./loop/tag-echo-filter.js";
 import { maxShrinkPerCompress } from "./fetch-util.js";
 import { compressResult, toolFail, type ProxyToolResult } from "./proxy-tool-result.js";
 import { attachSubagentSessions, subagentSessionNote, subagentSessionsOf, syncSubagentSessions } from "./subagent-sessions.js";
@@ -248,23 +248,15 @@ const COMPRESS_LOOP_DECAY_MS = 10 * 60 * 1000;
 // design (config-surface discipline, same as COMPRESS_LOOP_THRESHOLD above).
 const COMPRESS_LOOP_DISCHARGE_MIN_TOKENS = 500;
 
-// #5984: how long after a native-compaction rebase a stale-ref compress failure
-// is attributed to the proxy (its own rebase killed every pre-rebase ref the
-// model still carries in its persisted history) rather than to the model. While
-// the session sits inside this window, a stale-ref failure does NOT advance the
-// model-failure breaker — otherwise the inevitable re-anchor round-trips arm a
-// hard-stop that then scrubs the very acp_status recovery that would let the
-// model out. Hardcoded by design like COMPRESS_LOOP_* (config-surface
-// discipline); generous enough for a slow model working through stale history,
-// bounded so a genuine post-rebase loop still arms once the grace elapses.
-const REBASE_STALE_GRACE_MS = 30 * 60 * 1000;
-function withinRebaseGrace(session: Session): boolean {
-    // nativeCompactionAt is set ONLY by resetSessionCompression (which runs in
-    // reconcileNativeCompactionBoundary), so a number here is a reliable
-    // "recently rebased" marker — no other path writes it.
-    const at = session.metadata.nativeCompactionAt;
-    return typeof at === "number" && Date.now() - at <= REBASE_STALE_GRACE_MS;
-}
+// #7762: the summary-length failure class — fixable by the CALLER (pass
+// summaryMaxChars, or shorten/split the offending summary). It is NOT loop
+// noise: the breaker's "further attempts will keep failing" premise is false
+// for it, because a further attempt WITH the fix succeeds. Counting it armed
+// the breaker whose STOP text forbids the very remedy the kernel's per-range
+// error advertises ("Or pass summaryMaxChars to increase the limit"), leaving
+// a long session unable to compress. The per-receipt "pass summaryMaxChars"
+// instruction is the right tool for steering the fix, not the breaker.
+const SUMMARY_LENGTH_FAIL_RE = /failed summary-length validation|Summary too long|Summary too short|Summary is empty|Batch summary too short/;
 
 type CompressLoopStreak = { n: number; lastAt: number; cause?: string; rescued?: boolean };
 
@@ -435,27 +427,11 @@ const RETURN_TO_TASK_SUFFIX = " This failure only concerns the compress call. Re
  *  direct testing. */
 export function noteCompressLoopFailure(ctx: RewriteCtx, specLabel: string, errs?: string, forcedCause?: string): string {
     const now = Date.now();
-    // #2432: derive the cause FIRST so the #5984 rebase-grace exemption below
-    // can branch on it. A cause only ever moves forward: an unknown-cause
-    // failure keeps the last known verdict rather than erasing it. #3126:
-    // host-side gates that know their own verdict before the kernel runs pass
-    // it as forcedCause — deriving it from kernel error text would misattribute
-    // a gate refusal to content.
-    const freshCause = forcedCause ?? (errs !== undefined ? compressFailureCause(errs, ctx.session) : "");
-    // #5984: a native-compaction rebase invalidates every pre-rebase ref the
-    // model still carries in its own persisted history, so the staleness is the
-    // proxy's own doing, not the model's. While the session sits in the
-    // post-rebase grace window, do NOT advance the model-failure breaker for it:
-    // returning "" leaves the non-armed hint cluster (rebaseNote +
-    // currentRefsSnapshot + the kernel's acp_status guidance) visible until one
-    // SUBSTANTIAL success clears everything (#7300). acp_status independently
-    // surfaces the rebase via nativeCompactionBoundary, so it does not depend on
-    // this streak to know the refs changed. Non-stale causes (parse / covered /
-    // content-changed) are unaffected and still count even right after a rebase.
-    if (freshCause.startsWith("stale-ref") && withinRebaseGrace(ctx.session)) {
-        ctx.log(`[info: compress-loop] stale-ref failure within ${REBASE_STALE_GRACE_MS / 60000} min of a native-compaction rebase — counted as proxy-caused, model breaker not advanced`);
-        return "";
-    }
+    // #7762: a summary-length failure is fixable by the caller, so it is NOT
+    // loop noise — exclude it from the streak entirely (no increment, no
+    // cause write, no disarm-extension). The per-receipt "pass summaryMaxChars"
+    // instruction steers the fix; arming the breaker here would forbid it.
+    if (errs !== undefined && SUMMARY_LENGTH_FAIL_RE.test(errs)) return "";
     let streak = readCompressLoopStreak(ctx.session);
     if (streak && now - streak.lastAt > COMPRESS_LOOP_DECAY_MS) streak = undefined;
     if (streak && (streak.cause === "external-summary") !== (forcedCause === "external-summary")) streak = undefined;
@@ -1029,8 +1005,12 @@ function postCompressTail(ctx: RewriteCtx, cleanSuccess: boolean, submitted: Arr
     let tier: number | null;
     if (ctx.lastNudge) {
         // Baseline = this request's prepare-time offer (already viable-filtered
-        // by the prepare step), NOT a post-fold recompute (#2404).
-        base = excludeDeadRefRanges(viableRanges(ctx.lastNudge.compressibleRanges).filter(submitGate), ctx.session.state.deadRefs);
+        // by the prepare step), NOT a post-fold recompute (#2404). When the
+        // prepare step decided shouldInject=false, suppress range solicitation
+        // symmetrically with the live-recompute branch below.
+        base = ctx.lastNudge.shouldInject === false
+            ? []
+            : excludeDeadRefRanges(viableRanges(ctx.lastNudge.compressibleRanges).filter(submitGate), ctx.session.state.deadRefs);
         tier = ctx.lastNudge.tier ?? null;
     } else {
         // Lane without a pinned offer → fall back to the live recompute (same
@@ -1369,19 +1349,22 @@ function formatMiB(bytes: number | undefined): string {
 // variant: re-folding the same block silently SHRINKS its canonical summary).
 // The stub set is harvested from the kernel's OWN outbound rewrite of the
 // current messages rather than mirrored from constants: whatever fragments the
-// model can actually see right now are exactly what gets rejected. Exact match
+// model can actually see right now are exactly what gets rejected. The scan
+// mirrors the outbound hide decision (#2970 MCP-name recognition + #5864
+// strand guard) so a pair the outbound path keeps visible is scanned here too.
+// Exact match
 // only — legitimate prose (summaries containing an ellipsis, short summaries,
 // ±1-char transcription drift) can never trip it.
 export function visibleSummaryStubs(messages: CoreMessage[], state: CompressionState): Set<string> {
     let hidden: { messages: CoreMessage[] };
     try {
-        hidden = hideConsumedCompressCalls(state, messages);
+        hidden = hideConsumedCompressCalls(state, messages, isMcpBiliCompress, isStrandedProtectedPredecessor);
     } catch {
         return new Set();
     }
     const stubs = new Set<string>();
     for (const m of hidden.messages) {
-        if (m.contentType !== "tool-call" || m.toolName !== COMPRESS_TOOL_NAME || typeof m.text !== "string") continue;
+        if (m.contentType !== "tool-call" || !m.toolName || !isMcpBiliCompress(m.toolName) || typeof m.text !== "string") continue;
         let parsed: ReturnType<typeof parseCompressInput>;
         try {
             // #5161: quiet — this scan re-parses past calls on every fold; in
@@ -1922,7 +1905,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                     }
                     const m = messagesById.get(id);
                     if (!m) continue;
-                    live.push(...imagePlaceholdersForSummary(m, byRaw?.[id]));
+                    notes.push(...restorableImagePlaceholders(m, byRaw?.[id]));
                 }
                 const carried: string[] = [...foldFooterNotes(prevSum ?? "")];
                 if (!beforeIds.has(b.blockId)) {
@@ -2367,19 +2350,18 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // #1495: apply-layer per-range errors (unknown refs, …) were invisible
         // whenever some other range in the batch succeeded — surface them on
         // the success line too, not only on total failure.
+        // #6720: a partial tier-1 fold must not read as a clean "done" — the
+        // kernel reports the unharvested remainder so the model sees there is
+        // more to fold instead of treating the partial fold as complete (the
+        // ratchet's model-side enabler).
+        const remainingNote =
+            r.remainingPending !== undefined
+                ? ` ${r.remainingPending} tokens of the offered ranges remain unfolded — include them in your next compress call.`
+                : "";
         // #6855: headline echoes the EFFECTIVE (kernel-clamped) range, not the
         // requested one — the requested number stays in `warn` for correlation.
         const effectiveDetail = effectiveCompressedDetail(ranges, highestMappedRef(ctx.session.state), r.warnings);
-        // 2026-11-25 (session 01a20b76): when the kernel clamped a phantom
-        // endId, the success headline reads clean and the model's NEXT call
-        // anchors further above the frontier — that session walked six
-        // over-shoots, each receipt repeating "higher numbers do not exist"
-        // with no working pointer. Re-state the frontier with the same
-        // snapshot the failure path already carries ("NOTHING numbered above
-        // hiId exists … request only refs inside the newest such snapshot, or
-        // call acp_status") — the one line a clamped success is missing.
-        const frontierFix = frontierClamped ? currentRefsSnapshot(ctx) : "";
-        let msg = `[Compressed ${effectiveDetail} → ${r.blocksCreated} block(s), ~${r.tokensCompressed} tokens saved.${warn}${frontierFix}${applyErrorNote(r)}]`;
+        let msg = `[Compressed ${effectiveDetail} → ${r.blocksCreated} block(s), ~${r.tokensCompressed} tokens saved.${remainingNote}${warn}${applyErrorNote(r)}]`;
         // 2026-11-18 (owner): receipts are the only system lines that quote
         // user speech (Last-user anchor / summary content) yet carry NO <acp>
         // time tag on the wire — a weak model cannot tell when a fold happened
@@ -2587,7 +2569,7 @@ function* rewriteJsonSteps(body: unknown, ctx: RewriteCtx): Generator<JsonToolCa
     let requestText: string | undefined;
     for (const blk of newContent) {
         const t = (blk as { type?: string; text?: string }).text;
-        if (typeof t === "string" && (containsRenderTagText(t) || containsMarkerLineText(t) || containsBiliInternalText(t) || containsBareRefHeadText(t) || containsEchoResidue(t) || (absorbArmed && containsToolCallEmissionText(t)))) {
+        if (typeof t === "string" && (containsRenderTagText(t) || containsDsmlCloseText(t) || containsMarkerLineText(t) || containsBiliInternalText(t) || (absorbArmed && containsToolCallEmissionText(t)))) {
             ctx.log(`[tag-echo] stripped: non-stream model output ACP echo (render tags/markers/internal artifacts): ${t.slice(0, 120).replace(/\n/g, " ")}`);
             (blk as { text?: string }).text = stripAssistantProse(t, absorbArmed, absorbArmed ? (requestText ??= JSON.stringify(ctx.messages)) : undefined);
         }

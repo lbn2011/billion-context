@@ -999,8 +999,8 @@ export function createGoogleAdapter(
             }]);
         },
 
-        emitMarker(toolName, result, outcome) {
-            return buildChunk([{ text: buildVisibilityMarker(toolName, result, outcome) }]);
+        emitMarker(toolName, result, failed) {
+            return buildChunk([{ text: buildVisibilityMarker(toolName, result, failed) }]);
         },
 
         emitCompletion(opts?: EmitCompletionOpts) {

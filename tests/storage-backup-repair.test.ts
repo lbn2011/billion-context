@@ -405,11 +405,13 @@ test("repair (no --from): salvage extracts what survived into a fresh schema", {
             const rows = ro.db.prepare("SELECT count(*) AS n FROM sessions").get() as { n: number };
             assert.equal(rows.n, 3);
             // WITHOUT ROWID tables are in the report and self-consistent:
-            // whatever the salvager claims, the new db must agree.
+            // whatever the salvager claims, the new db must agree. The fresh
+            // schema carries a system row (schema_reader_floor, #5788) the
+            // salvager does not copy — count only user rows.
             const kv = data.tables.find((t) => t.table === "kv_store");
             assert.ok(kv, "kv_store (WITHOUT ROWID) must appear in the per-table report");
-            const n = (ro.db.prepare("SELECT count(*) AS n FROM kv_store").get() as { n: number }).n;
-            assert.equal(kv.salvaged, n, "kv_store salvaged count must match the new db");
+            const n = (ro.db.prepare("SELECT count(*) AS n FROM kv_store WHERE NOT (namespace = 'storage' AND key = 'schema_reader_floor')").get() as { n: number }).n;
+            assert.equal(kv.salvaged, n, "kv_store salvaged count must match the new db's user rows");
             if (n < 2) assert.ok(kv.note, "a lost WITHOUT ROWID table must carry a note");
         } finally {
             ro.db.close();
@@ -586,10 +588,14 @@ test("repair (no --from): a duplicate primary key in a WITHOUT ROWID table keeps
         // (lane:1, state)): the scan returns cursor twice and never state.
         // Old code: one UNIQUE throw lost the WHOLE table. First occurrence
         // wins now; the gap is not "loss".
-        assert.equal(kv.total, 2, JSON.stringify(kv));
+        // The seed (built by migrateSchema) also carries the #5788 system row
+        // (storage/schema_reader_floor): it is scanned and counted, but the
+        // salvager copies user rows only — the same adaptation as the
+        // duplicate-cell sibling above (#6347).
+        assert.equal(kv.total, 3, JSON.stringify(kv));
         assert.equal(kv.salvaged, 1, JSON.stringify(kv));
         assert.equal(kv.dups, 1, JSON.stringify(kv));
-        assert.equal(kv.lost, 0, JSON.stringify(kv));
+        assert.equal(kv.lost, 1, JSON.stringify(kv));
         assert.ok(!kv.note, `a duplicate key is not "unreadable (corrupt)": ${kv.note}`);
         assert.ok(!data.skippedTables.includes("kv_store"));
         const sessions = data.tables.find((t) => t.table === "sessions");
@@ -599,7 +605,7 @@ test("repair (no --from): a duplicate primary key in a WITHOUT ROWID table keeps
         try {
             // node:sqlite rows are null-prototype objects — map to plain
             // shapes before the strict deepEqual.
-            const rows = (ro.db.prepare("SELECT namespace, key FROM kv_store").all() as Array<{ namespace: string; key: string }>)
+            const rows = (ro.db.prepare("SELECT namespace, key FROM kv_store WHERE NOT (namespace = 'storage' AND key = 'schema_reader_floor')").all() as Array<{ namespace: string; key: string }>)
                 .map((x) => ({ namespace: x.namespace, key: x.key }));
             assert.deepEqual(rows, [{ namespace: "lane:1", key: "cursor" }], "the dup key landed once, the destroyed-pointer key is the gap");
         } finally {

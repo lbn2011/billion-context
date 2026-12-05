@@ -43,6 +43,18 @@ function pct(n: number, total: number): number {
   return Math.round((n / total) * 100);
 }
 
+// #6168: bound + clean a projection exception for display on a flag line —
+// one bad row must not flood a status report, and the reason must survive
+// intact enough to distinguish a stale ref from other failures (the old flat
+// "refs unresolvable" verdict misdiagnosed known protection as ledger
+// corruption; #5667 family).
+function cleanProjectionError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const single = raw.replace(/\s+/g, " ").trim();
+  if (single.length <= 100) return single || "projection failed";
+  return `${single.slice(0, 97)}...`;
+}
+
 function numericPart(blockId: string): number {
   const match = /^b(\d+)$/.exec(blockId);
   return match && match[1] !== undefined ? Number(match[1]) : 0;
@@ -596,23 +608,17 @@ function renderUncompressedRanges(
           shared,
         });
       } catch (err) {
-        // A thrown resolution failure means the row's endpoints cannot be
-        // mapped onto the apply array class at all (stale/BLOCKED/surface-
-        // drift refs). Surface the underlying reason verbatim-ish: the flat
-        // "refs unresolvable" verdict sent agents down dead-end theories
-        // (they read it as ledger corruption when it was one bad endpoint).
-        const detail = scrubLoneSurrogates(
-          err instanceof Error ? err.message : String(err),
-        )
-          .replace(/[\r\n]+/g, " ")
-          .trim()
-          .slice(0, 120);
-        return `\u26a0 not foldable: projection failed${detail ? ` (${detail})` : ""}`;
+        // #6168: range rows are built from resolvable refs only (rangeable),
+        // so a throw here is a GENUINE projection failure — surface its real
+        // reason, not the flat "refs unresolvable" misdiagnosis (#5667 family).
+        return `\u26a0 not foldable: ${cleanProjectionError(err)}`;
       }
       if (proj.fatal?.kind === "zone")
         return "\u26a0 not foldable: protected zone only";
       if (proj.fatal?.kind === "split")
         return `\u26a0 not foldable: would split ${splitDescOf(proj)}`;
+      if (proj.fatal?.kind === "window")
+        return "\u26a0 not foldable: would merge block(s) beyond the requested ref window";
       if (proj.filteredIds.length === 0 && proj.consumedBlockIds.length === 0)
         return "\u26a0 not foldable: nothing new to fold";
       return null;

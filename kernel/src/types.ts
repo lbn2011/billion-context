@@ -51,6 +51,12 @@ export interface CoreMessage {
    *  The render path only ever READS this stored value — it never calls
    *  Date.now() itself (prefix-cache invariant). */
   ts?: number;
+  /** #6762: the tool result FAILED (Anthropic tool_result.is_error). Set by the
+   *  wire adapters on a `role:"tool"` / `contentType:"tool-result"` core so the
+   *  nudge decision can see a failed turn: while the model's LAST action just
+   *  failed, a pressure-band nudge would push it to compress and the failure
+   *  context is the first thing lost. Metering/decision-only: never rendered. */
+  toolIsError?: boolean;
 }
 
 export type CompressionTier = 1 | 2 | 3;
@@ -203,6 +209,16 @@ export interface NudgeState {
    *  DELETES the key rather than storing false, so feature-inactive snapshots stay
    *  byte-identical to pre-#5698 ones. Absent = no stall = legacy arbitration. */
   t1HarvestStall?: boolean;
+  /** #6720: one-shot re-inject armed by a PARTIAL tier-1 fold (the fold
+   *  harvested < STALL_HARVEST_RATIO of the offered pending, leaving >= half
+   *  the threshold on the table). While armed, the NEXT processTurn re-offers
+   *  T1 without waiting for the full growth floor — this kills the ratchet
+   *  where each partial fold's remainder rides along and the post-fold floor
+   *  rises monotonically (#6720). Cleared when the re-injected T1 nudge is
+   *  displayed (the model gets its one re-offer) or by a compliant full fold;
+   *  an ignored re-offer keeps lastNudgeShownTokens set so the normal growth
+   *  gate re-asserts and this never loops on an unresponsive session. */
+  partialFoldReinjectArmed?: boolean;
   /** #5865 estimate-hold backstop: count of CONSECUTIVE processTurn events
    *  whose meter reading was estimate-grade. Reset to 0 by any usage-grade
    *  reading. Only consulted while nudge.requireUsageSampleForPressure is on:
@@ -387,6 +403,19 @@ export interface CompressionState {
    *  Carries the position so the sweep is cache-neutral: it only removes records
    *  the fold already invalidated. Optional: absent until the first post-fix fold. */
   pendingOrphanSweepMinRef?: number;
+  /** UPPER bound of the same pending orphan-sweep window (#6116): the highest
+   *  allocated m-ref at the moment the most recent pending fold committed
+   *  (highestUsedIndex of messageRefs in applyCompression). Every message that
+   *  was already in history then carries a ref <= this value; the successful
+   *  compress call itself and anything issued after it (mixed multi-tool turns)
+   *  only gets a ref on the NEXT assignRefs pass — strictly above it — so it
+   *  stays out of the sweep and its failure feedback remains visible for the
+   *  model to react to. Consumed together with pendingOrphanSweepMinRef (the
+   *  sweep condition becomes min <= refNum <= max). Across several folds that
+   *  commit before one consuming turn it keeps the running MAX, mirroring the
+   *  min side's running MIN. Optional: states written before #6116 lack it, and
+   *  a missing max degrades to the pre-fix unbounded sweep (upgrade compat). */
+  pendingOrphanSweepMaxRef?: number;
   /** Emergency-truncation latch (#3939 ③/#3691): the clipped texts (post-clip
    *  bytes, keyed by padded ref) of messages clipped by the emergency-truncate
    *  node. The watermark decision is made ONCE — replaying these clips on every
@@ -618,6 +647,18 @@ export interface Config {
    *  it (billion-context#2970). Unset = bare-name only (byte-identical to
    *  before). Must be pure and cheap: runs once per message per pass. */
   isCompressTool?: (toolName: string) => boolean;
+  /** Host-declared predicate marking a core whose position must never become
+   *  the FINAL block of its assistant message — a signed Anthropic
+   *  thinking/redacted_thinking block (#1658/#1960: signed thinking must
+   *  round-trip with its tool_use sibling and cannot be dropped or rewritten).
+   *  When the core immediately preceding a compress call matches,
+   *  hideConsumedCompressCalls keeps that call+result pair VISIBLE instead of
+   *  hiding it, so the thinking block is never stranded as a thinking-final
+   *  assistant message (upstream 400 "the final block in an assistant message
+   *  cannot be thinking", billion-context#5864). Unset = no protection
+   *  (byte-identical to before). Must be pure and cheap: runs once per hidden
+   *  compress call per pass. */
+  strandedProtectedPredecessor?: (msg: CoreMessage) => boolean;
   /** Host-declared message-level hard protection (billion-context#2419):
    *  when set, ANY message for which the predicate returns true is excluded
    *  from compression exactly like a protectedTools hit — BLOCKED ref in
@@ -893,6 +934,10 @@ export interface NudgeBreakdown {
    *     (NudgeConfig.requireUsageSampleForPressure); the host early-
    *     advertising arm (emergencyNudge) must mirror this bit. Absent on
    *     hand-built decisions — pre-fix semantics apply there.
+   *   - toolFailureHold (1/0, #6762): the pressure-band injection was held
+   *     because the latest tool result FAILED — the model is about to act on
+   *     a fresh failure, so a nudge would make it compress and lose the error
+   *     context. Self-recovering: the nudge re-arms on the next turn.
    */
   [key: string]: number;
 }
@@ -927,6 +972,13 @@ export interface ApplyCompressionResult {
      *  source. Hosts render it with the "[Compression no-op:" prefix and fold
      *  the exchange away like other zero-applied compress results (#4289). */
     noop?: true;
+    /** #6720: tokens of the last tier-1 offer that this fold did NOT harvest
+     *  (offered pending minus what actually folded, floored at 0). Present
+     *  only on a PARTIAL tier-1 fold — the host renders it into the compress
+     *  receipt so the model sees the remainder instead of a "done" receipt,
+     *  which is what let weak models treat a partial fold as complete and let
+     *  the floor ratchet up. Omitted on full/compliant folds and no-ops. */
+    remainingPending?: number;
   };
 }
 

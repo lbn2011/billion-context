@@ -33,6 +33,7 @@ import { APIG_RESIGN_CREDENTIAL_HEADER, APIG_RESIGN_HEADER, APIG_RESIGN_SCHEME, 
 import { conflictScanEnabled, isDesignBenign, scanClientPlugins, sniffScanClient } from "../thirdparty-scan.js";
 import { recordConflict } from "../conflict-watch.js";
 import { getStore } from "../persist.js";
+import { isFirstSeenRequest, recoveredFirstSeen, rememberFirstSeen, commitFirstSeenRequest } from "../incremental-first-seen.js";
 import { enterSessionContext, log as loggerLog } from "../logger.js";
 import { codexCompactGatePre, codexCompactMode, hasCompactionTrigger, isCodexHost, replaceBiliCompactionItems } from "../codex-compact.js";
 import { emitPreflightError, preflightFailFastBody } from "../stream-error.js";
@@ -3509,7 +3510,9 @@ async function handleRequest(
                 sidePassthrough: true,
             };
             logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, bodyBuffer);
-            await forward(req, res, opts, sideBodyStr, sidePrepared, core, reqConfig, log, route, instanceId, affinity);
+            // The explicit side lane bypasses kernel timestamps entirely.
+            if (isFirstSeenRequest(req)) commitFirstSeenRequest(req);
+            await forward(req, res, opts, sideBody, sidePrepared, core, reqConfig, log, route, instanceId, affinity);
             return;
         }
 
@@ -4380,22 +4383,28 @@ async function handleRequest(
             // stamp; mode relearned as "full" via the header.
             let pendingForward: { body: string | Buffer; prepared: Prepared | null } | null = null;
             try {
-                pendingForward = await withSessionLock(session, () => {
-                    if (dshScope && !subagentFallback.present && opts.resumeInheritance !== false && !egressPlaneGateOn() &&
-                        req.headers["x-bili-pf-delta"] === undefined && (protocol === "openai" || protocol === "anthropic")) {
-                        const result = visitGeneration(session, dshScope, protocol, JSON.parse(bodyBuffer.toString("utf8")), reqConfig,
-                            id => peekSession(id) ?? getStore().loadSync(id, { protocol, upstreamOrigin }) ?? undefined);
-                        if (result?.adopted.length && getStore().enabled) generationAwaitingSave.add(session);
-                        if (result && (result.adopted.length || Object.keys(result.rejected).length)) log("info", "[dsh-generation] " + JSON.stringify(result));
-                    } else if (session.metadata.dshGenerationWitness) {
-                        delete session.metadata.dshGenerationWitness;
-                        markDirty(session);
+                pendingForward = await withSessionLock(session, async () => {
+                    if (isFirstSeenRequest(req)) {
+                        session.state.tsStamps = recoveredFirstSeen(getStore(), session.id, session.state.tsStamps);
                     }
-                    if (generationAwaitingSave.has(session)) {
-                        if (!getStore().flushSync(session)) throw new Error("DSH generation inheritance could not be persisted; retry before forwarding");
-                        generationAwaitingSave.delete(session);
+                    const previousStamps = session.state.tsStamps;
+                    const pending = await runPreparedPipeline!(true);
+                    if (pending?.prepared && isFirstSeenRequest(req)) {
+                        const stamps = session.state.tsStamps;
+                        const added = pending.prepared.originalMessages.filter(message => previousStamps?.[message.id] === undefined && stamps?.[message.id] !== undefined);
+                        // Capture actual kernel identities even when client pinning
+                        // is disabled. Failed journal writes retain a retry buffer.
+                        rememberFirstSeen(getStore(), session.id, added, stamps);
+                        const stamp = (messages: NonNullable<typeof session.lastMessages>): NonNullable<typeof session.lastMessages> => messages.map(message => {
+                            const ts = stamps?.[message.id];
+                            return ts === undefined || ts === message.ts ? message : { ...message, ts };
+                        });
+                        if (session.lastMessages) session.lastMessages = stamp(session.lastMessages);
+                        if (session.pluginSnapshot) session.pluginSnapshot = stamp(session.pluginSnapshot);
+                        if (session.decompositionLog) session.decompositionLog = stamp(session.decompositionLog);
+                        commitFirstSeenRequest(req);
                     }
-                    return runPreparedPipeline!(true);
+                    return pending;
                 });
             } catch (err) {
                 if (err instanceof FastpathV6IdentityFault && !res.headersSent && res.writable !== false) {

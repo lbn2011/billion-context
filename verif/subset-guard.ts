@@ -134,7 +134,7 @@ const GLOBAL_FNS = new Set([
   "isNaN", "isFinite", "parseFloat", "parseInt",
   "String", "Number", "Boolean", "Object", "Array",
   // function-typed parameters (injected ports, uninterpreted):
-  "countTokens", "predicate", "isCompressTool", "isProtected",
+  "countTokens", "predicate", "isCompressTool", "strandedProtectedPredecessor", "pred",
   // #7791: the core's diagnostic sink — a plain callback into the host's log,
   // off every verified path (same class as countTokens).
   "warn",
@@ -228,7 +228,7 @@ export function checkGuardedFile({ file, source, excludedFunctions }: CheckInput
     });
   };
 
-  const kernelImports = new Set<string>();
+  const kernelImports = new Map<string, string>();
   const localFunctions = new Set<string>();
 
   // Pre-pass: collect function declarations and named const functions/calls
@@ -433,7 +433,7 @@ export function checkGuardedFile({ file, source, excludedFunctions }: CheckInput
         add(node, "EXTERNAL_IMPORT", `import from "${spec}"`);
       } else if (node.importClause?.namedBindings && ts.isNamedImports(node.importClause.namedBindings)) {
         for (const el of node.importClause.namedBindings.elements) {
-          kernelImports.add((el.propertyName ?? el.name).text);
+          kernelImports.set(el.name.text, (el.propertyName ?? el.name).text);
         }
       }
       return;
@@ -447,10 +447,11 @@ export function checkGuardedFile({ file, source, excludedFunctions }: CheckInput
     if (ts.isNewExpression(node)) {
       const name = dottedName(node.expression);
       const root = name?.split(".")[0];
+      const importedOrigin = root !== undefined ? kernelImports.get(root) : undefined;
       const okNew =
         name !== undefined &&
         root !== undefined &&
-        (NEWABLE.has(root) || (IMPORTED_NEWABLE.has(root) && kernelImports.has(root)));
+        (NEWABLE.has(root) || (importedOrigin !== undefined && IMPORTED_NEWABLE.has(importedOrigin)));
       if (!okNew) {
         add(node, "UNKNOWN_GLOBAL", `new ${name ?? "<expr>"}`);
         return;

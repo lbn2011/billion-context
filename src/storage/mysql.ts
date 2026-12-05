@@ -39,7 +39,8 @@ import type { Pool, PoolConnection, PoolOptions } from "mysql2/promise";
 import { mkdirSync, appendFileSync, readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { log as loggerLog } from "../logger.js";
-import { sha256Hex, rewriteArchiveLog, validateExtKey, serializeExtValue, casRefOf, makeCasRef, EXT_VALUE_MAX_BYTES, assertKvValueSize } from "./store.js";
+import { sha256Hex, rewriteArchiveLog, validateExtKey, serializeExtValue, assertKvValueSize, normalizeMessageRole } from "./store.js";
+import { StorageSchemaFloorError } from "./schema.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { identityOfStoredContent } from "./identity.js";
 import type { StorageBackend, StorageReadView } from "./backend.js";
@@ -74,6 +75,15 @@ export type Mysql2Module = typeof import("mysql2/promise");
  *  ALTER ADD INDEX); fresh installs pick the keys up from the CREATE TABLE
  *  DDL. */
 export const MYSQL_SCHEMA_VERSION = 11;
+
+/** #5788: parity with STORAGE_MIN_READER_VERSION (src/storage/schema.ts) —
+ *  the oldest schema version this build can still read. v8 is the only
+ *  non-additive migration (identity backfill, #4390/#4677); v9/v10/v11 are
+ *  additive and do not raise it. Persisted per library (bili_meta key
+ *  "schema_reader_floor") so an older build opening a library a newer
+ *  build migrated can REFUSE instead of silently writing rows it cannot
+ *  read back (rolling upgrade / rollback). */
+export const MYSQL_MIN_READER_VERSION = 8;
 
 /** Parity constants with the sqlite v8 streaming backfill
  *  (src/storage/schema.ts, #4677): same page size, same printable absent
@@ -183,6 +193,7 @@ CREATE TABLE IF NOT EXISTS blocks (
     tier                BIGINT NOT NULL,
     summary_hash        VARCHAR(64) NOT NULL,
     one_hash            VARCHAR(64) NULL,
+    -- #5647: no writer yet — ALWAYS NULL (see schema.ts).
     supersedes_block_id VARCHAR(64) NULL,
     active              TINYINT NOT NULL DEFAULT 1,
     created_at          BIGINT NOT NULL,
@@ -346,7 +357,28 @@ export class MysqlBackend implements StorageBackend {
             const rawStamp = (metaRows[0] as Row | undefined)?.meta_value;
             const parsedStamp = Number(rawStamp);
             const current = Number.isFinite(parsedStamp) ? parsedStamp : 0;
-            if (current < MYSQL_SCHEMA_VERSION) {
+            // #5788: reader floor gate — a library stamped by a NEWER build
+            // whose non-additive migration floor is above this build's
+            // schema version cannot be read by this build. Refuse (same
+            // bucket as CANTOPEN/readonly — the data is not corrupt, it is
+            // newer; degrading or writing would let the newer build's rows
+            // lose their semantics). A missing floor row (pre-feature
+            // library) is UNKNOWN, not "too new" — it passes, so existing
+            // libraries never false-refuse. Math: floor ≤ the build that
+            // wrote it stamped schema_version, so floor > runningVersion
+            // implies the stamp is above runningVersion; the explicit stamp
+            // check documents the intent.
+            const [floorRows] = (await conn.query(
+                "SELECT meta_value FROM bili_meta WHERE meta_key = 'schema_reader_floor'",
+            )) as unknown as Row[][];
+            const rawFloor = (floorRows[0] as Row | undefined)?.meta_value;
+            const parsedFloor = Number(rawFloor);
+            const floor = Number.isFinite(parsedFloor) ? parsedFloor : 0;
+            if (current > MYSQL_SCHEMA_VERSION && floor > MYSQL_SCHEMA_VERSION) {
+                throw new StorageSchemaFloorError(floor, MYSQL_SCHEMA_VERSION);
+            }
+            const migrated = current < MYSQL_SCHEMA_VERSION;
+            if (migrated) {
                 // #4390 v8: position-independent identity + historian
                 // tombstones. CREATE TABLE IF NOT EXISTS does not upgrade an
                 // existing v7 table — probe information_schema and ALTER
@@ -468,13 +500,40 @@ export class MysqlBackend implements StorageBackend {
                     await conn.query("ALTER TABLE sessions ADD COLUMN fork_egress_watermark BIGINT NULL");
                 }
             }
-            // Stamp advances but never downgrades: a future library stamped
-            // higher than this build keeps its stamp.
-            await conn.query(
-                "INSERT INTO bili_meta (meta_key, meta_value) VALUES ('schema_version', ?) " +
-                    "ON DUPLICATE KEY UPDATE meta_value = GREATEST(CAST(meta_value AS UNSIGNED), CAST(? AS UNSIGNED))",
-                [String(MYSQL_SCHEMA_VERSION), String(MYSQL_SCHEMA_VERSION)],
-            );
+            // #5788: stamp the schema version AND (when a migration just
+            // ran) the reader floor in ONE transaction — a crash between
+            // the two statements would leave a torn pair. The gate reads
+            // the floor only when the stamp is already above this build,
+            // so a torn pair (floor committed, stamp not yet advanced)
+            // would under-report the floor and let a too-old build in.
+            // The floor row is written only when a migration ran (parity
+            // with sqlite's migrateSchema): a pre-feature library already
+            // at this build's version keeps "unknown" and passes the gate.
+            await conn.beginTransaction();
+            try {
+                // Stamp advances but never downgrades: a future library
+                // stamped higher than this build keeps its stamp.
+                await conn.query(
+                    "INSERT INTO bili_meta (meta_key, meta_value) VALUES ('schema_version', ?) " +
+                        "ON DUPLICATE KEY UPDATE meta_value = GREATEST(CAST(meta_value AS UNSIGNED), CAST(? AS UNSIGNED))",
+                    [String(MYSQL_SCHEMA_VERSION), String(MYSQL_SCHEMA_VERSION)],
+                );
+                if (migrated) {
+                    await conn.query(
+                        "INSERT INTO bili_meta (meta_key, meta_value) VALUES ('schema_reader_floor', ?) " +
+                            "ON DUPLICATE KEY UPDATE meta_value = GREATEST(CAST(meta_value AS UNSIGNED), CAST(? AS UNSIGNED))",
+                        [String(MYSQL_MIN_READER_VERSION), String(MYSQL_MIN_READER_VERSION)],
+                    );
+                }
+                await conn.commit();
+            } catch (err) {
+                try {
+                    await conn.rollback();
+                } catch {
+                    /* connection-level failure — the rethrow below propagates */
+                }
+                throw err;
+            }
         } finally {
             conn.release();
         }
@@ -873,24 +932,24 @@ export class MysqlBackend implements StorageBackend {
             );
             // #6785 step 7: orphans ride the orphan_blocks table (the column
             // merges + migrates once, then retires) — same as the sqlite leg.
-            // #5597-C: an authoritative clear (generation bump) drops this
-            // session's journal rows before the merge.
-            await this.applyOrphanBlocksOn(
-                c,
-                s.sessionId,
-                s.orphansJson ?? null,
-                priorOrphanJournalGeneration,
-                input.orphanJournalGeneration ?? 0,
-            );
+            await this.applyOrphanBlocksOn(c, s.sessionId, s.orphansJson ?? null, s.orphansAuthoritative === true);
             // #6785 step 8: row-backed kstate fields (state_fields table).
             await this.applyStateFieldsOn(c, s.sessionId, input.stateFields ?? {});
             const batchTs = Date.now(); // #4313: one sample per save batch
             for (const m of messages) {
                 const hash = await this.putContent(c, m.content, m.contentHash);
-                const [res] = (await c.query(
-                    "INSERT IGNORE INTO messages (session_id, seq, msg_id, ref, ref_num, role, kind, content_hash, identity, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    [s.sessionId, m.seq, m.msgId, m.ref, m.refNum, m.role, m.kind, hash, m.identity ?? identityOfStoredContent(m.content), typeof m.ts === "number" ? m.ts : batchTs],
-                )) as unknown as [{ affectedRows: number }, unknown];
+                let res;
+                try {
+                    [res] = (await c.query(
+                        "INSERT IGNORE INTO messages (session_id, seq, msg_id, ref, ref_num, role, kind, content_hash, identity, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        [s.sessionId, m.seq, m.msgId, m.ref ?? null, m.refNum ?? null, normalizeMessageRole(m.role), m.kind ?? "message", hash, m.identity ?? identityOfStoredContent(m.content), typeof m.ts === "number" ? m.ts : batchTs],
+                    )) as unknown as [{ affectedRows: number }, unknown];
+                } catch (err) {
+                    // #4407: rethrow with the row identity so the degrade relay
+                    // names which session/seq/msg_id failed (the raw driver
+                    // error is under-determined).
+                    throw new Error(`messages insert failed session_id=${s.sessionId} seq=${m.seq} msg_id=${m.msgId}: ${err instanceof Error ? err.message : String(err)}`);
+                }
                 if (res.affectedRows === 0) {
                     await this.releaseContent(c, hash);
                     // #4506: tombstone reactivation — restore media mappings
@@ -1417,24 +1476,15 @@ export class MysqlBackend implements StorageBackend {
 
     /** #6785 step 7 (MySQL twin of UnifiedStore.applyOrphanBlocks): merge
      *  legacy column ∪ incoming onto the orphan_blocks table, upsert each
-     *  entry, then retire the column. #5597-C: when `generation` exceeds
-     *  `priorGeneration` this is an authoritative clear — the session's
-     *  journal rows are dropped first so nothing survives the reset. */
-    private async applyOrphanBlocksOn(
-        c: PoolConnection | Pool,
-        sessionId: string,
-        incomingJson: string | null,
-        priorGeneration: number,
-        generation: number,
-    ): Promise<void> {
-        if (generation > priorGeneration) {
-            await c.query("DELETE FROM orphan_blocks WHERE session_id = ?", [sessionId]);
-        }
+     *  entry, then retire the column. */
+    private async applyOrphanBlocksOn(c: PoolConnection | Pool, sessionId: string, incomingJson: string | null, authoritative = false): Promise<void> {
         const [col] = (await c.query("SELECT orphans_json FROM sessions WHERE session_id = ?", [sessionId])) as unknown as Row[][];
         const colRaw = col.length > 0 ? col[0].orphans_json : null;
         const hadColumn = colRaw !== null && colRaw !== undefined;
         const all: Record<string, unknown> = {};
-        if (hadColumn) {
+        if (hadColumn && !authoritative) {
+            // #5589-C: authoritative clear replaces the journal; the legacy
+            // column is stale by definition and must not be merged back.
             try {
                 const parsed = JSON.parse(str(colRaw)) as unknown;
                 if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) Object.assign(all, parsed as Record<string, unknown>);
@@ -1450,7 +1500,7 @@ export class MysqlBackend implements StorageBackend {
                 /* corrupt incoming → keep existing only */
             }
         }
-        if (Object.keys(all).length === 0 && !hadColumn && incomingJson === null) return; // steady state: nothing to merge, nothing to migrate (PR#6785 review)
+        if (!authoritative && Object.keys(all).length === 0 && !hadColumn && incomingJson === null) return; // steady state: nothing to merge, nothing to migrate (PR#6785 review)
         for (const [blockId, view] of Object.entries(all)) {
             const v = view as { one?: unknown; full?: unknown };
             await c.query(
@@ -1458,6 +1508,15 @@ export class MysqlBackend implements StorageBackend {
                 "ON DUPLICATE KEY UPDATE one_json = VALUES(one_json), full_json = VALUES(full_json)",
                 [sessionId, blockId, v.one === undefined ? null : JSON.stringify(v.one), JSON.stringify(v.full)],
             );
+        }
+        if (authoritative) {
+            // #5589-C: rows the incoming set does not carry are ghosts.
+            const keep = new Set(Object.keys(all));
+            const [rows] = (await c.query("SELECT block_id FROM orphan_blocks WHERE session_id = ?", [sessionId])) as unknown as Row[][];
+            for (const r of rows as Row[]) {
+                const id = str(r.block_id);
+                if (!keep.has(id)) await c.query("DELETE FROM orphan_blocks WHERE session_id = ? AND block_id = ?", [sessionId, id]);
+            }
         }
         if (hadColumn) {
             await c.query("UPDATE sessions SET orphans_json = NULL WHERE session_id = ?", [sessionId]);
@@ -2043,7 +2102,10 @@ export class MysqlBackend implements StorageBackend {
             // (sqlite twin, store.ts archiveSession).
             await c.query("DELETE FROM state_fields WHERE session_id = ?", [sessionId]);
             await c.query("DELETE FROM session_ext WHERE session_id = ?", [sessionId]);
-            await c.query("UPDATE sessions SET status = 'archived' WHERE session_id = ?", [sessionId]);
+            // #4991: sqlite twin — reset the runtime payload columns to
+            // their schema defaults (restore round-trips from the archive
+            // line's full pre-wipe row; id counters stay intact).
+            await c.query("UPDATE sessions SET status = 'archived', meta_json = '{}', stats_json = '{}', metadata_json = '{}', kstate_json = '{}', tail_json = '{}', ccr_json = NULL, orphans_json = NULL WHERE session_id = ?", [sessionId]);
             for (const hash of rel) await this.releaseContent(c, hash);
             // #4796 follow-up: scoped collection (see collectZeroRefIn) —
             // the reported count is what THIS archive collected.
@@ -2142,7 +2204,7 @@ export class MysqlBackend implements StorageBackend {
                 const identity = typeof m.identity === "string" && m.identity !== "" ? m.identity : stored !== undefined ? identityOfStoredContent(stored) : "";
                 await c.query(
                     "INSERT INTO messages (session_id, seq, msg_id, ref, ref_num, role, kind, content_hash, identity, retired_at, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    [sessionId, m.seq, m.msg_id, m.ref ?? null, m.ref_num ?? null, m.role, m.kind ?? "message", m.content_hash, identity, typeof m.retired_at === "number" ? m.retired_at : null, typeof m.ts === "number" ? m.ts : null],
+                    [sessionId, m.seq, m.msg_id, m.ref ?? null, m.ref_num ?? null, normalizeMessageRole(m.role), m.kind ?? "message", m.content_hash, identity, typeof m.retired_at === "number" ? m.retired_at : null, typeof m.ts === "number" ? m.ts : null],
                 );
             }
             for (const mm of (dump as { mediaMaps?: Record<string, unknown>[] }).mediaMaps ?? []) {
@@ -2229,9 +2291,10 @@ export class MysqlBackend implements StorageBackend {
         return { ok: true };
     }
 
-    async gc(opts: { archiveAfterDays: number; archiveDir: string; now?: number; vacuum?: "full" | "incremental" }): Promise<{ archived: number; contentRowsDeleted: number }> {
+    async gc(opts: { archiveAfterDays: number; archiveDir: string; now?: number; vacuum?: "full" | "incremental" }): Promise<{ archived: number; contentRowsDeleted: number; skipped: number }> {
         const now = opts.now ?? Date.now();
         let archived = 0;
+        let skipped = 0;
         let contentRowsDeleted = 0;
         if (opts.archiveAfterDays > 0) {
             const cutoff = now - opts.archiveAfterDays * 86_400_000;
@@ -2242,6 +2305,12 @@ export class MysqlBackend implements StorageBackend {
             for (const s of stale) {
                 const r = await this.archiveSession(str(s.session_id), { archiveDir: opts.archiveDir });
                 if (r.ok) archived++;
+                // #4991: sqlite twin — a soft failure is counted and logged,
+                // never swallowed into a success-only report.
+                else {
+                    skipped++;
+                    loggerLog("warn", `[#4991] gc: ${str(s.session_id)} skipped — archiveSession: ${r.reason ?? "unknown"}`);
+                }
                 if (r.contentRowsDeleted) contentRowsDeleted += r.contentRowsDeleted;
             }
         }
@@ -2256,7 +2325,7 @@ export class MysqlBackend implements StorageBackend {
             await this.pool.query("OPTIMIZE TABLE messages");
             await this.pool.query("OPTIMIZE TABLE content");
         }
-        return { archived, contentRowsDeleted };
+        return { archived, contentRowsDeleted, skipped };
     }
 
     /** #4796: batched zero-ref CAS collection — mysql counterpart of
@@ -2676,7 +2745,7 @@ export class MysqlBackend implements StorageBackend {
             checks++;
             const parsed = JSON.parse(m.content) as { id?: string; role?: string; contentType?: string };
             if (parsed.id !== m.msgId) return fail(`messages[${m.seq}].msg_id`, `${m.msgId} vs ${String(parsed.id)}`);
-            if (parsed.role !== m.role) return fail(`messages[${m.seq}].role`, `${m.role} vs ${String(parsed.role)}`);
+            if (normalizeMessageRole(parsed.role) !== m.role) return fail(`messages[${m.seq}].role`, `${m.role} vs ${String(parsed.role)}`);
             if ((parsed.contentType ?? "message") !== m.kind) {
                 return fail(`messages[${m.seq}].kind`, `${m.kind} vs ${String(parsed.contentType)}`);
             }

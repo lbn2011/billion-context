@@ -11,11 +11,14 @@ import type { CompressionState, CoreMessage } from "./types.js";
 // (billion-context-pi #9: 3,849 identical calls over 5h13m under keep=0), AND a
 // quiet turn must never move the cached prefix breakpoint forward just to delete
 // a few hundred chars of old failure residue — the old keep-last-two rotation did
-// exactly that (hid the oldest failure on EVERY turn, seam cost far exceeding the
-// bytes removed). Now: between folds nothing is swept; on a fold the node sweeps
-// orphans at/after the fold's earliest start ref onto the persistent
-// sweptOrphanCallIds set (they stay hidden forever), leaving orphans before it
-// visible. Residue is bounded by fold cadence, not a fixed pair count.
+ // exactly that (hid the oldest failure on EVERY turn, seam cost far exceeding the
+ // bytes removed). Now: between folds nothing is swept; on a fold the node sweeps
+ // orphans at/after the fold's earliest start ref — and at/before the highest ref
+ // allocated when that fold committed (#6116: the successful call and any later
+ // same-turn calls get refs above that frontier and keep their failure feedback
+ // visible) — onto the persistent sweptOrphanCallIds set (they stay hidden
+ // forever), leaving orphans outside the window visible. Residue is bounded by
+ // fold cadence, not a fixed pair count.
 
 export interface HideConsumedResult {
   messages: CoreMessage[];
@@ -412,11 +415,29 @@ function staleResultStub(blockIds: string): string {
   return `[Compressed — stale pair retired to a recall pointer; summary archived${blockIds ? ` in block(s) ${blockIds}` : ""}, restore with decompress; see the block ledger above for the full record`;
 }
 
+// #5864: does the assistant-message run ending at index `i` contain a protected
+// (signed thinking / redacted_thinking) core anywhere before it? A run is the
+// maximal stretch of consecutive assistant-role cores — exactly what
+// coreToAnthropic renders as ONE assistant message — so the scan stops at the
+// first non-assistant core. Lets the caller keep a compress pair whose thinking
+// sibling is separated from it by intervening text/tool cores in the same turn.
+function runHasStrandedProtectedPredecessor(
+  messages: CoreMessage[],
+  i: number,
+  pred: (m: CoreMessage) => boolean,
+): boolean {
+  for (let j = i - 1; j >= 0 && messages[j]!.role === "assistant"; j--) {
+    if (pred(messages[j]!)) return true;
+  }
+  return false;
+}
+
 export function hideConsumedCompressCalls(
   state: CompressionState,
   messages: CoreMessage[],
   isCompressTool: (toolName: string) => boolean = (name) =>
     name === COMPRESS_TOOL_NAME,
+  strandedProtectedPredecessor: (m: CoreMessage) => boolean = () => false,
 ): HideConsumedResult {
   const allBlockCallIds = new Set<string>();
   const activeCallIds = new Set<string>();
@@ -485,8 +506,15 @@ export function hideConsumedCompressCalls(
   // fold pending nothing new is swept, so a quiet turn never breaks the prefix.
   // Orphans quoting an ACTIVE block's folded range are that block's summary
   // carrier (#1567) and are exempt from the sweep (quotesActiveBlock).
+  // #6116: the window is bounded above by pendingOrphanSweepMaxRef — the highest
+  // allocated ref when the pending fold committed. The successful call and any
+  // same-turn calls after it only get refs above that frontier, so their failure
+  // feedback must stay visible for the model to react to; sweeping them would be
+  // over-sweep (under-sweep is safe, over-sweep is not). States written before
+  // #6116 lack the max bound and keep the pre-fix unbounded behavior.
   const sweptSet = new Set(state.sweptOrphanCallIds ?? []);
   const foldMinRef = state.pendingOrphanSweepMinRef;
+  const foldMaxRef = state.pendingOrphanSweepMaxRef;
   const newlySweptCallIds: string[] = [];
 
   const keepCallIds = new Set<string>();
@@ -512,12 +540,22 @@ export function hideConsumedCompressCalls(
         hide = true;
       } else if (foldMinRef !== undefined && !quotesActiveBlock(messages[i]!.text, activeRangeKeys)) {
         const num = refNum(ref);
-        if (num !== null && num >= foldMinRef) {
+        // #6116: window is [foldMinRef, foldMaxRef]; a missing max bound
+        // (pre-#6116 state) degrades to the pre-fix unbounded sweep.
+        if (num !== null && num >= foldMinRef && (foldMaxRef === undefined || num <= foldMaxRef)) {
           hide = true;
           newlySweptCallIds.push(callId);
         }
       }
     }
+    // #5864: hiding this pair would strand a signed thinking-family block that
+    // sits earlier in the SAME assistant message — an intermediate text/tool
+    // core between the thinking and the call is common, so the immediate
+    // predecessor alone is not enough. Signed thinking must round-trip with its
+    // tool_use sibling (#1658/#1960/#684) or upstream rejects the altered
+    // replay. Keep every compress pair whose assistant run holds a protected
+    // predecessor, not just the one right after the thinking.
+    if (hide && runHasStrandedProtectedPredecessor(messages, i, strandedProtectedPredecessor)) hide = false;
     if (hide) hiddenCallIds.add(callId);
     else keepCallIds.add(callId);
   }

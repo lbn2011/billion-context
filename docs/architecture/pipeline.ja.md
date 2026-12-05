@@ -31,7 +31,7 @@
 
 **ゲートとリカバリ。** `preflight.ts` (ホールドグレース、デッドエンドクールダウン)、`reasoning-guard` (署名済みペイロードは決してフォールド入力にならない)、`request-body-budget` (受信/デコード/送信バイト上限、パフォーマンスより可用性 #3128)、`content-encoding` (デコンプレッションボムガード、413)。エラー形状: `stream-error` (最小限の SSE エラー + 終了)、`fake-completion` (オプトインのリトライヒント)、`degenerate-turn` / `degenerate-retry`、および `exit-matrix` (ワイヤー終了 × 懸念事項、#588)。
 
-**明示的なコンテンツ拒否。** HTTP 400 の code が `content-blocked`、または type が `agent_router_content_blocked` なら、一般的な再送、キャッシュキー探査、thinking 削除、overflow 回復を停止する。回復ループは元の試行の usage を記録してから拒否を返す。Anthropic の EOF は既知の部分 usage を保持するが、完了とは扱わない。ネイティブエラーは本文・`x-request-id` / `request-id` ヘッダーの診断 ID を保持する。Responses は `error.code`、Google は 400 / `INVALID_ARGUMENT` を使う。明示的な `streamErrorShape="completion"` の互換動作は維持する。未知の 400 や実際の schema／キャッシュ／context エラー、一時的障害は従来の回復経路を使う。`WC-026` の fake は観測された判決のみを再現する。
+**Codex Responses リプレイ。** 非プラグインの Codex HTTP / WebSocket では、`src/codex-ws-replay.ts` が対象を限定して assistant と空内容の暗号化 reasoning の送信表現を統一します。内部 loop と WebSocket 継続比較も同じ規則を使用します。reasoning の受信時 ID、暗号文、要約、実際の内容、未知の構造、他クライアントとプラグインは従来どおりです。
 
 ## 主要エントリ
 
