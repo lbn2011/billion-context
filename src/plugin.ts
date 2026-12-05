@@ -12,6 +12,7 @@ import { stampEgressSeqs } from "./server/egress-lane-io.js";
 import { cloneStoreForRefs } from "./store.js";
 import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, isCompressionDisabled, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, withSessionLock, type Session } from "./session.js";
 import { clientConversationHeader } from "./session-id.js";
+import { otherForwardsInFlight } from "./concurrent-forwards.js";
 import { buildContextView } from "./context-view.js";
 import { ABSORB_TOOL_NAME, BILI_ACP_TOOLS_ANTHROPIC, BILI_ACP_TOOLS_ANTHROPIC_NO_RANGE, BILI_ACP_TOOLS_OPENAI, BILI_ACP_TOOLS_OPENAI_NO_RANGE, BILI_ACP_TOOLS_RESPONSES_NO_RANGE, PROXY_TOOL_NAMES, READ_ORIGINAL_IMAGE_TOOL, READ_ORIGINAL_IMAGE_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_OPENAI, READ_ORIGINAL_IMAGE_TOOL_RESPONSES, RETRIEVE_TOOL_NAME, RULE_TOOL, RULE_TOOL_NAME, RULE_TOOL_OPENAI, RULE_TOOL_RESPONSES, SEARCH_CONTEXT_TOOL_NAME, absorbToolsFor, blockOpsTools, retrieveToolsFor, withAcpNotes, withAcpNotesOpenAI } from "./compress-tool.js";
 import { blockOpsEnabled, effectiveBlockOpsConfig } from "./acp-block-ops.js";
@@ -2902,7 +2903,7 @@ export async function handlePluginTool(
 // that input_tokens already INCLUDES cache_read — set only on the anthropic lane.
 // contextTokens = the context an advisor reply's last executor call read (its
 // top-level usage sums several calls; see lastIterationContext).
-export type UsageSample = { inputTokens?: number; cachedTokens?: number; outputTokens?: number; creationTokens?: number; declaredInclusive?: boolean; contextTokens?: number };
+export type UsageSample = { inputTokens?: number; cachedTokens?: number; outputTokens?: number; creationTokens?: number; declaredInclusive?: boolean; contextTokens?: number; reasoningTokens?: number };
 
 function num(v: unknown): number | undefined {
     return typeof v === "number" && Number.isFinite(v) ? v : undefined;
@@ -2967,6 +2968,10 @@ export function usageFromSseEvent(obj: Record<string, unknown>): UsageSample | u
         if (output !== undefined) sample.outputTokens = output;
         const context = lastIterationContext(usage);
         if (context !== undefined) sample.contextTokens = context;
+        // Relays that split the Anthropic thinking share out of output_tokens
+        // expose it as thinking_tokens (#3102 diagnostic).
+        const thinking = num(usage["thinking_tokens"]);
+        if (thinking !== undefined) sample.reasoningTokens = thinking;
         // #4128: honour a billing_usage stamp carried on the delta frame too.
         const declared = declaredInclusiveFromUsage(usage);
         if (declared !== undefined) sample.declaredInclusive = declared;
@@ -2991,6 +2996,11 @@ export function usageFromSseEvent(obj: Record<string, unknown>): UsageSample | u
             // DeepSeek-style upstreams report KV-cache hits as top-level
             // prompt_cache_hit_tokens instead of the standard details field (#779).
             cachedTokens: num((usage["prompt_tokens_details"] as Record<string, unknown> | undefined)?.["cached_tokens"]) ?? num(usage["prompt_cache_hit_tokens"]),
+            // Reasoning gateways bill the thinking share inside completion_tokens
+            // and expose it under completion_tokens_details (top-level spelling on
+            // some relays) — the only self-classifying signal for a length-finish
+            // turn that spent its whole budget before any prose (#3102).
+            reasoningTokens: num((usage["completion_tokens_details"] as Record<string, unknown> | undefined)?.["reasoning_tokens"]) ?? num(usage["reasoning_tokens"]),
         };
     }
     return undefined;
@@ -3055,6 +3065,7 @@ export function mergeUsageSample(acc: UsageSample, sample: UsageSample): void {
     if (sample.cachedTokens !== undefined) acc.cachedTokens = sample.cachedTokens;
     if (sample.creationTokens !== undefined) acc.creationTokens = sample.creationTokens;
     if (sample.outputTokens !== undefined) acc.outputTokens = sample.outputTokens;
+    if (sample.reasoningTokens !== undefined) acc.reasoningTokens = sample.reasoningTokens;
     if (sample.declaredInclusive !== undefined) acc.declaredInclusive = sample.declaredInclusive;
     if (sample.contextTokens !== undefined) acc.contextTokens = sample.contextTokens;
 }
@@ -3152,6 +3163,10 @@ export async function pipePluginChatWithStrip(
     let decoder = new TextDecoder("utf-8");
     let buf = "";
     const acc: UsageSample = {};
+    // #3102: wall-clock start for the degenerate-terminal diagnostic line — the
+    // elapsed time distinguishes a fast "produced nothing" turn from one that
+    // ran its whole budget before ending length.
+    const pipeStartedAt = Date.now();
     let replyPart = 0;
     let lastReplyEntry = "";
     let replyTool = 0;
@@ -3384,7 +3399,7 @@ export async function pipePluginChatWithStrip(
         const answerChars = answerProse.trim().length;
         if (!stalledTail && (answerChars > 0 || sawToolUse)) return false;
         if (reason === undefined || !CLEAN_TURN_REASONS.has(reason)) {
-            if (!sawToolUse && !stalledTail && answerChars === 0) log?.(`[plugin] degenerate terminal turn not retried (finish ${reason ?? "none"} is not a clean stop): visibleTextChars=${visibleTextChars}, releasedMarkupChars=${releasedMarkupChars} (#2756)`);
+            if (!sawToolUse && !stalledTail && answerChars === 0) log?.(`[plugin] degenerate terminal turn not retried (finish ${reason ?? "none"} is not a clean stop): visibleTextChars=${visibleTextChars}, releasedMarkupChars=${releasedMarkupChars}, outputTokens=${acc.outputTokens ?? "?"}, reasoningTokens=${acc.reasoningTokens ?? "?"}, sawThinking=${sawThinking}, elapsedMs=${Date.now() - pipeStartedAt}, sessConcurrentForwards=${session ? otherForwardsInFlight(session.id) : "?"} (#2756/#3102)`);
             return false;
         }
         if (res.destroyed || res.writableEnded) return false;

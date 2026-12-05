@@ -28,6 +28,7 @@ import { buildAbsorbSystemPrompt, buildCompressHybridSystemPrompt, buildCompress
 import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
 import { joinResponsesSystemSections } from "../responses-system-sections.js";
 import { findRoute, resolveDeclaredProtocol, type ProxyOptions } from "../config.js";
+import { beginForward, endForward } from "../concurrent-forwards.js";
 import { makeContinuationRefetch } from "../degenerate-retry.js";
 import { dumpRejectedBody } from "../error-dump.js";
 import { conversationPromptSections, externalSummaryEnabled, messageTimestampSections } from "../external-summary-surface.js";
@@ -382,8 +383,16 @@ export function tryAnswerEarlyHold(o: {
     return true;
 }
 
-export function forward(...args: Parameters<typeof forwardCaptured>): Promise<void> {
-    return withCacheCapture(args[4]?.session, () => forwardCaptured(...args));
+// #3102: count same-session model forwards around the complete cache-capture scope.
+export async function forward(...args: Parameters<typeof forwardCaptured>): Promise<void> {
+    const sid = args[4]?.session.id;
+    const counted = sid !== undefined && args[0].method !== "GET" && args[0].method !== "HEAD";
+    if (counted) beginForward(sid);
+    try {
+        await withCacheCapture(args[4]?.session, () => forwardCaptured(...args));
+    } finally {
+        if (counted) endForward(sid);
+    }
 }
 
 async function forwardCaptured(
