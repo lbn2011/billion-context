@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { createContentStore, retrieveByRef, storeOriginal } from "acp-kernel";
 import { rmrf } from "./tmp-rm.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { planIngest, type LegacySessionLike } from "../src/storage/ingest.ts";
 import { UnifiedShadow } from "../src/storage/shadow.ts";
 import { UnifiedStore } from "../src/storage/store.ts";
+import { SqliteBackend } from "../src/storage/backend.ts";
 
 // #7335: one corrupt row must not destroy a session. Field data: 26 content
 // rows of a single pi session (poisoned by an older dev build — CAS hash did
@@ -64,11 +67,84 @@ function fixture(t: TestContext): { store: UnifiedStore; db: ReturnType<typeof o
     return { store, db, dir };
 }
 
+test("CCR writer survives SQLite close/reopen with exact originals and frozen refs", async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "bili-ccr-reopen-"));
+    const index = join(dir, "index.db");
+    const original = "original 海🌊\n".repeat(80);
+    const session = seed("ccr-reopen");
+    session.contentStore = storeOriginal(createContentStore(), {
+        ref: "m00003", rawId: "tool-original", text: original, kind: "shell output", tokens: 500, head: "original", toolName: "bash",
+    });
+    const writer = UnifiedStore.open(index);
+    try {
+        assert.equal(writer.ingestSession(planIngest(session), undefined, { completeLog: true }), true);
+        assert.equal(writer.getCcrEntries(session.id).length, 1, "normal ingest writes the CAS-backed CCR ledger");
+    } finally { writer.close(); }
+    const reader = UnifiedStore.open(index);
+    const shadow = UnifiedShadow.maybeOpen(dir, { ...process.env, BILI_STORAGE_UNIFIED: "full" });
+    t.after(() => { shadow?.close(); reader.close(); rmrf(dir); });
+    assert.ok(shadow);
+    const cold = shadow.viewFor(session.id);
+    assert.ok(cold?.contentStore);
+    assert.deepEqual(cold.contentStore, session.contentStore);
+    const restored = reader.getCcr(session.id);
+    assert.deepEqual(restored, session.contentStore);
+    assert.ok(restored);
+    assert.deepEqual(retrieveByRef(restored, "m00003"), { ok: true, text: original, entry: session.contentStore.byRef.m00003 });
+    assert.deepEqual(await new SqliteBackend(reader).getCcr(session.id), restored);
+});
+
+test("CCR delta saves preserve CAS refcounts and replace removed refs atomically", (t) => {
+    const { store, db, dir } = fixture(t);
+    t.after(() => rmrf(dir));
+    const session = seed("ccr-delta");
+    session.contentStore = storeOriginal(createContentStore(), {
+        ref: "m00001", rawId: "first", text: "shared original", kind: "original", tokens: 3, head: "shared",
+    });
+    session.contentStore = storeOriginal(session.contentStore, {
+        ref: "m00002", rawId: "second", text: "shared original", kind: "original", tokens: 3, head: "shared",
+    });
+    const save = () => assert.equal(store.ingestSession(planIngest(session), undefined, { completeLog: true }), true);
+    save();
+    const before = db.prepare("SELECT hash, refcount FROM content ORDER BY hash").all();
+    save();
+    assert.deepEqual(db.prepare("SELECT hash, refcount FROM content ORDER BY hash").all(), before, "unchanged save never bumps CAS references");
+    const remaining = session.contentStore.byRef.m00002!;
+    session.contentStore = { ...session.contentStore, byRef: { m00002: remaining } };
+    save();
+    assert.deepEqual(store.getCcr(session.id), session.contentStore);
+    assert.equal(store.getCcrEntries(session.id)[0]?.ord, 0, "ordinal compaction does not collide with the removed row");
+    assert.equal(store.contentRefCountOfBody("shared original"), 1);
+    session.contentStore = createContentStore();
+    save();
+    assert.deepEqual(store.getCcr(session.id), session.contentStore);
+    assert.equal(store.contentRefCountOfBody("shared original"), 0);
+});
+
+test("reader: SQLite CCR entries hydrate exact content and hashes in one snapshot", async (t) => {
+    const { store, db, dir } = fixture(t);
+    t.after(() => rmrf(dir));
+    const content = JSON.stringify({ hash: "orig-hash", text: "summary body" });
+    const original = "original source";
+    const hash = createHash("sha256").update(content).digest("hex");
+    const origHash = createHash("sha256").update(original).digest("hex");
+    db.prepare("INSERT INTO content (hash, byte_len, refcount, algo, bytes) VALUES (?, ?, 1, 'sha256', ?)").run(hash, Buffer.byteLength(content), Buffer.from(content));
+    db.prepare("INSERT INTO content (hash, byte_len, refcount, algo, bytes) VALUES (?, ?, 1, 'sha256', ?)").run(origHash, Buffer.byteLength(original), Buffer.from(original));
+    db.prepare("INSERT INTO ccr_entries (session_id, ord, ccr_key, content_hash, orig_hash) VALUES (?, ?, ?, ?, ?)").run("ccr", 0, "m1", hash, origHash);
+
+    assert.deepEqual(store.getCcrEntries("ccr"), [{ ord: 0, key: "m1", content, contentHash: hash, origContent: original, origHash }]);
+    const backend = new SqliteBackend(store);
+    assert.deepEqual(await backend.readSnapshot((reader) => reader.getCcrEntries("ccr")), [{ ord: 0, key: "m1", content, contentHash: hash, origContent: original, origHash }]);
+});
+
 test("writer: mismatched precomputed digest is refused, nothing persists", (t) => {
     const { store, db, dir } = fixture(t);
     t.after(() => rmrf(dir));
     const clean = planIngest(seed("target"));
     assert.equal(store.ingestSession(clean, undefined, { completeLog: true }), true);
+    const healthyRows = db.prepare("SELECT hash, bytes FROM content").all() as { hash: string; bytes: Uint8Array }[];
+    assert.ok(healthyRows.length > 0);
+    for (const row of healthyRows) assert.equal(createHash("sha256").update(row.bytes).digest("hex"), row.hash);
 
     const poisoned = planIngest(seed("target2"));
     assert.ok(poisoned.messages.length > 0);
@@ -82,6 +158,28 @@ test("writer: mismatched precomputed digest is refused, nothing persists", (t) =
     assert.equal(rows.n, 0);
     const cas = db.prepare("SELECT COUNT(*) AS n FROM content WHERE hash = ?").get("0".repeat(64)) as { n: number };
     assert.equal(cas.n, 0);
+
+    const ccrPoison = seed("target3");
+    ccrPoison.contentStore = storeOriginal(createContentStore(), {
+        ref: "m00001", rawId: "tool-original", text: "CCR original", kind: "shell output", tokens: 3, head: "CCR",
+    });
+    const ccrPlan = planIngest(ccrPoison);
+    ccrPlan.ccrEntries[0] = { ...ccrPlan.ccrEntries[0]!, contentHash: "f".repeat(64) };
+    assert.throws(() => store.ingestSession(ccrPlan, undefined, { completeLog: true }), /content CAS digest mismatch/);
+    assert.equal((db.prepare("SELECT COUNT(*) AS n FROM ccr_entries WHERE session_id = ?").get("target3") as { n: number }).n, 0);
+    assert.equal((db.prepare("SELECT COUNT(*) AS n FROM sessions WHERE session_id = ?").get("target3") as { n: number }).n, 0, "CAS failure rolls back the session envelope too");
+    assert.equal((db.prepare("SELECT COUNT(*) AS n FROM content WHERE hash = ?").get("f".repeat(64)) as { n: number }).n, 0);
+});
+
+test("writer: CCR-disabled ingest persists no envelope or ledger rows", (t) => {
+    const { store, db, dir } = fixture(t);
+    t.after(() => rmrf(dir));
+    const plan = planIngest(seed("ccr-disabled"));
+    assert.equal(plan.ccrEntries.length, 0);
+    assert.equal(store.ingestSession(plan, undefined, { completeLog: true }), true);
+    assert.equal(store.getSessionRow("ccr-disabled")?.ccrJson, null);
+    assert.equal(store.getCcr("ccr-disabled"), null);
+    assert.equal((db.prepare("SELECT COUNT(*) AS n FROM ccr_entries WHERE session_id = ?").get("ccr-disabled") as { n: number }).n, 0);
 });
 
 test("reader: one unparseable message row degrades the view instead of aborting the load", (t) => {
@@ -101,6 +199,9 @@ test("reader: one unparseable message row degrades the view instead of aborting 
     assert.ok((view!.tailGaps ?? 0) >= 1, "corrupt tail row counted as a gap");
     assert.equal(view!.lastMessages!.length, 3);
     assert.equal(view!.state.blocks!.length, 4, "blocks survive a corrupt message row");
+    assert.deepEqual(view!.lastMessages!.map((m) => m.id), ["m0", "m1", "m2"]);
+    const retained = db.prepare("SELECT bytes FROM content WHERE hash = ?").get(row.content_hash) as { bytes: Uint8Array };
+    assert.equal(Buffer.from(retained.bytes).toString("hex"), "7b6f6f7073", "degraded reads must not delete or rewrite poisoned rows");
 });
 
 test("reader: one unparseable block payload degrades the view instead of aborting the load", (t) => {

@@ -16,6 +16,8 @@
  * field, always guarded by those assertions.
  */
 
+import type { MessageContentStore } from "acp-kernel";
+import { hydrateSlimCcrStore } from "./slim.js";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync, appendFileSync, readFileSync, existsSync, unlinkSync, statSync, openSync, fsyncSync, fchmodSync, closeSync, renameSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -480,6 +482,7 @@ export interface IngestSessionInput {
     blocks: BlockRow[];
     deadRefs: { ord: number; ref: string; refNum: number; recordedAt: number }[];
     refs: RefRow[];
+    ccrEntries: CcrEntryRow[];
     /** Plan-space pointer sequences (indices into `messages`), if the caller
      *  has them. ingestSession rewrites both the rows and these pointers to
      *  absolute seqs before insert — see remapPlanSeqs. */
@@ -2825,12 +2828,61 @@ export class UnifiedStore {
             }
             }
 
-            // #7755: CCR removed — the ingest no longer touches ccr_entries.
-            // Pre-#7755 rows stay in the DB untouched (owner ruling: existing
-            // data is neither migrated, read, nor destroyed); new sessions
-            // simply have no ccr rows. The CAS blobs they reference are left
-            // in place (the archive/restore path and the session-delete path
-            // still manage their lifecycle).
+            // ccr_entries: the content store is a map whose keys can be
+            // dropped — the final state must be EXACTLY the incoming set.
+            // #5744: steady state no longer pays DELETE-all + re-INSERT-all
+            // (which also destroyed and recreated every CAS blob via
+            // release-to-zero each save). Unchanged entries (same key → same
+            // ord AND same content hash) are skipped entirely — no CAS
+            // round-trips. Changed/absent rows are deleted FIRST (frees their
+            // PK ords so renumbered swaps cannot collide), their old hashes
+            // released while nothing references them anymore (#4242
+            // redirect-then-release), then the changed+new entries are
+            // put+inserted.
+            const incomingCcr = new Map<string, CcrEntryRow>();
+            for (const e of input.ccrEntries) incomingCcr.set(e.key, e);
+            const storedCcr = this.db
+                .prepare("SELECT ord, ccr_key, content_hash, orig_hash FROM ccr_entries WHERE session_id = ?")
+                .all(s.sessionId) as Array<{ ord: number; ccr_key: string; content_hash: string; orig_hash: string | null }>;
+            const changedCcrKeys: string[] = [];
+            const unchangedCcrKeys = new Set<string>();
+            const releasedOldCcrHashes: string[] = [];
+            for (const row of storedCcr) {
+                const inc = incomingCcr.get(row.ccr_key);
+                if (!inc) {
+                    changedCcrKeys.push(row.ccr_key);
+                    releasedOldCcrHashes.push(row.content_hash);
+                    if (row.orig_hash !== null) releasedOldCcrHashes.push(row.orig_hash);
+                    continue;
+                }
+                // #6785 step 6: the orig half joins the unchanged test — a
+                // pre-step-6 row (orig NULL) or an archived-restore row
+                // re-puts its original on the next save and self-heals.
+                if (row.ord !== inc.ord || row.content_hash !== inc.contentHash || row.orig_hash !== inc.origHash) {
+                    changedCcrKeys.push(row.ccr_key);
+                    releasedOldCcrHashes.push(row.content_hash);
+                    if (row.orig_hash !== null) releasedOldCcrHashes.push(row.orig_hash);
+                } else {
+                    unchangedCcrKeys.add(row.ccr_key);
+                }
+            }
+            if (changedCcrKeys.length > 0) {
+                for (let i = 0; i < changedCcrKeys.length; i += SEQ_SPAN_QUERY_BATCH) {
+                    const keys = changedCcrKeys.slice(i, i + SEQ_SPAN_QUERY_BATCH);
+                    this.db
+                        .prepare(`DELETE FROM ccr_entries WHERE session_id = ? AND ccr_key IN (${keys.map(() => "?").join(", ")})`)
+                        .run(s.sessionId, ...keys);
+                }
+            }
+            for (const hash of releasedOldCcrHashes) this.releaseContent(hash);
+            for (const e of input.ccrEntries) {
+                if (unchangedCcrKeys.has(e.key)) continue;
+                const hash = this.putContent(e.content, e.contentHash);
+                const orig = e.origContent === null ? null : this.putContent(e.origContent, e.origHash ?? undefined);
+                this.db
+                    .prepare("INSERT INTO ccr_entries (session_id, ord, ccr_key, content_hash, orig_hash) VALUES (?, ?, ?, ?, ?)")
+                    .run(s.sessionId, e.ord, e.key, hash, orig);
+            }
             return true;
         });
         let ok = false;
@@ -6503,6 +6555,41 @@ export class UnifiedStore {
         }));
     }
 
+
+    getCcr(sessionId: string): MessageContentStore | null {
+        return this.readSnapshot(() => {
+            const row = this.db.prepare("SELECT ccr_json FROM sessions WHERE session_id = ?")
+                .get(sessionId) as { ccr_json: string | null } | undefined;
+            if (!row || row.ccr_json === null) return null;
+            let parsed: MessageContentStore & { ccrSlim?: number };
+            try {
+                parsed = JSON.parse(row.ccr_json) as MessageContentStore & { ccrSlim?: number };
+            } catch { return null; }
+            if (parsed?.ccrSlim === 1) return hydrateSlimCcrStore(parsed, this.getCcrEntries(sessionId));
+            if (parsed && typeof parsed === "object" && parsed.version === 1
+                && parsed.byHash && typeof parsed.byHash === "object"
+                && parsed.byRef && typeof parsed.byRef === "object") return parsed;
+            return null;
+        });
+    }
+
+    getCcrEntries(sessionId: string): CcrEntryRow[] {
+        if (!this.legacyTablesPresent) return []; // KDD #25: missing legacy group = no data
+        const rows = this.db
+            .prepare("SELECT ord, ccr_key, content_hash, orig_hash FROM ccr_entries WHERE session_id = ? ORDER BY ord")
+            .all(sessionId) as Record<string, unknown>[];
+        return rows.map((r) => ({
+            ord: r.ord as number,
+            key: r.ccr_key as string,
+            content: this.getContent(r.content_hash as string) ?? "",
+            contentHash: r.content_hash as string,
+            // #6785 step 6: null (not "") marks pre-step-6 rows — callers
+            // degrade to the full envelope / file lane instead of
+            // reconstructing an empty original.
+            origContent: r.orig_hash === null || r.orig_hash === undefined ? null : this.getContent(r.orig_hash as string) ?? null,
+            origHash: r.orig_hash === null || r.orig_hash === undefined ? null : (r.orig_hash as string),
+        }));
+    }
 
 }
 
