@@ -730,7 +730,7 @@ export type CompressSettings = {
      *  last request's effective value is stamped onto the session and used by
      *  every report face. Merged sub-field-wise across the three levels like
      *  `absorb`. */
-    priceProfile?: { w?: number; r?: number; q?: number };
+    priceProfile?: { w?: number; r?: number; q?: number; inputPerMtok?: number; outputPerMtok?: number; cacheReadPerMtok?: number; cacheWritePerMtok?: number };
     /** [#1921] Fold-state reconciliation — how the proxy reacts when the
      *  resent history no longer contains a folded message's content-hash id
      *  (client restart/resume re-serialized the history, formatting churn on
@@ -3859,7 +3859,7 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
         } else {
             const ppo = pp as Record<string, unknown>;
             const cleaned: NonNullable<CompressSettings["priceProfile"]> = {};
-            for (const key of ["w", "r", "q"] as const) {
+            for (const key of ["w", "r", "q", "inputPerMtok", "outputPerMtok", "cacheReadPerMtok", "cacheWritePerMtok"] as const) {
                 if (!(key in ppo)) continue;
                 const v = ppo[key];
                 if (typeof v !== "number" || !Number.isFinite(v) || v < 0) { ok = false; continue; }

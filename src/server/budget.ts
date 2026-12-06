@@ -4,6 +4,35 @@ import { estimateCoreMessages } from "../preflight.js";
 import { SELF_HEAL_SUPPRESS_CAP_MS, reductionKeyOf } from "../session-self-heal.js";
 import type { Session } from "../session.js";
 import { applyEstimateCalibration, currentCalibrationFactor } from "../util.js";
+import { log as loggerLog } from "../logger.js";
+
+type PriceProfileLike = { w?: number; r?: number; q?: number; inputPerMtok?: number; outputPerMtok?: number; cacheReadPerMtok?: number; cacheWritePerMtok?: number };
+const warnedAbsoluteProfileNoInput = { hit: false };
+export function absoluteProfileFromConfig(pp: PriceProfileLike | undefined): { profile: { w: number; r: number; q: number }; input: number; output?: number; cacheRead?: number; cacheWrite?: number } | undefined {
+    if (pp === undefined) return undefined;
+    const pos = (v: unknown): number | undefined => typeof v === "number" && Number.isFinite(v) && v > 0 ? v : undefined;
+    const input = pos(pp.inputPerMtok);
+    const output = pos(pp.outputPerMtok);
+    const cacheRead = pos(pp.cacheReadPerMtok);
+    const cacheWrite = pos(pp.cacheWritePerMtok);
+    if (input === undefined && (output !== undefined || cacheRead !== undefined || cacheWrite !== undefined)) {
+        if (!warnedAbsoluteProfileNoInput.hit) {
+            warnedAbsoluteProfileNoInput.hit = true;
+            loggerLog("warn", "[acp-price] compress.priceProfile sets absolute $/Mtok fields but no positive inputPerMtok — falling back to ratio mode (w/r/q); add inputPerMtok to price folds in real money");
+        }
+        return undefined;
+    }
+    if (input === undefined) return undefined;
+    const w = cacheWrite ?? input;
+    return {
+        profile: { w, r: cacheRead ?? 0.1 * w, q: output ?? 4 * w },
+        input,
+        ...(output !== undefined ? { output } : {}),
+        ...(cacheRead !== undefined ? { cacheRead } : {}),
+        ...(cacheWrite !== undefined ? { cacheWrite } : {}),
+    };
+}
+
 
 // #6752: the output-budget field plumbing moved here from side-request.ts —
 // it is generic wire plumbing (used by the clamp, the restore path, and the

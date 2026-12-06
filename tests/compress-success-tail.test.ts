@@ -376,3 +376,36 @@ test("#6809: folding the MIDDLE of a position-carrying offer advertises both res
     assert.ok(!out.includes("m00001–m00012"), "the folded middle must not be re-advertised as the full range:\n" + out);
     assert.ok(!out.includes(NO_RANGES_REMAIN_TEXT), "stop signal must not fire while residuals remain:\n" + out);
 });
+
+test("#4228 SD1: a multi-fold round obs nets against the running baseline, not the stale full view", () => {
+    const msgs = Array.from({ length: 9 }, (_, i) => textMsg(`raw_${i + 1}`, i % 2 === 0 ? "user" : "assistant", "x".repeat(5000)));
+    const ctx = withRefs(makeCtx(msgs, { preserveRecentMessages: 2, preserveRecentTokens: 0 }));
+    ctx.session.stats.lastInputTokens = 100000;
+    const roundBefore = 40000;
+    applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: "m00004", summary: "TAIL-TEST-SUMMARY-PAYLOAD-LONG-ENOUGH-FOR-THE-KERNEL-MIN-LENGTH-CHECK" }] }), ctx, { loopTracking: false, roundBefore });
+    const obs = ctx.logs.find((line) => line.includes("[acp-compress-obs]"));
+    assert.ok(obs, "obs line must be logged on success:\n" + ctx.logs.join("\n"));
+    assert.ok(obs.includes(`/${roundBefore} tok (round)`), "ratio denominator must be the running baseline:\n" + obs);
+    const gross = ctx.session.lastCompress?.tokensCompressed ?? 0;
+    const newSummaryTok = ctx.session.state.blocks.filter((block) => block.active).reduce((sum, block) => sum + defaultCountTokens(block.summary), 0);
+    const expectedPost = Math.max(0, roundBefore - Math.max(0, gross - newSummaryTok));
+    const match = /postCtx≈(\d+)/.exec(obs);
+    assert.ok(match, "postCtx must be present:\n" + obs);
+    assert.equal(Number(match[1]), expectedPost, "postCtx must net against the running baseline");
+});
+
+test("#4228 SD1: the model-tool lane (no roundBefore) keeps the #1911 gross-over-view formula byte-identical", () => {
+    const msgs = Array.from({ length: 9 }, (_, i) => textMsg(`raw_${i + 1}`, i % 2 === 0 ? "user" : "assistant", "x".repeat(5000)));
+    const ctx = withRefs(makeCtx(msgs, { preserveRecentMessages: 2, preserveRecentTokens: 0 }));
+    ctx.session.stats.lastInputTokens = 100000;
+    applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: "m00004", summary: "TAIL-TEST-SUMMARY-PAYLOAD-LONG-ENOUGH-FOR-THE-KERNEL-MIN-LENGTH-CHECK" }] }), ctx);
+    const obs = ctx.logs.find((line) => line.includes("[acp-compress-obs]"));
+    assert.ok(obs, "obs line must be logged:\n" + ctx.logs.join("\n"));
+    assert.ok(!obs.includes("(round)"), "model-tool lane must not carry the round marker:\n" + obs);
+    const viewTokens = ctx.messages.reduce((sum, message) => sum + countMessageTokens(message), 0);
+    const gross = ctx.session.lastCompress?.tokensCompressed ?? 0;
+    const match = /postCtx≈(\d+)/.exec(obs);
+    assert.ok(match, "postCtx must be present:\n" + obs);
+    assert.equal(Number(match[1]), Math.max(0, viewTokens - gross), "legacy postCtx must stay gross-over-view");
+    assert.ok(obs.includes(`/${viewTokens} tok`), "legacy ratio denominator must be the full view:\n" + obs);
+});

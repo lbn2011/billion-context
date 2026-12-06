@@ -1,0 +1,195 @@
+name: Recovery controls (supplemental)
+
+# A new branch-local workflow needs a push trigger; no default-branch dispatch.
+# Diagnostic evidence only: this is not the normal CI matrix or a release gate.
+on:
+  push:
+    branches: ['validation/recovery-*']
+
+permissions:
+  contents: read
+
+jobs:
+  controls:
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/validation/recovery-') }}
+    name: Recovery controls (${{ matrix.profile }}, Node 22)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [preflight-nine, callers-nine]
+    env:
+      BILI_STORAGE_UNIFIED: legacy
+      BILI_MESSAGE_TIMESTAMPS: '0'
+      BILI_PERF_TELEMETRY: '0'
+      ACP_TEST_CLAUDE_NATIVE: '1'
+      PROBE_LOG_DIR: ${{ runner.temp }}/recovery-probes
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Record actual checkout and source objects
+        env:
+          EVENT_SHA: ${{ github.sha }}
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$PROBE_LOG_DIR"
+          {
+            printf 'profile=%s\nevent_sha=%s\n' "$PROFILE" "$EVENT_SHA"
+            printf 'checkout_sha='; git rev-parse HEAD
+            printf 'checkout_tree='; git rev-parse 'HEAD^{tree}'
+            node --version
+            npm --version
+            git status --porcelain
+            git ls-files -s -- package.json package-lock.json \
+              kernel/package.json kernel/package-lock.json pi-subagents/package.json \
+              scripts/ci-pretest-cache.mjs scripts/test-suite-lock.mjs \
+              tests/preload-storage-baseline.mjs tests/test-sandbox-env.mjs \
+              tests/preload-test-env.mjs tests/preload-zone-slot.mjs scripts/live-files.mjs \
+              src/preflight.ts src/stream.ts src/session.ts src/persist.ts \
+              src/history-generations.ts src/storage/store.ts \
+              src/cache-ledger.ts src/codex-compact.ts src/decompress-shared.ts \
+              src/server/handle.ts src/server/prepare-responses.ts src/server/relay.ts \
+              src/loop/core.ts src/server/budget.ts src/config.ts \
+              tests/preflight-summary-length-budget.test.ts tests/compress-success-tail.test.ts \
+              tests/raw-body-walk-depth.test.ts tests/cache-seam-tools-change.test.ts \
+              tests/price-profile-stamp.test.ts tests/codex-compact-e2e.test.ts
+          } 2>&1 | tee "$PROBE_LOG_DIR/checkout.txt"
+          test "$(git rev-parse HEAD)" = "$EVENT_SHA"
+      - name: Install locked dependencies without prepare hooks
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts --no-fund --no-audit 2>&1 | tee "$PROBE_LOG_DIR/install.log"
+      - name: Build actual kernel and pi-subagents prerequisites
+        # Same pretest hook used by scripts/run-ci-tests.mjs in the main CI.
+        # Missing exports/declarations are real prerequisite failures, not stubbed.
+        run: |
+          set -euo pipefail
+          npm run pretest 2>&1 | tee "$PROBE_LOG_DIR/prerequisites.log"
+      - name: Run the fixed controls once
+        env:
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import resource
+          import shlex
+          import subprocess
+          import sys
+          import time
+
+          # Literal selections from the t108 report and t112 author handoff.
+          # There are no workflow inputs, shell fragments, retries or fallbacks.
+          profiles = {
+              'preflight-nine': (256, 'TERM', 2, [
+                  ('preflight-nine', 9,
+                   '#1775 summarizeRange prompt carries|#4228 SD1|#7013: (openai|anthropic|google|responses) prompt mass|#7090',
+                   ['tests/preflight-summary-length-budget.test.ts',
+                    'tests/compress-success-tail.test.ts',
+                    'tests/raw-body-walk-depth.test.ts']),
+              ]),
+              'callers-nine': (320, 'KILL', 0, [
+                  ('tools-four', 4, '#5466 production',
+                   ['tests/cache-seam-tools-change.test.ts']),
+                  ('pricing-two', 2, 'registry pricing is the default|absolute costPerMtok',
+                   ['tests/price-profile-stamp.test.ts']),
+                  ('codex-three', 3, '#4035', ['tests/codex-compact-e2e.test.ts']),
+              ]),
+          }
+          profile = os.environ['PROFILE']
+          heap, timeout_signal, kill_grace, groups = profiles[profile]
+          logs = Path(os.environ['PROBE_LOG_DIR'])
+          cpu = min(os.sched_getaffinity(0))
+          checkout = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+          # Match the main CI's preload chain, keeping the storage baseline first.
+          common = ['node', f'--max-old-space-size={heap}', '--max-semi-space-size=8',
+                    '--import', './tests/preload-storage-baseline.mjs',
+                    '--import', './tests/preload-test-env.mjs',
+                    '--import', './tests/preload-zone-slot.mjs', '--import', 'tsx',
+                    '--test', '--test-concurrency=1', '--test-reporter=tap']
+          env = os.environ.copy()
+          # Prevent an ambient runner option from changing the fixed Node argv.
+          env.pop('NODE_OPTIONS', None)
+          results = []
+
+          def cap_cpu():
+              resource.setrlimit(resource.RLIMIT_CPU, (20, 20))
+
+          for name, expected, pattern, files in groups:
+              timeout_args = ['timeout', f'--signal={timeout_signal}']
+              if kill_grace:
+                  timeout_args.append(f'--kill-after={kill_grace}s')
+              cmd = [*timeout_args, '30s', 'taskset', '-c', str(cpu), *common,
+                     '--test-name-pattern', pattern, *files]
+              record = {'profile': profile, 'group': name, 'source_sha': checkout,
+                        'selected_files': files, 'test_name_pattern': pattern,
+                        'expected_passes': expected, 'argv': cmd, 'cpu': cpu,
+                        'old_space_mib': heap, 'semi_space_mib': 8,
+                        'cpu_seconds_per_process': 20, 'wall_seconds': 30,
+                        'timeout_signal': timeout_signal, 'kill_grace_seconds': kill_grace}
+              print(f'BEGIN {name}: {shlex.join(cmd)}', flush=True)
+              started = time.monotonic()
+              with (logs / f'{name}.stdout.log').open('wb') as out, \
+                   (logs / f'{name}.stderr.log').open('wb') as err:
+                  proc = subprocess.Popen(cmd, stdout=out, stderr=err, env=env,
+                                          preexec_fn=cap_cpu)
+                  _, status, usage = os.wait4(proc.pid, 0)
+                  proc.returncode = os.waitstatus_to_exitcode(status)
+              record.update(exit_code=proc.returncode,
+                            elapsed_seconds=round(time.monotonic() - started, 6),
+                            user_cpu_seconds=usage.ru_utime,
+                            system_cpu_seconds=usage.ru_stime,
+                            max_child_rss_kib=usage.ru_maxrss)
+              stdout = (logs / f'{name}.stdout.log').read_text(errors='replace')
+              stderr = (logs / f'{name}.stderr.log').read_text(errors='replace')
+              print(f'--- {name} stdout ---\n{stdout}', flush=True)
+              print(f'--- {name} stderr ---\n{stderr}', file=sys.stderr, flush=True)
+              counts = {}
+              for key in ['tests', 'pass', 'fail', 'cancelled', 'skipped']:
+                  matches = re.findall(r'^# ' + key + r' (\d+)\s*$', stdout, re.MULTILINE)
+                  counts[key] = int(matches[-1]) if matches else None
+              record['tap_summary'] = counts
+              # A zero-match or incomplete run cannot masquerade as a green nine.
+              record['passed'] = (proc.returncode == 0 and counts['pass'] == expected
+                                  and counts['fail'] == 0 and counts['cancelled'] == 0)
+              (logs / f'{name}.result.json').write_text(json.dumps(record, indent=2) + '\n')
+              results.append(record)
+              print('END ' + json.dumps(record, sort_keys=True), flush=True)
+              # Continue to the next distinct group exactly once, even on failure.
+
+          summary = {'profile': profile, 'source_sha': checkout, 'expected_controls': 9,
+                     'all_groups_passed': all(r['passed'] for r in results), 'groups': results}
+          (logs / 'profile.result.json').write_text(json.dumps(summary, indent=2) + '\n')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
+              out.write(f'### Supplemental recovery controls: {profile}\n\n')
+              out.write(f'Actual source: `{checkout}`. Expected controls: 9.\n\n')
+              out.write('| Group | Child exit | Pass / expected | Fail | Wall seconds | Max child RSS KiB |\n')
+              out.write('|---|---:|---:|---:|---:|---:|\n')
+              for r in results:
+                  c = r['tap_summary']
+                  out.write(f"| {r['group']} | {r['exit_code']} | {c['pass']} / {r['expected_passes']} | {c['fail']} | {r['elapsed_seconds']} | {r['max_child_rss_kib']} |\n")
+              out.write('\nTargeted diagnostic only; not full CI, release, or production clearance.\n')
+          sys.exit(0 if summary['all_groups_passed'] else 1)
+          PY
+      - name: Preserve raw output and source receipts
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: recovery-probes-${{ matrix.profile }}-${{ github.sha }}
+          path: ${{ env.PROBE_LOG_DIR }}
+          if-no-files-found: warn
+          retention-days: 7
