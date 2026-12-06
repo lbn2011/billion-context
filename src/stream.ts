@@ -12,7 +12,7 @@ import { ONE_CALL_HINT } from "acp-kernel";
 import { adoptContentStore, contentStoreOf, ccrEnabled, drainPendingRetrievals, executeRetrieve, retrieveToolName } from "./store.js";
 import { recordThreadTail } from "./server/thread-tracking.js";
 import { peekStoredTailView } from "./persist.js";
-import { imagePlaceholdersForSummary } from "./image-note.js";
+import { foldedImageFooter, imagePlaceholderNotesForSummary } from "./image-note.js";
 import { containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, stripAcpTags } from "./loop/tag-echo-filter.js";
 import { maxShrinkPerCompress } from "./fetch-util.js";
 import { compressResult, toolFail, type ProxyToolResult } from "./proxy-tool-result.js";
@@ -1700,14 +1700,14 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                         if (!messagesById.has(message.id)) messagesById.set(message.id, message);
                     }
                 }
-                const notes: string[] = [];
+                const notes: ReturnType<typeof imagePlaceholderNotesForSummary> = [];
                 for (const id of b.directMessageIds) {
                     const m = messagesById.get(id);
                     if (!m) continue;
-                    notes.push(...imagePlaceholdersForSummary(m, byRaw?.[id]));
+                    notes.push(...imagePlaceholderNotesForSummary(m, byRaw?.[id]));
                 }
                 if (notes.length > 0) {
-                    b.summary = `${b.summary}\n\n[folded images: ${notes.join(" ")} — decompress({ imageRef }) restores pixels]`;
+                    b.summary = `${b.summary}\n\n${foldedImageFooter(notes)}`;
                 }
             }
         }
@@ -1939,7 +1939,8 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             // failure under a substrate-destroyed streak must still hand the
             // model its recovery step (#2432), even when THIS round's kernel
             // error names no cause.
-            const armedDetail = trackLoop ? compressBreakerDetail(ctx.session) : undefined;
+            // #7762: preserve length-repair advice even under another armed cause.
+            const armedDetail = trackLoop && !SUMMARY_LENGTH_FAIL_RE.test(errs) ? compressBreakerDetail(ctx.session) : undefined;
             if (armedDetail !== undefined && armedDetail.n > COMPRESS_LOOP_THRESHOLD && !armedDetail.cause?.startsWith("substrate-destruction")) {
                 ctx.log(`[acp-proxy: gate-rejected receipt collapsed to short refusal (breaker armed, n=${armedDetail.n}, ${gateReason})`);
                 return compressResult(armedGateRefusalReceipt(armedDetail.n, armedDetail.decayMinutes), "refused", 0, gateReason);

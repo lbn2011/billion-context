@@ -430,6 +430,12 @@ const CONTEXT_OVERFLOW_PATTERNS: RegExp[] = [
     // ("Range of input length should be [1, 1000000]"), with no token or length
     // subject phrase: unlisted here, the 400 is not an overflow and nothing arms.
     /range of input length should be \[/i,
+    // #7709: require an input subject and an exceed relation, so channel rate
+    // or concurrency ceilings alone do not arm token-space recovery.
+    /\b(?:input|prompt|request|total)\b[^。；;！!\n]{0,80}?\b(?:exceeds?|above)\b[^。；;！!\n]{0,16}\bchannel['’]?s?['’]?\s*max(?:imum)?\b[^。；;！!\n]{0,16}(?:limit|tokens?)/i,
+    // #6122: recognize the native gate's existing oversize refusal contract.
+    // Its prose pricing floor is not a learnable window; compaction stays dark.
+    /bili_gate_oversize_refusal/i,
 ];
 
 function toTokenNumber(s: string): number | undefined {
@@ -459,6 +465,9 @@ function parseOverflowWindow(text: string): number | undefined {
     // DashScope: "Range of input length should be [1, 1000000]" — the upper
     // bound is the input ceiling; the lower bound is not a window.
     m = text.match(/range of input length should be \[\s*\d[\d,]*\s*,\s*(\d[\d,]*)\s*\]/i);
+    if (m) return toTokenNumber(m[1]);
+    // #7709: the channel ceiling is distinct from the rejected input count.
+    m = text.match(/channel['’]?s?['’]?\s*max(?:imum)?\b[^。；;！!\n]{0,16}(?:limit|tokens?)\s*(?:of|is|:|：)?\s*\(?(\d[\d,]*)/i);
     if (m) return toTokenNumber(m[1]);
     m =
         text.match(/maximum context length is (\d[\d,]*)/i) ??
@@ -515,6 +524,11 @@ function parseOverflowCounts(text: string): { total?: number; messages?: number;
     for (const mm of text.matchAll(/(?:请求|输入)([^。；;！!\n]{0,12}?)(\d[\d,]*)\s*(?:个\s*)?tokens?\s*[，,]?\s*(?:超过|超出|超限)/gi)) {
         const n = toTokenNumber(mm[2]);
         if (n !== undefined && !/(?:支持|最大|上限|限制|允许)/.test(mm[1])) return { total: n, messages: n };
+    }
+    // #7709: only a count immediately before the exceed verb is input evidence.
+    for (const mm of text.matchAll(/(?:input|prompt|request|total)\s+(?:tokens?|length|count)\s*\(?(\d[\d,]*)\s*\)?\s*(?:个\s*)?(?:tokens?\s*)?[，,]?\s*exceeds/gi)) {
+        const n = toTokenNumber(mm[1]);
+        if (n !== undefined) return { total: n, messages: n };
     }
     return {};
 }

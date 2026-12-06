@@ -77,18 +77,38 @@ test("#7762: three over-long summaries never arm the compress loop breaker", () 
     assert.equal(ctx.session.metadata["compressFailStreak"], undefined, "length failures must not create a breaker streak");
 });
 
-test("#7762: a length failure while armed by another cause keeps its fix path", () => {
+test("#7762: an unarmed length failure preserves an existing semantic-failure streak and advice", () => {
     const ctx = makeCtx(fixture());
-    // Arm the breaker with genuine semantic failures ("too small").
-    for (let i = 0; i < 3; i++) {
-        // A single 3000-char message is under minCompressRange (5000).
-        const out = applyRanges(parseCompressInput(compressArgs(`m0000${i + 1}`, `m0000${i + 1}`)), ctx);
+    for (let i = 0; i < 2; i++) {
+        const out = applyRanges(parseCompressInput(compressArgs(`m0000${i + 1}`, `m0000${i + 1}`, "A short summary.")), ctx);
         assert.match(out.text, /too small/);
     }
-    const armed = ctx.session.metadata["compressFailStreak"] as { n: number } | undefined;
-    assert.ok(armed && armed.n >= 3, "the semantic failures armed the breaker");
+    const streakBefore = { ...(ctx.session.metadata["compressFailStreak"] as { n: number; lastAt: number }) };
+    assert.equal(streakBefore.n, 2);
     const out = applyRanges(parseCompressInput(compressArgs("m00001", "m00004", OVERLONG)), ctx);
     assert.match(out.text, /Summary too long/);
     assert.match(out.text, /summaryMaxChars/);
-    assert.doesNotMatch(out.text, /STOP calling compress now/);
+    assert.doesNotMatch(out.text, /COMPRESS CIRCUIT BREAKER|STOP calling compress now/);
+    assert.deepEqual(ctx.session.metadata["compressFailStreak"], streakBefore, "length advice must not change the count, cause, or cooldown");
+});
+
+// User policy: #7418 terminal entry refusal takes precedence once another cause arms the breaker.
+test("#7762/#7418: already armed by another cause refuses before length validation", () => {
+    const ctx = makeCtx(fixture());
+    for (let i = 0; i < 3; i++) {
+        const out = applyRanges(parseCompressInput(compressArgs(`m0000${i + 1}`, `m0000${i + 1}`, "A short summary.")), ctx);
+        assert.match(out.text, /too small/);
+    }
+    const streakBefore = { ...(ctx.session.metadata["compressFailStreak"] as { n: number; lastAt: number }) };
+    assert.equal(streakBefore.n, 3, "genuine semantic failures arm at the threshold");
+    const stateBefore = JSON.stringify(ctx.session.state);
+    const out = applyRanges(parseCompressInput(compressArgs("m00001", "m00004", OVERLONG)), ctx);
+    assert.equal(out.outcome, "refused");
+    assert.equal(out.reason, "breaker-armed");
+    assert.equal(out.blocksCreated, 0);
+    assert.match(out.text, /circuit breaker is armed \(3 consecutive failures/);
+    assert.match(out.text, /BLOCKED before execution/);
+    assert.doesNotMatch(out.text, /Summary too long|summaryMaxChars/);
+    assert.deepEqual(ctx.session.metadata["compressFailStreak"], streakBefore, "entry refusal must not extend the count or cooldown");
+    assert.equal(JSON.stringify(ctx.session.state), stateBefore, "entry refusal must not execute a fold");
 });

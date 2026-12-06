@@ -350,6 +350,7 @@ test("#7709: channel throttle phrasings stay dark (not an overflow)", () => {
         false,
     );
     assert.equal(inspectContextOverflow(400, '{"error":{"message":"channel frequency limit reached"}}').isOverflow, false);
+    assert.equal(inspectContextOverflow(400, '{"error":{"message":"channel max limit (200) reached for channel 7, please retry later"}}').isOverflow, false);
     assert.equal(
         inspectContextOverflow(429, '{"error":{"message":"channel max limit exceeded, please retry after 60s"}}').isOverflow,
         false,
