@@ -1,24 +1,15 @@
-import type { CompressionBlock, MessageRefMap } from "acp-kernel";
+import type { CompressionBlock, MessageContentStore, MessageRefMap } from "acp-kernel";
 import type { BlockContent, Session } from "./session.js";
-
-/** Read-only compatibility payload for archives written before CCR retirement.
- * Live sessions use the message ledger and block originals; this shape never
- * restores the removed kernel content-store pipeline. */
-type ArchivedContentStore = {
-    version: 1;
-    byRef: Record<string, { hash: string; rawId: string; [key: string]: unknown }>;
-    byHash: Record<string, string>;
-};
 
 /** Metadata key holding the durable, append-only index of closed history
  *  generations. Payloads (blocks / originals / refs / raw messages / the CCR
  *  slice) live in a separate sidecar envelope so the session record stays
  *  small and the archive survives a restart without being re-materialized
  *  into live state. */
-const HISTORY_GENERATIONS_KEY = "historyGenerations";
-const HISTORY_GENERATIONS_VERSION = 1;
+export const HISTORY_GENERATIONS_KEY = "historyGenerations";
+export const HISTORY_GENERATIONS_VERSION = 1;
 
-type HistoryGenerationMeta = {
+export type HistoryGenerationMeta = {
     generation: number;
     id: string;
     at: number;
@@ -39,10 +30,10 @@ export type HistoryGeneration = HistoryGenerationMeta & {
     blockContents: Record<string, BlockContent>;
     messageRefs: MessageRefMap;
     messages: unknown[];
-    contentStore?: ArchivedContentStore;
+    contentStore?: MessageContentStore;
 };
 
-type HistoryArchive = {
+export type HistoryArchive = {
     version: typeof HISTORY_GENERATIONS_VERSION;
     sessionId: string;
     generations: HistoryGeneration[];
@@ -53,7 +44,7 @@ type HistoryCloseInput = {
     source?: string;
     checkpointId?: string;
     messages?: readonly unknown[];
-    contentStore?: ArchivedContentStore | null;
+    contentStore?: MessageContentStore | null;
     now?: number;
 };
 
@@ -78,7 +69,7 @@ function blockIdNumber(blockId: string): number {
     return m ? Number(m[1]) : 0;
 }
 
-function maxBlockIdNumber(blocks: readonly CompressionBlock[]): number {
+export function maxBlockIdNumber(blocks: readonly CompressionBlock[]): number {
     let max = 0;
     for (const b of blocks) max = Math.max(max, blockIdNumber(b.blockId));
     return max;
@@ -118,7 +109,7 @@ function indexToRef(index: number): string {
     return `m${String(index).padStart(5, "0")}`;
 }
 
-function buildHistoryGeneration(
+export function buildHistoryGeneration(
     session: Session,
     input: HistoryCloseInput,
 ): HistoryGeneration | null {
@@ -186,17 +177,17 @@ export function metaOf(gen: HistoryGeneration): HistoryGenerationMeta {
  *  generation ever assigned, plus entries whose number is below its ceiling
  *  (dead/pruned refs still cited by old summaries). */
 export function generationContentStore(
-    store: ArchivedContentStore | null | undefined,
+    store: MessageContentStore | null | undefined,
     map: MessageRefMap,
     maxRefIndex: number,
-): ArchivedContentStore | undefined {
+): MessageContentStore | undefined {
     if (!store) return undefined;
     const wanted = new Set<string>(Object.keys(map.byRef));
     for (const ref of Object.keys(store.byRef)) {
         if (refIndex(ref) > 0 && refIndex(ref) <= maxRefIndex) wanted.add(ref);
     }
-    const byRef: ArchivedContentStore["byRef"] = {};
-    const byHash: ArchivedContentStore["byHash"] = {};
+    const byRef: MessageContentStore["byRef"] = {};
+    const byHash: MessageContentStore["byHash"] = {};
     for (const [ref, entry] of Object.entries(store.byRef)) {
         if (!wanted.has(ref)) continue;
         byRef[ref] = { ...entry };
@@ -206,7 +197,7 @@ export function generationContentStore(
     return Object.keys(byRef).length > 0 ? { version: 1, byHash, byRef } : undefined;
 }
 
-type FoundArchivedBlock = { generation: HistoryGeneration; block: CompressionBlock };
+export type FoundArchivedBlock = { generation: HistoryGeneration; block: CompressionBlock };
 type FoundArchivedRef = { generation: HistoryGeneration; text: string };
 
 export function findArchivedBlock(generations: readonly HistoryGeneration[], blockId: string): FoundArchivedBlock | null {
@@ -251,7 +242,7 @@ export function archivedBlockHeader(found: FoundArchivedBlock): string {
     return `[Block ${found.block.blockId} content — read-only from history generation ${gen.generation} (${gen.cause}, closed ${when})]`;
 }
 
-function archivedStoredText(gen: HistoryGeneration, ref: string): string | null {
+export function archivedStoredText(gen: HistoryGeneration, ref: string): string | null {
     const entry = gen.contentStore?.byRef[ref];
     if (!entry) return null;
     const text = gen.contentStore?.byHash[entry.hash];

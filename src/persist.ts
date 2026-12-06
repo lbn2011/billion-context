@@ -34,12 +34,13 @@ import { VERSION } from "./version.js";
 import { createStorageCodec, parseEncryptionKey } from "./encrypt.js";
 import { PersistEpermAlert } from "./persist-eperm.js";
 import { createInitialState, defaultCountTokens, prune, type CompressionState, type CoreMessage, type MessageContentStore } from "acp-kernel";
-import { markDirty } from "./session.js";
+import { markDirty, publishedBlockCitationOwners } from "./session.js";
 import { validCostUsd } from "./billing.js";
 import { mergeState } from "./state-hydration.js";
-import { restampRefsToLedger, restampContentStore } from "acp-kernel";
+import { BLOCKED_REF, restampRefsToLedger, restampContentStore } from "acp-kernel";
 import { LazyBlockContents, invalidateResidentWeight, isDroppedContentStore, isDroppedMetadata, lazyContentStore, lazyMetadata, peekSession, sessionWeight } from "./session.js";
 import type { Session, BlockContent, BlockView } from "./session.js";
+import { HISTORY_GENERATIONS_VERSION, type HistoryArchive } from "./history-generations.js";
 import { orphanContents, resolveStorageMode, UnifiedShadow, hadIntegrityQuickCheckFailure, type StorageMode } from "./storage/shadow.js";
 import { noteColdLoad } from "./attach-heartbeat.js";
 import { resolveBackendName } from "./storage/backend.js";
@@ -353,6 +354,15 @@ function durableWriteFile(file: string, data: Buffer | string, mode?: number): v
 export function contentStoreRelPathFor(id: string, protocol?: string, upstreamOrigin?: string): string {
     const base = relPathFor(id, protocol, upstreamOrigin);
     return base.slice(0, -".json".length) + ".content-store.json";
+}
+
+/** Read-only history generations: closed ACP state + verbatim originals,
+ *  one envelope per session next to the live content store. Written only when
+ *  a compaction boundary closes a generation; never read on the hot path
+ *  (the metadata index gates it). */
+function historyGenerationsRelPathFor(id: string, protocol?: string, upstreamOrigin?: string): string {
+    const base = contentStoreRelPathFor(id, protocol, upstreamOrigin);
+    return base.slice(0, -".content-store.json".length) + ".history-generations.json";
 }
 
 /** #1937: true when a walked FILENAME is the canonical (or legacy flat /
@@ -774,7 +784,7 @@ export class SessionStore {
             // scan from parsing each one and warning "skipping invalid record"
             // per file (hundreds of warns per start at multi-relay scale). Same
             // suffix predicate the GC (#1180) and web walkers already use.
-            foreignFile: (file) => path.basename(file).endsWith(".content-store.json"),
+            foreignFile: (file) => (path.basename(file).endsWith(".content-store.json") || path.basename(file).endsWith(".history-generations.json")),
         });
     }
 
@@ -787,6 +797,75 @@ export class SessionStore {
             contentStoreRelPathFor(session.id, session.meta.protocol, session.meta.upstreamOrigin),
             contentStoreRelPathFor(session.id),
         ]);
+    }
+
+    /** Closed history generations for a live session (see
+     *  historyGenerationsRelPathFor). Malformed/unreadable envelopes degrade to
+     *  null: archive loss must never wedge the tool path. */
+    loadHistoryGenerations(session: Session): HistoryArchive | null {
+        for (const rel of [
+            historyGenerationsRelPathFor(session.id, session.meta.protocol, session.meta.upstreamOrigin),
+            historyGenerationsRelPathFor(session.id),
+        ]) {
+            const abs = path.join(this.sessionsDir, rel);
+            if (!existsSync(abs)) continue;
+            try {
+                const text = this.readCodec.decode(readFileSync(abs));
+                const parsed = JSON.parse(text) as HistoryArchive;
+                if (parsed && parsed.version === HISTORY_GENERATIONS_VERSION
+                    && typeof parsed.sessionId === "string"
+                    && Array.isArray(parsed.generations)) {
+                    return parsed;
+                }
+                throw new Error("malformed history-generations envelope");
+            } catch (err) {
+                this.log("warn", `[persist] history generations for ${session.id} unreadable (${rel}): ${err instanceof Error ? err.message : String(err)}`);
+                return null;
+            }
+        }
+        return null;
+    }
+
+    hasHistoryGenerations(session: Session): boolean {
+        return this.historyGenerationsStat(session) !== null;
+    }
+
+    /** Cheap identity of the on-disk sidecar. Consumers cache the decoded
+     *  archive; keying that cache on the file's size+mtime means a rewrite by
+     *  another process (or a partially visible rename) never serves stale
+     *  payload just because the metadata index looks unchanged. */
+    historyGenerationsStat(session: Session): { size: number; mtimeMs: number } | null {
+        for (const rel of [
+            historyGenerationsRelPathFor(session.id, session.meta.protocol, session.meta.upstreamOrigin),
+            historyGenerationsRelPathFor(session.id),
+        ]) {
+            try {
+                const stat = statSync(path.join(this.sessionsDir, rel));
+                return { size: stat.size, mtimeMs: stat.mtimeMs };
+            } catch { /* try the next candidate */ }
+        }
+        return null;
+    }
+
+    /** Atomic, fsynced append-store write. Payload-first: callers persist the
+     *  archive BEFORE the session record advertises it, so a crash can only
+     *  leave an unindexed (recoverable) generation, never a dangling index. */
+    saveHistoryGenerations(session: Session, archive: HistoryArchive): boolean {
+        if (!this.enabled) return false;
+        const rel = historyGenerationsRelPathFor(session.id, session.meta.protocol, session.meta.upstreamOrigin);
+        const abs = path.join(this.sessionsDir, rel);
+        const tmp = path.join(path.dirname(abs), `.tmp-${path.basename(abs, ".json")}-${process.pid}-${this.tmpSeq++}`);
+        try {
+            mkdirSync(path.dirname(abs), { recursive: true });
+            const text = JSON.stringify(archive);
+            durableWriteFile(tmp, this.codec ? this.codec.encode(text) : text, 0o600);
+            renameSync(tmp, abs);
+            return true;
+        } catch (err) {
+            try { rmSync(tmp, { force: true }); } catch { /* best-effort: swept at next boot */ }
+            this.log("warn", `[persist] history-generations write failed for ${session.id}: ${err instanceof Error ? err.message : String(err)}`);
+            return false;
+        }
     }
 
     /** Id+meta variant for replica freeze/restore (#2671 review 6): the
@@ -1000,7 +1079,7 @@ export class SessionStore {
         const files = await walkJsonFiles(this.sessionsDir);
         for (const file of files) {
             const base = path.basename(file);
-            if (base.endsWith(".content-store.json")) continue; // CCR companions are not sessions (foreignFile parity)
+            if ((base.endsWith(".content-store.json") || base.endsWith(".history-generations.json"))) continue; // CCR companions are not sessions (foreignFile parity)
             let raw: unknown;
             try {
                 const bytes = readFileSync(file);
@@ -1114,7 +1193,7 @@ export class SessionStore {
             const rootFiles: string[] = [];
             filesByRoot.set(root, rootFiles);
             for (const file of files) {
-                if (path.basename(file).endsWith(".content-store.json")) continue;
+                if ((path.basename(file).endsWith(".content-store.json") || path.basename(file).endsWith(".history-generations.json"))) continue;
                 this.diskFiles.push(file);
                 rootFiles.push(file);
             }
@@ -1679,6 +1758,7 @@ export class SessionStore {
             await rm(path.join(this.sessionsDir, rel), { force: true }).catch(() => {});
             if (rel.endsWith(".json") && !rel.endsWith(".fb.json")) {
                 await rm(path.join(this.sessionsDir, `${rel.slice(0, -".json".length)}.content-store.json`), { force: true }).catch(() => {});
+                await rm(path.join(this.sessionsDir, `${rel.slice(0, -".json".length)}.history-generations.json`), { force: true }).catch(() => {});
             }
         }
     }
@@ -1805,7 +1885,7 @@ export class SessionStore {
         const suffix = `_${path.basename(relPathFor(id))}`;
         for (const file of this.diskFiles) {
             const base = path.basename(file);
-            if (base.endsWith(".content-store.json")) continue;
+            if ((base.endsWith(".content-store.json") || base.endsWith(".history-generations.json"))) continue;
             if (path.dirname(file) !== dir || !logicalFor(base).endsWith(suffix)) continue;
             candidates.add(file);
         }
@@ -2152,6 +2232,19 @@ export class SessionStore {
         try {
             const seqByRawId = this.unifiedSeqByRaw(session.id);
             if (seqByRawId === null || seqByRawId.size === 0) return;
+            // Check the frozen views only if a ledger row would actually move.
+            // Keep both the printed citation and its slot: another row could
+            // otherwise displace the owner even if its own move was omitted.
+            const ledgerRows = seqByRawId.size;
+            let published: ReturnType<typeof publishedBlockCitationOwners> | undefined;
+            for (const [raw, seq] of seqByRawId) {
+                const target = "m" + String(seq + 1).padStart(5, "0");
+                const current = state.messageRefs.byRaw[raw];
+                if (current === undefined || current === BLOCKED_REF || current === target) continue;
+                published ??= publishedBlockCitationOwners(session, this);
+                const occupant = state.messageRefs.byRef[target];
+                if (published.owners.has(raw) || (occupant !== undefined && published.owners.has(occupant))) seqByRawId.delete(raw);
+            }
             const outcome = restampRefsToLedger(state, seqByRawId);
             // #4733: the ref restamp alone leaves the CCR content store keyed by
             // store-time refs — a stored original would sit under a number the
@@ -2202,6 +2295,7 @@ export class SessionStore {
                 }
             }
             state.refLedgerAligned = true;
+            if (seqByRawId.size < ledgerRows && published?.allVerified) session.metadata.foldedCitationsPreserved = true;
             this.log("info", `[persist] ledger-aligned refs for ${session.id}: kept=${outcome.kept} restamped=${outcome.restamped} rehomed=${outcome.rehomed} blocked=${outcome.blocked} superseded=${outcome.superseded.size} (#4316 PR3/3)`);
             this.scheduleSave(session);
         } catch (err) {
@@ -4297,61 +4391,6 @@ export class SessionStore {
         return false;
     }
 
-    /** #4788 phase 2 (owner decision 2026-10-31, discussion #3916-E): the CCR
-     *  content store folds away too — by the time this runs its last growth has
-     *  provably landed (durableRevision gate above + contentStoreDirty veto,
-     *  because adoptContentStore marks dirty exactly when refs appear), so the
-     *  non-empty originals live in the unified ccr mirror and/or the
-     *  .content-store.json sidecar (payload-first write order, #2674). The proxy
-     *  is never undefined while held: saveContentStore, the ingest's ccr_json /
-     *  ccr_entries, fork records and publicSnapshotStoredRefs all see the full
-     *  set transparently — only RAM goes quiet, one narrow read per burst.
-     *  BILI_SESSION_CONTENT_STORE_PIN restores the previous always-resident
-     *  behavior for operators who want it. */
-    private dropResidentContentStore(session: Session): void {
-        // #5805: index-only saves leave the envelope stale; the lazy CCR
-        // loader would restore from the unified mirror at a full read cost
-        // while the resident set is already the freshest copy.
-        if (this.writerOffActive() || session.inFlight > 0 || !this.enabled) return;
-        if (isDroppedContentStore(session.contentStore)) return;
-        if (session.contentStoreDirty) return; // unsaved growth stays resident until its own save settles
-        if (contentStorePinned()) return;     // owner escape hatch
-        const store = session.contentStore;
-        if (!store || Object.keys(store.byRef).length === 0) return; // nothing to fold
-        const meta = session.meta ?? undefined;
-        if (!this.contentStoreLanded(session.id, meta)) {
-            // No provably-landed copy on disk — folding would make the next
-            // touch throw where a resident set still exists. Fork children are
-            // the canonical case: their store rides in the ENVELOPE's
-            // forkContentStore with no sidecar of their own; staying resident
-            // costs a few KB at fork time. The lazy loader below has exactly
-            // these two sources, so prove one of them before dropping RAM.
-            return;
-        }
-        session.contentStore = lazyContentStore(session.id, (id) =>
-            this.unifiedCcrFor(id)
-            ?? this.contentStoreById(id, { protocol: meta?.protocol, upstreamOrigin: meta?.upstreamOrigin }));
-    }
-
-    /** #4788 phase 2, landing proof for dropResidentContentStore: mirrors the
-     *  lazy loader's candidate set (unified ccr mirror first, then the same
-     *  sidecar paths readContentStoreRels probes) and answers "will the next
-     *  touch find data?" WITHOUT parsing — the mirror read is one narrow index
-     *  fetch, the rest is pure existence checks. Conservative by design: any
-     *  uncertainty keeps the store resident. */
-    private contentStoreLanded(id: string, meta?: { protocol?: string; upstreamOrigin?: string } | null): boolean {
-        if (this.unifiedCcrFor(id) !== null) return true;
-        // Same candidate set the lazy loader probes (candidateContentStorePaths);
-        // existence checks only, no parsing.
-        for (const p of this.candidateContentStorePaths(id, [
-            contentStoreRelPathFor(id, meta?.protocol, meta?.upstreamOrigin),
-            contentStoreRelPathFor(id),
-        ])) {
-            try { if (existsSync(p)) return true; } catch { /* probe only */ }
-        }
-        return false;
-    }
-
     /** #5188: recover a sidecar whose FIRST synchronous open died on a
      *  transient OS error (fd exhaustion under test/CI load, momentary
      *  disk-full, a spike of EBUSY). Before this, one failure at
@@ -5280,7 +5319,17 @@ export function kvStore(): SessionStore | null {
 }
 
 
-// integration/final: restored from the merged branch that owned it.
+interface LegacyMigrateSessionResult {
+    id: string;
+    /** Representative state file (relative to the sessions dir) for this id. */
+    file: string;
+    status: "imported" | "indexed" | "drifted" | "failed" | "planned";
+    reason?: string;
+    /** Same-id route files that were NOT used as representative (left untouched). */
+    alternates?: number;
+    decodedBytes?: number;
+}
+
 export interface LegacyMigrateReport {
     scannedFiles: number;
     results: LegacyMigrateSessionResult[];

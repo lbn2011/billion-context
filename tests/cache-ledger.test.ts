@@ -500,6 +500,12 @@ test("registry-stamped sessions price fold economics in real money (#2478)", () 
     // session: grossSaved 8000+900=8900, netTokens 8900−0−1100=7800).
     assert.match(text, /gross saved ≈ \$0\.00 \(8900 tok\) · one-time cost ≈ \$0\.01 \(re-pay premium \+ summary output\) → net ≈ -\$0\.01 \(7800 tok\)/);
     assert.match(text, /verdict: 0 paid back · 2 not paid back · 0 unobserved/);
+    assert.equal(text.slice(text.indexOf("PRICED ECONOMICS")).split("\n\n")[0], [
+        "PRICED ECONOMICS (models.dev anthropic/claude-sonnet-4-5 @ in $3.00 · read $0.30 · out $15.0 per Mtok)",
+        "  gross saved ≈ $0.00 (8900 tok) · one-time cost ≈ $0.01 (re-pay premium + summary output) → net ≈ -$0.01 (7800 tok)",
+        "  verdict: 0 paid back · 2 not paid back · 0 unobserved",
+        "  list-price estimate (models.dev / configured ratios) — not an actual billing statement",
+    ].join("\n"));
     assert.ok(
         text.indexOf("PRICED ECONOMICS") > text.indexOf("FOLD ECONOMICS"),
         "priced section follows the token-denominated FOLD ECONOMICS block",

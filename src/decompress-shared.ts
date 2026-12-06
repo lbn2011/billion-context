@@ -15,6 +15,7 @@ import {
     type CoreMessage,
     type InlineRestoreResult,
     type SearchDoc,
+    type SearchResult,
 } from "acp-kernel";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
@@ -30,7 +31,7 @@ import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
 import { describeRestorable } from "./image-restore.js";
 import { supersededRefRejection } from "./superseded-refs.js";
 import { historyGenerationsOf } from "./session.js";
-import { findArchivedBlock } from "./history-generations.js";
+import { archivedBlockHeader, archivedStoredText, refIndex, findArchivedBlock, type FoundArchivedBlock } from "./history-generations.js";
 import { readGenerationBoundary } from "./generation-boundary.js";
 import { HistoryGeneration } from "./history-generations.js";
 import { archivedMessageHits } from "./history-generations.js";
@@ -193,6 +194,84 @@ function autoSpillReceipt(header: string, body: string, fileTag: string): ProxyT
  *    the block summary. */
 /** A decompress call asks for a range restore only when at least one range
  *  field carries a non-blank value (#1712). */
+function deliverArchived(ctx: ProxyToolCtx, args: Record<string, unknown>, header: string, body: string, hint: string): ProxyToolResult {
+    const toFileOut = toFilePointer(args, ctx, header, body);
+    if (toFileOut !== null) return toFileOut;
+    if (body.length > 10000) {
+        const safe = hint.replace(/[^a-zA-Z0-9_-]/g, "-");
+        const outPath = join(tmpdir(), `acp-decompress-${safe}-${Date.now()}.txt`);
+        try {
+            mkdirSync(dirname(outPath), { recursive: true });
+            writeFileSync(outPath, body, { encoding: "utf8", mode: 0o600 });
+            trackedTempFiles.push({ path: outPath, mtimeMs: Date.now() });
+            reapTempFiles();
+            return toolOk(`${header}\nContent (${body.length} chars) written to: ${outPath}\nUse the read tool to access it.`);
+        } catch (e) {
+            return exportFailureReceipt(outPath, e, body);
+        }
+    }
+    return toolOk(`${header}\n${body}`);
+}
+
+
+function restoreArchivedBlock(
+    args: Record<string, unknown>,
+    ctx: ProxyToolCtx,
+    found: FoundArchivedBlock,
+    full: boolean,
+): ProxyToolResult {
+    const view = archivedBlockView(found, full);
+    const header = `${archivedBlockHeader(found)}${full ? " — full" : ""}`;
+    if (!view) {
+        return toolFail(`[decompress FAILED: block ${found.block.blockId} is archived in history generation ${found.generation.generation} but its original content was not captured (summary only): ${found.block.summary.slice(0, 400)}]`);
+    }
+    return deliverArchived(ctx, args, header, view.body, `${found.block.blockId}-g${found.generation.generation}`);
+}
+
+
+function restoreArchivedRange(
+    args: Record<string, unknown>,
+    ctx: ProxyToolCtx,
+    generations: readonly HistoryGeneration[],
+): ProxyToolResult | null {
+    const startRaw = typeof args.startId === "string" ? args.startId.trim() : "";
+    const endRaw = typeof args.endId === "string" ? args.endId.trim() : "";
+    if (!startRaw || !endRaw) return null;
+    const sb = parseBoundary(startRaw);
+    const eb = parseBoundary(endRaw);
+    if (!sb || sb.kind !== "message" || !eb || eb.kind !== "message") return null;
+    if (sb.numericId > eb.numericId) return toolFail(`[decompress FAILED: startId ${startRaw} is after endId ${endRaw} — swap them]`);
+    const byRef = new Map<string, { text: string; role: string; generation: number }>();
+    for (const gen of generations) {
+        for (const hit of archivedMessageHits([gen])) {
+            const idx = refIndex(hit.ref);
+            if (idx < sb.numericId || idx > eb.numericId) continue;
+            const current = byRef.get(hit.ref);
+            if (!current || hit.generation > current.generation) byRef.set(hit.ref, { text: hit.text, role: hit.role, generation: hit.generation });
+        }
+    }
+    for (const gen of generations) {
+        for (let idx = sb.numericId; idx <= eb.numericId; idx += 1) {
+            const ref = `m${String(idx).padStart(5, "0")}`;
+            if (byRef.has(ref)) continue;
+            if (idx > gen.maxRefIndex && !gen.messageRefs.byRef[ref]) continue;
+            const text = archivedStoredText(gen, ref);
+            if (text === null) continue;
+            byRef.set(ref, { text, role: "stored", generation: gen.generation });
+        }
+    }
+    if (byRef.size === 0) {
+        return toolFail(`[decompress FAILED: ${startRaw}–${endRaw} is not covered by any live block or closed history generation — nothing to restore for that span]`);
+    }
+    const parts = [...byRef.entries()]
+        .sort((a, b) => refIndex(a[0]) - refIndex(b[0]))
+        .map(([ref, hit]) => `${ref} (${hit.role}, generation ${hit.generation})\n${hit.text}`);
+    const generation = Math.max(...[...byRef.values()].map((v) => v.generation));
+    const header = `[History generation ${generation} — ${startRaw}–${endRaw} — ${parts.length} item(s), read-only]`;
+    return deliverArchived(ctx, args, header, parts.join("\n\n"), `range-g${generation}`);
+}
+
+
 function hasRangeArgs(args: Record<string, unknown>): boolean {
     const start = typeof args.startId === "string" ? args.startId.trim() : "";
     const end = typeof args.endId === "string" ? args.endId.trim() : "";
@@ -461,7 +540,10 @@ function nestedFullView(session: Session, block: CompressionBlock, view: BlockVi
 }
 
 function coveredMessages(state: CompressionState, block: CompressionBlock): CoveredRefs | null {
-    const byRaw = state.messageRefs.byRaw;
+    return coveredMessagesFromRefs(state.messageRefs.byRaw, block);
+}
+
+function coveredMessagesFromRefs(byRaw: Record<string, string>, block: CompressionBlock): CoveredRefs | null {
     const raws: Array<{ raw: string; num: number }> = [];
     for (const raw of block.effectiveMessageIds) {
         const ref = byRaw[raw];
@@ -499,7 +581,7 @@ export function coveredRefSpan(state: CompressionState, block: CompressionBlock)
 /** Same span, resolved against an explicit ref map — a closed generation keeps
  *  its own map, which the live session no longer carries. */
 function coveredRefSpanFromRefs(byRaw: Record<string, string>, block: CompressionBlock): { text: string; count: number } | null {
-    const cov = coveredMessages(byRaw, block);
+    const cov = coveredMessagesFromRefs(byRaw, block);
     return cov ? { text: cov.text, count: cov.raws.length } : null;
 }
 
@@ -1278,7 +1360,6 @@ export function executeSearchContext(
                     tier: blockById.get(e.blockId)?.tier ?? 1,
                 }));
                 const matches = searchBlocks(docs, query, { limit: entries.length, algorithm: "substring", minScore: 1e-9 });
-                originalMatchCount = matches.length;
                 for (const r of matches) {
                     if (!r.blockId) continue;
                     const block = blockById.get(r.blockId);
@@ -1317,7 +1398,7 @@ export function executeSearchContext(
     // when decompress can only read that block from a closed generation.
     const restoreWarnings = new Map<string, string>();
     if (preCompactionArchive) {
-        for (const id of [...blocks.map((b) => b.blockId), ...origHits.map((h) => h.blockId)]) {
+        for (const id of [...blocks.map((b) => b.blockId), ...origHits.map((h) => h.r.blockId)]) {
             if (preCompactionArchive[id] === undefined) continue;
             const found = findArchivedBlock(archives ?? [], id);
             if (!found) {
@@ -1339,9 +1420,10 @@ export function executeSearchContext(
         return `${b.blockId} (T${b.tier}) "${topic}"${spanNote}${restoreWarnings.get(b.blockId) ?? inactiveNote}\n  ${preview}`;
     });
     const origLabel = pool.length > 0 ? "original text, summary not listed above" : "original text, not in any summary";
-    const origLines = origHits.map(({ r, spanText, count }) =>
-        `${r.blockId} (${origLabel})${spanText ? ` [${spanText}${count ? ` · ${count} msgs` : ""}]` : ""}\n  ${r.preview}`
-    );
+    const origLines = origHits.map(({ r, spanText, count }) => {
+        const action = restoreWarnings.get(r.blockId!) ?? (foreignSessionId ? "" : ` [decompress ${r.blockId} with full:true for the full record]`);
+        return `${r.blockId} (${origLabel})${spanText ? ` [${spanText}${count ? ` · ${count} msgs` : ""}]` : ""}${action}\n  ${r.preview}`;
+    });
     let steering = "";
     if (scored && plan && !foreignSessionId && blocks.length > 0) {
         const returned = new Set(blocks);
@@ -1355,8 +1437,17 @@ export function executeSearchContext(
     const origTruncNote = origMatchCount > origHits.length
         ? `\n\n[truncated: showing ${origHits.length} of ${origMatchCount} folded original(s) — pass limit:${origMatchCount} to see the rest]`
         : "";
+    const origCoverage = origMatchCount > origHits.length
+        ? `[truncated: showing ${origHits.length} of ${origMatchCount} additional matching block(s) — pass limit:${origMatchCount} to see the rest]`
+        : `all ${origMatchCount} additional matching block(s) shown`;
+    const restoreHint = !foreignSessionId && origHits.some(({ r }) => !restoreWarnings.has(r.blockId!))
+        ? "\nUse decompress for the full record."
+        : "";
     const origSection = origLines.length > 0
-        ? `\n\nOriginal-text hit(s) — verbatim folded content that no summary mentions; decompress the block for the full record:\n${origLines.join("\n")}${origTruncNote}`
+        ? `\n\nOriginal-text hit(s) — ${origCoverage}${restoreHint}\n${origLines.join("\n")}${origTruncNote}`
+        : "";
+    const exportHint = restoreWarnings.size > 0 && getStore().unifiedReads()
+        ? "\n\n[If the original messages were retained locally, the user can check `bili export <session> --jsonl --full`.]"
         : "";
     const note = foreignSessionId
         ? `\n\n[Read-only search of historical session ${foreignSessionId}. Block ids are per-session namespaces — decompress acts on the current session only. For bulk content use bili export ${foreignSessionId} [--full].]`
@@ -1364,7 +1455,7 @@ export function executeSearchContext(
     const header = blocks.length === 0
         ? `Found 0 summary block(s) for "${query}"${scope} — but ${origMatchCount} folded original(s) match:`
         : `Found ${blocks.length} block(s) for "${query}"${scope}:`;
-    return toolOk(`${header}\n\n${lines.join("\n\n")}${truncNote}${steering}${tipNote}${origSection}${note}`);
+    return toolOk(`${header}\n\n${lines.join("\n\n")}${truncNote}${steering}${tipNote}${origSection}${archivedSection}${exportHint}${note}`);
 }
 
 // #841: resolve a requested session id to its compression state without
@@ -1400,7 +1491,8 @@ export function executeSearchContextTarget(
     // #4154: wherever a Session object backs the state being searched, its
     // blockContents (resident or lazy-reloaded from the store) feeds the
     // folded-original-text corpus.
-    const ownOriginals = ctx ? originalTextsOf(ctx.session) : undefined;
+    const currentSession = ctx?.session ?? peekSession(sessionId);
+    const ownOriginals = currentSession ? originalTextsOf(currentSession) : undefined;
     const searchOwn = (session?: Session) => executeSearchContext(
         args, core, state, undefined, plan, ownOriginals,
         session && historyGenerationsOf(session), session && preCompactionArchiveOf(session),
@@ -1408,7 +1500,7 @@ export function executeSearchContextTarget(
     // #1125: honor the param description's "Defaults to the current conversation" —
     // the literal "current" (any case) resolves to this session, not the foreign lookup.
     if (!requested || requested === sessionId || requested.toLowerCase() === "current") {
-        const local = searchOwn(ctx?.session);
+        const local = searchOwn(currentSession);
         // #1333: a derived session (pi RLM child) has no blocks of its own —
         // fall back to the recorded parent chain (read-only) instead of a
         // bare "nothing to search".

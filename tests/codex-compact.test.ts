@@ -541,6 +541,7 @@ test("replaceBiliCompactionItems: v2 blob expands into handoff + uncovered tail,
     assert.equal(handoff.role, "user");
     assert.ok(handoff.content[0]!.text.startsWith(CODEX_FORGED_HANDOFF_HEADER), "handoff header");
     assert.ok(handoff.content[0]!.text.includes("S1\n\nS2"), "summaries joined verbatim");
+    assert.equal(handoff.content[0]!.text, "[bili] context summary after compaction:\nS1\n\nS2");
     assert.deepEqual(items[1], draft, "order preserved: draft before tool call");
     assert.deepEqual(items[2], toolCall);
     assert.ok(items.includes(retained) && items.includes(next), "originals untouched");
@@ -584,6 +585,15 @@ test("renderUncoveredTailText: labeled lines per item kind; unrenderable types f
     assert.ok(out.includes('[custom tool call c2] {"a":1}'));
     assert.ok(out.includes("[custom tool result c2]\ndone"));
     assert.ok(!out.includes("extra_tools"), "unrenderable types filtered out");
+    assert.equal(out, [
+        "[thinking]\nT1T2",
+        "[user]\nQ[image]",
+        "[assistant]\nA",
+        '[tool call c1] bash({"cmd":"ls"})',
+        "[tool result c1]\nok",
+        '[custom tool call c2] {"a":1}',
+        "[custom tool result c2]\ndone",
+    ].join("\n\n"));
     assert.equal(renderUncoveredTailText([]), "");
     assert.ok(FORGED_TAIL_HEADER.startsWith("["), "header is a bracketed label");
 });

@@ -3,6 +3,7 @@ import type { Session } from "./session.js";
 import { COMPRESS_TOOL_NAME, parseCompressInput } from "./compress-tool.js";
 import { applyRanges, isFailedProxyToolResult, runJsonRewrite, runJsonRewriteAsync, type JsonToolCall, type RewriteCtx } from "./stream.js";
 import { applyConfiguredCompression } from "./external-summary-compress.js";
+import type { ProxyToolResult } from "./proxy-tool-result.js";
 import { effectiveAbsorbConfig } from "./absorb.js";
 import { containsBiliInternalText, containsDsmlCloseText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, stripResponsesText } from "./loop/tag-echo-filter.js";
 
@@ -40,7 +41,7 @@ function stripResponsesJsonEcho(b: Record<string, unknown>, ctx: RewriteCtx): vo
     }
 }
 
-function* rewriteResponsesJsonSteps(body: unknown, ctx: RewriteCtx): Generator<JsonToolCall, unknown, string> {
+function* rewriteResponsesJsonSteps(body: unknown, ctx: RewriteCtx): Generator<JsonToolCall, unknown, ProxyToolResult> {
     if (!body || typeof body !== "object") return body;
     const b = body as { output?: Array<Record<string, unknown>>; status?: string };
     if (!Array.isArray(b.output)) return body;

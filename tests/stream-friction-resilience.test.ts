@@ -1,13 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { assignRefs, createCore, createInitialState, emptyRefMap, type Config, type CoreMessage } from "acp-kernel";
-import { rewriteJsonResponse, rewriteJsonResponseAsync, applyRanges } from "../src/stream.ts";
+import { rewriteJsonResponse, rewriteJsonResponseAsync, applyRanges, runJsonRewrite, runJsonRewriteAsync, type JsonToolCall } from "../src/stream.ts";
 import { rewriteOpenaiJsonResponse } from "../src/stream-openai.ts";
-import { rewriteResponsesJsonResponse } from "../src/stream-responses.ts";
+import { rewriteResponsesJsonResponse, rewriteResponsesJsonResponseAsync } from "../src/stream-responses.ts";
 import { rewriteGoogleJsonResponseAsync } from "../src/stream-google.ts";
 import type { Session } from "../src/session.ts";
 import { parseCompressInput } from "../src/compress-tool.ts";
 import { storeUnpromptedGate } from "../src/unprompted-gate.ts";
+import type { ProxyToolResult } from "../src/proxy-tool-result.ts";
 
 function makeTestCtx(id = "test-friction", customMessages?: CoreMessage[]) {
     const core = createCore();
@@ -50,6 +51,31 @@ const INVALID_COMPRESS_ARGS = {
 const VALID_COMPRESS_ARGS = {
     content: "m00001–m00002\nvalid summary of initial turns",
 };
+
+test("shared JSON drivers preserve real compression outcome, reason, block count and receipt", async () => {
+    for (const asyncMode of [false, true]) {
+        for (const scenario of ["applied", "invalid-range", "require-nudge"]) {
+            const { ctx } = makeTestCtx(`driver-${asyncMode}-${scenario}`);
+            ctx.session.state.messageRefs = assignRefs(ctx.messages, { existing: emptyRefMap(), nextIndex: 0 }).map;
+            if (scenario === "require-nudge") {
+                storeUnpromptedGate(ctx.session, { nudgeInjected: false, requireNudge: true, requireRecommendation: false });
+            }
+            const args = scenario === "invalid-range" ? INVALID_COMPRESS_ARGS : VALID_COMPRESS_ARGS;
+            const produced = applyRanges(parseCompressInput(args), ctx);
+            assert.equal(produced.outcome, scenario === "applied" ? "applied" : "refused");
+            assert.equal(produced.blocksCreated, scenario === "applied" ? 1 : 0);
+            assert.ok(produced.text.length > 0);
+            if (scenario !== "applied") assert.ok(produced.reason);
+            function* steps(): Generator<JsonToolCall, ProxyToolResult, ProxyToolResult> {
+                return yield { name: "compress", args, id: "driver_call" };
+            }
+            const received = asyncMode
+                ? await runJsonRewriteAsync(steps(), async () => produced)
+                : runJsonRewrite(steps(), () => produced);
+            assert.strictEqual(received, produced, "the complete producer result must cross the driver without text extraction or rebuilding");
+        }
+    }
+});
 
 // ── Anthropic non-stream rewriter ─────────────────────────────────────────────
 
@@ -327,6 +353,40 @@ test("responses: suppresses failed compress without prepending empty assistant m
     assert.equal(outOk.output.length, 1);
     assert.ok(outOk.output[0].content?.[0]?.text?.includes("Compressed"));
     assert.equal(outOk.status, "completed");
+});
+
+test("responses async: structured refusals and errors preserve opaque siblings and exact real-tool arguments; applied receipts survive", async () => {
+    for (const scenario of ["invalid-range", "require-nudge", "applied"]) {
+        const { ctx, logs } = makeTestCtx(`responses-async-${scenario}`);
+        ctx.session.state.messageRefs = assignRefs(ctx.messages, { existing: emptyRefMap(), nextIndex: 0 }).map;
+        if (scenario === "require-nudge") {
+            storeUnpromptedGate(ctx.session, { nudgeInjected: false, requireNudge: true, requireRecommendation: false });
+        }
+        const reasoning = { type: "reasoning", id: "rs_opaque", encrypted_content: "opaque-signed-payload==", summary: [] };
+        const realTool = { type: "function_call", call_id: "real_call", name: "read_file", arguments: '{  "path" : "README.md", "literal": "\\u0061" }' };
+        const args = scenario === "invalid-range" ? INVALID_COMPRESS_ARGS : VALID_COMPRESS_ARGS;
+        const body = {
+            output: [reasoning, { type: "function_call", call_id: "proxy_call", name: "compress", arguments: JSON.stringify(args) }, realTool],
+            status: "incomplete",
+        };
+        const rewritten = await rewriteResponsesJsonResponseAsync(structuredClone(body), ctx);
+        assert.ok(typeof rewritten === "object" && rewritten !== null);
+        assert.ok("output" in rewritten && Array.isArray(rewritten.output));
+        assert.ok("status" in rewritten);
+        assert.deepEqual(rewritten.output.slice(-2), [reasoning, realTool]);
+        assert.equal(rewritten.status, "incomplete", "a surviving real call must keep the original status");
+        if (scenario === "applied") {
+            assert.equal(rewritten.output.length, 3);
+            assert.match(JSON.stringify(rewritten.output[0]), /"text":"[^"\n]*Compressed/);
+            assert.equal(ctx.session.state.blocks.length, 1);
+            assert.equal(logs.some((line) => line.includes("[warn: proxy tool suppressed]")), false);
+        } else {
+            assert.deepEqual(rewritten.output, [reasoning, realTool]);
+            assert.equal(ctx.session.state.blocks.length, 0);
+            assert.ok(logs.some((line) => /\[warn: proxy tool suppressed\].*outcome=refused reason=/.test(line)));
+            if (scenario === "require-nudge") assert.ok(logs.some((line) => line.includes("Compression REFUSED") && !line.includes("FAILED")));
+        }
+    }
 });
 
 // ── Google non-stream rewriter ────────────────────────────────────────────────
