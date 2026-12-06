@@ -97,11 +97,17 @@ test("#7090: prompt fields use named buckets on every wire lane", () => {
             dsh_session_log: "not model input".repeat(1000),
         };
         const bd = estimateRawBodyBreakdown(body);
-        assert.equal(bd.messages, t("user") + t("hello"), `${lane}: conversation mass`);
+        if (lane === "responses") {
+            assert.equal(bd.input, t("user") + t("hello"), `${lane}: input conversation mass`);
+            assert.equal(bd.messages, 0, `${lane}: no messages bucket mass`);
+        } else {
+            assert.equal(bd.messages, t("user") + t("hello"), `${lane}: conversation mass`);
+            assert.equal(bd.input, 0, `${lane}: no input bucket mass`);
+        }
         assert.equal(bd.system, t("instructions"), `${lane}: instruction mass`);
         assert.equal(bd.tools, t("tool") + t("schema"), `${lane}: tool mass`);
         assert.equal(bd.other, t("structural note"), `${lane}: only structural mass in other`);
-        assert.equal(bd.total, bd.messages + bd.system + bd.tools + bd.other, `${lane}: bucket sum`);
+        assert.equal(bd.total, bd.messages + bd.system + bd.tools + bd.input + bd.other, `${lane}: bucket sum`);
         assert.equal(bd.total, estimateRawBodyTokens(body), `${lane}: total estimate unchanged`);
     }
 });

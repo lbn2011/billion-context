@@ -1365,7 +1365,7 @@ function outOfRecommendedRanges(ranges: ParsedRange[], ctx: RewriteCtx): string[
     return offending;
 }
 
-export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: RewriteCtx, opts?: { loopTracking?: boolean }): ProxyToolResult {
+export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: RewriteCtx, opts?: { loopTracking?: boolean; roundBefore?: number }): ProxyToolResult {
     // #2146: preflight overflow-compress is bili's OWN internal lane — its
     // failures have separate reporting (noteSkip) and must not arm the
     // model-facing circuit breaker on attempts the model never made.
@@ -2030,7 +2030,14 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // from the residual chars/4-vs-BPE estimator factor without a second trip.
         let rawViewTokens = 0;
         for (const m of ctx.compressMessages ?? ctx.messages) rawViewTokens += countMessageTokens(m);
-        const shrinkRatio = viewTokens > 0 ? Math.min(1, r.tokensCompressed / viewTokens) : 0;
+        // #4228: preflight supplies its running token baseline; account for the
+        // re-entering summary instead of repeatedly pricing the stale full view.
+        // Other callers retain the existing same-space gross-over-view ratio.
+        const roundBefore = typeof opts?.roundBefore === "number" && opts.roundBefore > 0 ? opts.roundBefore : null;
+        const newSummaryTok = res.state.blocks.reduce((sum, block) => sum + (!beforeIds.has(block.blockId) && block.active ? defaultCountTokens(block.summary) : 0), 0);
+        const baseTokens = roundBefore ?? viewTokens;
+        const removed = roundBefore !== null ? Math.max(0, r.tokensCompressed - newSummaryTok) : r.tokensCompressed;
+        const shrinkRatio = baseTokens > 0 ? Math.min(1, removed / baseTokens) : 0;
         const foldPoint = [...ranges].sort((a, b) => refNum(a.startRef) - refNum(b.startRef))[0]?.startRef ?? "unknown";
         ctx.session.lastCompress = { at: Date.now(), shrinkRatio, foldPoint, blocks: r.blocksCreated, tokensCompressed: r.tokensCompressed };
         ctx.session.stats.pendingFoldUsage = true;
@@ -2062,8 +2069,9 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             if (t !== undefined) coveredTok += t;
             else clientPruned++;
         }
-        const postCtx = Math.max(0, viewTokens - coveredTok);
-        const cumSaved = Math.max(0, viewTokens - postCtx);
+        const renderedPostCtx = Math.max(0, viewTokens - coveredTok);
+        const postCtx = roundBefore !== null ? Math.max(0, baseTokens - removed) : renderedPostCtx;
+        const cumSaved = Math.max(0, viewTokens - renderedPostCtx);
         const cumShrinkRatio = viewTokens > 0 ? Math.min(1, cumSaved / viewTokens) : 0;
         const ceiling = postCtx > 0 ? Math.floor((100 * anchorTok) / postCtx) : 0;
         // #8219: in the client-native-fold lane (#1685) the client deletes the
@@ -2074,14 +2082,15 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // covered tokens (the two rows answer "how much is on the wire vs how
         // much the client already pruned").
         const prunedNote = clientPruned > 0 ? ` · client-pruned ${clientPruned} covered id(s) off the wire (native-fold lane, cumulative ratio reads on-wire only)` : "";
-        ctx.log(`[acp-compress-obs] shrink ${Math.round(shrinkRatio * 100)}% this-fold (~${r.tokensCompressed}/${viewTokens} tok) · cumulative ${Math.round(cumShrinkRatio * 100)}% (~${cumSaved}/${viewTokens} tok on-wire covered)${prunedNote} foldPoint=${foldPoint} blocks=${r.blocksCreated} anchor≈${anchorTok} tok (${activeBlockCount} active blocks, sys excluded) postCtx≈${postCtx} → next-request cache ceiling ≥${ceiling}%`);
+        const ratioDetail = roundBefore !== null ? `~${removed}/${baseTokens} tok (round)` : `~${r.tokensCompressed}/${viewTokens} tok`;
+        ctx.log(`[acp-compress-obs] shrink ${Math.round(shrinkRatio * 100)}% this-fold (${ratioDetail}) · cumulative ${Math.round(cumShrinkRatio * 100)}% (~${cumSaved}/${viewTokens} tok on-wire covered)${prunedNote} foldPoint=${foldPoint} blocks=${r.blocksCreated} anchor≈${anchorTok} tok (${activeBlockCount} active blocks, sys excluded) postCtx≈${postCtx} → next-request cache ceiling ≥${ceiling}%`);
         // #1911: a fold covering most of the live context is a degenerate reset —
         // legitimate as a marathon-session strategy, but it rewrites the whole
         // prefix and leaves only the anchor summaries. Hosts need a
         // machine-greppable marker to audit/penalize it (the obs line alone is
         // indistinguishable from a normal fold's).
         if (shrinkRatio >= DEGENERATE_FOLD_COVERAGE) {
-            ctx.log(`[warn: degenerate-fold] [acp-compress-obs] covers ${Math.round(shrinkRatio * 100)}% of the live context (~${r.tokensCompressed}/${viewTokens} tok) leaving ${activeBlockCount} active block(s), anchor≈${anchorTok} tok — the whole prefix rewrites and the prefix cache restarts from scratch on the next request`);
+            ctx.log(`[warn: degenerate-fold] [acp-compress-obs] covers ${Math.round(shrinkRatio * 100)}% of the live context (${ratioDetail}) leaving ${activeBlockCount} active block(s), anchor≈${anchorTok} tok — the whole prefix rewrites and the prefix cache restarts from scratch on the next request`);
         }
         // #800: feed the cache ledger — the next request's usage report will
         // attribute its re-pay cliff to these folds via decomposeSample.
@@ -2093,9 +2102,9 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // identity as the inflation source.
         if (newFoldBlocks.length > 0) {
             const xs = newFoldBlocks.map((b) => (b.startRef ? `${b.startRef}=${prefixTokensBeforeRef(ctx.session, b.startRef)}` : `${b.blockId}=none`)).join(" ");
-            ctx.log(`[acp-compress-obs] fold-attribution X(firstFoldStartTokens)=${xs} · V=${viewTokens} Vraw=${rawViewTokens} Vp=${postCtx} (#3307)`);
+            ctx.log(`[acp-compress-obs] fold-attribution X(firstFoldStartTokens)=${xs} · V=${baseTokens} Vraw=${rawViewTokens} Vp=${postCtx} (#3307)`);
         }
-        recordCacheFoldsFromBlocks(ctx.session, newFoldBlocks, { V: viewTokens, Vp: postCtx });
+        recordCacheFoldsFromBlocks(ctx.session, newFoldBlocks, { V: baseTokens, Vp: postCtx });
 
         const warn = r.warnings.length > 0 ? ` ${r.warnings.join("; ")}` : "";
         // #1495: apply-layer per-range errors (unknown refs, …) were invisible
