@@ -1150,6 +1150,7 @@ export class ResponsesWsSession implements WsBridgeSession {
         // clients, plugins, or regular HTTP requests.
         const transport: FetchTransport = (url, options) => this.transport.fetch(url, options);
         if (this.codexReplay) markCodexWsReplayTransport(transport);
+        let turnOutcome: string | undefined;
         void withFetchTransport(transport, async () => {
             try {
                 await this.context.dispatch(req, res);
