@@ -96,7 +96,10 @@ async function post(url, body, headers = {}) {
   return { status: r.status, text };
 }
 
-const NUDGE_MARKER = "[billion-context] Your previous response ended without a tool call";
+// Independent packed-candidate contract: src/degenerate-retry.ts's generic
+// DEFAULT_DEGENERATE_RETRY_NUDGES[0] (#7235); no TS import in this Node gate.
+const GENERIC_CONTINUATION_NUDGE =
+  "[billion-context] Your previous response produced no visible output. If you intended to call a tool or give an answer, do so now; if no response is needed, output nothing.";
 
 function amMessagesWithUnsignedThinking() {
   return [
@@ -177,18 +180,18 @@ async function main() {
     check("F2 host got a completed turn (200)", r.status === 200, `status=${r.status} body=${r.text.slice(0, 120)}`);
     check("F2 loop re-fetched once (2 upstream requests)", stub.state.reqs.am.length === 2, `am reqs=${stub.state.reqs.am.length}; host saw: ${r.text.slice(0, 240)}; log: ${biliLog(b.baseDir).split("\n").filter((l) => /degenerate|retry/i.test(l)).join(" | ").slice(0, 240)}`);
     const retry = stub.state.reqs.am[1]?.body;
-    // The nudge rides the egress as appended TEXT: a new user message (string
-    // content) or an extra text block on the trailing user message (AM block
-    // content, cache_control siblings) — both shapes are "the nudge is in the
-    // re-issued body", so the assertion is wire-shape-agnostic.
-    const msgHasNudge = (m) => {
-      if (!m) return false;
-      if (typeof m.content === "string") return m.content.includes(NUDGE_MARKER);
-      if (Array.isArray(m.content)) return m.content.some((b) => b && typeof b.text === "string" && b.text.includes(NUDGE_MARKER));
-      return false;
-    };
-    const hasNudge = Array.isArray(retry?.messages) && retry.messages.some(msgHasNudge);
-    check("F2 retry egress carries the continuation nudge (A11 plane)", hasNudge, JSON.stringify(retry?.messages ?? retry ?? null).slice(0, 200));
+    // appendTrailingUserText merges strings with "\n\n" or appends a text
+    // block. Only the final user message may satisfy this contract; existing
+    // block cache_control siblings do not affect the terminal text match.
+    const finalMessage = Array.isArray(retry?.messages) ? retry.messages.at(-1) : null;
+    const finalContent = finalMessage?.content;
+    const finalBlock = Array.isArray(finalContent) ? finalContent.at(-1) : null;
+    const hasNudge = finalMessage?.role === "user" && (
+      typeof finalContent === "string"
+        ? finalContent === GENERIC_CONTINUATION_NUDGE || finalContent.endsWith(`\n\n${GENERIC_CONTINUATION_NUDGE}`)
+        : finalBlock?.type === "text" && finalBlock.text === GENERIC_CONTINUATION_NUDGE
+    );
+    check("F2 retry egress carries the continuation nudge (A11 plane)", hasNudge, `finalUser=${finalMessage?.role === "user"}; contentShape=${typeof finalContent === "string" ? "string" : Array.isArray(finalContent) ? "blocks" : "missing"}; exactGeneric=${hasNudge}`);
     const log = biliLog(b.baseDir);
     check("F2 bili.log: degenerate terminal turn detected", /degenerate (terminal turn|turn auto-retry)/.test(log), log.split("\n").filter((l) => /degenerate/.test(l)).join(" | ").slice(0, 200));
   }
