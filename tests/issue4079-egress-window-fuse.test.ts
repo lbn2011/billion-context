@@ -200,11 +200,15 @@ test("e2e #4079 (#7537): a body that no window can fit is FORWARDED — the fuse
         // reserved input budget absolute budgets/preflight use).
         const fuseLine = captured.find((e) => e.level === "warn" && e.msg.includes("egress window fuse profile: outbound body measures"));
         assert.ok(fuseLine, "the measured tier logged its profile before forwarding");
-        assert.match(fuseLine.msg, /declared model window/, "the fuse names the unreserved wall it measures against (#5172)");
-        assert.match(fuseLine.msg, /unreserved upstream wall/, "the fuse states it is the unreserved wall, not the reserved judging window (#5172)");
-        assert.match(fuseLine.msg, /absolute budgets\/preflight judge against the lower reserved input budget/, "reserved input budgets stay distinct from the declared wall");
-        assert.match(fuseLine.msg, /nudge percentage bands use the full window/, "the diagnostic preserves the current band denominator (#8153)");
-        assert.doesNotMatch(fuseLine.msg, /effective model window/, "the ambiguous 'effective model window' label is gone (#5172)");
+        const byteLine = captured.find((e) => e.level === "warn" && e.msg.includes("egress window fuse profile: outbound core text alone is"));
+        assert.ok(byteLine, "the byte tier logged its profile before forwarding");
+        for (const profile of [fuseLine.msg, byteLine.msg]) {
+            assert.match(profile, /declared model window/, "the fuse names the unreserved wall it measures against (#5172)");
+            assert.match(profile, /unreserved upstream wall/, "the fuse states it is the unreserved wall, not the reserved judging window (#5172)");
+            assert.match(profile, /absolute budgets\/preflight judge against the lower reserved input budget/, "reserved input budgets stay distinct from the declared wall");
+            assert.match(profile, /nudge percentage bands use the full window/, "the diagnostic preserves the current band denominator (#8153)");
+            assert.doesNotMatch(profile, /effective model window/, "the ambiguous 'effective model window' label is gone (#5172)");
+        }
     } finally {
         await close();
         rmrf(root);

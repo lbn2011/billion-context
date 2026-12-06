@@ -36,7 +36,7 @@ export function isReasoningEchoForbiddenReject(status: number, body: string): bo
  *  the session even though static/learned evidence says on — the gateway's
  *  schema verdict outranks the name-based heuristics (Mistral + deepseek-named
  *  models 422'd on every tool-call turn until this landed). */
-export function isStrictReasoningEcho(session: Session, upstreamOrigin: string | undefined, model?: string): boolean {
+export function isStrictReasoningEcho(session: Session, upstreamOrigin: string | undefined, model?: string, configured?: boolean): boolean {
     if (session.metadata.strictReasoningEchoVeto === true) return false;
     if (session.metadata.strictReasoningEcho === true) return true;
     if (configured === true || configured === false) return configured;

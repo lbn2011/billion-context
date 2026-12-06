@@ -1043,6 +1043,8 @@ export function restoreOutputBudget(
     outputCeiling?: number,
     /** #3438/#6955: true for DSH/Pi main lanes whose host derives the budget from the model-declared cap; see the doc above. */
     collapseRescueLane?: boolean,
+    /** #7572: trusted Pi/DSH conversation intent keeps no-tools main turns eligible for starved-budget rescue. */
+    declaredMain?: boolean,
 ): void {
     const field = outputBudgetField(parsed);
     if (!field) return;

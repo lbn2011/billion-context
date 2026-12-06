@@ -1521,24 +1521,11 @@ async function handleRequest(
         // the plugin only stamps the real value).
         const rawDeclaredPurpose = pluginPurposeHeader(req.headers);
         const declaredPurpose = rawDeclaredPurpose === PLUGIN_PURPOSE_CONVERSATION ? undefined : rawDeclaredPurpose;
-        // #6884 (pi's leg of the #6880 declaration; cross-agent session-id
-        // audit in discussions/6884): the "conversation" sentinel means
-        // DIFFERENT things per client. dsh derives it ("dsh left
-        // GenerateOptions.purpose unset on this dispatch" — possibly a brand-
-        // new aux feature the KNOWN_AUXILIARY_PURPOSES documentation set does
-        // not know yet), so for dsh it stays ≡ absent: the body heuristics
-        // classify, byte-for-byte as before #6884. pi has NO auxiliary-call
-        // concept at all (no title-gen, no compaction summarizer, no
-        // auto-review; subagents/forks mint FRESH session ids, so their turns
-        // ride their own ids) — its sentinel is a FACT about the dispatch:
-        // "this is the session's main conversation turn". A declared pi main
-        // turn therefore rides the #1699 explicit-"main" intent rung inside
-        // isSideRequest: it outranks every body heuristic (the budget <= 200
-        // demotion, the single-shot shapes) instead of being demoted to the
-        // #388 side passthrough by a shape guess — a `pi -p` one-shot with a
-        // small maxTokens and no tools must enter the kernel pipeline.
-        const declaredPiMainTurn = rawDeclaredPurpose === PLUGIN_PURPOSE_CONVERSATION
-            && pluginAgentHeader(req.headers) === "pi";
+        // #6884/#7572: Pi and DSH stamp the conversation sentinel only on main
+        // turns; DSH auxiliaries carry a real purpose. Trust this dispatch fact
+        // over side-shaped body heuristics, including no-tools starved budgets.
+        const declaredMainTurn = rawDeclaredPurpose === PLUGIN_PURPOSE_CONVERSATION
+            && (pluginAgentHeader(req.headers) === "pi" || pluginAgentHeader(req.headers) === "dsh");
         // #6884 wire-client legs (the cross-agent session-identity audit;
         // follow-on to #7077): every client on the verbatim roster
         // (src/session-id.ts) mints ONE id per logical conversation and
@@ -1592,7 +1579,7 @@ async function handleRequest(
             && (typeof req.headers["user-agent"] === "string"
                 && req.headers["user-agent"].startsWith("opencode/"));
         const sideRequestLike = !countTokens && !responsesCompact && protocol !== null
-            && (isSideRequest(parsed, declaredPiMainTurn ? "main" : sideAgent, declaredPurpose)
+            && (isSideRequest(parsed, declaredMainTurn ? "main" : sideAgent, declaredPurpose)
                 // #2503: dsh title sidecar — its output budget grew past the
                 // <=200 heuristic on dsh 0.2.1-alpha.2 (preset 64 -> 4096);
                 // recognize it by system text so it keeps the raw key instead
@@ -2834,13 +2821,11 @@ async function handleRequest(
         // (title requests arrive FIRST, at session start). Starved all-bili requests
         // never reach here demoted: stripLeakedBiliTools vetoes them per #546.
         if (!demotedSide && !serverToolUtility && !structuredOutputUtility && !audioOutputUtility) {
-            // #3438: the dsh host contract (pi-ai buildBaseOptions) stamps the model-declared
-            // maxTokens on every main turn, so on this lane a below-ceiling tool-carrying
-            // budget is a raw-history collapse, not intent — arm the mid-band rescue.
-            // The plugin-stamped lane is the live path; the clientHint arm is defensive —
-            // it matches only if some dsh build's wire identity is literally "dsh".
-            const dshRestoreLane = pluginAgent === "dsh" || session.metadata.clientHint === "dsh";
-            restoreOutputBudget(parsed, session, log, resolveKnownOutputCeiling(req.headers, parsed as Record<string, unknown>, opts.routes, providerDestUrl, opts.sessionHeader, requestModel), dshRestoreLane);
+            // #3438/#6955: DSH and Pi's pi-ai buildBaseOptions stamp the model's
+            // declared maxTokens on main turns; below-ceiling tool budgets on
+            // these lanes signal raw-history collapse. Other lanes retain intent.
+            const collapseRescueLane = pluginAgent === "dsh" || pluginAgent === "pi" || session.metadata.clientHint === "dsh";
+            restoreOutputBudget(parsed, session, log, resolveKnownOutputCeiling(req.headers, parsed as Record<string, unknown>, opts.routes, providerDestUrl, opts.sessionHeader, requestModel), collapseRescueLane, declaredMainTurn);
         }
         // #896: the per-scope output-headroom cap (compress.outputHeadroomMaxPct,
         // three-level merge; default 0.25, aligned with billion-context-pi).
@@ -2873,7 +2858,11 @@ async function handleRequest(
         // installs; dsh-only, like the text path's trust domain.
         const declaredDshCompaction = pluginAgentHeader(req.headers) === "dsh"
             && declaredPurpose === "compaction";
-        if (protocol !== null && (isDshCompactionCall(protocol, parsed) || declaredDshCompaction)) {
+        // #7379: declaration-only background calls have no substrate to shadow
+        // without active folds. The content marker remains decisive on its own.
+        const hasActiveFoldBlock = session.state.blocks.some((b) => b.active);
+        const guardApplies = isDshCompactionCall(protocol, parsed) || (declaredDshCompaction && hasActiveFoldBlock);
+        if (protocol !== null && guardApplies) {
             // #6880: the log must state the ACTUAL identification basis — a
             // declared compaction is recognized by declaration even when the
             // INSTRUCTION text has drifted (the exact case this declaration
@@ -2892,7 +2881,7 @@ async function handleRequest(
             // an authored answer is bili answering the call, never passing it
             // through. Undecidable shapes (null forge) fall through to the
             // refusal below.
-            const forgeText = dshAuthoredCompactionEnabled() && session.state.blocks.some((b) => b.active)
+            const forgeText = dshAuthoredCompactionEnabled() && hasActiveFoldBlock
                 ? renderDshAuthoredCheckpoint(session)
                 : null;
             // #5811: size the forged usage from the FORGED RESPONSE, not the
@@ -2911,23 +2900,11 @@ async function handleRequest(
                 const shapeDrift = inboundMsgs !== null && inboundMsgs > DSH_COMPACTION_SHAPE_MSGS ? `, shape drifted from the ≤${DSH_COMPACTION_SHAPE_MSGS}-msg rc.1 envelope — rc.2 replays the full shadowed region (#2193)` : "";
                 log("warn", `[${session.id}] dsh native compaction call identified (${identifiedAs}, ${inboundMsgs} msgs${shapeDrift}) — REFUSED, not forwarded: bili owns compression on this lane; a landed dsh checkpoint would durably shadow the raw history (#1729, cf. #1206/#1772)`);
             }
-            // #2490: remember the replayed envelope SIZE. The host's raw ledger is
-            // invisible to bili's folded view (folds never shrink what dsh itself
-            // counts), so the next turn's output clamp must plan against the raw
-            // scale or a monster output rides a small folded input out the door
-            // (the 384K-token/7.5MB turn-37 single-message kill chain). High-water
-            // mark, not a sum: the replay is the whole ledger every time, so the
-            // max already bounds every future re-send; a sum would compound on each
-            // retry. Write-only by design: nothing decays or clears this value —
-            // dshLedgerFloorTokens() in budget.ts documents why the mark stays
-            // sticky and consumes it.
-            const prevBytes = typeof session.metadata["dshCompactionRefusedBytes"] === "number" ? session.metadata["dshCompactionRefusedBytes"] as number : 0;
-            session.metadata["dshCompactionRefusedBytes"] = Math.max(prevBytes, inboundBytes);
             if (authored !== null) {
-                // #3733 counters + the same raw-ledger high-water as a refusal
-                // (the envelope still proves the raw scale the output clamp must
-                // plan against); NOT counted in dshCompactionRefusals.
+                // #5289: dsh replaces its raw ledger with the authored snapshot,
+                // so its planning floor follows the exact bytes sent, even below a prior refusal.
                 session.metadata["dshAuthoredCompactions"] = (typeof session.metadata["dshAuthoredCompactions"] === "number" ? session.metadata["dshAuthoredCompactions"] as number : 0) + 1;
+                session.metadata["dshCompactionRefusedBytes"] = Buffer.byteLength(authored.body);
                 markDirty(session);
                 if (!res.headersSent && !res.writableEnded && !res.destroyed) {
                     res.writeHead(200, { "content-type": authored.contentType });
@@ -2936,6 +2913,9 @@ async function handleRequest(
                 logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0);
                 return;
             }
+            // #2490: refusal leaves dsh's raw ledger intact; retain the replay high-water.
+            const prevBytes = typeof session.metadata["dshCompactionRefusedBytes"] === "number" ? session.metadata["dshCompactionRefusedBytes"] as number : 0;
+            session.metadata["dshCompactionRefusedBytes"] = Math.max(prevBytes, inboundBytes);
             session.metadata["dshCompactionRefusals"] = (typeof session.metadata["dshCompactionRefusals"] === "number" ? session.metadata["dshCompactionRefusals"] as number : 0) + 1;
             // #3013/#3022 (A3): after the once-warn above, refusals were fully
             // silent — the field storm burned 5051 refusals with zero further
@@ -3028,7 +3008,7 @@ async function handleRequest(
         // #5135: ccTitleSidecar joins the intent set so the title call rides
         // the #388 passthrough (kernel state untouched) like every other
         // recognized side request.
-        const sideIntent = isSideRequest(parsed, declaredPiMainTurn ? "main" : requestAgent, declaredPurpose) || dshTitleSidecar || dshReviewSidecar || dshSingleShotSidecar || ccTitleSidecar
+        const sideIntent = isSideRequest(parsed, declaredMainTurn ? "main" : requestAgent, declaredPurpose) || dshTitleSidecar || dshReviewSidecar || dshSingleShotSidecar || ccTitleSidecar
             || grokAuxSidecar || mcodeTitleSidecar || mcodeOneShotSidecar || gooseSingleShotSidecar || codebuddyCompactionSidecar || opencodeTitleSidecar;
         // #388/#2157 follow-up: side requests must not touch kernel state under
         // a public-fork receipt either. The receipt's first-request check above
@@ -3392,7 +3372,7 @@ async function handleRequest(
                 const headroomModel = String(requestModel ?? "?");
                 if (!headroomEffectiveLogged.has(`${headroomModel}|${reserved}`)) {
                     headroomEffectiveLogged.add(`${headroomModel}|${reserved}`);
-                    log("info", `[headroom] model=${headroomModel}: effective window ${nativeWindow} -> ${reserved} (reserved ${nativeWindow - reserved} for max output ${maxOutput}, cap ${headroomCap} via compress.outputHeadroomMaxPct) — nudge percentage bands judge against the full ${nativeWindow} (bandBaseLimit, #8153); absolute budgets/preflight judge input against ${reserved}; the outgoing max_tokens clamp still guards the full ${nativeWindow}; a session overflow arm can judge even lower ([arm-judge]) (#2096, #3837, #5191)`);
+                    log("info", `[headroom] model=${headroomModel}: effective window ${nativeWindow} -> ${reserved} (reserved ${nativeWindow - reserved} for max output ${maxOutput}, cap ${headroomCap} via compress.outputHeadroomMaxPct) — nudge percentage bands judge against the full ${nativeWindow} (bandBaseLimit, #8153); absolute budgets/preflight judge input against ${reserved}; the outgoing max_tokens clamp still guards the full ${nativeWindow}; the egress fuse sizes against ${nativeWindow} (the unreserved wall, #4205); a session overflow arm can judge even lower ([arm-judge]) (#2096, #3837, #5172, #5191)`);
                 }
             }
         }
@@ -4362,7 +4342,7 @@ export function reserveJudgingWindow(input: {
             const headroomModel = String(requestModel ?? "?");
             if (!headroomEffectiveLogged.has(`${headroomModel}|${reserved}`)) {
                 headroomEffectiveLogged.add(`${headroomModel}|${reserved}`);
-                log("info", `[headroom] model=${headroomModel}: effective window ${nativeWindow} -> ${reserved} (reserved ${nativeWindow - reserved} for max output ${maxOutput}, cap ${headroomCap} via compress.outputHeadroomMaxPct) — nudge percentage bands judge against the full ${nativeWindow} (bandBaseLimit, #8153); absolute budgets/preflight judge input against ${reserved}; the outgoing max_tokens clamp still guards the full ${nativeWindow}; a session overflow arm can judge even lower ([arm-judge]) (#2096, #3837, #5191)`);
+                log("info", `[headroom] model=${headroomModel}: effective window ${nativeWindow} -> ${reserved} (reserved ${nativeWindow - reserved} for max output ${maxOutput}, cap ${headroomCap} via compress.outputHeadroomMaxPct) — nudge percentage bands judge against the full ${nativeWindow} (bandBaseLimit, #8153); absolute budgets/preflight judge input against ${reserved}; the outgoing max_tokens clamp still guards the full ${nativeWindow}; the egress fuse sizes against ${nativeWindow} (the unreserved wall, #4205); a session overflow arm can judge even lower ([arm-judge]) (#2096, #3837, #5172, #5191)`);
             }
         }
     }
