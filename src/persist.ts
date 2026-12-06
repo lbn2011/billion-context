@@ -2735,6 +2735,135 @@ export class SessionStore {
         }
     }
 
+    readonly PF_V6_SID_REGISTRY_EXT_KEY = "pf:v6-sids";
+
+    egressAcceptedCacheSnapshot(sessionId: string): import("./storage/store.js").EgressAcceptedCacheSnapshot | null {
+        if (!this.shadow || this.shadow.stats.disabled) return null;
+        return this.shadow.egressAcceptedCacheSnapshot(sessionId);
+    }
+
+    pfAvailable(): boolean {
+        if (!this.shadow || this.shadow.stats.disabled) return false;
+        try {
+            return this.shadow.pfAvailable();
+        } catch {
+            return false;
+        }
+    }
+
+    pfProbePairs(sessRaw: string, ledgerIds: string[]): Map<string, { sid: string; pos: number }> | null {
+        if (!this.shadow || this.shadow.stats.disabled) return null;
+        return this.shadow.pfProbePairs(sessRaw, ledgerIds);
+    }
+
+    pfMeta(
+        sid: string,
+    ): {
+        ckpt: { ckptLsSeq: number; metaJson: string; checksum: string; updatedAt: number } | null;
+        log: { lsSeq: number; kind: string; payloadJson: string; bornPosHi: number; ts: number }[];
+    } | null {
+        if (!this.shadow || this.shadow.stats.disabled) return null;
+        return this.shadow.pfMeta(sid);
+    }
+
+    pfLatestGeom(sid: string): { t: number; maxPos: number } | null {
+        if (!this.shadow || this.shadow.stats.disabled) return null;
+        return this.shadow.pfLatestGeom(sid);
+    }
+
+    pfCommitTurn(
+        sid: string,
+        args: {
+            rows: { pos: number; ledgerId: string; sessRaw: string; coreId: string; coreJson: string }[];
+            logEntries: { kind: string; payloadJson: string; bornPosHi: number; ts?: number }[];
+        },
+    ): number | null {
+        if (!this.shadow || this.shadow.stats.disabled) return null;
+        try {
+            return this.shadow.pfCommitTurn(sid, args);
+        } catch (err) {
+            this.log("warn", `[persist] pf turn commit failed (${sid}): ${String(err)}`);
+            return null;
+        }
+    }
+
+    pfCompact(sid: string, args: { metaJson: string; nextLsSeq: number }): void {
+        if (!this.shadow || this.shadow.stats.disabled) return;
+        try {
+            this.shadow.pfCompact(sid, args);
+        } catch {
+        }
+    }
+
+    pfHydrateWindow(sid: string, posFrom: number, posTo: number): Map<number, string> {
+        if (!this.shadow || this.shadow.stats.disabled) return new Map();
+        return this.shadow.pfHydrateWindow(sid, posFrom, posTo);
+    }
+
+    pfLedgerIds(sid: string): { pos: number; ledgerId: string; coreId: string }[] | null {
+        if (!this.shadow || this.shadow.stats.disabled) return null;
+        return this.shadow.pfLedgerIds(sid);
+    }
+
+    pfNeedsCompaction(opts: { entriesAfterCkpt: number; logBytesEstimate: number; lastEntryTsMs: number }): boolean {
+        if (!this.shadow || this.shadow.stats.disabled) return false;
+        return this.shadow.pfNeedsCompaction(opts);
+    }
+
+    pfDeleteForSession(sessionId: string): void {
+        if (!this.shadow || this.shadow.stats.disabled) return;
+        const reg = this.shadow.getSessionExt(sessionId, this.PF_V6_SID_REGISTRY_EXT_KEY) as string[] | undefined;
+        if (Array.isArray(reg)) this.shadow.pfDeleteAll(reg);
+    }
+
+    pfRenderAvailable(): boolean {
+        if (!this.shadow || this.shadow.stats.disabled) return false;
+        try {
+            return this.shadow.pfRenderAvailable();
+        } catch {
+            return false;
+        }
+    }
+
+    pfRenderRows(sid: string): { pos: number; rowJson: string | null }[] {
+        if (!this.shadow || this.shadow.stats.disabled) return [];
+        return this.shadow.pfRenderRows(sid);
+    }
+
+    pfRenderCommit(
+        sid: string,
+        args: {
+            rows: { pos: number; rowJson: string | null }[];
+            logEntries: { kind: string; payloadJson: string }[];
+            checkpointMetaJson?: string;
+            replaceAll?: boolean;
+            ts?: number;
+        },
+    ): number | null {
+        if (!this.shadow || this.shadow.stats.disabled) return null;
+        try {
+            return this.shadow.pfRenderCommit(sid, args);
+        } catch (err) {
+            this.log("warn", `[persist] pf render commit failed (${sid}): ${String(err)}`);
+            return null;
+        }
+    }
+
+    pfRenderMeta(
+        sid: string,
+    ): {
+        ckpt: { ckptLsSeq: number; metaJson: string; checksum: string; updatedAt: number } | null;
+        log: { lsSeq: number; kind: string; payloadJson: string; ts: number }[];
+    } | null {
+        if (!this.shadow || this.shadow.stats.disabled) return null;
+        return this.shadow.pfRenderMeta(sid);
+    }
+
+    pfRenderCkptIntact(sid: string): boolean {
+        if (!this.shadow || this.shadow.stats.disabled) return false;
+        return this.shadow.pfRenderCkptIntact(sid);
+    }
+
     /** #5312: reversible single-block archive / restore (see UnifiedStore). */
     unifiedArchiveBlock(sessionId: string, blockId: string, archiveDir?: string): { ok: boolean; exportPath?: string; reason?: string; contentRowsDeleted?: number } | null {
         if (!this.shadow || this.shadow.stats.disabled) return null;

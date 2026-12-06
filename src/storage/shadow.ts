@@ -1503,6 +1503,158 @@ export class UnifiedShadow {
         return this.sync.listSessionExt(sessionId);
     }
 
+    egressAcceptedCacheSnapshot(sessionId: string): import("./store.js").EgressAcceptedCacheSnapshot | null {
+        if (this.sync === null) return null;
+        return this.sync.egressAcceptedCacheSnapshot(sessionId);
+    }
+
+    pfAvailable(): boolean {
+        if (this.sync === null) return false;
+        try {
+            return this.sync.pfAvailable();
+        } catch {
+            return false;
+        }
+    }
+
+    pfProbePairs(sessRaw: string, ledgerIds: string[]): Map<string, { sid: string; pos: number }> | null {
+        if (this.sync === null) return null;
+        try {
+            return this.sync.pfProbePairs(sessRaw, ledgerIds);
+        } catch {
+            return null;
+        }
+    }
+
+    pfMeta(
+        sid: string,
+    ): {
+        ckpt: { ckptLsSeq: number; metaJson: string; checksum: string; updatedAt: number } | null;
+        log: { lsSeq: number; kind: string; payloadJson: string; bornPosHi: number; ts: number }[];
+    } | null {
+        if (this.sync === null) return null;
+        try {
+            return this.sync.pfMeta(sid);
+        } catch {
+            return null;
+        }
+    }
+
+    pfLatestGeom(sid: string): { t: number; maxPos: number } | null {
+        if (this.sync === null) return null;
+        try {
+            return this.sync.pfLatestGeom(sid);
+        } catch {
+            return null;
+        }
+    }
+
+    pfCommitTurn(
+        sid: string,
+        args: {
+            rows: { pos: number; ledgerId: string; sessRaw: string; coreId: string; coreJson: string }[];
+            logEntries: { kind: string; payloadJson: string; bornPosHi: number; ts?: number }[];
+        },
+    ): number | null {
+        if (this.sync === null) return null;
+        return this.sync.pfCommitTurn(sid, args);
+    }
+
+    pfCompact(sid: string, args: { metaJson: string; nextLsSeq: number }): void {
+        if (this.sync === null) return;
+        this.sync.pfCompact(sid, args);
+    }
+
+    pfHydrateWindow(sid: string, posFrom: number, posTo: number): Map<number, string> {
+        if (this.sync === null) return new Map();
+        try {
+            return this.sync.pfHydrateWindow(sid, posFrom, posTo);
+        } catch {
+            return new Map();
+        }
+    }
+
+    pfLedgerIds(sid: string): { pos: number; ledgerId: string; coreId: string }[] | null {
+        if (this.sync === null) return null;
+        try {
+            return this.sync.pfLedgerIds(sid);
+        } catch {
+            return null;
+        }
+    }
+
+    pfNeedsCompaction(opts: { entriesAfterCkpt: number; logBytesEstimate: number; lastEntryTsMs: number }): boolean {
+        if (this.sync === null) return false;
+        try {
+            return this.sync.pfNeedsCompaction(opts);
+        } catch {
+            return false;
+        }
+    }
+
+    pfDeleteAll(sids: string[]): void {
+        if (this.sync === null || sids.length === 0) return;
+        try {
+            this.sync.pfDeleteAll(sids);
+        } catch {
+        }
+    }
+
+    pfRenderAvailable(): boolean {
+        if (this.sync === null) return false;
+        try {
+            return this.sync.pfRenderAvailable();
+        } catch {
+            return false;
+        }
+    }
+
+    pfRenderRows(sid: string): { pos: number; rowJson: string | null }[] {
+        if (this.sync === null) return [];
+        try {
+            return this.sync.pfRenderRows(sid);
+        } catch {
+            return [];
+        }
+    }
+
+    pfRenderCommit(
+        sid: string,
+        args: {
+            rows: { pos: number; rowJson: string | null }[];
+            logEntries: { kind: string; payloadJson: string }[];
+            checkpointMetaJson?: string;
+            replaceAll?: boolean;
+            ts?: number;
+        },
+    ): number | null {
+        if (this.sync === null) return null;
+        return this.sync.pfRenderCommit(sid, args);
+    }
+
+    pfRenderMeta(
+        sid: string,
+    ): {
+        ckpt: { ckptLsSeq: number; metaJson: string; checksum: string; updatedAt: number } | null;
+        log: { lsSeq: number; kind: string; payloadJson: string; ts: number }[];
+    } | null {
+        if (this.sync === null) return null;
+        try {
+            return this.sync.pfRenderMeta(sid);
+        } catch {
+            return null;
+        }
+    }
+
+    pfRenderCkptIntact(sid: string): boolean {
+        if (this.sync === null) return false;
+        try {
+            return this.sync.pfRenderCkptIntact(sid);
+        } catch {
+            return false;
+        }
+    }
+
     deleteSessionExt(sessionId: string, key?: string): number {
         if (this.sync === null) return 0;
         return this.sync.deleteSessionExt(sessionId, key);

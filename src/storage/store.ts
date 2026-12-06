@@ -32,6 +32,7 @@ import {
     egressFlowWalkBack,
     egressStateRead,
     egressStateView,
+    assertStateTwinOfFlow,
     egressRowHighWater,
     egressFork,
     egressMaterializeState,
@@ -46,6 +47,7 @@ import {
     egressBlockAppend,
     egressBlockReplay,
     egressBlockStateRead,
+    egressBlockView,
     egressPointFork,
     egressRollback,
     serializeKstateResidual,
@@ -82,6 +84,14 @@ import { integrityModeFor, writeIntegrityCache, scheduleBackgroundIntegrityCheck
 import { sqliteCorruptionDetail } from "./sqlite-errors.js";
 import { discoverLiveInstances, getOwnInstanceId, listInstances, type ProxyInstanceFile, type RegistryEntry } from "../instance.js";
 import type { RefHistoryCollision } from "../session.js";
+
+export interface EgressAcceptedCacheSnapshot {
+    message: { opSeq: number; generation: number | null; ridHighWater: number; view: EgressViewRow[] };
+    block: { opSeq: number; generation: number | null; flowOpSeq: number; view: [string, EgressBlockSnapshot][]; kstate: string | null };
+}
+
+const ACCEPTED_CACHE_MAX_LIVE_ROWS = 4096;
+const ACCEPTED_CACHE_MAX_SOURCE_BYTES = 8 * 1024 * 1024;
 
 /** #3250: run a PASSIVE wal_checkpoint every N successful ingests. The
  *  built-in autocheckpoint alone cannot guarantee reclamation in a long-lived
@@ -3567,10 +3577,62 @@ export class UnifiedStore {
     }
 
 
-    /** #7577: EGRESS BLOCK LIFECYCLE LOG — the store surface over
-     *  src/storage/egress-block.ts (dual table: materialized live block view +
-     *  append-only flow, 7773). Corruption throws EgressBlockCorruptError —
-     *  callers degrade per the degrade ladder. */
+    /** Cache eligibility is subordinate to the accepted view; null leaves
+     *  authoritative serving unchanged, while storage errors propagate. */
+    egressAcceptedCacheSnapshot(sessionId: string): EgressAcceptedCacheSnapshot | null {
+        return this.db.readTransaction(() => {
+            const required: [string, string[]][] = [
+                ["eg_flow", ["session_id", "op_seq", "gen", "rid"]],
+                ["eg_state", ["session_id", "pos", "rid", "op_seq", "bytes", "msgid", "type", "role", "sys_in"]],
+                ["eg_block_flow", ["session_id", "op_seq", "gen", "flow_op_seq", "kstate_json"]],
+                ["eg_block_state", ["session_id", "pos", "block_id", "payload"]],
+            ];
+            if (!this.storageTablesAvailable(required)) return null;
+            const messageHead = this.db.prepare("SELECT op_seq, gen FROM eg_flow WHERE session_id = ? ORDER BY op_seq DESC LIMIT 1")
+                .get(sessionId) as { op_seq: number; gen: number } | undefined;
+            const blockHead = this.db.prepare("SELECT op_seq, gen, flow_op_seq, kstate_json IS NULL AS kstate_null, COALESCE(LENGTH(CAST(kstate_json AS BLOB)), 0) AS kstate_bytes FROM eg_block_flow WHERE session_id = ? ORDER BY op_seq DESC LIMIT 1")
+                .get(sessionId) as { op_seq: number; gen: number; flow_op_seq: number; kstate_null: number; kstate_bytes: number } | undefined;
+            // Probe indexed session prefixes without sorting or returning payloads.
+            const messageSizes = this.db.prepare(`SELECT LENGTH(CAST(bytes AS BLOB)) + LENGTH(CAST(msgid AS BLOB)) + LENGTH(CAST(type AS BLOB))
+                    + COALESCE(LENGTH(CAST(role AS BLOB)), 0) + COALESCE(LENGTH(CAST(sys_in AS BLOB)), 0) AS n
+                FROM eg_state WHERE session_id = ? LIMIT ?`)
+                .all(sessionId, ACCEPTED_CACHE_MAX_LIVE_ROWS + 1) as { n: number }[];
+            if (messageSizes.length > ACCEPTED_CACHE_MAX_LIVE_ROWS) return null;
+            const blockSizes = this.db.prepare(`SELECT LENGTH(CAST(payload AS BLOB)) + LENGTH(CAST(block_id AS BLOB)) AS n
+                FROM eg_block_state WHERE session_id = ? LIMIT ?`)
+                .all(sessionId, ACCEPTED_CACHE_MAX_LIVE_ROWS + 1 - messageSizes.length) as { n: number }[];
+            if (messageSizes.length + blockSizes.length > ACCEPTED_CACHE_MAX_LIVE_ROWS) return null;
+            let sourceBytes = blockHead?.kstate_bytes ?? 0;
+            for (const size of [sourceBytes, ...messageSizes.map((row) => row.n), ...blockSizes.map((row) => row.n)]) {
+                if (!Number.isSafeInteger(size) || size < 0) throw new Error("invalid accepted egress source size");
+            }
+            for (const row of [...messageSizes, ...blockSizes]) sourceBytes += row.n;
+            if (sourceBytes > ACCEPTED_CACHE_MAX_SOURCE_BYTES) return null;
+            const view = egressStateView(this.db, sessionId);
+            assertStateTwinOfFlow(this.db, sessionId);
+            const blocks = egressBlockView(this.db, sessionId, { fresh: true });
+            const ridHighWater = egressRowHighWater(this.db, sessionId);
+            for (const head of [messageHead, blockHead]) {
+                if (head !== undefined && (!Number.isSafeInteger(head.op_seq) || head.op_seq < 1 || !Number.isSafeInteger(head.gen) || head.gen < 0)) {
+                    throw new Error("invalid accepted egress frontier");
+                }
+            }
+            if (!Number.isSafeInteger(ridHighWater) || ridHighWater < 0 ||
+                (blockHead !== undefined && (!Number.isSafeInteger(blockHead.flow_op_seq) || blockHead.flow_op_seq < 0))) {
+                throw new Error("invalid accepted egress high-water");
+            }
+            // A null head cannot prove the latest sidecar without a history scan.
+            if (blockHead?.kstate_null === 1) return null;
+            const kstate = blockHead === undefined ? null : (this.db.prepare("SELECT kstate_json FROM eg_block_flow WHERE session_id = ? AND op_seq = ?")
+                .get(sessionId, blockHead.op_seq) as { kstate_json: string }).kstate_json;
+            if (kstate !== null) JSON.parse(kstate);
+            return {
+                message: { opSeq: messageHead?.op_seq ?? 0, generation: messageHead?.gen ?? null, ridHighWater, view },
+                block: { opSeq: blockHead?.op_seq ?? 0, generation: blockHead?.gen ?? null, flowOpSeq: blockHead?.flow_op_seq ?? 0, view: [...blocks], kstate },
+            };
+        });
+    }
+
     egressBlockAppendOps(sessionId: string, ops: EgressBlockOp[], kstateJson: string | null, nowMs: number): number[] {
         return egressBlockAppend(this.db, sessionId, ops, kstateJson, nowMs);
     }
@@ -5069,12 +5131,21 @@ export class UnifiedStore {
     /** One-time capability probe (table presence), cached. False on pre-v11
      *  databases (feature gate ignores them) and anywhere the DDL never ran
      *  — callers treat false as "lane unavailable", never as an error. */
+    private storageTablesAvailable(tables: [string, string[]][]): boolean {
+        return tables.every(([name, required]) => {
+            const columns = this.db.prepare(`PRAGMA table_info(${name})`).all() as unknown as { name: string }[];
+            return required.every((column) => columns.some((entry) => entry.name === column));
+        });
+    }
+
     pfAvailable(): boolean {
         if (this.pfAvail !== null) return this.pfAvail;
         try {
-            const cols = (this.db.prepare("PRAGMA table_info(pf_rows)").all() as unknown as { name?: unknown }[])
-                .map((c) => (typeof c?.name === "string" ? c.name : ""));
-            this.pfAvail = cols.includes("core_json") && cols.includes("ledger_id");
+            this.pfAvail = this.storageTablesAvailable([
+                ["pf_rows", ["sid", "pos", "ledger_id", "sess_raw", "core_id", "core_json"]],
+                ["pf_log", ["sid", "ls_seq", "kind", "payload_json", "born_pos_hi", "ts"]],
+                ["pf_ckpt", ["sid", "ckpt_ls_seq", "meta_json", "checksum", "updated_at"]],
+            ]);
         } catch {
             this.pfAvail = false;
         }
@@ -5154,7 +5225,7 @@ export class UnifiedStore {
      *  data-plane rows AND their metadata-plane entries commit together — a
      *  mid-turn crash leaves zero trace and the client's next full body IS
      *  the replay source. Log entries are appended at strictly increasing
-     *  ls_seq starting after MAX(ls_seq). Returns the next free ls_seq.
+     *  ls_seq starting after MAX(ls_seq). Returns the last written ls_seq.
      *  Any throw → rollback → the plane is byte-identical to before. */
     pfCommitTurn(
         sid: string,
@@ -5290,9 +5361,11 @@ export class UnifiedStore {
 
     pfRenderAvailable(): boolean {
         try {
-            const cols = (this.db.prepare("PRAGMA table_info(pf_render)").all() as unknown as { name?: unknown }[])
-                .map((c) => (typeof c?.name === "string" ? c.name : ""));
-            return cols.includes("row_json") && cols.includes("pos");
+            return this.storageTablesAvailable([
+                ["pf_render", ["sid", "pos", "row_json"]],
+                ["pf_render_log", ["sid", "ls_seq", "kind", "payload_json", "ts"]],
+                ["pf_render_ckpt", ["sid", "ckpt_ls_seq", "meta_json", "checksum", "updated_at"]],
+            ]);
         } catch {
             return false;
         }

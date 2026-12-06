@@ -809,6 +809,59 @@ interface MigrateSchemaOptions {
     egressTables?: boolean;
 }
 
+// Optional pf caches are independent of the legacy projection group.
+const PF_DDL = `
+CREATE TABLE IF NOT EXISTS pf_rows (
+    sid TEXT NOT NULL,
+    pos INTEGER NOT NULL,
+    ledger_id TEXT NOT NULL,
+    sess_raw TEXT NOT NULL,
+    core_id TEXT NOT NULL,
+    core_json TEXT NOT NULL,
+    PRIMARY KEY (sid, pos)
+);
+CREATE INDEX IF NOT EXISTS idx_pf_rows_ledger ON pf_rows(sess_raw, ledger_id);
+CREATE INDEX IF NOT EXISTS idx_pf_rows_core ON pf_rows(sid, core_id);
+CREATE TABLE IF NOT EXISTS pf_log (
+    sid TEXT NOT NULL,
+    ls_seq INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    born_pos_hi INTEGER NOT NULL,
+    ts INTEGER NOT NULL,
+    PRIMARY KEY (sid, ls_seq)
+);
+CREATE TABLE IF NOT EXISTS pf_ckpt (
+    sid TEXT NOT NULL,
+    ckpt_ls_seq INTEGER NOT NULL,
+    meta_json TEXT NOT NULL,
+    checksum TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (sid)
+);
+CREATE TABLE IF NOT EXISTS pf_render (
+    sid TEXT NOT NULL,
+    pos INTEGER NOT NULL,
+    row_json TEXT,
+    PRIMARY KEY (sid, pos)
+);
+CREATE TABLE IF NOT EXISTS pf_render_log (
+    sid TEXT NOT NULL,
+    ls_seq INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    ts INTEGER NOT NULL,
+    PRIMARY KEY (sid, ls_seq)
+);
+CREATE TABLE IF NOT EXISTS pf_render_ckpt (
+    sid TEXT NOT NULL,
+    ckpt_ls_seq INTEGER NOT NULL,
+    meta_json TEXT NOT NULL,
+    checksum TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (sid)
+)`;
+
 /** Applied inside one transaction whenever user_version < STORAGE_SCHEMA_VERSION. */
 export function migrateSchema(db: SchemaDb, opts: MigrateSchemaOptions = {}): { from: number; to: number } {
     const legacy = opts.legacyTables ?? true;
@@ -1218,11 +1271,18 @@ export function migrateSchema(db: SchemaDb, opts: MigrateSchemaOptions = {}): { 
     if (sessionCols.length > 0 && !sessionCols.includes("fork_egress_watermark")) {
         db.exec("ALTER TABLE sessions ADD COLUMN fork_egress_watermark INTEGER");
     }
+    const ensurePfTables = (inTransaction = false): void => {
+        const tables = ["pf_rows", "pf_log", "pf_ckpt", "pf_render", "pf_render_log", "pf_render_ckpt"];
+        if (tables.every((name) => db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined)) return;
+        if (inTransaction) db.exec(PF_DDL);
+        else db.transaction(() => db.exec(PF_DDL));
+    };
     if (from >= STORAGE_SCHEMA_VERSION) {
         // #5788: the store is at/above this build — before no-op'ing, make
         // sure a newer build's non-additive migration didn't raise the
         // reader floor past this build (refuse if so).
         enforceReaderFloor(db);
+        ensurePfTables();
         return { from, to: from };
     }
     let needV8Backfill = false;
@@ -1360,84 +1420,7 @@ export function migrateSchema(db: SchemaDb, opts: MigrateSchemaOptions = {}): { 
         // Pure additivity: no backfill, no rewrite of existing rows.
         // Rollback = DROP the tables and set user_version back
         // (T1 pins the byte-identical behavior in both directions).
-        if (from < 13) {
-            // v13 (#5643): fastpath v6 identity plane — two planes per the
-            // contract: DATA (pf_rows: the frozen cores themselves, strictly
-            // append-only; a half-written pos is never reused) and METADATA
-            // (pf_log L0 append-only entries + pf_ckpt L1 checkpoint; current
-            // state = fold(ckpt, log-after-ckpt)). Naming keeps the pf_*
-            // namespace of the feature's header/ext footprint. The global
-            // probe index is on (sess_raw, ledger_id): "have we seen this
-            // (sessionid,msgid) pair?" answers pf_sid + pos across restarts
-            // (P8 id immortality); idx_pf_rows_core serves block↔pos binding
-            // for fold rendering. Raw host ids are stored UNTRUNCATED as
-            // received (P9: no digest in any judgement-relevant position).
-            db.exec(`
-CREATE TABLE IF NOT EXISTS pf_rows (
-    sid TEXT NOT NULL,
-    pos INTEGER NOT NULL,
-    ledger_id TEXT NOT NULL,
-    sess_raw TEXT NOT NULL,
-    core_id TEXT NOT NULL,
-    core_json TEXT NOT NULL,
-    PRIMARY KEY (sid, pos)
-);
-CREATE INDEX IF NOT EXISTS idx_pf_rows_ledger ON pf_rows(sess_raw, ledger_id);
-CREATE INDEX IF NOT EXISTS idx_pf_rows_core ON pf_rows(sid, core_id);
-CREATE TABLE IF NOT EXISTS pf_log (
-    sid TEXT NOT NULL,
-    ls_seq INTEGER NOT NULL,
-    kind TEXT NOT NULL,
-    payload_json TEXT NOT NULL,
-    born_pos_hi INTEGER NOT NULL,
-    ts INTEGER NOT NULL,
-    PRIMARY KEY (sid, ls_seq)
-);
-CREATE TABLE IF NOT EXISTS pf_ckpt (
-    sid TEXT NOT NULL,
-    ckpt_ls_seq INTEGER NOT NULL,
-    meta_json TEXT NOT NULL,
-    checksum TEXT NOT NULL,
-    updated_at INTEGER NOT NULL,
-    PRIMARY KEY (sid)
-)`);
-        }
-        if (from < 14) {
-            // v14 (#5664): fastpath v6 RENDER snapshot plane — the frozen
-            // prefix's outbound-rendered rows (the final wire form AFTER all
-            // rewrite/compaction is done inbound; outbound only maps stored
-            // rows to the target protocol, no rewrite, no scan). Same LSM
-            // family as the identity plane: pf_render is the current-truth
-            // row set (pos = rendered-message ordinal; row_json NULL =
-            // tombstone: the kernel hid that ordinal), pf_render_log L0
-            // journals each turn's ops (cast/append/delete/compact),
-            // pf_render_ckpt L1 folds it with an S4 checksum over the exact
-            // meta bytes (hydrate re-verifies; mismatch kills the plane for
-            // that sid — rebuild from the replay source, never guess).
-            db.exec(`
-CREATE TABLE IF NOT EXISTS pf_render (
-    sid TEXT NOT NULL,
-    pos INTEGER NOT NULL,
-    row_json TEXT,
-    PRIMARY KEY (sid, pos)
-);
-CREATE TABLE IF NOT EXISTS pf_render_log (
-    sid TEXT NOT NULL,
-    ls_seq INTEGER NOT NULL,
-    kind TEXT NOT NULL,
-    payload_json TEXT NOT NULL,
-    ts INTEGER NOT NULL,
-    PRIMARY KEY (sid, ls_seq)
-);
-CREATE TABLE IF NOT EXISTS pf_render_ckpt (
-    sid TEXT NOT NULL,
-    ckpt_ls_seq INTEGER NOT NULL,
-    meta_json TEXT NOT NULL,
-    checksum TEXT NOT NULL,
-    updated_at INTEGER NOT NULL,
-    PRIMARY KEY (sid)
-)`);
-        }
+        ensurePfTables(true);
     });
     if (needV8Backfill) migrateV8Identities(db);
     // #5788: stamp the schema version AND the reader floor in ONE small

@@ -686,14 +686,14 @@ export function egressBlockAppend(
 const blockViewCache = new Map<string, { count: number; opSeq: number; view: Map<string, EgressBlockSnapshot> }>();
 const BLOCK_VIEW_CACHE_MAX = 64;
 
-export function egressBlockView(db: SqliteDatabase, sessionId: string): Map<string, EgressBlockSnapshot> {
-    const stamp = db
+export function egressBlockView(db: SqliteDatabase, sessionId: string, opts?: { fresh?: boolean }): Map<string, EgressBlockSnapshot> {
+    const stamp = opts?.fresh ? { c: 0, m: 0 } : db
         .prepare("SELECT COUNT(*) AS c, COALESCE(MAX(op_seq), -1) AS m FROM eg_block_state WHERE session_id = ?")
         .get(sessionId) as { c: number; m: number };
     const stampCount = Number(stamp.c);
     const stampOpSeq = Number(stamp.m);
-    const hit = blockViewCache.get(sessionId);
-    if (hit !== undefined && hit.count === stampCount && hit.opSeq === stampOpSeq) return hit.view;
+    const hit = opts?.fresh ? undefined : blockViewCache.get(sessionId);
+    if (!opts?.fresh && hit !== undefined && hit.count === stampCount && hit.opSeq === stampOpSeq) return hit.view;
     const rows = db
         .prepare("SELECT pos, op_seq, flow_op_seq, block_id, payload FROM eg_block_state WHERE session_id = ? ORDER BY pos ASC")
         .all(sessionId) as unknown as EgressBlockStateRow[];
@@ -713,11 +713,13 @@ export function egressBlockView(db: SqliteDatabase, sessionId: string): Map<stri
             .get(sessionId) as { c: number };
         if (Number(stray.c) > 0) throw new EgressBlockCorruptError(sessionId, `${Number(stray.c)} state row(s) have no I twin in the block flow`);
     }
-    if (blockViewCache.size >= BLOCK_VIEW_CACHE_MAX) {
-        const oldest = blockViewCache.keys().next();
-        if (!oldest.done) blockViewCache.delete(oldest.value);
+    if (!opts?.fresh) {
+        if (blockViewCache.size >= BLOCK_VIEW_CACHE_MAX) {
+            const oldest = blockViewCache.keys().next();
+            if (!oldest.done) blockViewCache.delete(oldest.value);
+        }
+        blockViewCache.set(sessionId, { count: stampCount, opSeq: stampOpSeq, view: blocks });
     }
-    blockViewCache.set(sessionId, { count: stampCount, opSeq: stampOpSeq, view: blocks });
     return blocks;
 }
 

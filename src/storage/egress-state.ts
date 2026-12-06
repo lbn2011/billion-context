@@ -765,7 +765,7 @@ export function egressStateView(db: SqliteDatabase, sessionId: string): EgressVi
  * state row exists for a session whose flow has no rows. Cheap (index
  * join), runs inside the caller's read transaction. Throws
  * EgressStateCorruptError on any stray row. */
-function assertStateTwinOfFlow(db: SqliteDatabase, sessionId: string): void {
+export function assertStateTwinOfFlow(db: SqliteDatabase, sessionId: string): void {
     const stray = db
         .prepare(
             `SELECT COUNT(*) AS c FROM eg_state s
@@ -797,8 +797,8 @@ function assertStateTwinOfFlow(db: SqliteDatabase, sessionId: string): void {
     }
     const counts = db
         .prepare(
-            `SELECT (SELECT COUNT(*) FROM eg_state WHERE session_id = ?) AS s,
-                    (SELECT COUNT(*) FROM eg_flow WHERE session_id = ?) AS f`,
+            `SELECT EXISTS(SELECT 1 FROM eg_state WHERE session_id = ? LIMIT 1) AS s,
+                    EXISTS(SELECT 1 FROM eg_flow WHERE session_id = ? LIMIT 1) AS f`,
         )
         .get(sessionId, sessionId) as { s: number; f: number };
     if (Number(counts.s) > 0 && Number(counts.f) === 0) {
