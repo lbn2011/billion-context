@@ -16,6 +16,7 @@ import {
     stripDecisionReasoningFields,
 } from "../src/nudge-decide.ts";
 import type { CompressibleRange } from "acp-kernel";
+import { describeUncoveredRuns } from "../src/uncovered.ts";
 
 const RANGES: CompressibleRange[] = [
     { startRef: "m00010", endRef: "m00020", count: 11, tokens: 12_000, toolPct: 80, textPct: 20 },
@@ -144,6 +145,30 @@ test("#5680: reversed stored ranges render ascending and resolve contained spans
     });
     // Fallback over a reversed live view returns the largest range, normalized.
     assert.deepEqual(resolveDecisionRange({}, REVERSED), { startRef: "m00900", endRef: "m00910" });
+    const selected = resolveDecisionRange({}, [REVERSED[0]]);
+    assert.deepEqual(selected, { startRef: "m00002", endRef: "m00517" });
+    assert.equal(
+        buildDirectiveText(selected!.startRef, selected!.endRef),
+        "[bili-compress-directive] Compress NOW \u2014 this is a directive issued from your own decision above, not a suggestion.\n" +
+        "Target span: m00002\u2013m00517. Call your compress tool on exactly this span in this turn and write the summary per the compression rules. Do not widen or narrow the span unless it contains protected content \u2014 then trim to the unprotected part.",
+    );
+    assert.equal(REVERSED[0].startRef, "m00517");
+    assert.equal(REVERSED[0].endRef, "m00002");
+});
+
+test("#5680: uncovered-run receipts render ascending labels and preserve not-foldable warnings", () => {
+    const runs = [
+        { startRef: "m00517", endRef: "m00002", count: 4, tokens: 9_000, chars: 36_000 },
+        { startRef: "m00030", endRef: "m00040", count: 11, tokens: 3_000, chars: 12_000 },
+    ];
+    assert.equal(
+        describeUncoveredRuns(runs),
+        "[not foldable] m00002\u2013m00517 (4 msgs, ~9K tok), [not foldable] m00030\u2013m00040 (11 msgs, ~3K tok)",
+    );
+    assert.equal(describeUncoveredRuns(runs, 1), "[not foldable] m00002\u2013m00517 (4 msgs, ~9K tok), +1 more run(s)");
+    assert.equal(describeUncoveredRuns([]), "");
+    assert.equal(runs[0].startRef, "m00517");
+    assert.equal(runs[0].endRef, "m00002");
 });
 
 test("failure ladder counts hard failures, resets on any parsed answer", () => {

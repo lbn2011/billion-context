@@ -20,7 +20,6 @@
 // through the decision, by design).
 
 import { orderedRefPair, type CompressibleRange } from "acp-kernel";
-import { refNum } from "./fold-taint.js";
 
 /** Output budget for the decision call. #5030: default raised 200 → 1024 —
  *  hybrid-thinking models (glm-5.3 via z.ai) spend their hidden reasoning
@@ -180,8 +179,11 @@ export function resolveDecisionRange(
             const b = parseInt(m[2]!, 10);
             if (a <= b) {
                 for (const r of ranges) {
-                    const lo = Math.min(refNum(r.startRef), refNum(r.endRef));
-                    const hi = Math.max(refNum(r.startRef), refNum(r.endRef));
+                    const start = mRefNum(r.startRef);
+                    const end = mRefNum(r.endRef);
+                    if (start === null || end === null) continue;
+                    const lo = Math.min(start, end);
+                    const hi = Math.max(start, end);
                     if (a >= lo && b <= hi) {
                         const [loRef, hiRef] = orderedRefPair(r.startRef, r.endRef);
                         return { startRef: loRef, endRef: hiRef };

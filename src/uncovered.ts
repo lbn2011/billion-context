@@ -24,6 +24,7 @@ import {
   coveredMessageIds,
   countMessageTokens,
   defaultCountTokens,
+  orderedRefPair,
   refForRaw,
   type CompressionCore,
   type CompressionState,
@@ -298,7 +299,10 @@ export function shortTokenCount(n: number): string {
 // construction outside the actionable offer (uncoveredHistoryRuns), so the tag
 // is true for every row this formatter lists.
 export function describeUncoveredRuns(runs: UncoveredRun[], maxListed = 5): string {
-  const listed = runs.slice(0, maxListed).map((r) => `[not foldable] ${r.startRef}–${r.endRef} (${r.count} msgs, ${shortTokenCount(r.tokens)} tok)`);
+  const listed = runs.slice(0, maxListed).map((r) => {
+    const [lo, hi] = orderedRefPair(r.startRef, r.endRef);
+    return `[not foldable] ${lo}–${hi} (${r.count} msgs, ${shortTokenCount(r.tokens)} tok)`;
+  });
   const rest = runs.length - listed.length;
   return rest > 0 ? `${listed.join(", ")}, +${rest} more run(s)` : listed.join(", ");
 }

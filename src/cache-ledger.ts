@@ -1595,15 +1595,22 @@ export function recordCacheSample(
             // slot byte-identically.
             const { sentBody: curB, inBody: curIn } = pendingEvidencePair(session);
             const prevB = session.transient?.settledBody;
-            if (curB !== undefined && prevB !== undefined && curB.bytes <= SEAM_BODY_CAP && prevB.bytes <= SEAM_BODY_CAP) {
+            if (curB !== undefined && prevB !== undefined) {
                 const prevIn = session.transient?.settledInBody;
                 const clientBreak = curIn !== undefined && prevIn !== undefined && curIn.msgs <= INBOUND_MSG_CAP && prevIn.msgs <= INBOUND_MSG_CAP && (() => {
                     const k = firstDivergentInboundMsg(prevIn, curIn);
                     return k !== null && k < Math.min(prevIn.msgs, curIn.msgs);
                 })();
                 if (!clientBreak) {
-                    const lcp = seamLcp(prevB.head, curB.head);
-                    if (lcp.msgIndex !== null && lcp.prevMsgs > 0 && lcp.msgIndex < lcp.prevMsgs && lcp.lcpBytes > 0 && lcp.lcpBytes < curB.head.byteLength) {
+                    // #7528: two clipped heads cannot parse; a break inside the
+                    // recorded head is byte evidence, while a tail append is not.
+                    // Asymmetric clips retain the parse-derived mid-list gate.
+                    const bothClipped = curB.bytes > SEAM_BODY_CAP && prevB.bytes > SEAM_BODY_CAP;
+                    const lcp = bothClipped
+                        ? { lcpBytes: byteLcp(prevB.head, curB.head), msgIndex: null, prevMsgs: 0, curMsgs: 0 }
+                        : seamLcp(prevB.head, curB.head);
+                    const midBreak = lcp.lcpBytes > 0 && lcp.lcpBytes < curB.head.byteLength && (bothClipped || (lcp.msgIndex !== null && lcp.prevMsgs > 0 && lcp.msgIndex < lcp.prevMsgs));
+                    if (midBreak) {
                         const xMeasured = Math.round(s.input * (lcp.lcpBytes / curB.bytes));
                         for (const p of pending) p.firstFoldStartTokens = Math.min(p.firstFoldStartTokens ?? Number.POSITIVE_INFINITY, xMeasured);
                     }
@@ -2038,6 +2045,11 @@ function ingestCalibrationPair(session: Session, billed: number, upstream: strin
             ring.model = settleModel;
         }
         if (rawSample >= CALIBRATION_SAMPLE_MIN && rawSample <= CALIBRATION_SAMPLE_MAX) {
+            // #7778: only eligible text-only wire pairs raise this key's scale.
+            // Utility calls must not evict or clear main-request evidence.
+            const peakEstimate = Math.max(ring.peakEstimate ?? 0, capturePair !== undefined ? pendingEst : 0);
+            if (pendingEst < peakEstimate / 4) return;
+            if (capturePair !== undefined) ring.peakEstimate = peakEstimate;
             ring.values.push(rawSample);
             // #5952: provenances ride in lockstep with values — a legacy
             // ring restored without the array pads with undefined, so the

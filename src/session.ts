@@ -645,7 +645,7 @@ export type Session = {
           *  published factor's provenance is "text-only-v1" only when every
           *  value in the window carries it; one legacy sample in the window
           *  keeps the factor inert until the window flushes it out. */
-         calibrationRing?: { origin: string; model?: string; values: number[]; provenances?: (string | undefined)[] };
+         calibrationRing?: { origin: string; model?: string; values: number[]; provenances?: (string | undefined)[]; peakEstimate?: number };
         /** #1933 F1: pending pairing input — local estimate of the LAST
          *  prepared outbound in BILLED caliber (estimateCoreMessages +
          *  system/tools overhead + image reserve, defaultCountTokens rate;

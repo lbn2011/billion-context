@@ -235,7 +235,7 @@ interface PersistedSession {
         calibratedEstimateOrigin?: string;
         calibratedEstimateModel?: string;
         calibratedEstimateProvenance?: string;
-        calibrationRing?: { origin: string; model?: string; values: number[]; provenances?: (string | undefined)[] };
+        calibrationRing?: { origin: string; model?: string; values: number[]; provenances?: (string | undefined)[]; peakEstimate?: number };
         pendingFoldUsage?: boolean;
         lastLocalTextEstimate?: number;
         lastLocalTextEstimateOrigin?: string;
@@ -4740,9 +4740,9 @@ function restoreCalibratedEstimate(v: unknown): number | undefined {
 // provenance entry counts only on an exact "text-only-v1" match, and the key
 // is omitted entirely when no entry survives (legacy files keep their exact
 // restored shape).
-function restoreCalibrationRing(v: unknown): { origin: string; model?: string; values: number[]; provenances?: (string | undefined)[] } | undefined {
+function restoreCalibrationRing(v: unknown): { origin: string; model?: string; values: number[]; provenances?: (string | undefined)[]; peakEstimate?: number } | undefined {
     if (!v || typeof v !== "object") return undefined;
-    const ring = v as { origin?: unknown; model?: unknown; values?: unknown; provenances?: unknown };
+    const ring = v as { origin?: unknown; model?: unknown; values?: unknown; provenances?: unknown; peakEstimate?: unknown };
     if (typeof ring.origin !== "string" || ring.origin.length === 0) return undefined;
     if (!Array.isArray(ring.values)) return undefined;
     const storedProvenances = Array.isArray(ring.provenances) ? ring.provenances : undefined;
@@ -4753,7 +4753,8 @@ function restoreCalibrationRing(v: unknown): { origin: string; model?: string; v
     if (recent.length === 0) return undefined;
     const provenances = recent.map((e) => (e.provenance === CALIBRATION_PROVENANCE_TEXT_ONLY ? CALIBRATION_PROVENANCE_TEXT_ONLY : undefined));
     const model = typeof ring.model === "string" && ring.model.trim().length > 0 ? ring.model : undefined;
-    return { origin: ring.origin, ...(model === undefined ? {} : { model }), values: recent.map((e) => e.value), ...(provenances.some((p) => p !== undefined) ? { provenances } : {}) };
+    const peakEstimate = typeof ring.peakEstimate === "number" && Number.isFinite(ring.peakEstimate) && ring.peakEstimate > 0 ? ring.peakEstimate : undefined;
+    return { origin: ring.origin, ...(model === undefined ? {} : { model }), values: recent.map((e) => e.value), ...(provenances.some((p) => p !== undefined) ? { provenances } : {}), ...(peakEstimate === undefined ? {} : { peakEstimate }) };
 }
 
 function restoreBlockContents(entries: Iterable<readonly [string, unknown]>): Map<string, BlockContent> {

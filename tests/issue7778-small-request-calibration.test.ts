@@ -8,7 +8,7 @@ process.env.NODE_ENV = "test";
 process.env.BILI_STORAGE_UNIFIED = "legacy";
 
 import { createInitialState } from "acp-kernel";
-import { noteCalibrationPair, settleOverflowCalibration, settleUsageReport, withCacheCapture } from "../src/cache-ledger.ts";
+import { noteCalibrationPair, noteLocalTextEstimate, settleOverflowCalibration, settleUsageReport, withCacheCapture } from "../src/cache-ledger.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { resetSessionCompression, type Session } from "../src/session.ts";
 import { currentCalibrationFactor } from "../src/util.ts";
@@ -28,6 +28,7 @@ function makeSession(): Session {
 
 type Pair = { estimate: number; imageTokens: number; origin: string; model: string };
 async function settle(s: Session, estimate: number, billed: number, pair?: Partial<Pair>, overflow = false): Promise<void> {
+    noteLocalTextEstimate(s, (pair?.estimate ?? estimate) + (pair?.imageTokens ?? 0), pair?.origin ?? ORIGIN);
     await withCacheCapture(s, async () => {
         noteCalibrationPair(s, { estimate, imageTokens: 0, origin: ORIGIN, model: MODEL, ...pair });
         if (overflow) settleOverflowCalibration(s, billed, pair?.origin ?? ORIGIN);
