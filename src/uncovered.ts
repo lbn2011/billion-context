@@ -24,6 +24,7 @@ import {
   coveredMessageIds,
   countMessageTokens,
   defaultCountTokens,
+  orderedRefPair,
   refForRaw,
   type CompressionCore,
   type CompressionState,
@@ -38,6 +39,10 @@ interface UncoveredRun {
   endRef: string;
   count: number;
   tokens: number;
+  /** Σ msg.text.length over the kept entries — the exact quantity the kernel's
+   *  too-small gate (kernel/src/compress.ts) sums against minCompressRange, so
+   *  a run with chars < minCompressRange can never be folded as submitted. */
+  chars: number;
 }
 
 interface ProtectedCarrier {
@@ -92,6 +97,7 @@ interface RunEntry {
   num: number;
   tokens: number;
   msg: CoreMessage;
+  chars: number;
 }
 
 // #7463: below this combined mass the line is noise (a fresh session's zone
@@ -194,7 +200,7 @@ export function uncoveredAudit(input: UncoveredAuditInput): UncoveredAuditResult
     if (tokens <= 0) return;
     const num = refNum(ref);
     if (num <= 0) return;
-    entries.push({ index, ref, num, tokens, msg });
+    entries.push({ index, ref, num, tokens, msg, chars: msg.text?.length ?? 0 });
   });
   if (entries.length === 0) return { runs: [], mass: massOf(hardCarriers, []) };
 
@@ -271,6 +277,7 @@ export function uncoveredAudit(input: UncoveredAuditInput): UncoveredAuditResult
       endRef: kept[kept.length - 1].ref,
       count: kept.length,
       tokens,
+      chars: kept.reduce((sum, e) => sum + e.chars, 0),
     });
   }
   return { runs: out, mass: massOf(hardCarriers, zoneCarriers) };
@@ -286,8 +293,16 @@ export function shortTokenCount(n: number): string {
   return `~${k >= 10 ? Math.round(k) : Math.round(k * 10) / 10}K`;
 }
 
+// #5186: the ref span is the strongest signal in this line, and models copied
+// it into compress ranges despite the "not as fold suggestions" parenthetical
+// further down — tag each run explicitly where the eye lands. Runs are by
+// construction outside the actionable offer (uncoveredHistoryRuns), so the tag
+// is true for every row this formatter lists.
 export function describeUncoveredRuns(runs: UncoveredRun[], maxListed = 5): string {
-  const listed = runs.slice(0, maxListed).map((r) => `${r.startRef}–${r.endRef} (${r.count} msgs, ${shortTokenCount(r.tokens)} tok)`);
+  const listed = runs.slice(0, maxListed).map((r) => {
+    const [lo, hi] = orderedRefPair(r.startRef, r.endRef);
+    return `[not foldable] ${lo}–${hi} (${r.count} msgs, ${shortTokenCount(r.tokens)} tok)`;
+  });
   const rest = runs.length - listed.length;
   return rest > 0 ? `${listed.join(", ")}, +${rest} more run(s)` : listed.join(", ");
 }

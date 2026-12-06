@@ -32,7 +32,7 @@ const RAW = "Historical source src/example.ts:27 E_TEST; do not deploy; still ad
 
 function context(externalSummary?: unknown): RewriteCtx {
     const core = createCore();
-    const config = defaultConfig(400_000) as Config & { externalSummary?: unknown };
+    const config = { ...defaultConfig(400_000), minFoldBenefitTokens: 0 } as Config & { externalSummary?: unknown };
     // The chain now rides the request Config rail (#833) — ctx.config is the
     // session's effective resolved config, exactly like the proxy serves it.
     if (externalSummary !== undefined) config.externalSummary = externalSummary;
@@ -129,48 +129,51 @@ test("all candidates failing preserves state and refuses without borrowing main 
 
 test("three external total failures arm the breaker and further calls dispatch nothing", async () => {
     let calls = 0;
+    _setSummaryRetryDelayForTest(0);
     await fixture(async (_base, externalSummary) => {
         const ctx = context(externalSummary);
         const before = JSON.stringify(ctx.session.state);
         for (let index = 0; index < 3; index++) await applyConfiguredCompression(args(ctx), ctx);
-        assert.equal(calls, 6);
+        assert.equal(calls, 18);
         assert.equal((ctx.session.metadata.compressFailStreak as { n?: number } | undefined)?.n, 3);
         const blocked = await applyConfiguredCompression(args(ctx), ctx);
         assert.equal(blocked.outcome, "refused");
         assert.equal(blocked.text, "[Compression FAILED: external summary requests paused. Nothing compressed.] [COMPRESS CIRCUIT BREAKER: 3 consecutive compress failures in this session. External summary requests are paused; changing ranges does not repair a failed summary service. Continue the task without compressing. Requests may resume after the external summary configuration or resolved credentials change, or after 10 minutes of cooldown. One successful fold clears the failure streak.]");
-        assert.equal(calls, 6, "fourth call must stop before external HTTP dispatch");
+        assert.equal(calls, 18, "fourth call must stop before external HTTP dispatch");
         assert.equal((ctx.session.metadata.compressFailStreak as { n: number }).n, 3, "blocked calls do not extend cooldown");
         assert.equal(JSON.stringify(ctx.session.state), before);
-    }, (_req, res) => { calls++; res.writeHead(403); res.end("denied"); });
+    }, (_req, res) => { calls++; res.writeHead(503); res.end("denied"); });
 });
 
 test("external failure repetition does not claim that changed visible content repairs the service", async () => {
+    _setSummaryRetryDelayForTest(0);
     await fixture(async (_base, externalSummary) => {
         const ctx = context(externalSummary);
         await applyConfiguredCompression(args(ctx), ctx);
         const result = await applyConfiguredCompression(args(ctx), ctx);
         assert.match(result.text, /Repeat-failure guard/);
         assert.doesNotMatch(result.text, /until the visible context changes|Repeating it deterministically/);
-    }, (_req, res) => { res.writeHead(403); res.end("denied"); });
+    }, (_req, res) => { res.writeHead(503); res.end("denied"); });
 });
 
 test("external breaker resets on configuration change and a successful fold clears failures", async () => {
     let calls = 0;
     let healthy = false;
+    _setSummaryRetryDelayForTest(0);
     await fixture(async (_base, externalSummary) => {
         const ctx = context(externalSummary);
         for (let index = 0; index < 3; index++) await applyConfiguredCompression(args(ctx), ctx);
         assert.match((await applyConfiguredCompression(args(ctx), ctx)).text, /CIRCUIT BREAKER/);
-        assert.equal(calls, 6);
+        assert.equal(calls, 18);
         healthy = true;
         const targets = externalSummary.targets as Record<string, unknown>[];
         targets[0].model = "repaired-model";
         const result = await applyConfiguredCompression(args(ctx), ctx);
         assert.equal(result.outcome, "applied", result.text);
-        assert.equal(calls, 7);
+        assert.equal(calls, 19);
         assert.equal(ctx.session.metadata.compressFailStreak, undefined);
         assert.equal(ctx.session.metadata.compressFailKeys, undefined);
-    }, (_req, res) => { calls++; if (healthy) success(res); else { res.writeHead(403); res.end("denied"); } });
+    }, (_req, res) => { calls++; if (healthy) success(res); else { res.writeHead(503); res.end("denied"); } });
 });
 
 test("external breaker resets when a rejecting summary length cap is repaired", async () => {
@@ -207,6 +210,7 @@ for (const repairedCap of [1000, undefined]) test(`external breaker recovers whe
 test("ordinary parse failures do not count toward the external failure threshold", async () => {
     let calls = 0;
     let healthy = false;
+    _setSummaryRetryDelayForTest(0);
     await fixture(async (_base, externalSummary) => {
         const ctx = context(externalSummary);
         await applyConfiguredCompression({}, ctx);
@@ -216,8 +220,8 @@ test("ordinary parse failures do not count toward the external failure threshold
         healthy = true;
         const result = await applyConfiguredCompression(args(ctx), ctx);
         assert.equal(result.outcome, "applied", result.text);
-        assert.equal(calls, 3);
-    }, (_req, res) => { calls++; if (healthy) success(res); else { res.writeHead(403); res.end("denied"); } });
+        assert.equal(calls, 7);
+    }, (_req, res) => { calls++; if (healthy) success(res); else { res.writeHead(503); res.end("denied"); } });
 });
 
 test("ordinary failures break an external consecutive-failure streak", async () => {
@@ -234,22 +238,24 @@ test("ordinary failures break an external consecutive-failure streak", async () 
 
 test("external breaker resets on resolved credential rotation without persisting credential bytes", async () => {
     let calls = 0;
+    _setSummaryRetryDelayForTest(0);
     await fixture(async (_base, externalSummary) => {
         const ctx = context(externalSummary);
         for (let index = 0; index < 3; index++) await applyConfiguredCompression(args(ctx), ctx);
         new SummaryCredentialStore().set("primary", "repaired-key");
         assert.equal((await applyConfiguredCompression(args(ctx), ctx)).outcome, "applied");
-        assert.equal(calls, 7);
+        assert.equal(calls, 19);
         assert.doesNotMatch(JSON.stringify(ctx.session.metadata), /test-primary-key|repaired-key/);
     }, (req, res) => {
         calls++;
         if (req.headers.authorization === "Bearer repaired-key") success(res);
-        else { res.writeHead(403); res.end("denied"); }
+        else { res.writeHead(503); res.end("denied"); }
     });
 });
 
 test("external breaker allows a retry after ten minutes and success clears the streak", async () => {
     let healthy = false;
+    _setSummaryRetryDelayForTest(0);
     await fixture(async (_base, externalSummary) => {
         const ctx = context(externalSummary);
         for (let index = 0; index < 3; index++) await applyConfiguredCompression(args(ctx), ctx);
@@ -259,11 +265,12 @@ test("external breaker allows a retry after ten minutes and success clears the s
         healthy = true;
         assert.equal((await applyConfiguredCompression(args(ctx), ctx)).outcome, "applied");
         assert.equal(ctx.session.metadata.compressFailStreak, undefined);
-    }, (_req, res) => { if (healthy) success(res); else { res.writeHead(403); res.end("denied"); } });
+    }, (_req, res) => { if (healthy) success(res); else { res.writeHead(503); res.end("denied"); } });
 });
 
 test("an external success before the threshold clears the failure count", async () => {
     let healthy = false;
+    _setSummaryRetryDelayForTest(0);
     await fixture(async (_base, externalSummary) => {
         const ctx = context(externalSummary);
         await applyConfiguredCompression(args(ctx), ctx);
@@ -272,7 +279,7 @@ test("an external success before the threshold clears the failure count", async 
         assert.equal((await applyConfiguredCompression(args(ctx), ctx)).outcome, "applied");
         assert.equal(ctx.session.metadata.compressFailStreak, undefined);
         assert.equal(ctx.session.metadata.compressFailKeys, undefined);
-    }, (_req, res) => { if (healthy) success(res); else { res.writeHead(403); res.end("denied"); } });
+    }, (_req, res) => { if (healthy) success(res); else { res.writeHead(503); res.end("denied"); } });
 });
 
 test("invalid external configuration arms the breaker and recovers when repaired", async () => {
@@ -285,6 +292,30 @@ test("invalid external configuration arms the breaker and recovers when repaired
         assert.equal((await applyConfiguredCompression(args(ctx), ctx)).outcome, "applied");
         assert.equal(ctx.session.metadata.compressFailStreak, undefined);
     }, (_req, res) => { success(res); });
+});
+
+test("oversized range names the offending range and suggested split in the refusal (#6945)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "bili-summary-6945-"));
+    const path = join(root, "config.json");
+    const previous = process.env.BILI_CONFIG_FILE;
+    process.env.BILI_CONFIG_FILE = path;
+    try {
+        // A small contextWindow makes the tightest input budget small, so the
+        // fixture's range exceeds it and the diagnostic fires. The credential
+        // does not resolve, so every candidate is a placeholder that throws —
+        // the batch fails and the refusal carries the oversized diagnostic.
+        const externalSummary = { enabled: true, targets: [{ name: "small", protocol: "responses", url: "http://127.0.0.1:1/small", model: "summary-small", credentialRef: "secret:small", contextWindow: 2048, outputTokens: 128 }] };
+        const ctx = context(externalSummary);
+        const result = await applyConfiguredCompression(args(ctx, SUMMARY), ctx);
+        assert.equal(result.outcome, "refused", result.text);
+        assert.ok(result.text.includes("oversized"), `expected the oversized diagnostic in: ${result.text}`);
+        assert.ok(result.text.includes("split ≥"), `expected a suggested split count in: ${result.text}`);
+        assert.ok(result.text.includes("tightest target input budget"), `expected the budget mention in: ${result.text}`);
+    } finally {
+        if (previous === undefined) delete process.env.BILI_CONFIG_FILE;
+        else process.env.BILI_CONFIG_FILE = previous;
+        rmrf(root);
+    }
 });
 
 test("SSE framing overhead does not consume the summary content budget", async () => {
@@ -364,6 +395,26 @@ test("missing primary key skips its network call and tries the configured backup
     }, (req, res) => { paths.push(req.url ?? ""); success(res); });
 });
 
+test("known ref ambiguity refuses configured summaries before work or no-view bookkeeping", async () => {
+    let calls = 0;
+    await fixture(async (_base, externalSummary) => {
+        for (const emptyView of [false, true]) {
+            const ctx = context(externalSummary);
+            const input = args(ctx, SUMMARY);
+            ctx.session.refLedgerConflict = [{ ref: ctx.session.state.messageRefs.byRaw.history, refNum: 1, oldRawId: "old-history", currentRawId: "history" }];
+            if (emptyView) ctx.messages = [];
+            const before = JSON.stringify({ state: ctx.session.state, stats: ctx.session.stats, metadata: ctx.session.metadata,
+                revision: ctx.session.revisionEpoch });
+            const result = await executeProxyToolAsync("compress", input, ctx);
+            assert.equal(result.reason, "ref-ledger-conflict");
+            assert.equal(result.outcome, "refused");
+            assert.equal(calls, 0, "ambiguous source must not reach the configured summary server");
+            assert.equal(JSON.stringify({ state: ctx.session.state, stats: ctx.session.stats, metadata: ctx.session.metadata,
+                revision: ctx.session.revisionEpoch }), before);
+        }
+    }, (_req, res) => { calls++; success(res); });
+});
+
 test("protected ranges return an idempotent no-op without a paid call", async () => {
     let calls = 0;
     await fixture(async (_base, externalSummary) => {
@@ -428,7 +479,7 @@ test("dead-end restamped refs keep the specific superseded-ref refusal without a
     }, (_req, res) => { calls++; success(res); });
 });
 
-test("revision changes during generation discard results instead of committing a stale fold", async () => {
+test("real conversation change during generation discards results instead of committing a stale fold", async () => {
     let session: Session;
     await fixture(async (_base, externalSummary) => {
         const ctx = context(externalSummary); session = ctx.session;
@@ -436,7 +487,38 @@ test("revision changes during generation discard results instead of committing a
         assert.equal(result.outcome, "refused");
         assert.match(result.text, /session changed/);
         assert.equal(ctx.session.state.blocks.length, 0);
+    }, (_req, res) => {
+        session.state.messageRefs.byRaw["new-message"] = "m00999";
+        session.state.messageRefs.byRef["m00999"] = "new-message";
+        success(res);
+    });
+});
+
+test("bookkeeping markDirty during generation does not discard a succeeded summary", async () => {
+    let session: Session;
+    await fixture(async (_base, externalSummary) => {
+        const ctx = context(externalSummary); session = ctx.session;
+        const result = await applyConfiguredCompression(args(ctx), ctx);
+        assert.equal(result.outcome, "applied", result.text);
+        assert.equal(ctx.session.state.blocks.length, 1);
     }, (_req, res) => { markDirty(session); success(res); });
+});
+
+test("failed batch reports actionable cause even when session changed during generation", async () => {
+    let session: Session;
+    await fixture(async (_base, externalSummary) => {
+        const ctx = context(externalSummary); session = ctx.session;
+        const result = await applyConfiguredCompression(args(ctx), ctx);
+        assert.equal(result.outcome, "refused");
+        assert.match(result.text, /all configured external summary candidates failed/);
+        assert.doesNotMatch(result.text, /session changed/);
+        assert.equal(ctx.session.state.blocks.length, 0);
+    }, (_req, res) => {
+        markDirty(session);
+        res.statusCode = 400;
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ error: { message: "model not found" } }));
+    });
 });
 
 test("caller cancellation leaves no fold and does not dispatch the backup", async () => {
@@ -511,8 +593,8 @@ test("batch protection checks the aggregate range length instead of rejecting va
         const ctx = context(externalSummary);
         ctx.config.compress.minCompressRange = 1000;
         ctx.messages = [
-            { id: "first", role: "assistant", contentType: "text", text: "a".repeat(600) },
-            { id: "second", role: "assistant", contentType: "text", text: "b".repeat(600) },
+            { id: "first", role: "assistant", contentType: "text", text: "a".repeat(3000) },
+            { id: "second", role: "assistant", contentType: "text", text: "b".repeat(3000) },
             ctx.messages[1],
         ];
         ctx.session.state = ctx.core.processTurn({ messages: ctx.messages, state: ctx.session.state, config: ctx.config, tokenCount: 1000 }).state;

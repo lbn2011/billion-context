@@ -1,14 +1,13 @@
-// #1336 CCR v3: plan-aware search re-ranking (deterministic tier), steering
+// #1336: plan-aware search re-ranking (deterministic tier), steering
 // output, retrieve-quality stats, plus an anthropic-wire run proving the
 // steering section rides the search tool result with client cache_control
-// breakpoints kept stable (mirrors the CCR v2 e2e coverage discipline).
+// breakpoints kept stable (mirrors the e2e coverage discipline).
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
 import { createCore, defaultConfig, type Config, type CoreMessage } from "acp-kernel";
 import { applyCompressSettings } from "../src/compress-settings.ts";
-import { recordRetrieveHit, storeEffectiveCcr } from "../src/store.ts";
 import { getSession } from "../src/session.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { applyRanges } from "../src/stream.ts";
@@ -21,10 +20,10 @@ import {
     resolveDecompress,
     storeEffectiveSearchPlanAware,
 } from "../src/decompress-shared.ts";
-import { handleAcpStatus } from "../src/acp-status.ts";
 import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
+import { storeEffectiveCcr } from "../src/store.js";
 
 process.env.BILI_PERSIST = "0";
 
@@ -53,11 +52,10 @@ const BLOCKS: Array<[string, string]> = [
 
 type Folded = { core: ReturnType<typeof createCore>; config: Config; session: ReturnType<typeof getSession>; msgs: CoreMessage[] };
 
-function foldBlocks(ccr: boolean): Folded {
+function foldBlocks(): Folded {
     const core = createCore();
-    const config = applyCompressSettings(defaultConfig(200_000), 200_000, { absorb: { enabled: true, minToolTokens: 50 }, ccr: { enabled: ccr, minToolTokens: 50 } }) as Config;
+    const config = applyCompressSettings(defaultConfig(200_000), 200_000, { absorb: { enabled: true, minToolTokens: 50 } }) as Config;
     const session = getSession(`sp-${Math.random().toString(36).slice(2)}`);
-    if (ccr) storeEffectiveCcr(session, { enabled: true, minToolTokens: 50 });
     const turn = core.processTurn({ messages: makeMsgs(40), state: session.state, config, tokenCount: 9999, renderTags: "text-only" });
     session.state = turn.state;
     const ctx = { core, config, messages: turn.messages, session, log: () => {} };
@@ -122,8 +120,128 @@ test("extractPlanState: bounded to the last 40 messages", () => {
     assert.ok(st!.terms.has("kubernetes"), "in-window user turn term present");
 });
 
+// ===================== #5047: status-aware plan signal + explicit-query protection =====================
+// Pre-#5047 the extractor tokenized the ENTIRE latest planning snapshot, so a
+// task's status (stopworded) never changed the extracted terms and repeated
+// completed descriptions could dominate the single active task. #5047 makes a
+// recognized complete TodoWrite/todowrite snapshot contribute only its ACTIVE
+// tier (in_progress, else pending) and lets a discriminating explicit query
+// outrank plan-only affinity.
+
+function foldTwoBlocks(): Folded {
+    const core = createCore();
+    const config = applyCompressSettings(defaultConfig(200_000), 200_000, { absorb: { enabled: true, minToolTokens: 50 }, ccr: { enabled: true, minToolTokens: 50 } }) as Config;
+    const session = getSession(`sp5047-${Math.random().toString(36).slice(2)}`);
+    storeEffectiveCcr(session, { enabled: true, minToolTokens: 50 });
+    const turn = core.processTurn({ messages: makeMsgs(40), state: session.state, config, tokenCount: 9999, renderTags: "text-only" });
+    session.state = turn.state;
+    const ctx = { core, config, messages: turn.messages, session, log: () => {} };
+    applyRanges(parseCompressInput({
+        content: [
+            { startId: "m00001", endId: "m00005", summary: "Authentication history: how login token issuance and validation were built.", topic: "token authentication history" },
+            { startId: "m00006", endId: "m00010", summary: "Ratelimit history: rate limiting middleware added to the token endpoints.", topic: "token ratelimit history" },
+        ],
+    }), ctx);
+    assert.equal(session.state.blocks.filter((b) => b.active).length, 2, "two blocks created");
+    return { core, config, session, msgs: turn.messages };
+}
+
+function todoOnly(todos: Array<Record<string, string>>): CoreMessage[] {
+    return [{ id: "t_plan", role: "assistant", contentType: "tool-call", toolName: "TodoWrite", text: JSON.stringify({ todos }) }];
+}
+
+function optsFor(f: Folded, msgs: CoreMessage[], logs: string[]) {
+    return { messages: msgs, session: f.session, log: (m: string) => logs.push(m), protectedPatterns: f.config.protectedLatestTools };
+}
+
+test("#5047 extractPlanState: recognized snapshot contributes only its active tier", () => {
+    const st = extractPlanState(todoOnly([
+        { content: "zebra stripes migration", status: "completed" },
+        { content: "giraffe feed rollout", status: "in_progress" },
+        { content: "ox herd expansion", status: "pending" },
+    ]));
+    assert.ok(st, "plan state extracted");
+    assert.ok(st!.terms.has("giraffe"), "in_progress description kept");
+    assert.ok(!st!.terms.has("zebra"), "completed description dropped");
+    assert.ok(!st!.terms.has("ox"), "pending description dropped while something is in progress");
+});
+
+test("#5047 extractPlanState: pending tier used when nothing is in progress", () => {
+    const st = extractPlanState(todoOnly([
+        { content: "hyena pack survey", status: "pending" },
+        { content: "impala fence repair", status: "completed" },
+    ]));
+    assert.ok(st, "plan state extracted");
+    assert.ok(st!.terms.has("hyena"), "pending description kept");
+    assert.ok(!st!.terms.has("impala"), "completed description dropped");
+});
+
+test("#5047 extractPlanState: fully terminal snapshot contributes no plan signal", () => {
+    const st = extractPlanState(todoOnly([
+        { content: "lion pride census", status: "completed" },
+        { content: "rhino horn audit", status: "cancelled" },
+    ]));
+    assert.equal(st, null, "all-terminal snapshot + no user turn → no usable plan state");
+});
+
+test("#5047 extractPlanState: unrecognized shapes keep the legacy whole-text fallback", () => {
+    const trunc = extractPlanState([{ id: "t1", role: "assistant", contentType: "tool-call", toolName: "TodoWrite", text: '{"todos":[{"content":"kubernetes upgrade",' }]);
+    assert.ok(trunc && trunc.terms.has("kubernetes"), "invalid JSON falls back to whole-text tokenization");
+    const foreign = extractPlanState(todoOnly([{ content: "wolf den rebuild", status: "on_hold" }]));
+    assert.ok(foreign && foreign.terms.has("wolf"), "unknown status → not a recognized snapshot → whole-text");
+    const missing = extractPlanState(todoOnly([{ content: "camel caravan route" }]));
+    assert.ok(missing && missing.terms.has("camel"), "missing status → whole-text");
+});
+
+test("#5047 extractPlanState: oversized active description is char-capped, not dropped", () => {
+    const big = "elephant tusk inventory ".repeat(200);
+    const st = extractPlanState(todoOnly([{ content: big, status: "in_progress" }]));
+    assert.ok(st, "plan state extracted despite size");
+    assert.ok(st!.terms.has("elephant"), "leading terms survive the cap");
+});
+
+test("#5047 status-swap flips retrieval (the reported repro)", () => {
+    const f = foldTwoBlocks();
+    const a = executeSearchContext({ query: "token", limit: 1 }, f.core, f.session.state, undefined,
+        optsFor(f, todoOnly([{ content: "authentication", status: "completed" }, { content: "ratelimit", status: "in_progress" }]), [])).text;
+    assert.match(a, /Found 1 block\(s\) for "token"/);
+    assert.ok(a.includes('"token ratelimit history"'), "active task's block returned for the ambiguous query");
+    assert.ok(!a.includes('"token authentication history"'), "completed task's block displaced");
+    const b = executeSearchContext({ query: "token", limit: 1 }, f.core, f.session.state, undefined,
+        optsFor(f, todoOnly([{ content: "authentication", status: "in_progress" }, { content: "ratelimit", status: "completed" }]), [])).text;
+    assert.ok(b.includes('"token authentication history"'), "swapping statuses flips the winner");
+    assert.ok(!b.includes('"token ratelimit history"'), "previous winner displaced after the swap");
+});
+
+test("#5047 explicit historical query outranks a less-relevant active task", () => {
+    const f = foldTwoBlocks();
+    const logs: string[] = [];
+    const r = executeSearchContext({ query: "authentication", limit: 1 }, f.core, f.session.state, undefined,
+        optsFor(f, todoOnly([{ content: "authentication", status: "completed" }, { content: "ratelimit", status: "in_progress" }]), logs)).text;
+    assert.ok(r.includes('"token authentication history"'), "explicit discriminating query returns its own block first");
+    assert.ok(!r.includes('"token ratelimit history"'), "plan-active block does not displace an explicit hit");
+});
+
+test("extractPlanState: extended/compatibility/supplementary-plane Han terms are indexed (#4315)", () => {
+    const basic = "\u4e00"; // basic block (control)
+    const extA = "\u3400"; // Extension A
+    const compat = "\uf900"; // compatibility ideograph
+    const extB = "\u{20000}"; // Extension B, supplementary plane
+    const msgs: CoreMessage[] = [
+        { id: "t_plan", role: "assistant", contentType: "tool-call", toolName: "TodoWrite", text: JSON.stringify({ todos: [{ content: `${basic}${extA}${compat}${extB} support` }] }) },
+    ];
+    const st = extractPlanState(msgs);
+    assert.ok(st, "plan state extracted");
+    assert.ok(st!.terms.has(basic), "basic-block Han term indexed (unchanged behavior)");
+    assert.ok(st!.terms.has(extA), "Extension A term indexed");
+    assert.ok(st!.terms.has(compat), "compatibility ideograph term indexed");
+    assert.ok(st!.terms.has(extB), "supplementary-plane term indexed");
+    const pureExt: CoreMessage[] = [{ id: "u_ext", role: "user", contentType: "text", text: `${extA}${extB}${compat}` }];
+    assert.ok(extractPlanState(pureExt), "extended-Han-only plan still yields terms (was null before the fix)");
+});
+
 test("byte-identical output when plan state is absent or the pool fits the limit", () => {
-    const f = foldBlocks(true);
+    const f = foldBlocks();
     const base = executeSearchContext({ query: "token" }, f.core, f.session.state).text;
     const emptyPlan = executeSearchContext({ query: "token" }, f.core, f.session.state, undefined, { messages: [], session: f.session, log: () => {} }).text;
     assert.equal(emptyPlan, base, "no plan state in context → identical output");
@@ -133,7 +251,7 @@ test("byte-identical output when plan state is absent or the pool fits the limit
 });
 
 test("plan-aware re-ranking lifts the plan-relevant block to the top (deterministic)", () => {
-    const f = foldBlocks(true);
+    const f = foldBlocks();
     const plain = executeSearchContext({ query: "token" }, f.core, f.session.state).text;
     assert.match(plain, /Found 5 block\(s\) for "token"/);
     assert.ok(plain.indexOf('"token auth history"') < plain.indexOf('"token ratelimit"'), "lexical order without plan state");
@@ -149,48 +267,38 @@ test("plan-aware re-ranking lifts the plan-relevant block to the top (determinis
     assert.equal(again, aware, "fully deterministic across calls");
 });
 
-test("steering output: top fetch targets first, repeat-retrieve hint only with history", () => {
-    const f = foldBlocks(true);
+test("steering output: top fetch targets listed with their spans", () => {
+    const f = foldBlocks();
     const b5 = blockByTopic(f, "token ratelimit");
-    const b1 = blockByTopic(f, "token auth history");
     const aware = executeSearchContext({ query: "token" }, f.core, f.session.state, undefined, planOpts(f, [])).text;
     assert.match(aware, /\n\n\[plan-aware\] top fetch targets: /);
-    assert.match(aware, new RegExp(`top fetch targets: ${b5.blockId} \\[m00021\u2013m00025 · 5 msgs\\]`), "boosted block span listed first");
-    assert.ok(!aware.includes("retrieved "), "no repeat hint without retrieve history");
-    recordRetrieveHit(f.session, "m00003");
-    recordRetrieveHit(f.session, "m00003");
-    const aware2 = executeSearchContext({ query: "token" }, f.core, f.session.state, undefined, planOpts(f, [])).text;
-    assert.match(aware2, new RegExp(`m00003 retrieved 2 times this session \u2014 decompress\\(\\{blockId:"${b1.blockId}",startId:"m00003",endId:"m00003"}\\)`));
+    assert.match(aware, new RegExp(`top fetch targets: ${b5.blockId} \\[m00021–m00025 · 5 msgs\\]`), "boosted block span listed first");
 });
 
-test("whole-block restore stats feed the RETRIEVAL QUALITY line", () => {
-    const f = foldBlocks(true);
+test("a pre-generation archive stays ranked but is not a plan-aware fetch target", () => {
+    const f = foldBlocks();
+    storeEffectiveSearchPlanAware(f.session, true);
+    const block = f.session.state.blocks.find((b) => b.topic === "token ratelimit")!;
+    const ctx = { ...ctxOf(f), messages: planMessages() };
+    const search = () => executeSearchContextTarget({ query: "token" }, f.core, f.session.id, f.session.state, ctx).text;
+    assert.ok(search().includes(`top fetch targets: ${block.blockId} `));
+    block.active = false;
+    f.session.metadata.preCompactionArchive = { [block.blockId]: { at: 1, reason: "client native compaction" } };
+    const out = search();
+    assert.match(out, /"token ratelimit".*decompress cannot restore/);
+    assert.ok(!out.includes(`top fetch targets: ${block.blockId} `));
+    assert.ok(!out.includes(`decompress({blockId:"${block.blockId}"`));
+});
+
+test("whole-block restore is counted in the session stats", () => {
+    const f = foldBlocks();
     const b = blockByTopic(f, "token auth history");
     resolveDecompress({ blockId: b.blockId }, ctxOf(f));
     assert.equal(f.session.stats.wholeBlockRestores, 1);
-    assert.equal(f.session.stats.wholeBlockRestoresPreciseAvailable, 1, "precise path existed (CCR armed + span recorded)");
-    const status = handleAcpStatus({}, ctxOf(f)).text;
-    assert.match(status, /RETRIEVAL QUALITY — whole-block restores: 1 total, 1 had a cheaper precise path available \(100%\)/);
-});
-
-test("whole-block restore without CCR: counted, precise path not credited", () => {
-    const f = foldBlocks(false);
-    const b = blockByTopic(f, "token auth history");
-    resolveDecompress({ blockId: b.blockId }, ctxOf(f));
-    assert.equal(f.session.stats.wholeBlockRestores, 1);
-    assert.equal(f.session.stats.wholeBlockRestoresPreciseAvailable ?? 0, 0);
-});
-
-test("recordRetrieveHit: per-ref counts with a bounded map", () => {
-    const s = getSession(`sp-cap-${Math.random().toString(36).slice(2)}`);
-    for (let i = 0; i < 520; i++) recordRetrieveHit(s, `m${String(i).padStart(5, "0")}`);
-    recordRetrieveHit(s, "m00000");
-    assert.ok((s.retrieveCountsByRef?.size ?? 0) <= 512, "map stays under the cap");
-    assert.equal(s.retrieveCountsByRef?.get("m00000"), 1, "FIFO-evicted ref restarts its count");
 });
 
 test("own-session target entry point: flag off → plain; flag on → re-ranked", () => {
-    const f = foldBlocks(true);
+    const f = foldBlocks();
     storeEffectiveSearchPlanAware(f.session, false);
     const off = executeSearchContextTarget({ query: "token" }, f.core, f.session.id, f.session.state, { messages: planMessages(), config: f.config, session: f.session, log: () => {} }).text;
     assert.equal(off, executeSearchContext({ query: "token" }, f.core, f.session.state).text, "unflagged ctx → plain output");
@@ -201,18 +309,26 @@ test("own-session target entry point: flag off → plain; flag on → re-ranked"
 });
 
 test("foreign-session search stays read-only lexical (no plan state, no steering)", () => {
-    const a = foldBlocks(true);
+    const a = foldBlocks();
     storeEffectiveSearchPlanAware(a.session, true);
     const foreign = getSession(`sp-foreign-${Math.random().toString(36).slice(2)}`);
     const fcore = createCore();
     const fconfig = applyCompressSettings(defaultConfig(200_000), 200_000, {}) as Config;
     const fturn = fcore.processTurn({ messages: makeMsgs(40), state: foreign.state, config: fconfig, tokenCount: 9999, renderTags: "text-only" });
     foreign.state = fturn.state;
-    applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: "m00007", summary: "Foreign early history about tokens.", topic: "token foreign history" }] }), { core: fcore, config: fconfig, messages: fturn.messages, session: foreign, log: () => {} });
+    applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: "m00007", summary: "The foreign conversation recorded the token lifetime and the chosen refresh interval.", topic: "token foreign history" }] }), { core: fcore, config: fconfig, messages: fturn.messages, session: foreign, log: () => {} });
+    assert.equal(foreign.state.blocks.length, 1);
     const plain = executeSearchContext({ query: "token" }, fcore, foreign.state, foreign.id).text;
     const viaTarget = executeSearchContextTarget({ query: "token", conversation_id: foreign.id }, a.core, a.session.id, a.session.state, { messages: planMessages(), config: a.config, session: a.session, log: () => {} }).text;
     assert.equal(viaTarget, plain, "foreign result byte-identical to a direct foreign search");
     assert.ok(!viaTarget.includes("[plan-aware]"), "no steering on foreign lookups");
+    foreign.state.blocks[0]!.active = false;
+    for (const query of ["token", "Historical detail"]) {
+        const result = executeSearchContextTarget({ query, conversation_id: foreign.id }, a.core, a.session.id, a.session.state, ctxOf(a)).text;
+        assert.match(result, /^b1 \(/m);
+        assert.ok(result.includes(`bili export ${foreign.id}`));
+        assert.doesNotMatch(result, /decompress b1|decompress the block for the full record/);
+    }
 });
 
 function sseBlock(type: string, data: Record<string, unknown>): string {
@@ -303,7 +419,7 @@ async function startPlanProxy(captured: string[], planAware: boolean): Promise<{
         },
         modelContextLimit: 400_000,
         kernelConfig: defaultConfig(400_000),
-        compress: { injectTool: true, injectNudge: false, minCompressRangeChars: 1000, ccr: { enabled: true }, search: planAware ? { planAware: true } : undefined },
+        compress: { injectTool: true, injectNudge: false, minCompressRangeChars: 1000, search: planAware ? { planAware: true } : undefined },
         promptCache: { routing: "auto" },
         sessionHeader: "x-acp-session",
         log: false,

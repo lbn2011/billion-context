@@ -88,6 +88,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { freemem, loadavg, totalmem } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createInterface } from "node:readline";
 
 const root = join(fileURLToPath(new URL(".", import.meta.url)), "..");
 const testsDir = join(root, "tests");
@@ -184,6 +185,109 @@ execFileSync(npmCmd, ["run", "pretest"], { cwd: root, stdio: "inherit", shell: p
 // SAME environment as the in-phase run.
 const PRELOAD_ARGS = ["--import", "./tests/preload-storage-baseline.mjs", "--import", "./tests/preload-test-env.mjs", "--import", "./tests/preload-zone-slot.mjs", "--import", "tsx"];
 
+// A second reporter observes real worker processes before TAP's ordered output can
+// hide them behind a stuck file. fd 3 is separate from TAP and captured stderr.
+// Keep its source here: no generated repository files or extra preload in suites.
+function installTestChildObserver(subscribe, unsubscribe, writeSync, relative) {
+    const emit = (record) => {
+        try { writeSync(3, `${JSON.stringify(record)}\n`); } catch { /* observation must not fail a test */ }
+    };
+    const onChild = ({ process: child }) => {
+        try {
+            // The diagnostics channel fires in the constructor, before spawnargs/pid exist.
+            child.once("spawn", () => {
+                try {
+                    const file = child.spawnargs
+                        .map((arg) => relative(process.cwd(), arg).replaceAll("\\", "/"))
+                        .find((arg) => /^tests\/[^/]+\.test\.ts$/.test(arg));
+                    if (!file || !Number.isSafeInteger(child.pid)) return;
+                    const pid = child.pid;
+                    emit({ event: "file-start", file, pid, at: Date.now() });
+                    child.once("exit", (code, signal) => emit({ event: "file-exit", file, pid, code, signal }));
+                    child.once("close", (code, signal) => emit({ event: "file-close", file, pid, code, signal }));
+                } catch { /* tolerate a different child implementation */ }
+            });
+        } catch { /* diagnostics callbacks must never throw into Node's test runner */ }
+    };
+    subscribe("child_process", onChild);
+    return () => {
+        unsubscribe("child_process", onChild);
+        emit({ event: "reporter-finished" });
+    };
+}
+const OBSERVER_REPORTER = "data:text/javascript;base64," + Buffer.from(
+    'import { subscribe, unsubscribe } from "node:diagnostics_channel";\n' +
+    'import { writeSync } from "node:fs";\nimport { relative } from "node:path";\n' +
+    `const stop = (${installTestChildObserver.toString()})(subscribe, unsubscribe, writeSync, relative);\n` +
+    'export default async function* (source) { try { for await (const event of source) { void event; } } finally { stop(); } }',
+).toString("base64");
+const REPORTER_ARGS = ["--test-reporter=tap", "--test-reporter-destination=stdout", `--test-reporter=${OBSERVER_REPORTER}`, "--test-reporter-destination=stderr"];
+const OBSERVATION_INTERVAL_MS = 30_000;
+const MAX_ACTIVE_IN_LOG = 16;
+
+function observeExecutionGroup(child, files, label, t0) {
+    const allowed = new Set(files);
+    const active = new Map();
+    let started = 0;
+    let closed = 0;
+    let stopped = false;
+    let reader;
+    const log = (event, detail = {}) => console.error(`[ci-tests-observe] ${JSON.stringify({
+        event, label, runnerPid: process.pid, groupPid: child.pid ?? null,
+        elapsedMs: Date.now() - t0, ...detail,
+    })}`);
+    const snapshot = (event, detail = {}) => log(event, {
+        files: files.length, started, closed, activeCount: active.size,
+        active: [...active.values()].slice(0, MAX_ACTIVE_IN_LOG).map((entry) => ({
+            file: entry.file, pid: entry.pid, elapsedMs: Date.now() - entry.at,
+            state: entry.state, code: entry.code ?? null, signal: entry.signal ?? null,
+        })),
+        omittedActive: Math.max(0, active.size - MAX_ACTIVE_IN_LOG), ...detail,
+    });
+    snapshot("group-start");
+    try {
+        reader = createInterface({ input: child.stdio[3], crlfDelay: Infinity });
+        reader.on("line", (line) => {
+            try {
+                const record = JSON.parse(line);
+                if (record.event === "reporter-finished") {
+                    snapshot("reporter-finished");
+                    return;
+                }
+                if (!allowed.has(record.file) || !Number.isSafeInteger(record.pid)) return;
+                if (record.event === "file-start") {
+                    started++;
+                    active.set(record.pid, { file: record.file, pid: record.pid, at: record.at, state: "running" });
+                    log("file-start", { file: record.file, pid: record.pid });
+                } else if (record.event === "file-exit") {
+                    const entry = active.get(record.pid);
+                    if (entry) Object.assign(entry, { state: "exited-awaiting-close", code: record.code, signal: record.signal });
+                } else if (record.event === "file-close") {
+                    const entry = active.get(record.pid);
+                    active.delete(record.pid);
+                    closed++;
+                    log("file-close", { file: record.file, pid: record.pid, fileElapsedMs: entry ? Date.now() - entry.at : null, code: record.code, signal: record.signal });
+                }
+            } catch { /* a broken observation channel cannot change the phase verdict */ }
+        });
+        reader.on("error", () => log("channel-error"));
+    } catch { log("channel-unavailable"); }
+    // The parent remains responsive even if the aggregate child's event loop stalls.
+    // unref() and cleanup ensure observation never extends a group's lifetime.
+    const timer = setInterval(() => snapshot("heartbeat"), OBSERVATION_INTERVAL_MS);
+    timer.unref();
+    const finish = (event, detail = {}) => {
+        if (stopped) return;
+        stopped = true;
+        clearInterval(timer);
+        reader?.close();
+        snapshot(event, detail);
+    };
+    child.once("exit", (code, signal) => snapshot("group-exit", { code, signal }));
+    child.once("error", () => finish("group-spawn-error"));
+    child.once("close", (code, signal) => finish("group-close", { code, signal }));
+}
+
 const MAX_CAPTURE = 32 * 1024 * 1024; // bound in-memory capture; real runs are MB-scale
 
 function runNodeTest(files, concurrency, label) {
@@ -192,9 +296,10 @@ function runNodeTest(files, concurrency, label) {
     return new Promise((resolve) => {
         const child = spawn(
             process.execPath,
-            [...PRELOAD_ARGS, "--test", "--test-concurrency", String(concurrency), "--test-reporter=tap", ...files],
-            { cwd: root },
+            [...PRELOAD_ARGS, "--test", "--test-concurrency", String(concurrency), ...REPORTER_ARGS, ...files],
+            { cwd: root, stdio: ["pipe", "pipe", "pipe", "pipe"] },
         );
+        observeExecutionGroup(child, files, label, t0);
         const out = [];
         const err = [];
         let outLen = 0;
@@ -242,7 +347,8 @@ function runIsolated(fileRel) {
     const t0 = Date.now();
     console.log(`[ci-tests] DIAGNOSTIC isolated re-run (serial): ${fileRel} — full output below`);
     return new Promise((resolve) => {
-        const child = spawn(process.execPath, [...PRELOAD_ARGS, "--test", "--test-reporter=tap", fileRel], { cwd: root });
+        const child = spawn(process.execPath, [...PRELOAD_ARGS, "--test", ...REPORTER_ARGS, fileRel], { cwd: root, stdio: ["pipe", "pipe", "pipe", "pipe"] });
+        observeExecutionGroup(child, [fileRel], `isolated ${fileRel}`, t0);
         child.stdout.on("data", (d) => process.stdout.write(d));
         child.stderr.on("data", (d) => process.stderr.write(d));
         child.on("error", (e) => {

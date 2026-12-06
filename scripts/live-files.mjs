@@ -177,6 +177,57 @@ export const LIVE_FILES = [
     // children SIGKILL'd in t.after, so the zone band is irrelevant — the
     // entry is for the SPAWN_RE tripwire alone, like #5046/#4612.
     "tests/issue8167-lock-lifecycle.test.ts",
+    // #5625: opencode V2 hook-payload pins — three rows are in-process with a
+    // fake fetch sink (no sockets bound), the setup-gate row starts a listen(0)
+    // probe server and spawns `node --import tsx -e` children against it
+    // (BILLION_CONTEXT_PROXY=probe origin, XDG_STATE_HOME=per-run mkdtemp).
+    // Everything is ephemeral — like #3890/#5114 no zone band is needed, the
+    // entry is for the SPAWN_RE tripwire
+    "tests/issue5625-opencode-v2-hook-payload.test.ts",
+    // Integration restoration: append alphabetically within this block; preserve
+    // all older slot indices. Entries record isolation, not a serial-run policy.
+    // Throwaway git fixtures and bounded CLI children; no listeners.
+    "tests/check-test-import-graph.test.ts",
+    // Unique SQLite roots; irreversible stderr latch confined to a child.
+    "tests/contract-v2-stake-latches.test.ts",
+    // Each lane gets a fresh process/config root; mock listeners use listen(0).
+    "tests/contract-v2-stake-verify-attach.test.ts",
+    // Temporary DSH homes, listen(0), and an IPC proxy with persistence disabled.
+    "tests/dsh-llm-stream-attribution.test.ts",
+    // listen(0); reopen child shares only its parent's mkdtemp store intentionally.
+    "tests/issue2432-dsh-local-compaction.test.ts",
+    // listen(0); killed proxy and retry intentionally share one unique store/XDG sandbox.
+    "tests/issue3978-preflight-abort-persistence.test.ts",
+    // Mocked I/O; sole 47891 fixture log, sequential cases, one suite copy per job.
+    "tests/issue4125-spawn-log-segment.test.ts",
+    // Mock fetch; EPIPE child has private XDG root; port 1 is a dead-origin probe.
+    "tests/issue4129-model-stall-diagnostic.test.ts",
+    // Simulated lane ports/spawns; private zone files/XDG root, PID-named fingerprint.
+    "tests/issue4566-lane-port-sticky.test.ts",
+    // MCP stdio children target a per-case listen(0) canned proxy.
+    "tests/issue4661-stale-binding.test.ts",
+    // Unique database/lock paths and an owned dummy writer PID; no listeners.
+    "tests/issue5236-rm-vacuum-writer-guard.test.ts",
+    // Owned ephemeral PIDs and report-only watchdogs; logFile:null, handles stopped.
+    "tests/issue5449-offloop-owner-reap.test.ts",
+    // Unique SQLite/child-script paths; scan exit checked against its reported PID.
+    "tests/issue6987-quickcheck-shutdown.test.ts",
+    // Mock spawn; live/dead origins use listen(0), env and register state restored.
+    "tests/issue7176-dead-attach-origin-release.test.ts",
+    // Unique SQLite/lock paths; dummy writer children killed and awaited.
+    "tests/issue7680-wal-reclaim-guard.test.ts",
+    // Declaration CLI reads only stdin and emits its exit verdict; no shared fixture.
+    "tests/kernel-guard-declare.test.ts",
+    // Shim children write marker files only inside their own mkdtemp roots.
+    "tests/kimi-plugin-manifest.test.ts",
+    // MCP stdio child plus listen(0) proxy; cleanup kills child and closes sockets.
+    "tests/mcp-initialize-metadata.test.ts",
+    // listen(0) proxy/upstreams; child has fresh XDG/session roots and bounded cleanup.
+    "tests/shutdown-idle-tunnel-drain.test.ts",
+    // Unique journal roots; intentional multiwriter sharing synchronized through IPC.
+    "tests/snapshot-journal.test.ts",
+    // Unique SQLite roots; DSN-gated MySQL cases create/drop uniquely named databases.
+    "tests/storage-migrate-script.test.ts",
 ];
 
 /** Band width per live file: the zone ladder drifts +1 per EADDRINUSE retry;

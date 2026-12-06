@@ -10,7 +10,7 @@ function makeSession(): Session {
     return {
         id: `sc-${Math.random().toString(36).slice(2)}`,
         meta: {},
-        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, rangeRestores: 0 },
         metadata: {},
         state: createInitialState(),
         createdAt: Date.now(),
@@ -124,6 +124,14 @@ test("executeSearchContext: original folded text matches when no summary does (#
     assert.ok(out.includes("Original-text hit(s)"), "original-text section present");
     assert.ok(out.includes("(original text, not in any summary)"), "hit line typed as original text");
     assert.ok(out.includes(needle), "query echoed inside the original preview");
+});
+
+test("executeSearchContext: a one-character original-text hit shows the matching sentence (#7950)", () => {
+    const { core, state } = makeSessionWithBlock();
+    const text = "记录一件普通样品。".repeat(34) + "采样标签写着锆砂，保存在东柜。";
+    const out = executeSearchContext({ query: "锆" }, core, state, undefined, undefined,
+        () => [{ blockId: state.blocks[0]!.blockId, text }]).text;
+    assert.match(out, /b1 \(original text, not in any summary\)[^\n]*\n  [^\n]*采样标签写着锆砂/);
 });
 
 test("executeSearchContext: no-match + originals provider → note that folded originals were searched (#4154)", () => {

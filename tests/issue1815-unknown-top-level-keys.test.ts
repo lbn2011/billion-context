@@ -115,6 +115,36 @@ test("#1815: multiple unknown keys list together; fixing some re-warns about the
     }
 });
 
+test("#1815: retained subsystem and dsh fields are recognized while unknown dsh fields still warn", () => {
+    const { captured, stop } = captureLogs();
+    const dsh = {
+        authoredCompaction: false, contextTab: false, contextTabLabel: "Context",
+        nativeCompactionModels: [{ provider: "local", model: "test-*" }],
+        autoReviewBlock: false, settingsTab: false, keepCommandCompact: true,
+    };
+    try {
+        withConfigFile(JSON.stringify({
+            providers: {}, dsh, watchdog: { intervalMs: 5000, failureLimit: 2 },
+            audit: { offline: { enabled: true } }, handoff: { reveal: false },
+            degenerateRetry: { exemptEnvelopes: ["task-notification"] },
+        }), (file) => {
+            loadRoutes();
+            assert.equal(captured.filter((entry) => entry.level === "warn").length, 0,
+                `retained fields must not warn: ${captured.map((entry) => entry.msg).join(" | ")}`);
+            fs.writeFileSync(file, JSON.stringify({ providers: {}, dsh: { ...dsh, retiredRetentionProbe: true } }));
+            loadRoutes();
+            const warnings = captured.filter((entry) => entry.level === "warn");
+            assert.equal(warnings.length, 1, "an unknown dsh field must still warn");
+            assert.ok(warnings[0].msg.includes("dsh.retiredRetentionProbe"), warnings[0].msg);
+            for (const live of Object.keys(dsh)) {
+                assert.ok(!warnings[0].msg.includes(`dsh.${live}`), `live field ${live} must not be reported removed`);
+            }
+        });
+    } finally {
+        stop();
+    }
+});
+
 test("#1815: the full documented top-level surface produces no warning (#2062)", () => {
     const { captured, stop } = captureLogs();
     try {
@@ -122,11 +152,17 @@ test("#1815: the full documented top-level surface produces no warning (#2062)",
             JSON.stringify({
                 port: 8787, host: "127.0.0.1", upstream: "https://api.example.com/v1",
                 providersPath: "./providers.json", providers: {}, proxy: "http://127.0.0.1:7890",
+                // #7483: modelEndpointPatterns was consumed (parseModelEndpointPatterns) but
+                // missing from KNOWN_TOP_LEVEL_KEYS — a valid config warned as unknown.
+                modelEndpointPatterns: [{ match: "https://api.example.com/v2/chat/completions", wire: "openai" }],
                 modelContextLimit: 200000, sessionHeader: true, log: true, debug: true, dumpSse: false,
                 passthrough: {}, autoUpdate: true, autoRestartOnUpdate: true, updateTag: "latest",
                 advisoryCheck: false, advisoryUrl: "", releaseNotesCheck: false, releaseNotesUrl: "",
                 upstreamProxy: "", upstreamProxyMode: "direct",
-                logFile: "", compress: { promptPack: "lean" }, promptCache: {}, mitm: {}, maskHosts: true,
+                logFile: "", compress: { promptPack: "lean" }, promptCache: {}, mitm: {},
+                // #7483: snapshot.shadow was consumed (snapshot-render) but missing from
+                // KNOWN_TOP_LEVEL_KEYS — a valid config warned as unknown.
+                snapshot: { shadow: false }, maskHosts: true,
                 subagentSplit: true, forkAdoption: false, resumeInheritance: true,
                 chainContentDetection: true, chainEgressStamp: false, stableSystemAnchor: false,
                 dsh: {},
@@ -136,10 +172,14 @@ test("#1815: the full documented top-level surface produces no warning (#2062)",
                 compat: {}, imageBilling: "auto", imageTokenCap: 4096,
                 resign: {}, claude: { nativePort: 8901 }, native: { attachExternal: false },
                 network: { upstreamTimeoutMs: 60000 }, persist: { enabled: true },
+                handoff: { reveal: true },
                 sessions: { max: 64 }, plugin: { snapshotCapBytes: 1048576 },
                 update: { checkIntervalMs: 180000 }, diagnostics: { dumpBody: false },
                 fakeCompletion: { retries: 0 }, codexCompact: "intercept",
-                ccrRetrievalTtlMs: 600000, decompressTmpCap: 50,
+                decompressTmpCap: 50,
+                // #7243: the degenerateRetry block was missing from KNOWN_TOP_LEVEL_KEYS —
+                // a documented key warned as unknown on load (same class as #5706).
+                degenerateRetry: { exemptEnvelopes: ["task-notification", "system-reminder"] },
             }),
             () => {
                 loadRoutes();

@@ -293,6 +293,98 @@ test("parseCompressArgs does not fabricate partial entries", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Truncated stringified content array (object input) — #6947
+//
+// The vLLM-style gateway stringifies the content array, so `content` arrives
+// as a JSON string of the array. When that string is cut mid-stream (the
+// model's call truncated in flight), the prefix is a clean JSON-array start
+// followed by EOF. Before this fix the line-form fallback misread the JSON
+// prefix as headerless prose and reported content-not-array / no-valid-ranges,
+// steering the model away from a format that was legal all along. The EOF
+// gate classifies it as truncated; salvage recovers the complete entries
+// (object or string).
+// ---------------------------------------------------------------------------
+
+test("case A: object content string cut in the first object → truncated, not content-not-array", () => {
+  const content =
+    '[{"startRef": "m00001", "endRef": "m00002", "summary": "a long summary that is cut off mid-sentence without ever closing the string or the array';
+  const { ranges, diagnostics } = parseCompressArgs({ content });
+  assert.equal(diagnostics.kind, "truncated");
+  assert.equal(diagnostics.ok, false);
+  assert.equal(ranges.length, 0);
+  // length recorded so the host argCorruption receipt (not the array-wrap
+  // hint) fires.
+  assert.equal(diagnostics.length, content.length);
+  assert.equal(diagnostics.rawPrefix, content);
+});
+
+test("case B: object content string cut in the second object → first range recovered, truncated", () => {
+  const content =
+    '[{"startRef": "m00001", "endRef": "m00002", "summary": "first complete"}, {"startRef": "m00003", "endRef": "m0';
+  const { ranges, diagnostics } = parseCompressArgs({ content });
+  assert.equal(diagnostics.kind, "truncated");
+  assert.equal(diagnostics.ok, true);
+  assert.equal(ranges.length, 1);
+  assert.equal(ranges[0]?.summary, "first complete");
+  assert.equal(diagnostics.length, content.length);
+});
+
+test("case C: object content string cut in the second STRING entry → first line-form entry recovered (salvage)", () => {
+  const content =
+    '["m00001–m00002 topic one\\nsummary one", "m00003–m00004 topic two\\nsummary two that got cut';
+  const { ranges, diagnostics } = parseCompressArgs({ content });
+  assert.equal(diagnostics.kind, "truncated");
+  assert.equal(diagnostics.ok, true);
+  assert.equal(ranges.length, 1);
+  assert.equal(ranges[0]?.startRef, "m00001");
+  assert.equal(ranges[0]?.endRef, "m00002");
+  assert.equal(ranges[0]?.summary, "summary one");
+  assert.equal(diagnostics.length, content.length);
+});
+
+test("case D: object content string cut in the first STRING entry → truncated, not no-valid-ranges", () => {
+  const content =
+    '["m00001–m00002 topic\\na long summary that is cut off mid-sentence without ever closing the string or the array';
+  const { ranges, diagnostics } = parseCompressArgs({ content });
+  assert.equal(diagnostics.kind, "truncated");
+  assert.equal(diagnostics.ok, false);
+  assert.equal(ranges.length, 0);
+  assert.equal(diagnostics.length, content.length);
+});
+
+test("case E: object content string with complete string entries → ok (no regression)", () => {
+  const content =
+    '["m00001–m00002 topic one\\nsummary one", "m00003–m00004 topic two\\nsummary two"]';
+  const { ranges, diagnostics } = parseCompressArgs({ content });
+  assert.equal(diagnostics.kind, "ok");
+  assert.equal(diagnostics.ok, true);
+  assert.equal(ranges.length, 2);
+  assert.equal(ranges[0]?.startRef, "m00001");
+  assert.equal(ranges[1]?.startRef, "m00003");
+  // Not truncated → no length recorded.
+  assert.equal(diagnostics.length, undefined);
+});
+
+test("no-regression: balanced empty array content keeps content-not-array, not truncated", () => {
+  const { ranges, diagnostics } = parseCompressArgs({ content: "[]" });
+  assert.equal(diagnostics.kind, "content-not-array");
+  assert.equal(diagnostics.ok, false);
+  assert.equal(ranges.length, 0);
+  // The EOF gate must not fire on balanced input → no length recorded.
+  assert.equal(diagnostics.length, undefined);
+});
+
+test("no-regression: non-array prose content keeps content-not-array, not truncated", () => {
+  const { ranges, diagnostics } = parseCompressArgs({
+    content: "just some prose without any brackets",
+  });
+  assert.equal(diagnostics.kind, "content-not-array");
+  assert.equal(diagnostics.ok, false);
+  assert.equal(ranges.length, 0);
+  assert.equal(diagnostics.length, undefined);
+});
+
+// ---------------------------------------------------------------------------
 // Error classification
 // ---------------------------------------------------------------------------
 
@@ -974,7 +1066,10 @@ test("parseCompressArgs keeps a stray refless string invalid after a complete li
 });
 
 test("parseCompressArgs still rejects a header-only entry with nothing to adopt (#1001)", () => {
-  const input = { content: ["m00001\u2013m00002 topic"] };
+  // #7821: a header-only entry is one with NO text after the refs (a bare
+  // refs line). A one-line entry with text after the refs is now accepted
+  // (the text is the summary), so the header-only case is a bare refs line.
+  const input = { content: ["m00001\u2013m00002"] };
   const { ranges, diagnostics } = parseCompressArgs(input);
   assert.equal(ranges.length, 0);
   assert.equal(diagnostics.kind, "no-valid-ranges");
@@ -1304,9 +1399,12 @@ test("parseCompressArgs does NOT apply flat single-range when content carries re
   assert.equal(ok.ranges.length, 1);
   assert.equal(ok.ranges[0]?.startRef, "m00010");
   assert.equal(ok.diagnostics.flatSummarySalvage, undefined);
-  // ...and header-only entries report the missing summary, not a salvage.
+  // ...and header-only entries (no text after the refs) report the missing
+  // summary, not a salvage. #7821: a one-line entry WITH text after the refs
+  // is now accepted (the text is the summary), so the header-only case is a
+  // bare refs line.
   const bad = parseCompressArgs({
-    content: "m00010–m00020 topic only",
+    content: "m00010–m00020",
     startId: "m00001",
     endId: "m00099",
   });
@@ -1323,15 +1421,44 @@ test("parseCompressArgs keeps headerless prose without top-level refs as content
 });
 
 test("parseCompressArgs reports header-only line entries as no-valid-ranges with reasons", () => {
+  // #7821: the second range is a bare refs line (no text after the refs), so
+  // it is still header-only. A one-line entry WITH text after the refs is now
+  // accepted (the text is the summary), so the header-only case is a bare
+  // refs line.
   const { diagnostics } = parseCompressArgs({
-    content: "m00010–m00020 topic one\nsummary ok.\nm00030–m00040 topic two",
+    content: "m00010–m00020 topic one\nsummary ok.\nm00030–m00040",
   });
   assert.equal(diagnostics.kind, "ok"); // 1 valid + 1 invalid
   assert.equal(diagnostics.invalidItems, 1);
   assert.match(diagnostics.invalidReasons?.[0] ?? "", /missing summary/);
-  const none = parseCompressArgs({ content: "m00010–m00020 topic only" });
+  // A bare refs line (no text after the refs) is still header-only.
+  const none = parseCompressArgs({ content: "m00010–m00020" });
   assert.equal(none.diagnostics.kind, "no-valid-ranges");
   assert.match(none.diagnostics.invalidReasons?.[0] ?? "", /missing summary/);
+});
+
+test("line form: one-line entry with text after refs is accepted as summary (#7821)", () => {
+  const { ranges, diagnostics } = parseCompressArgs({
+    content: ["m09309–m09309 Final."],
+  });
+  assert.equal(diagnostics.kind, "ok");
+  assert.equal(diagnostics.invalidItems, 0);
+  assert.equal(ranges.length, 1);
+  assert.equal(ranges[0]!.startRef, "m09309");
+  assert.equal(ranges[0]!.endRef, "m09309");
+  assert.equal(ranges[0]!.summary, "Final.");
+});
+
+test("line form: one-line single-ref entry with text after refs is accepted (#7821)", () => {
+  const { ranges, diagnostics } = parseCompressArgs({
+    content: ["m09309 Final."],
+  });
+  assert.equal(diagnostics.kind, "ok");
+  assert.equal(diagnostics.invalidItems, 0);
+  assert.equal(ranges.length, 1);
+  assert.equal(ranges[0]!.startRef, "m09309");
+  assert.equal(ranges[0]!.endRef, "m09309");
+  assert.equal(ranges[0]!.summary, "Final.");
 });
 
 // ---------------------------------------------------------------------------
@@ -1385,6 +1512,39 @@ test("parseCompressArgs refuses to narrow a ref pair with an unrecognized separa
   const single = parseCompressArgs({ content: "m00150 — intro notes\nsummary." });
   assert.equal(single.ranges[0]?.startRef, "m00150");
   assert.equal(single.ranges[0]?.endRef, "m00150");
+});
+
+// #6071 field (session-9dd7b2f0): CJK models join refs with Han range words
+// like 到/至. Those are \p{L}, so the original guard class never matched them
+// — "m07890到m07950 t" parsed as a SINGLE ref m07890 with topic "到m07950 t"
+// and silently folded one message of a many-message range instead of
+// rejecting loudly. Both directions pinned: Han-word + second ref rejects;
+// a Han topic NOT followed by a ref still parses as a single ref.
+test("parseCompressArgs refuses to narrow a ref pair joined by a Han-script word", () => {
+  const { ranges, diagnostics } = parseCompressArgs({
+    content: "m07890到m07950 t\nsummary.",
+  });
+  assert.equal(ranges.length, 0);
+  assert.equal(diagnostics.kind, "no-valid-ranges");
+  assert.match(diagnostics.invalidReasons?.[0] ?? "", /separator not recognized/);
+  const zhi = parseCompressArgs({ content: "m00150至m00168 t\nsummary." });
+  assert.equal(zhi.diagnostics.kind, "no-valid-ranges");
+  // A mixed punct+Han run joins refs just as loudly.
+  const mixed = parseCompressArgs({ content: "m00150，到m00168 t\nsummary." });
+  assert.equal(mixed.diagnostics.kind, "no-valid-ranges");
+});
+
+test("single-ref headers with Han topics still parse when no second ref follows", () => {
+  // 到期 is an ordinary topic word — nothing ref-shaped behind it → single ref.
+  const due = parseCompressArgs({ content: "m00150 到期的任务\nsummary." });
+  assert.equal(due.ranges[0]?.startRef, "m00150");
+  assert.equal(due.ranges[0]?.endRef, "m00150");
+  // The guard extension is Han-only: Latin-letter topics were always safe and stay safe.
+  // (Topic must not start with the literal "to" separator — "tom00220" would join
+  // into a pair via the pre-existing word form.)
+  const latin = parseCompressArgs({ content: "m00150 xyz00220 notes\nsummary." });
+  assert.equal(latin.ranges[0]?.startRef, "m00150");
+  assert.equal(latin.ranges[0]?.endRef, "m00150");
 });
 
 // ---------------------------------------------------------------------------

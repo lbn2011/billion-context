@@ -16,6 +16,7 @@ import { createSession } from "../src/session.js";
 import type { RewriteCtx } from "../src/stream.js";
 import { PACKAGE_NAME, VERSION } from "../src/version.js";
 import { _liveUpstreamTimersForTest, type FetchOptions } from "../src/fetch-util.js";
+import { _clearQuarantineForTest } from "../src/external-summary-quarantine.js";
 import { validateGoSessionHeaders, goMissingSessionIdEnvelope } from "./wire-contract-fakes.js";
 
 process.env.NODE_ENV = "test";
@@ -48,7 +49,13 @@ function goFake(capture: Captured[]): (url: string, options: FetchOptions) => Pr
     };
 }
 
-afterEach(() => assert.equal(_liveUpstreamTimersForTest(), 0));
+// The #8080 quarantine is process-wide (keyed model@url) and persists across
+// tests in this file; the negative-control 400 below would otherwise park the
+// shared Go target and poison every later test that reuses it. Clear it per test.
+afterEach(() => {
+    _clearQuarantineForTest();
+    assert.equal(_liveUpstreamTimersForTest(), 0);
+});
 
 test("WC-016: Go target detection is scoped to opencode.ai/zen/go only", () => {
     assert.equal(isOpenCodeGoTarget(GO_URL), true);
@@ -99,7 +106,7 @@ test("WC-016: a non-Go target keeps the existing no-session-header invariant", a
 // A resolved-config rail carrying a single OpenCode Go target (expanded form, inline key).
 function goContext(sessionId: string): RewriteCtx {
     const core = createCore();
-    const config = defaultConfig(400_000) as Config & { externalSummary?: unknown };
+    const config = { ...defaultConfig(400_000), minFoldBenefitTokens: 0 } as Config & { externalSummary?: unknown };
     config.externalSummary = { enabled: true, targets: [{ name: "go", protocol: "openai", url: GO_URL, model: "deepseek-v4.1-flash", apiKey: "go-test-key" }] };
     config.preserveRecentMessages = 0;
     config.preserveRecentTokens = 0;

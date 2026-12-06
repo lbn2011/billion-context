@@ -126,6 +126,7 @@ test("#393: modelVariants strips inference suffixes (original first)", () => {
     assert.deepEqual(modelVariants("claude-opus-5-thinking"), ["claude-opus-5-thinking", "claude-opus-5"]);
     assert.deepEqual(modelVariants("claude-opus-5"), ["claude-opus-5"]);
     assert.deepEqual(modelVariants("gpt-5-high"), ["gpt-5-high", "gpt-5"]);
+    assert.deepEqual(modelVariants("gemini-4-neon-xhigh"), ["gemini-4-neon-xhigh", "gemini-4-neon"]);
 });
 
 test("#393: bundledSnapshotLookup resolves the -thinking variant to the base model's window", () => {
@@ -163,11 +164,13 @@ test("#1321: --upstream mode caps tier-gated claude at the standard window witho
     setRegistryForTest(bundledRegistryForTestsOnly()!);
     const rig = await startRig();
     try {
-        // claude-opus-5 is 1M in the snapshot, but a plain request carries no
-        // tier evidence (context-Nm beta header / [Nm] suffix) — the client's
-        // plan serves the standard 200K, so the advertised max is capped
-        // (#1321). Variant normalization (Fix 3) still applies before the cap.
-        for (const model of ["claude-opus-5", "claude-opus-5-thinking"]) {
+        // claude-sonnet-4-6 is 1M in the snapshot, but a plain request carries
+        // no tier evidence (context-Nm beta header / [Nm] suffix) — the
+        // client's plan serves the standard 200K, so the advertised max is
+        // capped (#1321). It is a genuinely beta-gated 4.x id (not on the
+        // #6433 1M-native line), so the cap still applies; variant
+        // normalization (Fix 3) still applies before the cap.
+        for (const model of ["claude-sonnet-4-6", "claude-sonnet-4-6-thinking"]) {
             const sid = `tier-${model}`;
             const r = await fetch(`http://127.0.0.1:${rig.proxyPort}/v1/messages`, {
                 method: "POST",
@@ -184,7 +187,7 @@ test("#1321: --upstream mode caps tier-gated claude at the standard window witho
         const r = await fetch(`http://127.0.0.1:${rig.proxyPort}/v1/messages`, {
             method: "POST",
             headers: { "content-type": "application/json", "x-acp-session": sid, "x-bili-plugin": "test-agent", "anthropic-beta": "context-1m-2025-08-07" },
-            body: body("claude-opus-5"),
+            body: body("claude-sonnet-4-6"),
         });
         assert.equal(r.status, 200);
         await r.text();
@@ -226,7 +229,7 @@ test("#393: wire mode (no x-bili-plugin) also records effectiveContextLimit", as
 
 // --- Fix 6 (integration): /models is a known discovery path ---
 
-test("#393: GET /models does not log an unrecognized-path warn (control: unknown path does)", async () => {
+test("#393: GET /models does not log an unrecognized-path warn (control: unknown path is refused locally, #5211)", async () => {
     const rig = await startRig(500, true); // log on so the warn path is observable
     const captured: string[] = [];
     setLogCapture((level, msg) => { captured.push(`${level}:${msg}`); });
@@ -235,9 +238,13 @@ test("#393: GET /models does not log an unrecognized-path warn (control: unknown
         await r1.text();
         assert.equal(captured.filter((l) => l.includes("unrecognized path")).length, 0, "/models is a known discovery path");
 
+        // #5211: an origin-form path that is neither model-shaped nor declared is
+        // refused LOCAL instead of spliced onto the configured upstream — the
+        // payload never leaves the machine, and the refusal is rate-limited logged.
         const r2 = await fetch(`http://127.0.0.1:${rig.proxyPort}/totally-unknown-xyz`, { method: "GET" });
         await r2.text();
-        assert.ok(captured.some((l) => l.includes("unrecognized path") && l.includes("totally-unknown-xyz")), "unknown path still warns (control)");
+        assert.equal(r2.status, 404, "unknown origin-form path is refused locally (#5211)");
+        assert.ok(captured.some((l) => l.includes("refused foreign path") && l.includes("totally-unknown-xyz")), "refusal is rate-limited logged (control)");
     } finally {
         setLogCapture(null);
         await closeRig(rig);

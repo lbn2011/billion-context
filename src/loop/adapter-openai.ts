@@ -2,7 +2,7 @@ import type { CoreMessage } from "acp-kernel";
 import { isRenderedSummaryMessage } from "acp-kernel";
 import { coreToOpenai, injectOpenaiSystem } from "acp-kernel/wire";
 import { buildVisibilityMarker } from "./core.js";
-import { composeStreamFilters, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter } from "./tag-echo-filter.js";
+import { composeStreamFilters, createBareRefHeadFilter, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter } from "./tag-echo-filter.js";
 import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
 import { createSseFramer, sseEventData, replaceSseEventData } from "../sse-util.js";
@@ -183,7 +183,7 @@ function stripFinishReasonChunk(buf: Buffer): Buffer {
 // standard field is prompt_tokens_details.cached_tokens, while DeepSeek reports
 // KV-cache hits as top-level prompt_cache_hit_tokens (#779). Both mean "input
 // tokens served from cache", so normalize to one number.
-function openaiCachedTokens(u: Record<string, unknown>): number | null {
+export function openaiCachedTokens(u: Record<string, unknown>): number | null {
     const pd = u.prompt_tokens_details as Record<string, unknown> | undefined;
     if (typeof u.prompt_tokens === "number"
         && typeof pd?.cached_tokens !== "number"
@@ -229,6 +229,19 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
                 created: Date.now(),
                 model,
                 choices: [{ index: 0, delta: { content }, finish_reason: null }],
+            })}\n\n`,
+            "utf8",
+        );
+
+    // #7461: the assistant-role opener. A synthesized stream (error completion,
+    // empty-body turn) that is the client's FIRST frame must carry it or the
+    // official OpenAI SDK rejects the whole response ("missing role for choice
+    // 0"). A duplicate role is harmless — the SDK re-sets the "assistant" role.
+    const buildRole = (): Buffer =>
+        Buffer.from(
+            `data: ${JSON.stringify({
+                ...makeBase(),
+                choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }],
             })}\n\n`,
             "utf8",
         );
@@ -318,6 +331,7 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
             // m00885: the shipped request text lets the filter keep an
             // emission-shaped span the user asked to be output verbatim.
             const requestText = JSON.stringify(requestBody);
+            // #5259: outermost — the bare-ref head guard acts on final outgoing bytes.
             const makeFieldFilter = () => composeStreamFilters(
                 composeStreamFilters(
                     createTagEchoFilter((snippet, duringDrain) => {
@@ -331,9 +345,14 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
                         loggerLog("warn", `[marker-echo] stripped model-emitted ACP confirmation marker: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
                     }),
                 ),
-                createBiliArtifactFilter((snippet) => {
-                    loggerLog("warn", `[bili-artifact] stripped model-emitted internal artifact: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
-                }),
+                composeStreamFilters(
+                    createBiliArtifactFilter((snippet) => {
+                        loggerLog("warn", `[bili-artifact] stripped model-emitted internal artifact: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
+                    }),
+                    createBareRefHeadFilter((snippet) => {
+                        loggerLog("warn", `[bare-ref-head] stripped model-emitted bare ref head (#5259): ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
+                    }),
+                ),
             );
             // Both instances exist up front: the degenerate gate below reads
             // the CONTENT filter's stats only (visible prose), and a reasoning-
@@ -612,13 +631,15 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
                     const hadToolCalls = [...pending.values()].some((tc) => tc.name.length > 0 || tc.id.length > 0);
                     yield* settleToolCalls();
                     const u = parsed.usage as Record<string, unknown> | undefined;
-                    if (u) lastUsageRaw = u;
-                    yield {
-                        kind: "usage",
-                        inputTokens: typeof u?.prompt_tokens === "number" ? u.prompt_tokens : undefined,
-                        outputTokens: typeof u?.completion_tokens === "number" ? u.completion_tokens : undefined,
-                        cachedTokens: u ? openaiCachedTokens(u) : undefined,
-                    } as ParsedStreamEvent;
+                    if (u) {
+                        lastUsageRaw = u;
+                        yield {
+                            kind: "usage",
+                            inputTokens: typeof u.prompt_tokens === "number" ? u.prompt_tokens : undefined,
+                            outputTokens: typeof u.completion_tokens === "number" ? u.completion_tokens : undefined,
+                            cachedTokens: openaiCachedTokens(u),
+                        } as ParsedStreamEvent;
+                    }
                     if (sawRealToolCall) {
                         // The raw finish chunk (provider-measured usage) reaches
                         // the host verbatim — no rewriting.
@@ -724,6 +745,30 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
                     yield { kind: "text", delta: ctOut ?? "", raw: fin(raw) } as ParsedStreamEvent;
                 } else if (delta.role || (Object.keys(delta).length === 0 && !finishReason)) {
                     yield { kind: "meta", chunk: fin(rawBuf), firstRoundOnly: true } as ParsedStreamEvent;
+                } else if (Object.keys(delta).length > 0 && !finishReason) {
+                    // #7694: a delta carrying only fields bili doesn't track
+                    // (e.g. delta.reasoning_details) used to be dropped as
+                    // "empty" — the client lost the thinking metadata. The #7432
+                    // alias fix handles reasoning/reasoning_content/reasoning_text,
+                    // but a reasoning_details-only frame (no thinking-string
+                    // field) still fell through. Forward it verbatim: it is not
+                    // empty from the client's view. The empty-delta finish frame
+                    // is handled by the finish branch above; a finish_reason here
+                    // would double-finish the client's stream, so it is left out.
+                    // No firstRoundOnly: like text/reasoning frames it is
+                    // content, forwarded on every round.
+                    //
+                    // #7694 follow-up: OpenRouter's `reasoning_details` is the
+                    // structured thinking channel, not an opaque extra. A turn
+                    // whose ONLY thinking arrives this way is the #732 "silent
+                    // thought" shape — it must reach `done.thinking` so the
+                    // degenerate-turn recovery fires, exactly as a
+                    // reasoning_content turn does. Pure unknown fields stay out
+                    // of that count: they are not evidence of thinking.
+                    if (Array.isArray(delta.reasoning_details) && delta.reasoning_details.length > 0) {
+                        sawReasoning = true;
+                    }
+                    yield { kind: "meta", chunk: fin(rawBuf) } as ParsedStreamEvent;
                 }
             }
         },
@@ -740,8 +785,8 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
             return buildToolCall(call);
         },
 
-        emitMarker(toolName, result) {
-            return buildContent(buildVisibilityMarker(toolName, result));
+        emitMarker(toolName, result, failed) {
+            return buildContent(buildVisibilityMarker(toolName, result, failed));
         },
 
         emitCompletion(opts?: EmitCompletionOpts) {
@@ -753,21 +798,27 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
             const rawDetails = raw.prompt_tokens_details && typeof raw.prompt_tokens_details === "object"
                 ? raw.prompt_tokens_details as Record<string, unknown>
                 : undefined;
-            const usage = opts?.usage
+            const hasRealUsage =
+                opts?.usage &&
+                (opts.usage.inputTokens !== undefined ||
+                    opts.usage.outputTokens !== undefined ||
+                    opts.usage.cachedTokens !== undefined);
+            const usage = hasRealUsage
                 ? {
                       ...raw,
-                      prompt_tokens: opts.usage.inputTokens ?? 0,
-                      completion_tokens: opts.usage.outputTokens ?? 0,
-                      total_tokens: (opts.usage.inputTokens ?? 0) + (opts.usage.outputTokens ?? 0),
-                      ...(typeof opts.usage.cachedTokens === "number"
-                          ? { prompt_tokens_details: { ...rawDetails, cached_tokens: opts.usage.cachedTokens } }
+                      prompt_tokens: opts.usage!.inputTokens ?? 0,
+                      completion_tokens: opts.usage!.outputTokens ?? 0,
+                      total_tokens:
+                          (opts.usage!.inputTokens ?? 0) + (opts.usage!.outputTokens ?? 0),
+                      ...(typeof opts.usage!.cachedTokens === "number"
+                          ? { prompt_tokens_details: { ...rawDetails, cached_tokens: opts.usage!.cachedTokens } }
                           : {}),
                   }
                 : null;
             return Buffer.concat([buildFinish(finishReason, usage), Buffer.from("data: [DONE]\n\n", "utf8")]);
         },
 
-        emitError(message) {
+        emitError(message, rejection) {
             // #1455: present the failure AS a failure (see the anthropic twin). The
             // legacy shape — error text + finish_reason "stop" + [DONE] — read as a
             // normal completion to clients and suppressed their retry logic. The
@@ -776,13 +827,14 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
             // streamErrorShape="completion" restores the legacy shape.
             if (errorShape === "completion") {
                 return Buffer.concat([
+                    buildRole(),
                     buildContent(`\n[acp-proxy: ${message}]\n`),
                     buildFinish("stop", null),
                     Buffer.from("data: [DONE]\n\n", "utf8"),
                 ]);
             }
             return Buffer.concat([
-                Buffer.from(`data: ${JSON.stringify({ error: { type: "server_error", code: "upstream_error", message: `[acp-proxy: ${message}]` } })}\n\n`, "utf8"),
+                Buffer.from(`data: ${JSON.stringify({ error: { type: rejection?.type ?? rejection?.code ?? "server_error", code: rejection?.code ?? rejection?.type ?? "upstream_error", message: rejection ? message : `[acp-proxy: ${message}]` } })}\n\n`, "utf8"),
                 Buffer.from("data: [DONE]\n\n", "utf8"),
             ]);
         },

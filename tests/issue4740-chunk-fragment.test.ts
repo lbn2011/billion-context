@@ -18,8 +18,8 @@ import { preflightCompress, type PreflightDeps } from "../src/preflight.ts";
 // range) the range never folds at all. Reproduced live in gate:local
 // (gate-1025, session pfa-b2e6ad642ba303ae: "64 chars"/"77 chars" rejections).
 //
-// Fix: splitChunks' minUnits floor applies in BOTH baseline regimes — a chunk
-// below the min-chars floor is merged forward with the oversized message
+// Fix: the minimum-token floor applies in BOTH baseline regimes — a chunk
+// below the token gate is merged forward with the oversized message
 // instead of being emitted as a standalone span.
 //
 // Discriminator: the summarization request must carry BOTH the call marker and
@@ -39,7 +39,7 @@ function pairFixture(): { core: ReturnType<typeof createCore>; config: ReturnTyp
     const config = defaultConfig(WINDOW, {
         preserveRecentMessages: 1,
         preserveRecentTokens: 2000,
-        compress: { minCompressRange: 5000, maxSummaryLength: 20000, minSummaryLength: 50 },
+        compress: { minCompressRange: 1250, maxSummaryLength: 20000, minSummaryLength: 50 },
     });
     const messages: CoreMessage[] = [
         { id: "u1", role: "user", contentType: "text", text: "U1 ".repeat(5000) },
@@ -51,7 +51,7 @@ function pairFixture(): { core: ReturnType<typeof createCore>; config: ReturnTyp
     const turn = core.processTurn({ messages, state: createInitialState(), config: { ...config, modelContextLimit: WINDOW * 1000 }, tokenCount: 23_000, renderTags: "text-only" });
     const session: Session = {
         id: "issue4740-chunk-fragment", meta: {}, metadata: {}, state: turn.state,
-        stats: { requests: 1, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 30_000, compressCreditTokens: 0, contextTokens: 30_000, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+        stats: { requests: 1, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 30_000, compressCreditTokens: 0, contextTokens: 30_000, rangeRestores: 0 },
         pendingRetrievals: [],
         createdAt: Date.now(), lastSeen: Date.now(), blockContents: new Map(), inFlight: 0, persisted: false,
     };

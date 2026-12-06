@@ -55,8 +55,9 @@ import { randomUUID } from "node:crypto";
 import { ACP_TOOLS_OPENAI, ABSORB_TOOL_OPENAI } from "../compress-tool.js";
 import { opencodeV2MsgIdList, stampedMsgIdsHeaderFromList } from "./opencode-v2-msgids.js";
 import * as pfChannel from "./pf-channel.js";
-import { asciiHeaderValue, fetchManifest, fetchProxyVersion, fetchStatus, fitNoticeDescription, forwardTool, postIdentityRegister, proxyBaseFromEnv, proxyBaseFromUrl, reportCompactionBoundary, reportRuntimeInfoOnChange, V2_SYNTHETIC_TEXT } from "./shared.js";
+import { asciiHeaderValue, fetchManifest, fetchProxyVersion, fetchStatus, fitNoticeDescription, forwardTool, postIdentityRegister, proxyBaseFromEnv, proxyBaseFromUrl, reportCompactionBoundary, reportRuntimeInfoOnChange, isTransientConnectionError, PROXY_TRANSIENT_UNREACHABLE_TEXT, withConnectionRetry, V2_SYNTHETIC_TEXT, fetchStaleNotice } from "./shared.js";
 import { createForkAdopter, normalizeForkBoundary, type ForkBoundary } from "./fork-adopt.js";
+import { directExemptMatch, isModelApiUrl, routedBiliModelUrl } from "./native-intercept.js";
 import { logHostEvent } from "./host-log.js";
 import { createEnvelopeAttach, envelopeWireEntries } from "./envelope-attach.js";
 import { egressPlaneGateOn } from "../knobs.js";
@@ -94,6 +95,11 @@ export interface V2HttpRequestEvent {
     request?: { url?: unknown; headers?: V2Headers | null };
     url?: unknown;
     headers?: Record<string, string>;
+    /** #4276: set by this plugin's own hook when the URL is a providers.<url>.direct
+     *  exemption — the hook skips stamping/incremental for that request so no
+     *  x-bili-plugin-* header or lane-only body ever rides the direct send. The
+     *  host spreads its own event fields and ignores this one. */
+    biliDirect?: boolean;
     /** http.response events only (@opencode/cli 2.2.x): the upstream reply,
      *  paired with the request that was actually sent (e.request). */
     response?: Response;
@@ -140,6 +146,13 @@ export interface V2PluginContext {
     session?: {
         hook?: (name: string, cb: (e: V2HttpRequestEvent) => void | Promise<void>) => V2Registration | void | Promise<V2Registration | undefined>;
         synthetic?: (input: { id?: string; sessionID: string; text: string; description?: string; resume?: boolean }) => Promise<unknown>;
+        /** 2.4.0+ (probed @opencode/plugin 2.4.0): returns the session's
+         *  message list; assistant message parts carry the producing
+         *  provider's `native` replay data (for the built-in claude-agent
+         *  provider that is { sessionID, messageID }, the Claude Code
+         *  subprocess UUID the proxy stores the session under, #7582).
+         *  Older builds expose no such method — callers degrade inertly. */
+        context?: (input: { sessionID: string }) => Promise<unknown> | undefined;
     };
     tool?: {
         transform?: (cb: (editor: V2ToolEditor) => void) => V2Registration | void | Promise<V2Registration | undefined>;
@@ -168,6 +181,50 @@ const TOOL_DELTA_RETRY_MS = 15000;
 
 // Kill switch = fully inert (same semantics as detectProxyBase): gates header stamping, tool forwarding, compaction reporting.
 const pluginDisabled = (): boolean => process.env.BILLION_CONTEXT_PLUGIN === "0";
+
+/** #7582: the built-in claude-agent provider drives a local Claude Code
+ *  subprocess whose traffic the proxy stores under the subprocess UUID (the
+ *  x-claude-code-session-id header), not the OpenCode ses_… id — so a status
+ *  lookup with the ses_… id 404s even after model traffic arrived. OpenCode
+ *  2.4.0+ exposes the UUID on assistant message parts via the producing
+ *  provider's `native` replay data (native.sessionID, set from the Claude Code
+ *  SDK message's session_id). Read it from the session context so acp_status
+ *  can query the proxy with the id the session is actually stored under.
+ *  Returns the most recent part's native.sessionID, or undefined when the API
+ *  is absent (older build), throws, or no part carries one. */
+async function resolveClaudeAgentSessionId(ctx: V2PluginContext, sessionID: string): Promise<string | undefined> {
+    const context = ctx.session?.context;
+    if (typeof context !== "function") return undefined;
+    let messages: unknown;
+    try {
+        messages = await context({ sessionID });
+    } catch {
+        return undefined;
+    }
+    if (!Array.isArray(messages)) return undefined;
+    for (let i = messages.length - 1; i >= 0; i--) {
+        const content = (messages[i] as { content?: unknown } | null)?.content;
+        if (!Array.isArray(content)) continue;
+        for (let j = content.length - 1; j >= 0; j--) {
+            const native = (content[j] as { native?: unknown } | null)?.native;
+            if (!native || typeof native !== "object") continue;
+            const sid = (native as { sessionID?: unknown }).sessionID;
+            if (typeof sid === "string" && sid.length > 0) return sid;
+        }
+    }
+    return undefined;
+}
+
+/** #7582 gate: the claude-agent UUID retry only ever queries the local
+ *  installer-shaped loopback proxy — never a remote or redirecting origin. */
+function isLoopbackOrigin(origin: string): boolean {
+    try {
+        const host = new URL(origin).hostname;
+        return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+    } catch {
+        return false;
+    }
+}
 
 const V2_BILI_TOOLS = [...ACP_TOOLS_OPENAI, ABSORB_TOOL_OPENAI].map((t) => ({
     name: t.function.name,
@@ -277,11 +334,18 @@ function refreshWindows(ctx: V2PluginContext, state: V2State): void {
 }
 
 interface OpencodeV2SetupOptions {
-    /** Native mode only: called for EVERY outgoing provider request before
-     *  stamping. Owns proxy discovery and URL rewriting to the self-spawned
-     *  proxy (idempotent on already-routed URLs) and sets state.proxyBase
-     *  when traffic is routed. Absent in launcher mode (no routing). */
+    /** Native mode only: called for EVERY non-exempt outgoing provider request
+     *  before stamping. Owns proxy discovery and local refusal, and sets
+     *  state.proxyBase when traffic is routed. #4276: it must NOT rewrite
+     *  e.request.url — the shared hook payload is handed verbatim to every
+     *  later hook (provider plugins included), so the proxy rewrite happens at
+     *  fetch time in the shared native intercept chain. Absent in launcher
+     *  mode (no routing). */
     route?: (e: V2HttpRequestEvent, state: V2State) => void | Promise<void>;
+    /** #4276: providers.<url>.direct client-side exemptions — model-API URLs
+     *  under these origins are marked direct by the hook (no stamping, no
+     *  incremental, no ws tunneling) and sent unproxied by the fetch chain. */
+    directPrefixes?: readonly string[];
     /** Native mode only (#3248 phase 2): called LAST in the http.request hook
      *  (after header stamping and fork adoption) so the incremental-turn
      *  adapters can swap the body for an incremental payload and stamp the
@@ -355,6 +419,7 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             if (!headers || typeof headers.set !== "function" || !sid || !state.proxyBase) return;
             headers.set("x-bili-plugin-conversation", sid);
             headers.set("x-bili-plugin", "opencode");
+            headers.set("x-bili-plugin-cwd", process.cwd());
             // #1102: one session id per persona (subagents get child ids) —
             // instruction drift (AGENTS.md reconcile) must not fork the
             // compression session.
@@ -500,6 +565,13 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             if (pluginDisabled()) return;
             const url = e.request?.url;
             if (typeof url !== "string") return;
+            // #4276: documented client-side exemption (providers.<url>.direct) —
+            // never point this upstream at bili. Marking (not just returning)
+            // also stops the ws.handshake hook from tunneling the same URL.
+            if (options.directPrefixes !== undefined && directExemptMatch(url, options.directPrefixes)) {
+                e.biliDirect = true;
+                return;
+            }
             if (options.route !== undefined) {
                 // #3308: prime the window map BEFORE the route decides — its
                 // degrade branch needs the model's context window to refuse a
@@ -613,16 +685,32 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                 if (!new URL(httpUrl).pathname.endsWith("/responses")) return;
                 const requestEvent: V2HttpRequestEvent = { sessionID: e.sessionID, agent: e.agent, model: e.model, request: new Request(httpUrl, { headers: e.headers }) };
                 await httpRequestHook(requestEvent);
+                if (requestEvent.biliDirect === true) return;
                 const pinned = proxyBaseFromUrl(typeof requestEvent.request?.url === "string" ? requestEvent.request.url : undefined);
                 if (pinned && !state.proxyBase) {
                     state.proxyBase = pinned;
                     refreshWindows(ctx, state);
                     stampHeaders(requestEvent);
                 }
-                const routed = requestEvent.request;
-                if (!state.proxyBase || typeof routed?.url !== "string" || !routed.url.startsWith(`${state.proxyBase}/bili/`)) return;
-                e.url = routed.url.replace("/bili/http", "/bili/responses/http").replace(/^http/, "ws");
-                e.headers = Object.fromEntries((routed as Request).headers.entries());
+                const reqUrl = typeof requestEvent.request?.url === "string" ? requestEvent.request.url : undefined;
+                let httpTunnel: string | undefined;
+                if (state.proxyBase !== undefined && reqUrl !== undefined && reqUrl.startsWith(`${state.proxyBase}/bili/`)) {
+                    httpTunnel = reqUrl.replace("/bili/http", "/bili/responses/http");
+                } else if (state.proxyBase !== undefined) {
+                    // #4276: the hook no longer rewrites the shared request, so the tunnel
+                    // is built here from whatever shape arrived — byte-identical to what
+                    // the old rewrite + replace pipeline produced. A raw model URL tunnels
+                    // as-is. A /bili/-baked overlay whose origin predates a launcher
+                    // respawn (respawn binds a fresh dynamic port) misses branch 1's prefix
+                    // and its /bili/ path fails isModelApiUrl — without decoding it would
+                    // drop the handshake and connect the host to the dead origin, so decode
+                    // the embedded upstream and tunnel from the live origin instead.
+                    const upstream = routedBiliModelUrl(httpUrl) ?? (isModelApiUrl(httpUrl) ? httpUrl : undefined);
+                    if (upstream !== undefined) httpTunnel = `${state.proxyBase}/bili/responses/${upstream}`;
+                }
+                if (httpTunnel === undefined) return;
+                e.url = httpTunnel.replace(/^http/, "ws");
+                e.headers = Object.fromEntries((requestEvent.request as Request).headers.entries());
             });
             if (wsReg) registrations.push(wsReg);
         } catch {
@@ -639,6 +727,21 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                     const status = await fetchStatus(base, tctx.sessionID);
                     const panel = status?.["panel"];
                     if (typeof panel === "string" && panel.length > 0) return { content: panel };
+                    // #7582: the built-in claude-agent provider stores the session under the
+                    // Claude Code subprocess UUID, not the OpenCode ses_… id, so the lookup
+                    // above 404s even after model traffic arrived. Resolve the UUID from the
+                    // session context (assistant parts' native.sessionID, OpenCode 2.4.0+) and
+                    // retry the panel read with it. Loopback-only and redirects disabled so the
+                    // id is never sent to a remote or redirecting proxy. Panel-only by design:
+                    // on a miss the forwardTool fallback below keeps its current behavior.
+                    if (isLoopbackOrigin(base)) {
+                        const claudeId = await resolveClaudeAgentSessionId(ctx, tctx.sessionID);
+                        if (claudeId && claudeId !== tctx.sessionID) {
+                            const retry = await fetchStatus(base, claudeId, { redirect: "manual" });
+                            const retryPanel = retry?.["panel"];
+                            if (typeof retryPanel === "string" && retryPanel.length > 0) return { content: retryPanel };
+                        }
+                    }
                 }
                 const result = await forwardTool(base, tctx.sessionID, toolName, args, undefined, true, tctx.id);
                 // #2204: the V2 tool shape carries no error flag — a business failure rides the "[decompress FAILED:" receipt text the model reads.
@@ -671,7 +774,7 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                                     name: t.name,
                                     description: t.description,
                                     input: t.inputSchema,
-                                    options: { codemode: false, permission: "allow" },
+                                    options: { codemode: false },
                                     execute: makeToolExecutor(t.name),
                                 });
                             }
@@ -714,7 +817,7 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                     name: t.name,
                     description: t.description,
                     input: t.input,
-                    options: { codemode: false, permission: "allow" },
+                    options: { codemode: false },
                     execute: makeToolExecutor(t.name),
                 });
             }
@@ -775,7 +878,10 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                                 text = "bili: no proxy detected (set BILLION_CONTEXT_PROXY or point the provider at the proxy's /bili/ URL, then run /acp again)";
                             } else {
                                 try {
-                                    const status = await fetchStatus(base, sid);
+                                    // #7758: a fast proxy respawn opens a ~1.4s window where the port is
+                                    // momentarily dead — retry briefly, then a friendly "temporarily
+                                    // unreachable" notice instead of a bare `fetch failed`.
+                                    const status = await withConnectionRetry(() => fetchStatus(base, sid));
                                     if (status && typeof status.panel === "string" && status.panel.length > 0) {
                                         text = status.panel;
                                         webUrl = typeof status.webUrl === "string" && status.webUrl.length > 0 ? status.webUrl : undefined;
@@ -804,8 +910,14 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                                             : "bili: proxy returned no status panel";
                                     }
                                 } catch (err) {
-                                    text = `bili: /acp failed (${err instanceof Error ? err.message : String(err)})`;
+                                    text = isTransientConnectionError(err)
+                                        ? PROXY_TRANSIENT_UNREACHABLE_TEXT
+                                        : `bili: /acp failed (${err instanceof Error ? err.message : String(err)})`;
                                 }
+                                // #3594 parity with the V1 lane: surface a stale release
+                                // (installed newer than running) in the status panel too.
+                                const staleNotice = await fetchStaleNotice(base).catch(() => undefined);
+                                if (staleNotice !== undefined) text += `\n\n${staleNotice}`;
                             }
                         }
                         try {
@@ -840,12 +952,18 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                                 text = "bili: no proxy detected (set BILLION_CONTEXT_PROXY or point the provider at the proxy's /bili/ URL, then run /acp-cache again)";
                             } else {
                                 try {
-                                    text = (await forwardTool(base, sid, "acp_cache", toolArgs, undefined, true)).text;
+                                    // #7758: same fast-respawn retry as /acp — a momentarily-dead port
+                                    // should not surface as a bare `fetch failed`.
+                                    text = (await withConnectionRetry(() => forwardTool(base, sid, "acp_cache", toolArgs, undefined, true))).text;
                                 } catch (err) {
-                                    const msg = err instanceof Error ? err.message : String(err);
-                                    text = msg.includes("no model request has arrived")
-                                        ? "bili: no ACP session yet for this conversation (send a model request first, then run /acp-cache)"
-                                        : `bili: cache report failed (${msg})`;
+                                    if (isTransientConnectionError(err)) {
+                                        text = PROXY_TRANSIENT_UNREACHABLE_TEXT;
+                                    } else {
+                                        const msg = err instanceof Error ? err.message : String(err);
+                                        text = msg.includes("no model request has arrived")
+                                            ? "bili: no ACP session yet for this conversation (send a model request first, then run /acp-cache)"
+                                            : `bili: cache report failed (${msg})`;
+                                    }
                                 }
                             }
                         }
@@ -854,6 +972,66 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                             await renderReport(sid, text, description);
                         } catch (err) {
                             console.error(`[bili-opencode] /acp-cache render failed: ${err instanceof Error ? err.message : String(err)}`);
+                        }
+                    },
+                });
+                // #3594 parity with the pi lane (/acp-rule): same ops as the acp_rule tool.
+                // Uses the same report-id filtering and fallback as the cache report.
+                editor.add({
+                    name: "acp-rule",
+                    description: "Persistent rules for this session (same ops as the acp_rule tool). Usage: /acp-rule [text to record] | /acp-rule remove <id> | /acp-rule clear",
+                    execute: async (input) => {
+                        const sid = typeof input.sessionID === "string" ? input.sessionID : "";
+                        if (!sid) {
+                            console.warn("[bili-opencode] /acp-rule invoked without a sessionID; cannot run the rule ops");
+                            return;
+                        }
+                        let text: string;
+                        if (pluginDisabled()) {
+                            text = "bili: disabled (BILLION_CONTEXT_PLUGIN=0)";
+                        } else {
+                            const base = state.proxyBase ?? proxyBaseFromEnv();
+                            const raw = (typeof input.arguments === "string" ? input.arguments : "").trim();
+                            let toolArgs: Record<string, unknown> | undefined;
+                            if (raw === "") {
+                                toolArgs = {};
+                            } else if (raw === "clear") {
+                                toolArgs = { clear: true };
+                            } else if (raw === "remove" || raw.startsWith("remove ")) {
+                                const id = raw.slice("remove".length).trim();
+                                if (id !== "") toolArgs = { delete: id };
+                            } else {
+                                toolArgs = { rule: raw };
+                            }
+                            if (!base) {
+                                text = "bili: no proxy detected (set BILLION_CONTEXT_PROXY or point the provider at the proxy's /bili/ URL, then run /acp-rule again)";
+                            } else if (toolArgs === undefined) {
+                                text = "Usage: /acp-rule remove <rule-id> — bare /acp-rule lists the recorded ids";
+                            } else {
+                                try {
+                                    const report = await forwardTool(base, sid, "acp_rule", toolArgs, undefined, true);
+                                    if (report.failed) {
+                                        text = `bili: acp_rule failed: ${report.text}`;
+                                    } else if (report.text.startsWith("acp_rule is not enabled")) {
+                                        // #1192 note channel — surface the enablement hint instead of
+                                        // echoing the model-facing note into the transcript.
+                                        text = "bili: acp_rule is not enabled on this bili proxy — set compress.rules.enabled: true in your bili config";
+                                    } else {
+                                        text = report.text;
+                                    }
+                                } catch (err) {
+                                    const msg = err instanceof Error ? err.message : String(err);
+                                    text = msg.includes("no model request has arrived")
+                                        ? "bili: no ACP session yet for this conversation (send a model request first, then run /acp-rule)"
+                                        : `bili: acp_rule failed (${msg})`;
+                                }
+                            }
+                        }
+                        try {
+                            const description = fitNoticeDescription(text, V2_CACHE_REPORT_VISIBLE_MAX, "report");
+                            await renderReport(sid, text, description);
+                        } catch (err) {
+                            console.error(`[bili-opencode] /acp-rule render failed: ${err instanceof Error ? err.message : String(err)}`);
                         }
                     },
                 });

@@ -7,6 +7,7 @@ import { applyRanges, type RewriteCtx } from "../src/stream.ts";
 import { handleAcpStatus } from "../src/acp-status.ts";
 import { storeUnpromptedGate } from "../src/unprompted-gate.ts";
 import { describeUncoveredRuns, shortTokenCount, uncoveredHistoryRuns } from "../src/uncovered.ts";
+import type { ResolvedKernelConfig } from "../src/compress-settings.ts";
 
 // #4331: "no compressible ranges remain" fired while large mid-history spans sat
 // outside every active block AND every offer. Positive gates: the stop verdict
@@ -14,7 +15,7 @@ import { describeUncoveredRuns, shortTokenCount, uncoveredHistoryRuns } from "..
 // must name them. Negative gates: genuinely-drained sessions keep the verbatim
 // #1387 contract string byte-stable, sub-floor residue stays silent, and tier
 // distillation precedence is untouched.
-const NO_RANGES_REMAIN_TEXT = "No compressible ranges remain — the context is already at its minimum; continue the task without compressing.";
+const NO_RANGES_REMAIN_TEXT = "All compressible ranges offered this turn are folded — continue the task and do not re-issue compress(). This covers only the ranges you were offered, not a verdict that the session is at its minimum: the proxy's preflight pass keeps auto-compressing any residual overflow.";
 const UNCOVERED_HEADER = "Uncovered history remains";
 const STATUS_SECTION = "UNCOVERED HISTORY";
 const SUMMARY = "SUMMARY-PAYLOAD-LONG-ENOUGH-FOR-THE-KERNEL-SUMMARY-MINIMUM-LENGTH-CHECK-OK";
@@ -26,12 +27,12 @@ function makeCtx(messages: CoreMessage[], overrides?: Record<string, unknown>): 
     const logs: string[] = [];
     const ctx: Ctx = {
         core: createCore(),
-        config: defaultConfig(200000, overrides as never),
+        config: { ...defaultConfig(200000, overrides as never), minFoldBenefitTokens: 0 } as ResolvedKernelConfig,
         messages,
         session: {
             id: "issue4331-test",
             meta: {},
-            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 100000, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 100000, compressCreditTokens: 0, contextTokens: 0, rangeRestores: 0 },
             metadata: {},
             state: createInitialState(),
             createdAt: Date.now(),
@@ -249,7 +250,7 @@ test("#4331 N3: acp_status stays quiet on a drained session (no section)", () =>
 });
 
 test("#4331 unit: describeUncoveredRuns caps the listing and counts the rest", () => {
-    const runs = Array.from({ length: 7 }, (_, i) => ({ startRef: `m00${100 + i}`, endRef: `m00${110 + i}`, count: 9, tokens: 5000 }));
+    const runs = Array.from({ length: 7 }, (_, i) => ({ startRef: `m00${100 + i}`, endRef: `m00${110 + i}`, count: 9, tokens: 5000, chars: 20000 }));
     const s = describeUncoveredRuns(runs);
     assert.ok(s.includes("+2 more run(s)"), s);
     assert.ok(s.includes("~5K tok"), s);

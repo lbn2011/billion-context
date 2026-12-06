@@ -49,14 +49,14 @@ test("B4: a 7-table egress session appears in the web list (absent blocks table)
             title: "eg7 title", hostTitle: null, namespace: "proxy", origin: null,
             createdAt: now, updatedAt: now, metaJson: "{}", metadataJson: "{}",
         });
-        // one turn → egress_state rows (the non-system rows count as egressRecords).
+        // one turn → eg_state rows (the non-system rows count as egressRecords).
         recordEgressTurn({
             store: st, sessionId: sid, prev: undefined,
             conversation: [core("u0", "user", "hello", 0), core("a0", "assistant", "hi", 1)],
             systemText: "sys", nowMs: now,
         });
 
-        const rows = store.unifiedWebSummaries();
+        const rows = store.unifiedWebSummaries((r) => r);
         assert.ok(Array.isArray(rows), "the list is non-null (pre-fix: 'no such table: blocks' → the whole query throws → null → disk walk)");
         const row = rows!.find((r) => r.sessionId === sid);
         assert.ok(row, "the egress session appears in the list (pre-fix: the disk walk finds no JSON files for an egress session → hidden)");

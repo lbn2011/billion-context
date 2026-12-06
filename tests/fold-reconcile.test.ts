@@ -8,6 +8,8 @@ import {
     reconcileFoldCoverage,
     resolveFoldReconcileMode,
     noteSystemPromptFingerprint,
+    noteBiliToolSurface,
+    outboundBiliSurface,
     noteCanonicalSystemFingerprint,
     METADATA_FOLD_COVERAGE,
     resetNormalizedIdentityWork,
@@ -18,6 +20,7 @@ import {
     type ReconcileOptions,
     canonicalTextOf,
     wordBagDigest,
+    enforcePairAtomicity,
 } from "../src/fold-reconcile.ts";
 import { simhashHex } from "../src/affinity-simhash.ts";
 import { defaultCountTokens } from "acp-kernel";
@@ -363,6 +366,87 @@ describe("reconcileFoldCoverage (#1921)", () => {
         assert.notEqual((session.metadata.canonicalSysFp as { fp: string }).fp, first.fp, "changed canonical recomputes");
         noteCanonicalSystemFingerprint(session, undefined);
         assert.equal((session.metadata.canonicalSysFp as { fp: string }).fp, "-");
+    });
+});
+
+describe("noteBiliToolSurface (#4789 tripwire)", () => {
+    const empty = () => ({ state: { blocks: [] }, metadata: {} }) as unknown as Session;
+    const logOpts = (logs: string[]) => ({ sessionId: "s1", log: (_l: string, m: string) => logs.push(m) });
+
+    test("stable surface across requests logs nothing", () => {
+        const session = empty();
+        const logs: string[] = [];
+        noteBiliToolSurface(session, { ccr: false, imageRescale: true }, logOpts(logs));
+        assert.equal(logs.length, 0, "first egress seeds silently");
+        noteBiliToolSurface(session, { ccr: false, imageRescale: true }, logOpts(logs));
+        assert.equal(logs.length, 0, "unchanged surface stays silent");
+    });
+
+    test("a removal flip warns once naming what left", () => {
+        const session = empty();
+        const logs: string[] = [];
+        noteBiliToolSurface(session, { ccr: false, imageRescale: true }, logOpts(logs));
+        noteBiliToolSurface(session, { ccr: false, imageRescale: false }, logOpts(logs));
+        assert.equal(logs.length, 1);
+        assert.match(logs[0], /\[tool-set\]/);
+        assert.match(logs[0], /\+(-) \/ -(imageRescale)/);
+        assert.match(logs[0], /#4789/);
+    });
+
+    test("an addition flip reports the new entry", () => {
+        const session = empty();
+        const logs: string[] = [];
+        noteBiliToolSurface(session, { ccr: false, imageRescale: false }, logOpts(logs));
+        noteBiliToolSurface(session, { ccr: true, imageRescale: false }, logOpts(logs));
+        assert.equal(logs.length, 1);
+        assert.match(logs[0], /\+(ccr) \/ -(-)/);
+    });
+
+    test("back-and-forth flips each warn", () => {
+        const session = empty();
+        const logs: string[] = [];
+        noteBiliToolSurface(session, { ccr: false, imageRescale: true }, logOpts(logs));
+        noteBiliToolSurface(session, { ccr: false, imageRescale: false }, logOpts(logs));
+        noteBiliToolSurface(session, { ccr: false, imageRescale: true }, logOpts(logs));
+        assert.equal(logs.length, 2, "each direction change is its own warn");
+    });
+
+    test("tracks and warns without any metadata field present", () => {
+        const session = { state: { blocks: [] } } as unknown as Session;
+        const logs: string[] = [];
+        noteBiliToolSurface(session, { ccr: false, imageRescale: true }, logOpts(logs));
+        assert.equal(logs.length, 0, "first egress seeds silently");
+        noteBiliToolSurface(session, { ccr: false, imageRescale: false }, logOpts(logs));
+        assert.equal(logs.length, 1, "the flip is observed regardless of session fields");
+    });
+
+    test("never writes into session.metadata — persisted state bytes stay untouched (#4790 CI)", () => {
+        const session = empty();
+        const logs: string[] = [];
+        noteBiliToolSurface(session, { ccr: false, imageRescale: true }, logOpts(logs));
+        noteBiliToolSurface(session, { ccr: true, imageRescale: false }, logOpts(logs));
+        noteBiliToolSurface(session, { ccr: false, imageRescale: true }, logOpts(logs));
+        assert.equal(Object.keys(session.metadata ?? {}).length, 0, "the tripwire must stay pure observation: session.metadata is serialized into the state file and asserted byte-for-byte by the storage goldens");
+    });
+
+    test("outboundBiliSurface reads presence off the final array under every wire nesting", () => {
+        assert.deepEqual(outboundBiliSurface(undefined, "acp_retrieve"), { ccr: false, imageRescale: false });
+        assert.deepEqual(outboundBiliSurface([], "acp_retrieve"), { ccr: false, imageRescale: false });
+        assert.deepEqual(outboundBiliSurface([{ name: "acp_retrieve" }, { name: "other" }], "acp_retrieve"), { ccr: true, imageRescale: false });
+        assert.deepEqual(outboundBiliSurface([{ type: "function", function: { name: "acp_read_original_image" } }], "acp_retrieve"), { ccr: false, imageRescale: true });
+        assert.deepEqual(outboundBiliSurface([{ functionDeclarations: [{ name: "acp_retrieve" }, { name: "x" }] }], "acp_retrieve"), { ccr: true, imageRescale: false });
+        assert.deepEqual(outboundBiliSurface([null, 42, { name: "acp_retrieve" }, { type: "function", function: { name: "acp_read_original_image" } }], "acp_retrieve"), { ccr: true, imageRescale: true });
+        assert.deepEqual(outboundBiliSurface([{ name: "acp_retrieve" }], "my_custom_retrieve"), { ccr: false, imageRescale: false });
+    });
+
+    test("plugin-lane incident class: host-declared flip with zero proxy injection still warns (#4789 repro)", () => {
+        const session = empty();
+        const logs: string[] = [];
+        const opts = logOpts(logs);
+        noteBiliToolSurface(session, outboundBiliSurface([{ name: "read_file" }, { name: "bash" }], "acp_retrieve"), opts);
+        noteBiliToolSurface(session, outboundBiliSurface([{ name: "read_file" }, { name: "bash" }, { name: "acp_retrieve" }], "acp_retrieve"), opts);
+        assert.equal(logs.length, 1, "the 36→37 host-side flip must register even though the proxy injected nothing");
+        assert.match(logs[0], /\+(ccr) \/ -(-)/);
     });
 });
 
@@ -728,12 +812,22 @@ describe("reconcileFoldCoverage coverage evidence + side-request guard (#2202)",
         assert.ok(cov, "coverage record retained across the drop passes");
         assert.equal(cov.z, 0, "sanctioned reasoning drop never reads as substrate loss");
         assert.equal(session.state.blocks.length, 1, "majority-reasoning block not reaped after 4 drop passes");
+        // #3849: the nine dead reasoning cores retire on their third
+        // evidence-less pass instead of wedging the denominator forever —
+        // one ledger entry, and only the live text cores keep coverage.
+        const dropConflicts = session.metadata.conflictEvents as Array<{ kind: string }>;
+        assert.equal(dropConflicts.filter((e) => e.kind === "absent-retire").length, 1, "one-time absent-retire entry for the dead cores");
+        assert.deepEqual(
+            (session.state.blocks[0] as { effectiveMessageIds: string[] }).effectiveMessageIds,
+            ["t1", "t2", "t3"],
+            "live text cores survive the retirement of the dead span",
+        );
         // Control: a genuine decimation (text substrate gone too) still
         // reaps on the third consecutive loss pass — #2695 semantics intact.
         for (let i = 0; i < 3; i++) reconcileFoldCoverage(session, filler(`dx${i}`), opts);
         assert.equal(session.state.blocks.length, 0, "real substrate loss still reaps after 3 passes");
-        const conflict = (session.metadata.conflictEvents as Array<{ kind: string }>)[0];
-        assert.equal(conflict?.kind, "orphan-reap");
+        const reap = (session.metadata.conflictEvents as Array<{ kind: string }>).find((e) => e.kind === "orphan-reap");
+        assert.ok(reap, "the control decimation records the orphan-reap");
     });
 
     test("short wire requests expanded into many cores never reap main folds", () => {
@@ -1166,7 +1260,7 @@ describe("reconcileFoldCoverage anchor cap boundary (#2334)", () => {
         const snapshot = JSON.stringify(session.metadata);
         resetNormalizedIdentityWork();
         const second = reconcileFoldCoverage(session, msgs, opts);
-        assert.deepEqual(second, { kind: "resend", missing: 0, claims: 0, byPos: 0, byTool: 0, byTwin: 0, bySim: 0, byOrder: 0, byNorm: 0, byTurn: 0, byImage: 0, byShape: 0, reaped: 0, unmatched: 0, expectedRetired: 0 });
+        assert.deepEqual(second, { kind: "resend", missing: 0, claims: 0, byPos: 0, byTool: 0, byHost: 0, byTwin: 0, bySim: 0, byOrder: 0, byNorm: 0, byTurn: 0, byImage: 0, byShape: 0, byPrune: 0, reaped: 0, retired: 0, unmatched: 0, expectedRetired: 0 });
         assert.equal(normalizedIdentityWorkCount(), 0,
             "the overflow tail must not be normalized+hashed and dropped AGAIN every pass (#2334)");
         assert.equal(JSON.stringify(session.metadata), snapshot, "steady-state resend leaves metadata byte-stable");
@@ -1617,7 +1711,7 @@ describe("reconcileFoldCoverage model-switch churn (#2636)", () => {
         assert.equal(logs.filter((l) => l.level === "error").length, 0, "sanctioned reasoning drop must not escalate");
         assert.equal(session.metadata.foldDriftStreak, undefined, "tolerated drop accrues no destroy streak");
         assert.equal(session.metadata.foldDriftEscalated, undefined, "the latch must not set on a healthy fold");
-        assert.equal(logs.filter((l) => /covered reasoning core\(s\) dropped by the host/.test(l.msg)).length, 5, "each tolerated pass reports info once");
+        assert.equal(logs.filter((l) => l.level === "warn" && /covered reasoning core\(s\) dropped by the host/.test(l.msg)).length, 5, "each tolerated pass reports warn once with the cache cost named");
     });
 
     test("reasoning drop plus one honest user edit still never escalates (#2193 follow-up)", () => {
@@ -1694,4 +1788,170 @@ test("wordBagDigest: non-negative double-safe, order-independent, edit-sensitive
     // Empty bag is its own value (seeded at 1), never aliased by the mix.
     assert.equal(wordBagDigest(""), 1);
     assert.equal(wordBagDigest("   []{}   "), 1, "no word tokens digests as the empty bag");
+});
+
+// ---------------------------------------------------------------------------
+// #2438 F1-a: fold-substrate vacuum — stored folds expose no anchorable
+// covered surface (the host resent history matching none of the folded
+// originals). The covered-empty early exit used to be fully silent: the
+// terminal state showed healthy book values and zero log lines (v0.1.195
+// retest, #2438 floor 18). Now: one ERROR line + one conflict-ledger entry
+// per session lifetime. Zero behaviour change beyond the report.
+describe("reconcileFoldCoverage: fold-substrate vacuum report (#2438 F1-a)", () => {
+    function vacuumSession(blocks: object[]): Session {
+        return { state: { blocks }, metadata: {} } as unknown as Session;
+    }
+    const ten = (): CoreMessage[] => Array.from({ length: 10 }, (_, i) => msg(`v${i}`, "user", `stable body ${i}`));
+    function run(session: Session) {
+        const lines: string[] = [];
+        const result = reconcileFoldCoverage(session, ten(), { mode: "repair", sessionId: "svac", log: (lvl, m) => lines.push(`${lvl}:${m}`) });
+        return { result, lines };
+    }
+
+    test("active block with emptied id list reports once, then stays quiet", () => {
+        const session = vacuumSession([{ active: true, effectiveMessageIds: [] as string[] }]);
+        const first = run(session);
+        assert.equal(first.result.kind, "noop");
+        const errs = first.lines.filter((l) => l.startsWith("error:"));
+        assert.equal(errs.length, 1);
+        assert.match(errs[0], /\[svac\] \[fold-reconcile\] fold substrate vacuum: 1 stored block\(s\)/);
+        assert.match(errs[0], /summaries retained \(#2438 F1-a\)/);
+        assert.equal(conflictEventsOf(session).filter((e) => e.kind === "fold-vacuum").length, 1);
+        const second = run(session);
+        assert.equal(second.lines.length, 0, "dedup latch: one report per session lifetime");
+        assert.equal(conflictEventsOf(session).filter((e) => e.kind === "fold-vacuum").length, 1);
+    });
+
+    test("deactivated block with EMPTY id list reports; intact ids do not (#4050 recovery candidates)", () => {
+        const session = vacuumSession([{ active: false, effectiveMessageIds: [] as string[] }]);
+        const { lines } = run(session);
+        assert.equal(lines.filter((l) => l.startsWith("error:")).length, 1);
+        // #4050: a deactivated lineage whose ids survive re-enters the claim ladder
+        // via recoveryCandidateIds, so covered is non-empty and this is NOT a vacuum.
+        const intact = vacuumSession([{ active: false, effectiveMessageIds: ["a", "b"] }]);
+        const second = run(intact);
+        assert.ok(!second.lines.some((l) => /fold substrate vacuum/.test(l)), "deactivated-with-ids must stay on the #4050 recovery path");
+        assert.equal(conflictEventsOf(intact).filter((e) => e.kind === "fold-vacuum").length, 0);
+    });
+
+    test("fresh session without blocks stays silent", () => {
+        const session = vacuumSession([]);
+        const { result, lines } = run(session);
+        assert.equal(result.kind, "noop");
+        assert.equal(lines.length, 0);
+        assert.equal(conflictEventsOf(session).length, 0);
+    });
+
+    test("healthy coverage does not report and does not set the latch", () => {
+        const msgs = ten();
+        const ids = msgs.map((m) => m.id!);
+        const session = vacuumSession([{ active: true, effectiveMessageIds: ids, directMessageIds: ids }]);
+        const { lines } = run(session);
+        assert.ok(!lines.some((l) => /fold substrate vacuum/.test(l)), `unexpected vacuum line in: ${lines.join(" | ")}`);
+        assert.equal((session.metadata as Record<string, unknown>)["foldVacuumNoted"], undefined);
+    });
+});
+
+// #8095: pair atomicity — a block must never hold a tool-result whose
+// matching tool-call is absent from the same block. Per-message reanchoring
+// in planReconciliation/rewriteBlocks can split (tool-call, tool-result)
+// pairs on drifted/churned history; the orphaned assistant.tool_calls then
+// survive into the outbound payload without its role:tool response, causing
+// a permanent 400 on strict OpenAI-compatible upstreams.
+describe("enforcePairAtomicity (#8095)", () => {
+    test("removes orphaned tool-result whose tool-call is absent from the block", () => {
+        const anchors: Record<string, FoldAnchor> = {
+            "tc-1": { n: "norm-tc1", r: "assistant", b: 10, c: "tool-call", t: "call_abc" },
+            "tr-1": { n: "norm-tr1", r: "tool", b: 20, c: "tool-result", t: "call_abc" },
+            "tr-orphan": { n: "norm-tr-orphan", r: "tool", b: 30, c: "tool-result", t: "call_orphan" },
+        };
+        const blocks = [{
+            blockId: "b1",
+            active: true,
+            effectiveMessageIds: ["tc-1", "tr-1", "tr-orphan"],
+        }];
+        const removed = enforcePairAtomicity(blocks, anchors);
+        assert.equal(removed, 1);
+        assert.deepEqual(blocks[0].effectiveMessageIds, ["tc-1", "tr-1"]);
+    });
+
+    test("keeps tool-result when its tool-call is in the same block", () => {
+        const anchors: Record<string, FoldAnchor> = {
+            "tc-1": { n: "norm-tc1", r: "assistant", b: 10, c: "tool-call", t: "call_abc" },
+            "tr-1": { n: "norm-tr1", r: "tool", b: 20, c: "tool-result", t: "call_abc" },
+        };
+        const blocks = [{
+            blockId: "b1",
+            active: true,
+            effectiveMessageIds: ["tc-1", "tr-1"],
+        }];
+        const removed = enforcePairAtomicity(blocks, anchors);
+        assert.equal(removed, 0);
+        assert.deepEqual(blocks[0].effectiveMessageIds, ["tc-1", "tr-1"]);
+    });
+
+    test("removes orphaned tool-result from directMessageIds too", () => {
+        const anchors: Record<string, FoldAnchor> = {
+            "tr-orphan": { n: "norm-tr-orphan", r: "tool", b: 30, c: "tool-result", t: "call_orphan" },
+        };
+        const blocks = [{
+            blockId: "b1",
+            active: true,
+            effectiveMessageIds: [],
+            directMessageIds: ["tr-orphan"],
+        }];
+        const removed = enforcePairAtomicity(blocks, anchors);
+        assert.equal(removed, 1);
+        assert.deepEqual(blocks[0].directMessageIds, []);
+    });
+
+    test("removes tool-result when no tool-calls exist in the block (orphaned)", () => {
+        const anchors: Record<string, FoldAnchor> = {
+            "tr-1": { n: "norm-tr1", r: "tool", b: 20, c: "tool-result", t: "call_abc" },
+            "text-1": { n: "norm-text1", r: "user", b: 5, c: "text" },
+        };
+        const blocks = [{
+            blockId: "b1",
+            active: true,
+            effectiveMessageIds: ["tr-1", "text-1"],
+        }];
+        const removed = enforcePairAtomicity(blocks, anchors);
+        assert.equal(removed, 1);
+        assert.deepEqual(blocks[0].effectiveMessageIds, ["text-1"]);
+    });
+
+    test("does not remove tool-result without a toolCallId", () => {
+        const anchors: Record<string, FoldAnchor> = {
+            "tc-1": { n: "norm-tc1", r: "assistant", b: 10, c: "tool-call", t: "call_abc" },
+            "tr-no-id": { n: "norm-tr-no-id", r: "tool", b: 20, c: "tool-result" },
+        };
+        const blocks = [{
+            blockId: "b1",
+            active: true,
+            effectiveMessageIds: ["tc-1", "tr-no-id"],
+        }];
+        const removed = enforcePairAtomicity(blocks, anchors);
+        assert.equal(removed, 0);
+        assert.deepEqual(blocks[0].effectiveMessageIds, ["tc-1", "tr-no-id"]);
+    });
+
+    test("keeps tool-result whose tool-call is in effectiveMessageIds but not directMessageIds (whole-block pairing)", () => {
+        // A consumed ancestor's tool-call can sit in effectiveMessageIds alone
+        // while the current fold's result is in directMessageIds. The pair is
+        // intact within the block, so the result must NOT be over-removed.
+        const anchors: Record<string, FoldAnchor> = {
+            "tc-1": { n: "norm-tc1", r: "assistant", b: 10, c: "tool-call", t: "call_abc" },
+            "tr-1": { n: "norm-tr1", r: "tool", b: 20, c: "tool-result", t: "call_abc" },
+        };
+        const blocks = [{
+            blockId: "b1",
+            active: true,
+            effectiveMessageIds: ["tc-1", "tr-1"],
+            directMessageIds: ["tr-1"],
+        }];
+        const removed = enforcePairAtomicity(blocks, anchors);
+        assert.equal(removed, 0);
+        assert.deepEqual(blocks[0].effectiveMessageIds, ["tc-1", "tr-1"]);
+        assert.deepEqual(blocks[0].directMessageIds, ["tr-1"]);
+    });
 });

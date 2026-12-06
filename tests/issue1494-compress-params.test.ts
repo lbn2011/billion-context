@@ -12,6 +12,7 @@ import type { CoreMessage } from "acp-kernel";
 import { assignRefs, createCore, createInitialState, defaultConfig, emptyRefMap } from "acp-kernel";
 import { normalizeCompressInput, parseCompressInput } from "../src/compress-tool.ts";
 import { applyRanges, type RewriteCtx } from "../src/stream.ts";
+import type { ResolvedKernelConfig } from "../src/compress-settings.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 
 type Ctx = Omit<RewriteCtx, "log"> & { log: (m: string) => void; logs: string[] };
@@ -20,12 +21,12 @@ function makeCtx(): Ctx {
     const logs: string[] = [];
     return {
         core: createCore(),
-        config: defaultConfig(200000),
+        config: { ...defaultConfig(200000), minFoldBenefitTokens: 0 } as ResolvedKernelConfig,
         messages: [] as CoreMessage[],
         session: {
             id: `i1494-${Math.random().toString(36).slice(2)}`,
             meta: {},
-            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, rangeRestores: 0 },
             metadata: {},
             state: createInitialState(),
             createdAt: Date.now(),
@@ -151,12 +152,13 @@ test("#1494 A+B: single-object content folds end-to-end through applyRanges", ()
 
 // #3780: the documented line-form string can arrive DOUBLE-ESCAPED — a model
 // serializing its args as text escapes the header/summary separator twice, so
-// `content` holds a LITERAL backslash+n instead of a real break. Undecoded the
-// kernel finds no newline, yields an empty summary, and rejects with
-// kind=content-not-array while hiding the real missing-summary reason. The host
-// salvage decodes once and retries, adopting the result only if it parses more
-// ranges (a no-real-newline string always yields zero undecoded, so a working
-// parse can never be degraded).
+// `content` holds a LITERAL backslash+n instead of a real break. Pre-#7821 the
+// undecoded string rejected with a missing summary and the host salvage
+// (decode once, retry, adopt on more ranges) recovered it. #7821's one-line
+// acceptance made the undecoded string parse "successfully" with the literal
+// backslash-n glued into the summary, so the salvage now also fires on a
+// successful parse of that shape and adopts on the same range count (the
+// decoded parse carries the real header/summary split).
 test("#3780: double-escaped line-form string (literal backslash-n separator) is decoded once and recovered", () => {
     // Runtime .content value: 'm00001–m00002 example topic' + <backslash>n + 'folded summary body'.
     const parsed = parseCompressInput({ content: "m00001–m00002 example topic\\nfolded summary body" });

@@ -5,9 +5,9 @@ import { Readable } from "node:stream";
 import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import { defaultPrompts, type CompressionCore, type Config, type PackSurface, type Prompts } from "acp-kernel";
+import { defaultPrompts, syncBlocks, type CoreMessage, type CompressionCore, type Config, type PackSurface, type Prompts } from "acp-kernel";
 import { conversationSignalAnthropic, conversationSignalGoogle, conversationSignalOpenai, conversationIdentityResponses, conversationSignalResponses, googleSystemText, responsesToCore, type AnthropicRequestBody, type GoogleRequestBody, type OpenAIRequestBody, type ResponsesRequestBody } from "acp-kernel/wire";
-import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig, type CompressSettings } from "../compress-settings.js";
+import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig, resolveVisibilityMode, type CompressSettings } from "../compress-settings.js";
 import { storeUnpromptedGate } from "../unprompted-gate.js";
 import { FALLBACK_EFFECTIVE_WINDOW_FLOOR, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveDeclaredProtocol, resolveModelEntry, type ProxyOptions } from "../config.js";
 import { resolveProxyDecision } from "../upstream-proxy.js";
@@ -20,7 +20,7 @@ import { hostIdForLog, maskHeadersForLog, maskUrlForLog, maskUrlsInText } from "
 import { bodyMightCarryImages, buildIncomingImageIndex, pruneRetrieveImgExports, refreshIncomingImageIndex, type IndexedImage } from "../image-restore.js";
 import { durableMessageToolPaths, withDurableProtection } from "../durable-message-guards.js";
 import { biliToolsDeclaredOnWire, countBiliToolUses, declaresMcpBiliToolsOnWire, evaluateSelfHealRound, pluginLaneDegraded, pluginLaneRestore } from "../session-self-heal.js";
-import { acquireInFlight, getSessionAsync, hasProcessedState, markDirty, peekSession, releaseInFlight, storeEffectiveConfig, tickPostRebuildAnchor, withSessionLock, type Session } from "../session.js";
+import { acquireInFlight, evidenceInputBaseline, getSessionAsync, hasProcessedState, markDirty, peekSession, releaseInFlight, storeEffectiveConfig, tickPostRebuildAnchor, withSessionLock, type Session } from "../session.js";
 import { buildCompressSystemPrompt } from "../compress-tool.js";
 import { storeEffectiveSearchPlanAware } from "../decompress-shared.js";
 import { externalSummaryEnabled, messageTimestampSections } from "../external-summary-surface.js";
@@ -38,22 +38,15 @@ import { agentProviderRecipes } from "../agent-providers.js";
 import { affinityToken, claudeAnthropicPersonaOrderApplies, conversationHeaderSource, claudeSubagentAgentId, claudeSubagentSplit, claudeSubagentLaneTokenOf, clientConversationHeader, codexTurnIdentity, dshPersonaFingerprintApplies, instructionsFingerprintApplies, openaiSystemTextForPersona, preferPromptCacheKeyIdentity, preferZedThreadIdIdentity, qoderSideTaskConversation, zcodeMemoryConversation } from "../session-id.js";
 import { preferKiroConversationIdentity } from "../kiro.js";
 import { personaConversationOrder, type SessionOrderResolution } from "../session-resolve.js";
-
-/** #5686: fork visibility on the server side. The raw stamped id is the
- *  steady state (silent); a #5095 lane-token derived lane is the incident
- *  class → warn level. */
-function onSessionResolveEvent(rawId: string, r: SessionOrderResolution): void {
-    if (!r.action.startsWith("derived-")) return;
-    loggerLog("warn", `[session-resolve] ${r.action}: ${rawId} -> ${r.key}${r.reason !== undefined ? ` (${r.reason})` : ""}`);
-}
 import { prefixAffinity, describeResumeMiss, type AnonymousAffinity } from "../prefix-affinity.js";
 import { buildAnonymousProvenance, type AnonymousProvenance } from "../anon-provenance.js";
 import { maybeAdoptForkBlocks, maybeAdoptResume, maybeAdoptDerivedFork } from "../fork-adoption.js";
+import { maybeAdoptLegacyForkLane } from "../legacy-fork-adopt.js";
 import { executeThreadsReforge, threadsBetaToDecline } from "./threads-lane.js";
 import { resetThreadTailTracking } from "./thread-tracking.js";
 import { resolveClaudeTranscriptLineage } from "../claude-transcript-lineage.js";
 import { opencodeForkParent } from "../opencode-fork-lineage.js";
-import { consumePluginRegisterFor, PLUGIN_PURPOSE_CONVERSATION, pluginAgentHeader, pluginCompressionProxyHeader, pluginConversationHeader, pluginHeadersMatchModel, pluginPurposeHeader, pluginReportedContextWindow, pluginReportedMaxOutput, pluginReportedModel, pluginRequestAgentHeader, pluginRuntimeInfoFor, pluginRuntimeInfoForConversation, preparePluginWireMetadata, publicForkInputCheck, recordChainVerdict, recordPluginSession, rememberPluginMessages, resolveConversation, runtimeConversationId, takePendingPluginRegister } from "../plugin.js";
+import { consumePluginRegisterFor, PLUGIN_PURPOSE_CONVERSATION, pluginAgentHeader, pluginCompressionProxyHeader, pluginConversationHeader, pluginHeadersMatchModel, pluginPurposeHeader, pluginReportedContextWindow, pluginReportedMaxOutput, pluginReportedModel, pluginRequestAgentHeader, pluginRuntimeInfoFor, pluginRuntimeInfoForConversation, preparePluginWireMetadata, publicForkInputCheck, reconcilePublicForkInput, recordChainVerdict, recordPluginSession, rememberPluginMessages, resolveConversation, runtimeConversationId, takePendingPluginRegister } from "../plugin.js";
 import { scheduleAffinityPersist } from "../affinity-persist.js";
 import { evaluateChain, extractChainCarriers } from "../chain-checkpoint.js";
 import { BILI_PASSTHROUGH_HEADER, BILI_PLUGIN_BYPASS_HEADER, isLoopbackAddress, normalizeUpstreamOrigin, provenCompletionReserve, reserveOutputHeadroom, resolveOutputHeadroomCap, shouldReserveOutputHeadroom, type WireProtocol } from "../util.js";
@@ -62,6 +55,7 @@ import { resolveCompatDropFields } from "../compat-drop.js";
 import { unwrapCommandcodeBody, type CommandcodeEnvelopeMeta } from "../commandcode-wire.js";
 import { ZED_PROVIDER_PROTOCOL, ZED_PROVIDERS, unwrapZedEnvelope, type ZedEnvelopeMeta, type ZedProvider } from "../zed-wire.js";
 import { DecompressedTooLargeError, decodeRequestBody, IngestBodyTooLargeError } from "../content-encoding.js";
+import { checkInstructionsOverflow, dedupInstructionsKeepLatest } from "../instructions-guard.js";
 import { matchModelEndpoint } from "../model-endpoints.js";
 import { autoModeForgeEnabled, dshAuthoredCompactionEnabled, egressPlaneGateOn, imageRescaleEnabled, limitsDecodedBytes as knobLimitsDecodedBytes, limitsIngestBytes as knobLimitsIngestBytes, noInjectTool as knobNoInjectTool, pluginBypassOverride, rawDumpDir as knobRawDumpDir } from "../knobs.js";
 import { buildForgeResponse, classifierForgeVariant, estimateCjkTokens, isAutoModeClassifier, requestText, summarizeAction } from "../auto-mode-forge.js";
@@ -103,6 +97,10 @@ import { normalizeVertexModelId } from "../vertex.js";
 import { CREDENTIAL_HEADER_NAMES } from "../cache-ledger.js";
 import { requestModelFromBody } from "../upstream-throttle.js";
 import { tryAnswerEarlyHold } from "./relay.js";
+import { generationScope, visitGeneration } from "../dsh-generation-reuse.js";
+import { ADAPTIVE_WINDOW } from "../nudge-adaptive.js";
+import { FastpathV6IdentityFault } from "./fastpath-v6.js";
+import { observeNativeIdentity } from "./native-identity-obs.js";
 
 // #5795: the credential subset of the inbound headers — exactly the names
 // credentialFingerprint reads (CREDENTIAL_HEADER_NAMES), or the fast path's
@@ -180,6 +178,23 @@ function persistLineageLinkNow(session: Session): void {
     void getStore().writeNow(session).catch((err) => {
         loggerLog("warn", `[${session.id}] [lineage] immediate lineage persist failed (${String(err)}); the debounced save will retry (#2986)`);
     });
+}
+
+/** #5686 P1-1: log explicit derived-lane transitions once, including when a
+ *  lane token changes. #7525 retired history-based reanchors: raw stamped
+ *  IDs remain silent. Repeated turns on one derived key do not spam logs. */
+const sessionResolutionLastLogged = new Map<string, string>();
+const SESSION_RESOLUTION_LOG_CAP = 4096;
+
+function noteSessionResolution(rawId: string, resolution: SessionOrderResolution): void {
+    const signature = `${resolution.action}:${resolution.key}`;
+    if (sessionResolutionLastLogged.get(rawId) === signature) return;
+    if (sessionResolutionLastLogged.size >= SESSION_RESOLUTION_LOG_CAP) sessionResolutionLastLogged.clear();
+    sessionResolutionLastLogged.set(rawId, signature);
+    // #7525: stamped IDs ride raw; only token-derived lanes are forks.
+    if (resolution.action.startsWith("derived-")) {
+        loggerLog("warn", `[session-resolve] ${rawId} → ${resolution.key}: forked (${resolution.action}) — ${resolution.reason}`);
+    }
 }
 
 /** Vertex model ids are mixed-convention — `claude-haiku-5-5` is bare while
@@ -682,8 +697,33 @@ async function handleRequest(
             logRequestCost(log, "passthrough", null, inboundBytes, reqT0);
             return;
         }
+        // #6258: instructions size guard — DSH in-history mode appends a full
+        // system-prompt copy on every change; pi-ai concatenates all copies
+        // into body.instructions. OpenAI rejects at 1,048,576 chars, killing
+        // the whole session. On this unclaimed lane (no compression runs) the
+        // only backstop is here: diagnose + dedup (keep latest) to rescue the
+        // session. Plain-JSON bodies only (no content-encoding) — re-encoding
+        // a compressed body would corrupt the content-encoding header.
+        let passthroughBody = bodyBuffer;
+        if (protocol === "responses" && req.method === "POST" && bodyBuffer.length > 0
+            && (headerValue(req, "content-encoding") === undefined || headerValue(req, "content-encoding") === "identity")) {
+            let parsed: unknown;
+            try {
+                parsed = JSON.parse(bodyBuffer.toString("utf8"));
+            } catch {
+                parsed = undefined;
+            }
+            const overflow = checkInstructionsOverflow(parsed);
+            if (overflow !== null) {
+                const { body: deduped, modified } = dedupInstructionsKeepLatest(parsed);
+                log("warn", `[passthrough] instructions overflow on unclaimed lane (#6258): ${overflow.length.toLocaleString("en-US")}/${overflow.limit.toLocaleString("en-US")} chars — DSH in-history system accumulation will 400 every turn on the Responses lane${modified ? "; deduped to latest copy, session rescued" : "; no dedup applied (no \\n\\n separator found)"}`);
+                if (modified) {
+                    passthroughBody = Buffer.from(JSON.stringify(deduped), "utf8");
+                }
+            }
+        }
         log("debug", `passthrough: ${req.method ?? "?"} ${maskUrlForLog(req.url ?? "")} — unattributed in-process caller (#1117), relaying verbatim`);
-        await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
+        await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, passthroughBody, log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
         return;
     }
     // #5795: pre-ingest 429-hold fast path — while the egress governor holds
@@ -1481,24 +1521,11 @@ async function handleRequest(
         // the plugin only stamps the real value).
         const rawDeclaredPurpose = pluginPurposeHeader(req.headers);
         const declaredPurpose = rawDeclaredPurpose === PLUGIN_PURPOSE_CONVERSATION ? undefined : rawDeclaredPurpose;
-        // #6884 (pi's leg of the #6880 declaration; cross-agent session-id
-        // audit in discussions/6884): the "conversation" sentinel means
-        // DIFFERENT things per client. dsh derives it ("dsh left
-        // GenerateOptions.purpose unset on this dispatch" — possibly a brand-
-        // new aux feature the KNOWN_AUXILIARY_PURPOSES documentation set does
-        // not know yet), so for dsh it stays ≡ absent: the body heuristics
-        // classify, byte-for-byte as before #6884. pi has NO auxiliary-call
-        // concept at all (no title-gen, no compaction summarizer, no
-        // auto-review; subagents/forks mint FRESH session ids, so their turns
-        // ride their own ids) — its sentinel is a FACT about the dispatch:
-        // "this is the session's main conversation turn". A declared pi main
-        // turn therefore rides the #1699 explicit-"main" intent rung inside
-        // isSideRequest: it outranks every body heuristic (the budget <= 200
-        // demotion, the single-shot shapes) instead of being demoted to the
-        // #388 side passthrough by a shape guess — a `pi -p` one-shot with a
-        // small maxTokens and no tools must enter the kernel pipeline.
-        const declaredPiMainTurn = rawDeclaredPurpose === PLUGIN_PURPOSE_CONVERSATION
-            && pluginAgentHeader(req.headers) === "pi";
+        // #6884/#7572: Pi and DSH stamp the conversation sentinel only on main
+        // turns; DSH auxiliaries carry a real purpose. Trust this dispatch fact
+        // over side-shaped body heuristics, including no-tools starved budgets.
+        const declaredMainTurn = rawDeclaredPurpose === PLUGIN_PURPOSE_CONVERSATION
+            && (pluginAgentHeader(req.headers) === "pi" || pluginAgentHeader(req.headers) === "dsh");
         // #6884 wire-client legs (the cross-agent session-identity audit;
         // follow-on to #7077): every client on the verbatim roster
         // (src/session-id.ts) mints ONE id per logical conversation and
@@ -1552,7 +1579,7 @@ async function handleRequest(
             && (typeof req.headers["user-agent"] === "string"
                 && req.headers["user-agent"].startsWith("opencode/"));
         const sideRequestLike = !countTokens && !responsesCompact && protocol !== null
-            && (isSideRequest(parsed, declaredPiMainTurn ? "main" : sideAgent, declaredPurpose)
+            && (isSideRequest(parsed, declaredMainTurn ? "main" : sideAgent, declaredPurpose)
                 // #2503: dsh title sidecar — its output budget grew past the
                 // <=200 heuristic on dsh 0.2.1-alpha.2 (preset 64 -> 4096);
                 // recognize it by system text so it keeps the raw key instead
@@ -1713,7 +1740,7 @@ async function handleRequest(
                           googleIdentity?.value ?? googleSignal,
                           personaSystemText,
                           undefined,
-                          onSessionResolveEvent,
+                          noteSessionResolution,
                       ))
                   : (googleIdentity?.value ?? googleSignal))
             : protocol === "anthropic"
@@ -1741,7 +1768,7 @@ async function handleRequest(
                                anthropicIdentity?.value ?? anthropicSignal,
                                personaSystemText,
                                undefined,
-                               onSessionResolveEvent,
+                               noteSessionResolution,
                            ))
                      : claudeAnthropicPersonaOrderApplies(req.headers) && opts.subagentSplit !== false
                        && !sideRequestLike && personaSystemText !== ""
@@ -1760,7 +1787,7 @@ async function handleRequest(
                            anthropicIdentity?.value ?? anthropicSignal,
                            personaSystemText,
                            claudeSubagentLaneTokenOf((parsed as AnthropicRequestBody).messages),
-                           onSessionResolveEvent,
+                           noteSessionResolution,
                          )
                        : anthropicIdentity?.value ?? anthropicSignal)
              : protocol === "openai"
@@ -1769,7 +1796,7 @@ async function handleRequest(
                           openaiIdentity?.value ?? openaiSignal,
                           personaSystemText,
                           undefined,
-                          onSessionResolveEvent,
+                          noteSessionResolution,
                       )
                     : openaiIdentity?.value ?? openaiSignal)
               : codexTurn
@@ -1790,7 +1817,7 @@ async function handleRequest(
                           responsesIdentity?.value ?? conversationSignalResponses(parsed as ResponsesRequestBody, convHeader),
                           (parsed as ResponsesRequestBody).instructions ?? "",
                           undefined,
-                          onSessionResolveEvent,
+                          noteSessionResolution,
                       )
                  : opts.stableSystemAnchor && pluginAgentHeader(req.headers) === undefined
                    // #1085: with anchoring on (plain-proxy mode only — see the
@@ -1827,7 +1854,7 @@ async function handleRequest(
                                 responsesIdentity?.value ?? conversationSignalResponses(parsed as ResponsesRequestBody, convHeader),
                                 (parsed as ResponsesRequestBody).instructions ?? "",
                                 undefined,
-                                onSessionResolveEvent,
+                                noteSessionResolution,
                           )
                           : (responsesIdentity?.value ?? conversationSignalResponses(parsed as ResponsesRequestBody, convHeader)))
                       : (responsesIdentity?.value ?? conversationSignalResponses(parsed as ResponsesRequestBody, convHeader));
@@ -1954,8 +1981,12 @@ async function handleRequest(
                 anonProvenance = buildAnonymousProvenance(req.headers, affinityMessageList(), req.socket?.remoteAddress);
                 const provSuffix = `; ua=${JSON.stringify(anonProvenance.ua ?? "-")} plugin=${anonProvenance.pluginAgent ?? "-"} first=${JSON.stringify(anonProvenance.firstMsg ?? "-")}`;
                 const lineage = anonAffinity.lineage ? `; lineage=${anonAffinity.lineage.reason} of ${anonAffinity.lineage.parents.join(",")}` : "";
-                log("info", `[prefix-affinity] new anonymous session ${anonAffinity.sessionId} (depth=${anonAffinity.incomingDepth}, tail=${anonAffinity.tailHash.slice(0, 8)}${lineage}${provSuffix})`);
-                loggerLog("info", `[prefix-affinity] new session ${anonAffinity.sessionId} at depth ${anonAffinity.incomingDepth} (tail=${anonAffinity.tailHash.slice(0, 8)}${lineage}${provSuffix})`);
+                // #4776: name the identity gap at the ONE observable moment — this
+                // client sent no stable conversation id, so the pfa-* id is
+                // content-affinity-derived and will split again on fork/resume.
+                const identityNote = "; no client-provided conversation id - content-affinity identity, unstable across forks";
+                log("info", `[prefix-affinity] new anonymous session ${anonAffinity.sessionId} (depth=${anonAffinity.incomingDepth}, tail=${anonAffinity.tailHash.slice(0, 8)}${lineage}${provSuffix}${identityNote})`);
+                loggerLog("info", `[prefix-affinity] new session ${anonAffinity.sessionId} at depth ${anonAffinity.incomingDepth} (tail=${anonAffinity.tailHash.slice(0, 8)}${lineage}${provSuffix}${identityNote})`);
                 // A verified anonymous history replay is evidence of possible
                 // identity loss, not proof that the identified client moved.
                 if (anonAffinity.orphanSuspect !== undefined && anonAffinity.orphanSuspect.length > 0) {
@@ -2059,6 +2090,13 @@ async function handleRequest(
         // #4942: async seam — on network storage backends a memory miss must
         // be able to reload from the DB instead of starting a fresh session.
         const session = await getSessionAsync(sessionId, { protocol, upstreamOrigin, label: clientLabel ?? (anonAffinity ? `prefix-affinity ${anonAffinity.tailHash.slice(0, 8)}` : undefined) });
+        if (clientProvided && !anonAffinity && !countTokens && !responsesCompact && !sideRequestLike && !session.legacyForkChecked && protocol !== null) {
+            try {
+                await maybeAdoptLegacyForkLane({ session, protocol, parsed, upstreamOrigin, log });
+            } catch (err) {
+                log("warn", `[persist] legacy fork-lane check failed for ${sessionId}: ${String(err)} (#8206)`);
+            }
+        }
         memProbe(opts.debug, log, sessionId, "inbound-parsed", bodyBuffer.length);
         // #5490: the first-sight warn above needs no session identity; this one
         // does — recurrence across DISTINCT sessions is what turns "a model I
@@ -2073,8 +2111,8 @@ async function handleRequest(
         if (!countTokens && !responsesCompact && session.metadata.publicForkReceipt !== undefined) {
             acquireInFlight(session);
             try {
-                const accepted = await withSessionLock(session, () => {
-                    const verdict = publicForkInputCheck(session, protocol, parsed);
+                const accepted = await withSessionLock(session, async () => {
+                    const verdict = await reconcilePublicForkInput(session, protocol, parsed) ?? publicForkInputCheck(session, protocol, parsed);
                     if (verdict.ok || session.stats.requests > 0) {
                         publicForkPrefix = true;
                         return true;
@@ -2126,14 +2164,17 @@ async function handleRequest(
         if (anonAffinity) {
             prefixAffinity.note(sessionId, anonAffinity.incomingDepth, anonAffinity.tailHash, anonAffinity.itemHashes, false, anonAffinity.sketches, anonAffinity.userFlags, undefined, anonAffinity.tailFragments);
             scheduleAffinityPersist();
-            // The rest of this stamp is latest-wins; `producer` is NOT — the
-            // mint request's fingerprint must survive every later turn (#2879).
-            const existingProducer = (session.metadata.anonymousPrefixAffinity as { producer?: AnonymousProvenance } | undefined)?.producer;
+            // The rest of this stamp is latest-wins; `producer` and `lineage` are NOT —
+            // both exist only on the mint request (via==="new"), so latest-wins would
+            // erase them on the first continuation turn: the mint fingerprint (#2879)
+            // and the birth attribution that /__bili/status counts on (#4776).
+            const existingApa = session.metadata.anonymousPrefixAffinity as { producer?: AnonymousProvenance; lineage?: { parents: string[]; reason: "truncated" | "forked"; sharedPrefix?: number } } | undefined;
+            const existingProducer = existingApa?.producer;
             session.metadata.anonymousPrefixAffinity = {
                 depth: anonAffinity.incomingDepth,
                 tailHash: anonAffinity.tailHash,
                 via: anonAffinity.via,
-                ...(anonAffinity.lineage ? { lineage: anonAffinity.lineage } : {}),
+                ...(anonAffinity.lineage ? { lineage: anonAffinity.lineage } : existingApa?.lineage ? { lineage: existingApa.lineage } : {}),
                 ...(existingProducer ? { producer: existingProducer } : anonProvenance ? { producer: anonProvenance } : {}),
             };
         } else if (clientProvided && zcodeMemory === undefined &&
@@ -2700,7 +2741,7 @@ async function handleRequest(
         const imageRescaleArmed = imageRescaleEnabled()
             && !(protocol === "responses" && isCodexHost(req.headers))
             && ((opts.compress.injectTool && storeChannelOk) || pluginMode);
-        storeEffectiveImageRescale(session, imageRescaleArmed || undefined);
+        storeEffectiveImageRescale(session, imageRescaleArmed);
         // [#1336] no channel gating: search_context is already available on
         // whichever mode served this session and the re-rank is pure output-
         // side policy on its result — both proxy and plugin lanes apply it.
@@ -2780,13 +2821,11 @@ async function handleRequest(
         // (title requests arrive FIRST, at session start). Starved all-bili requests
         // never reach here demoted: stripLeakedBiliTools vetoes them per #546.
         if (!demotedSide && !serverToolUtility && !structuredOutputUtility && !audioOutputUtility) {
-            // #3438: the dsh host contract (pi-ai buildBaseOptions) stamps the model-declared
-            // maxTokens on every main turn, so on this lane a below-ceiling tool-carrying
-            // budget is a raw-history collapse, not intent — arm the mid-band rescue.
-            // The plugin-stamped lane is the live path; the clientHint arm is defensive —
-            // it matches only if some dsh build's wire identity is literally "dsh".
-            const dshRestoreLane = pluginAgent === "dsh" || session.metadata.clientHint === "dsh";
-            restoreOutputBudget(parsed, session, log, resolveKnownOutputCeiling(req.headers, parsed as Record<string, unknown>, opts.routes, providerDestUrl, opts.sessionHeader, requestModel), dshRestoreLane);
+            // #3438/#6955: DSH and Pi's pi-ai buildBaseOptions stamp the model's
+            // declared maxTokens on main turns; below-ceiling tool budgets on
+            // these lanes signal raw-history collapse. Other lanes retain intent.
+            const collapseRescueLane = pluginAgent === "dsh" || pluginAgent === "pi" || session.metadata.clientHint === "dsh";
+            restoreOutputBudget(parsed, session, log, resolveKnownOutputCeiling(req.headers, parsed as Record<string, unknown>, opts.routes, providerDestUrl, opts.sessionHeader, requestModel), collapseRescueLane, declaredMainTurn);
         }
         // #896: the per-scope output-headroom cap (compress.outputHeadroomMaxPct,
         // three-level merge; default 0.25, aligned with billion-context-pi).
@@ -2819,7 +2858,11 @@ async function handleRequest(
         // installs; dsh-only, like the text path's trust domain.
         const declaredDshCompaction = pluginAgentHeader(req.headers) === "dsh"
             && declaredPurpose === "compaction";
-        if (protocol !== null && (isDshCompactionCall(protocol, parsed) || declaredDshCompaction)) {
+        // #7379: declaration-only background calls have no substrate to shadow
+        // without active folds. The content marker remains decisive on its own.
+        const hasActiveFoldBlock = session.state.blocks.some((b) => b.active);
+        const guardApplies = isDshCompactionCall(protocol, parsed) || (declaredDshCompaction && hasActiveFoldBlock);
+        if (protocol !== null && guardApplies) {
             // #6880: the log must state the ACTUAL identification basis — a
             // declared compaction is recognized by declaration even when the
             // INSTRUCTION text has drifted (the exact case this declaration
@@ -2838,7 +2881,7 @@ async function handleRequest(
             // an authored answer is bili answering the call, never passing it
             // through. Undecidable shapes (null forge) fall through to the
             // refusal below.
-            const forgeText = dshAuthoredCompactionEnabled() && session.state.blocks.some((b) => b.active)
+            const forgeText = dshAuthoredCompactionEnabled() && hasActiveFoldBlock
                 ? renderDshAuthoredCheckpoint(session)
                 : null;
             // #5811: size the forged usage from the FORGED RESPONSE, not the
@@ -2857,23 +2900,11 @@ async function handleRequest(
                 const shapeDrift = inboundMsgs !== null && inboundMsgs > DSH_COMPACTION_SHAPE_MSGS ? `, shape drifted from the ≤${DSH_COMPACTION_SHAPE_MSGS}-msg rc.1 envelope — rc.2 replays the full shadowed region (#2193)` : "";
                 log("warn", `[${session.id}] dsh native compaction call identified (${identifiedAs}, ${inboundMsgs} msgs${shapeDrift}) — REFUSED, not forwarded: bili owns compression on this lane; a landed dsh checkpoint would durably shadow the raw history (#1729, cf. #1206/#1772)`);
             }
-            // #2490: remember the replayed envelope SIZE. The host's raw ledger is
-            // invisible to bili's folded view (folds never shrink what dsh itself
-            // counts), so the next turn's output clamp must plan against the raw
-            // scale or a monster output rides a small folded input out the door
-            // (the 384K-token/7.5MB turn-37 single-message kill chain). High-water
-            // mark, not a sum: the replay is the whole ledger every time, so the
-            // max already bounds every future re-send; a sum would compound on each
-            // retry. Write-only by design: nothing decays or clears this value —
-            // dshLedgerFloorTokens() in budget.ts documents why the mark stays
-            // sticky and consumes it.
-            const prevBytes = typeof session.metadata["dshCompactionRefusedBytes"] === "number" ? session.metadata["dshCompactionRefusedBytes"] as number : 0;
-            session.metadata["dshCompactionRefusedBytes"] = Math.max(prevBytes, inboundBytes);
             if (authored !== null) {
-                // #3733 counters + the same raw-ledger high-water as a refusal
-                // (the envelope still proves the raw scale the output clamp must
-                // plan against); NOT counted in dshCompactionRefusals.
+                // #5289: dsh replaces its raw ledger with the authored snapshot,
+                // so its planning floor follows the exact bytes sent, even below a prior refusal.
                 session.metadata["dshAuthoredCompactions"] = (typeof session.metadata["dshAuthoredCompactions"] === "number" ? session.metadata["dshAuthoredCompactions"] as number : 0) + 1;
+                session.metadata["dshCompactionRefusedBytes"] = Buffer.byteLength(authored.body);
                 markDirty(session);
                 if (!res.headersSent && !res.writableEnded && !res.destroyed) {
                     res.writeHead(200, { "content-type": authored.contentType });
@@ -2882,6 +2913,9 @@ async function handleRequest(
                 logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0);
                 return;
             }
+            // #2490: refusal leaves dsh's raw ledger intact; retain the replay high-water.
+            const prevBytes = typeof session.metadata["dshCompactionRefusedBytes"] === "number" ? session.metadata["dshCompactionRefusedBytes"] as number : 0;
+            session.metadata["dshCompactionRefusedBytes"] = Math.max(prevBytes, inboundBytes);
             session.metadata["dshCompactionRefusals"] = (typeof session.metadata["dshCompactionRefusals"] === "number" ? session.metadata["dshCompactionRefusals"] as number : 0) + 1;
             // #3013/#3022 (A3): after the once-warn above, refusals were fully
             // silent — the field storm burned 5051 refusals with zero further
@@ -2974,7 +3008,7 @@ async function handleRequest(
         // #5135: ccTitleSidecar joins the intent set so the title call rides
         // the #388 passthrough (kernel state untouched) like every other
         // recognized side request.
-        const sideIntent = isSideRequest(parsed, declaredPiMainTurn ? "main" : requestAgent, declaredPurpose) || dshTitleSidecar || dshReviewSidecar || dshSingleShotSidecar || ccTitleSidecar
+        const sideIntent = isSideRequest(parsed, declaredMainTurn ? "main" : requestAgent, declaredPurpose) || dshTitleSidecar || dshReviewSidecar || dshSingleShotSidecar || ccTitleSidecar
             || grokAuxSidecar || mcodeTitleSidecar || mcodeOneShotSidecar || gooseSingleShotSidecar || codebuddyCompactionSidecar || opencodeTitleSidecar;
         // #388/#2157 follow-up: side requests must not touch kernel state under
         // a public-fork receipt either. The receipt's first-request check above
@@ -3338,7 +3372,7 @@ async function handleRequest(
                 const headroomModel = String(requestModel ?? "?");
                 if (!headroomEffectiveLogged.has(`${headroomModel}|${reserved}`)) {
                     headroomEffectiveLogged.add(`${headroomModel}|${reserved}`);
-                    log("info", `[headroom] model=${headroomModel}: effective window ${nativeWindow} -> ${reserved} (reserved ${nativeWindow - reserved} for max output ${maxOutput}, cap ${headroomCap} via compress.outputHeadroomMaxPct) — nudge percentage bands judge against the full ${nativeWindow} (bandBaseLimit, #8153); absolute budgets/preflight judge input against ${reserved}; the outgoing max_tokens clamp still guards the full ${nativeWindow}; a session overflow arm can judge even lower ([arm-judge]) (#2096, #3837, #5191)`);
+                    log("info", `[headroom] model=${headroomModel}: effective window ${nativeWindow} -> ${reserved} (reserved ${nativeWindow - reserved} for max output ${maxOutput}, cap ${headroomCap} via compress.outputHeadroomMaxPct) — nudge percentage bands judge against the full ${nativeWindow} (bandBaseLimit, #8153); absolute budgets/preflight judge input against ${reserved}; the outgoing max_tokens clamp still guards the full ${nativeWindow}; the egress fuse sizes against ${nativeWindow} (the unreserved wall, #4205); a session overflow arm can judge even lower ([arm-judge]) (#2096, #3837, #5172, #5191)`);
                 }
             }
         }
@@ -3454,7 +3488,7 @@ async function handleRequest(
                     // requests keep the previous stamp; a model with NO resolvable
                     // price clears it (tokens-only display, never fake dollars).
                     stampBillingPrice(session, requestModel, priceHost);
-                    const visibilityMarkers = cs.visibilityMarkers ?? true;
+                    const visibilityMode = resolveVisibilityMode(cs.visibilityMarkers);
                     const reasoningCfg = cs.reasoning;
                     // #1995/#2607: index recoverable historical images by ref from the RAW
                     // inbound body on every request — archivable media folds by default
@@ -3506,7 +3540,7 @@ async function handleRequest(
                         // v1internal dialect the model rides in the envelope meta
                         // instead of the path — fall back to it so Prepared carries
                         // a real model (the loop's synthetic frames read it back).
-                        return await prepareGoogle(work as GoogleRequestBody, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, nativeWindow, googleModel ?? v1Model, googlePathKind(urlPath) === "stream-generate", visibilityMarkers, upstreamOrigin, req, decide);
+                        return await prepareGoogle(work as GoogleRequestBody, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, nativeWindow, googleModel ?? v1Model, googlePathKind(urlPath) === "stream-generate", visibilityMode, upstreamOrigin, req, decide);
                     }
                     // #6181 B3: a PLUGIN-lane chained round whose input
                     // carries no ARRAY content (absent or empty — a
@@ -3589,9 +3623,9 @@ async function handleRequest(
                         }
                     }
                     const preparedOut = protocol === "anthropic"
-                        ? await prepareAnthropic(work as AnthropicRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, reasoningCfg, visibilityMarkers, requestModel, decide)
+                        ? await prepareAnthropic(work as AnthropicRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, reasoningCfg, visibilityMode, requestModel, decide)
                         : protocol === "openai"
-                          ? await prepareOpenai(work as OpenAIRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, bodyText, bodyParseDeferred)
+                          ? await prepareOpenai(work as OpenAIRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMode, route?.rewrittenUrl, decide, bodyText, bodyParseDeferred)
                           : pureChainContinuation
                             ? prepareResponsesCompact(bodyBuffer, work as ResponsesRequestBody, session, req, core, reqConfig, log)
                             : responsesCompact
@@ -3599,7 +3633,7 @@ async function handleRequest(
                             // prepareResponsesCompact falls back to the raw bodyBuffer —
                             // forward it unchanged (byte-identical passthrough).
                             ? prepareResponsesCompact(bodyBuffer, work as ResponsesRequestBody, session, req, core, reqConfig, log)
-                            : await prepareResponses(work as ResponsesRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, responsesIdentity!, pluginMode, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide);
+                            : await prepareResponses(work as ResponsesRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, responsesIdentity!, pluginMode, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMode, route?.rewrittenUrl, decide);
                     // The resolved model rides with the prepared request: on the
                     // Anthropic-on-Vertex wire the body carries none, and the
                     // relay's compress-loop rebuild reads it from here.
@@ -3645,7 +3679,19 @@ async function handleRequest(
                     hasCompactionTrigger((parsed as ResponsesRequestBody).input);
                 if (isCodexCompactTrigger) {
                     const mode = codexCompactMode();
-                    const gatePre = codexCompactGatePre(session, reqConfig.modelContextLimit);
+                    // #4036: judge block activity under THIS trigger's own view
+                    // (it carries the full history), not the last-synced stored
+                    // flags — a preceding short-view request legitimately
+                    // deactivated the blocks and would otherwise steer this
+                    // trigger verbatim to an upstream that 400s on it.
+                    // Unparseable view → legacy stored-flag judgment.
+                    let gateView: CoreMessage[] | undefined;
+                    try {
+                        gateView = responsesToCore(parsed as ResponsesRequestBody).msgs;
+                    } catch {
+                        gateView = undefined;
+                    }
+                    const gatePre = codexCompactGatePre(session, reqConfig.modelContextLimit, gateView);
                     if (mode === "intercept" && gatePre) prepared = await runPrepare();
                     if (prepared) memProbe(opts.debug, log, session.id, "prepared", typeof prepared.body === "string" ? Buffer.byteLength(prepared.body) : prepared.body.byteLength);
                     if (prepared?.codexForge) {
@@ -3659,7 +3705,20 @@ async function handleRequest(
                     const normalized = replaced + dropped > 0;
                     const forwardBody = normalized ? Buffer.from(JSON.stringify({ ...original, input: items })) : bodyBuffer;
                     const why = mode !== "intercept" ? "BILI_CODEX_COMPACT=pass" : !gatePre ? "gate preconditions not met" : "transform/forge failed";
-                    log("info", `[${session.id}] codex compaction_trigger request not intercepted (${why}) — forwarding ${normalized ? `with bili summaries normalized (replaced=${replaced}, dropped=${dropped})` : "verbatim"} (no preflight, no rebuild, no window clamp)`);
+                    // #4036 observability: the gate's own inputs at decision time —
+                    // limit, evidence-grade baseline + source, active/total blocks
+                    // under the view actually judged, and this request's inbound
+                    // message count (the prior request's view cardinality is the
+                    // preceding "processTurn: N msgs" line in the tee log).
+                    let gateDetail = "";
+                    if (mode === "intercept" && !gatePre) {
+                        const activeCount = gateView !== undefined
+                            ? syncBlocks(gateView, session.state).state.blocks.filter((b) => b.active).length
+                            : session.state.blocks.filter((b) => b.active).length;
+                        gateDetail = ` [limit=${reqConfig.modelContextLimit} baseline=${evidenceInputBaseline(session.stats)}(${session.stats.lastInputTokensSource ?? "none"}) active=${activeCount}/${session.state.blocks.length}${gateView !== undefined ? "@view" : "@stored"} inboundMsgs=${inboundMsgs}]`;
+                    }
+                    log("info", `[${session.id}] codex compaction_trigger request not intercepted (${why})${gateDetail} — forwarding ${normalized ? `with bili summaries normalized (replaced=${replaced}, dropped=${dropped})` : "verbatim"} (no preflight, no rebuild, no window clamp)`);
+                    logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, forwardBody);
                     return { body: forwardBody, prepared: null };
                 }
                 // #3450: ONE wall per request — on the refold path the
@@ -3709,6 +3768,10 @@ async function handleRequest(
                     );
                     if (outcome.ok && outcome.body !== undefined) {
                         prepared.body = outcome.body;
+                        // #3744: if THIS swapped create is rejected upstream,
+                        // forward() rolls the mirror back to the pre-reforge
+                        // view and arms the lane's cooldown.
+                        prepared.threadsReforgeSwapped = { prevMeta: prepared.threadsReforge.meta };
                         // The old thread is dead: no id in it can ever be a
                         // useful retarget again (#2701 tail tracking).
                         resetThreadTailTracking(session);
@@ -4073,4 +4136,215 @@ async function handleRequest(
         }
         await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), null, core, reqConfig, log, route, instanceId, undefined, undefined, undefined, throttleModel);
     }
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function reserveJudgingWindow(input: {
+    reqConfig: Config;
+    /** The window BEFORE reservation (= the incoming Config's modelContextLimit).
+     *  Later logs and metadata must tell "the wall the client declared" apart
+     *  from "the wall this turn judges against". */
+    nativeWindow: number;
+    headroomCap: number;
+    nativeFromFallback: boolean;
+    codexWindowNetsOutput: boolean;
+    operatorHeadroomCap: boolean;
+    parsed: unknown;
+    req: http.IncomingMessage;
+    opts: ProxyOptions;
+    protocol: WireProtocol;
+    requestModel: string | undefined;
+    providerDestUrl: string;
+    headroomOrigin: string | undefined;
+    reqModelId: string | undefined;
+    windowSource: string | undefined;
+    session: Session;
+    log: (level: string, msg: string) => void;
+}): Config {
+    const {
+        reqConfig: incoming, nativeWindow, headroomCap, nativeFromFallback, codexWindowNetsOutput, operatorHeadroomCap, parsed, req,
+        opts, protocol, requestModel, providerDestUrl, headroomOrigin, reqModelId,
+        session, log, windowSource: wsSourceForLog,
+    } = input;
+    let reqConfig = incoming;
+    // #3450 follow-up (#3973): a 400 that stated a completion share disproves
+    // any separate-wall evidence for this origin+model — judging input against
+    // the full window would re-earn the same 400 every turn (#3738: nudge and
+    // preflight must judge on a number the upstream will accept). #4205 made
+    // the reservation the default for every wire without separate-budget
+    // evidence, so the proven share now forces the reservation where that
+    // evidence exists and clamps the resulting window below (see provenWindow).
+    const provenReserve = provenCompletionReserve(
+        session.stats,
+        headroomOrigin,
+        (parsed as { model?: string }).model,
+    );
+    // A codex live-table window already nets out codex's own output
+    // headroom; reserving bili's default share on top double-counts it and
+    // walls the session below codex's own auto-compact point. An explicit
+    // operator outputHeadroomMaxPct and a proven completion share still apply.
+    const reserveByProtocol = shouldReserveOutputHeadroom(protocol, headroomOrigin, requestModel) && !skipForCodexWindow;
+    if (skipForCodexWindow && provenReserve === 0) {
+        const skipModel = String(requestModel ?? "?");
+        if (!headroomFallbackLogged.has(`${skipModel}|codex-netted`)) {
+            headroomFallbackLogged.add(`${skipModel}|codex-netted`);
+            log("info", `[headroom] model=${skipModel}: no output reservation — the codex-aligned window ${reqConfig.modelContextLimit} already nets out codex's own output headroom (effective_context_window_percent); set compress.outputHeadroomMaxPct to reserve anyway`);
+        }
+    }
+    if (reserveByProtocol || provenReserve > 0) {
+        const p = parsed as Record<string, unknown>;
+        const rawMax = p.max_tokens ?? p.max_completion_tokens ?? p.max_output_tokens;
+        let maxOutput = typeof rawMax === "number" ? rawMax : 0;
+        // #924: harnesses that omit every output-budget field (Codex native
+        // Responses sends no max_output_tokens — openai/codex#36180) still get
+        // the upstream's own default output cap applied, so reserving nothing
+        // leaves the nudge/truncate bands able to overflow with one long
+        // reply. Fall back to the model's declared max output — per-route
+        // config first (operator-declared, outranks auto-fetched data, same
+        // order as the window resolution #344), then the models.dev registry
+        // ceiling — through the SAME capped reservation below. Unknown model
+        // → 0 → today's behavior.
+        // The registry tier reads the BUILD-TIME FLOOR, not the mutable
+        // runtime cache (#8093): loadRegistry() upgrades that cache
+        // asynchronously after the live models.dev fetch lands, and its
+        // cross-provider max output ceiling can exceed a locally configured
+        // smaller window — which trips reserveOutputHeadroom's degenerate
+        // cliff (no reservation at all) and flips the kernel's nudge
+        // denominator with fetch timing (60000 ↔ 45000 in #8093's e2e).
+        // The bundled snapshot is identical on every machine in every fetch
+        // state, so the reservation is deterministic; operators who need a
+        // fresher value have the configured / launcher / runtime-info tiers
+        // above this one.
+        if (!(maxOutput > 0)) {
+            // Runtime-info protocol (#955): the plugin reported the client's
+            // CONFIGURED max output (or the model's declared default, e.g.
+            // dsh's defaultMaxTokens) for exactly this model — outranks
+            // configured/registry because it is what the client will
+            // actually ask the upstream for. Still only a fallback: a
+            // max_tokens on the wire beat it above.
+            const fbModel0 = (parsed as { model?: string }).model;
+            // #1531: same dual lookup as the window chain above — header
+            // agent wins exclusively, header-less agents resolve by
+            // conversation signal.
+            const fbAgent = pluginAgentHeader(req.headers);
+            const runtimeMax = (pluginHeadersMatchModel(req.headers, fbModel0) ? pluginReportedMaxOutput(req.headers) : undefined)
+                ?? (fbAgent !== undefined
+                    ? pluginRuntimeInfoFor(fbAgent, fbModel0)?.maxOutput
+                    : pluginRuntimeInfoForConversation(runtimeConversationId(req.headers, parsed, opts.sessionHeader), fbModel0)?.maxOutput);
+            if (typeof runtimeMax === "number" && runtimeMax > 0) {
+                maxOutput = runtimeMax;
+                if (!headroomFallbackLogged.has(`${fbModel0 ?? "?"}|runtime-info`)) {
+                    headroomFallbackLogged.add(`${fbModel0 ?? "?"}|runtime-info`);
+                    log("info", `[headroom] model=${fbModel0 ?? "?"}: request carries no output budget; reserving against runtime-info max output ${runtimeMax} (#955)`);
+                }
+            }
+        }
+        if (!(maxOutput > 0)) {
+            // Launcher env channel (#971): the client's OWN config declares
+            // this model's output ceiling (codex model_max_output_tokens,
+            // pi/omp maxTokens, opencode limit.output, codebuddy
+            // maxOutputTokens) — handed over at launch time. Below
+            // runtime-info (per-request plugin truth) but above the
+            // generic configured/registry sources, same rank order as the
+            // window chain's launcher tier (1b).
+            const fbLauncher = (parsed as { model?: string }).model;
+            const launcherMax = fbLauncher !== undefined ? launcherMaxOutput(fbLauncher) : undefined;
+            if (typeof launcherMax === "number" && launcherMax > 0) {
+                maxOutput = launcherMax;
+                if (!headroomFallbackLogged.has(`${fbLauncher}|launcher`)) {
+                    headroomFallbackLogged.add(`${fbLauncher}|launcher`);
+                    log("info", `[headroom] model=${fbLauncher}: request carries no output budget; reserving against launcher max output ${launcherMax} (#971)`);
+                }
+            }
+        }
+        if (!(maxOutput > 0)) {
+            const fbModel = (parsed as { model?: string }).model;
+            if (fbModel) {
+                let host: string | undefined;
+                try { host = providerDestUrl ? new URL(providerDestUrl).host : undefined; } catch { host = undefined; }
+                const cfgOut = resolveConfiguredOutputLimit(opts.routes, providerDestUrl, fbModel);
+                const regOut = bundledSnapshotOutputLimit(fbModel, host);
+                const budget = cfgOut !== undefined ? cfgOut : regOut;
+                if (typeof budget === "number" && budget > 0) {
+                    maxOutput = budget;
+                    const source = cfgOut !== undefined ? "configured" : "registry";
+                    if (!headroomFallbackLogged.has(`${fbModel}|${source}`)) {
+                        headroomFallbackLogged.add(`${fbModel}|${source}`);
+                        log("info", `[headroom] model=${fbModel}: request carries no output budget; reserving against ${source} max output ${budget} (#924)`);
+                    }
+                }
+            }
+        }
+        if (provenReserve > 0 && !reserveByProtocol) {
+            // Proven share outranks the client-side fallbacks: it is what
+            // the upstream already counted into a rejection on this exact
+            // origin+model, so window − proven share is the input it accepts.
+            if (provenReserve > maxOutput) maxOutput = provenReserve;
+            const proofModel = (parsed as { model?: string }).model ?? "?";
+            if (!headroomFallbackLogged.has(`${proofModel}|proven-completion`)) {
+                headroomFallbackLogged.add(`${proofModel}|proven-completion`);
+                log("info", `[headroom] model=${proofModel}: reserving the PROVEN completion share ${provenReserve} although ${skipForCodexWindow ? "the codex-aligned window already nets out codex's own output headroom" : `protocol ${protocol ?? "unknown"} is exempt`} (#3450) — this origin+model billed completion inside the wall in an earlier rejection; judging input against ${nativeWindow} - ${provenReserve}`);
+            }
+        }
+        // #2283 sub-defect 1: emit [window-change] when the per-session resolution
+        // triple (model/source/base) moves mid-session. Placed pre output-headroom so
+        // #2096's per-request max_tokens reservation can't read as a base change.
+        {
+            const curRes = { m: reqModelId ?? "?", s: wsSourceForLog ?? "?", b: reqConfig.modelContextLimit };
+            const prevRes = session.metadata?.lastWindowResolution as { m: string; s: string; b: number } | undefined;
+            if (prevRes !== undefined && (prevRes.m !== curRes.m || prevRes.s !== curRes.s || prevRes.b !== curRes.b)) {
+                // #5490: landing mid-session on the ANONYMOUS DEFAULT (the new
+                // model resolved to nothing) is the dangerous shape — a long
+                // conversation suddenly judged against a guessed base, which
+                // is how a 1M-resident session reads 1567% and EMERGENCY-folds
+                // on one picker click. Operator-tuned "default" keeps info:
+                // that value is owned by the operator, not a guess.
+                const landsOnAnonymousDefault = curRes.s === "default" && nativeFromFallback;
+                log(landsOnAnonymousDefault ? "warn" : "info", `[${session.id}] [window-change] ${prevRes.m}/${prevRes.s}/${prevRes.b} -> ${curRes.m}/${curRes.s}/${curRes.b} (mid-session window resolution changed; nudge/preflight now judge against base ${curRes.b} pre-output-headroom, source=${curRes.s})${landsOnAnonymousDefault ? ` LANDING ON THE ANONYMOUS DEFAULT: model=${curRes.m} has no window evidence — the session now judges against the guessed base until it is declared (providers.<upstream>.models.${curRes.m}.context) (#5490)` : ""} (#2283)`);
+            }
+            if (session.metadata) session.metadata.lastWindowResolution = curRes;
+        }
+        let reserved = reserveOutputHeadroom(reqConfig.modelContextLimit, maxOutput, headroomCap);
+        // Fallback-derived windows are optimistic guesses: never let the
+        // output-headroom reservation push the effective window below the
+        // floor (issue #282: 128k table − 64k max_tokens → 64k effective
+        // for a 1M-window model). If the real window is smaller, the first
+        // upstream overflow self-heals it.
+        if (nativeFromFallback && reserved < FALLBACK_EFFECTIVE_WINDOW_FLOOR) {
+            log("info", `[${session.id}] fallback context window floored: ${reserved} → ${FALLBACK_EFFECTIVE_WINDOW_FLOOR} (model=${String(requestModel ?? "?")} not authoritatively identified; self-heal corrects it if the real window is smaller)`);
+            reserved = FALLBACK_EFFECTIVE_WINDOW_FLOOR;
+        }
+        // The #896 cap bounds GUESSED budgets; a proven share is measured —
+        // the upstream already counted it in a rejection on this origin+model —
+        // so the window may never stay above (declared window − proven share).
+        if (provenReserve > 0 && nativeWindow > provenReserve) {
+            const provenWindow = nativeWindow - provenReserve;
+            if (provenWindow < reserved) reserved = provenWindow;
+        }
+        if (reserved !== reqConfig.modelContextLimit) {
+            // #8153: the nudge percentage bands (usage / pressure /
+            // escalation) judge against the UNRESERVED window — a 48K
+            // output reservation must not pull the 70%/75% lines down by
+            // the same amount (measured: a 145K prompt read 67% against
+            // the reserved 212992 and tripped the 70% ESC line, while the
+            // client and the upstream both saw ~55% of the declared
+            // 262144). The kernel keeps the reserved window for its
+            // absolute token budgets (truncate thresholds); bandBaseLimit
+            // is band-only. Absent bandBaseLimit = legacy (bands judge
+            // modelContextLimit), so non-reserved paths are byte-identical.
+            reqConfig = { ...reqConfig, modelContextLimit: reserved, bandBaseLimit: reqConfig.modelContextLimit };
+            // #2096: the [window] line above already went out with the
+            // pre-reservation base — surface the value nudge/preflight
+            // actually judge against, once per model|value. The clamp's
+            // native-window guarantee is stated here so the two windows
+            // can't be read as one in an incident log.
+            const headroomModel = String(requestModel ?? "?");
+            if (!headroomEffectiveLogged.has(`${headroomModel}|${reserved}`)) {
+                headroomEffectiveLogged.add(`${headroomModel}|${reserved}`);
+                log("info", `[headroom] model=${headroomModel}: effective window ${nativeWindow} -> ${reserved} (reserved ${nativeWindow - reserved} for max output ${maxOutput}, cap ${headroomCap} via compress.outputHeadroomMaxPct) — nudge percentage bands judge against the full ${nativeWindow} (bandBaseLimit, #8153); absolute budgets/preflight judge input against ${reserved}; the outgoing max_tokens clamp still guards the full ${nativeWindow}; the egress fuse sizes against ${nativeWindow} (the unreserved wall, #4205); a session overflow arm can judge even lower ([arm-judge]) (#2096, #3837, #5172, #5191)`);
+            }
+        }
+    }
+    return reqConfig;
 }

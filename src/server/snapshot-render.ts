@@ -65,6 +65,19 @@ import { sha256Hex } from "../storage/store.js";
 
 const MIN_SEAM_RUN = 2;
 
+/** #5632: a seam resting SOLELY on identity signatures (no exact-id cell in the
+ *  run) may not pin a NON-LOCAL join -- one that drops more transcript rows above
+ *  it than it verified below. Exact ids are unambiguous (kernel contract: ids are
+ *  never reused), so an id-anchored run is trusted at any depth; signatures carry
+ *  no id, so two adjacent UNCOVERED rows whose byte-identical twins sit at the
+ *  client tail boundary (host re-minted their ids => byId miss, bySig hit) would
+ *  otherwise chain onto the deep old rows and silently truncate every genuinely
+ *  recent row above them. #3812 guards only run<2 and #4052 excludes only covered
+ *  binds -- neither catches a run>=2 pure-sig deep pair. A non-local sig-only seam
+ *  therefore needs a longer run (>= 3) before it may drop history; local seams
+ *  (join at/near the transcript end) keep today's behavior unchanged. */
+const MIN_NONLOCAL_SIG_SEAM_RUN = 3;
+
 /** #3658 canonical identity signature minus the hash: the tuple the kernel
  *  derives message ids from. Equal signature ⇒ same logical message even
  *  when the id bytes were re-minted by an upgrade. Image cores share the
@@ -101,6 +114,67 @@ function imageSigPart(v: unknown): string {
 /** Test seam (#4390): the seam fingerprint under test — see identitySig. */
 export function identitySigForTest(m: BiliMessage): string {
     return identitySig(m);
+}
+
+// #5403/#5418 v6 (contract R1): observability-only confirmation layer. The
+// watermark lane's cheap gate is the shim tail-ids SET-DIFF against its
+// cumulative ledger — equivalent to this chain's ID FAST-PATH (host msgids
+// unique forever ⇒ pure-append list ⟺ backward id-chain from client end),
+// minus the signature fallback, which by definition never fires for an id-
+// carried request. Running buildView's full walk on watermark hit turns would
+// pay the O(N) parse the fastpath exists to avoid; on MISS turns the parse is
+// already paid, so a light probe (identity rows ONLY — no content bytes) lets
+// the canonical transcript confirm or contradict the ledger's view. One log
+// per session at most (latch lives in session.metadata). Deliberately NOT
+// reused from buildView: this module is render authority (#3812/#4241) — the
+// probe must not couple doctrine-critical walk code to a diagnostics path.
+interface TranscriptProbeResult {
+    readonly anchored: boolean;
+    /** Human-readable reason when not anchored. */
+    readonly reason?: string;
+    /** Unified-transcript row where the client tail joins, when anchored. */
+    readonly joinRow?: number;
+}
+
+/** Backward STRICT-contiguous id chain over unifiedMessageIdRows — the same
+ *  proof snapshot-render's anchor alignment produces for id-carried tails,
+ *  without rendering anything. See TranscriptProbeResult for placement. */
+export function probeTranscriptAlignment(
+    session: Session,
+    clientMsgs: readonly { readonly id: string }[],
+): TranscriptProbeResult {
+    if (!session.state.blocks.some((b) => b.active)) return { anchored: false, reason: "no-active-blocks" };
+    const store = getStore();
+    if (!store.replicasAvailable()) return { anchored: false, reason: "store-unavailable" };
+    let rows: Array<{ seq: number; msgId: string }> | null;
+    try {
+        rows = store.unifiedMessageIdRows(session.id);
+    } catch { return { anchored: false, reason: "transcript-error" }; }
+    if (!rows || rows.length === 0) return { anchored: false, reason: "transcript-empty" };
+    const indexById = new Map<string, number>();
+    for (let i = rows.length - 1; i >= 0; i--) {
+        const r = rows[i];
+        if (r && typeof r.msgId === "string" && r.msgId.length > 0 && !indexById.has(r.msgId)) indexById.set(r.msgId, i);
+    }
+    // Contiguous backward walk: any skip between matches breaks the run
+    // (the transcript has rows the client no longer sends ⇒ structural
+    // divergence, same discipline as buildView's gap handling).
+    let prevRow = Infinity;
+    let started = false;
+    let run = 0;
+    let joinRow: number | undefined;
+    for (let i = clientMsgs.length - 1; i >= 0; i--) {
+        const row = indexById.get(clientMsgs[i].id);
+        if (row === undefined) { break; }
+        if (started && row !== prevRow - 1) break;
+        started = true;
+        run += 1;
+        joinRow = row;
+        prevRow = row;
+    }
+    if (!started) return { anchored: false, reason: "chain-not-started" };
+    if (run < MIN_SEAM_RUN) return { anchored: false, reason: "seam-too-short", joinRow };
+    return { anchored: true, joinRow };
 }
 
 interface ViewRow {
@@ -265,7 +339,9 @@ function loadTranscriptBase(session: Session): TranscriptBase | { reason: string
                 bySeq.set(row.seq, { seq: row.seq, msgId: row.msgId, msg });
             }
             let coveredSeen = 0;
+            const rowSeqs = new Set<number>();
             for (const r of rows) {
+                rowSeqs.add(r.seq);
                 const v = bySeq.get(r.seq);
                 if (v) r.msg = v.msg;
                 else if (coveredSeqUnion.has(r.seq)) coveredSeen++;
@@ -273,8 +349,9 @@ function loadTranscriptBase(session: Session): TranscriptBase | { reason: string
             // Every row must be accounted for: uncovered-with-bytes or
             // covered. A gap (a row neither loaded nor covered — e.g. a
             // concurrent ingest raced the two queries) falls back to one full
-            // load rather than rendering a hole.
-            if (coveredSeen !== [...coveredSeqUnion].filter((seq) => rows.some((r) => r.seq === seq)).length || rows.some((r) => !r.msg && !coveredSeqUnion.has(r.seq))) {
+            // load rather than rendering a hole. rowSeqs membership keeps this
+            // O(|rows| + |covered|), not O(|rows| × |covered|) per render (#5049).
+            if (coveredSeen !== [...coveredSeqUnion].filter((seq) => rowSeqs.has(seq)).length || rows.some((r) => !r.msg && !coveredSeqUnion.has(r.seq))) {
                 const full = store.unifiedTailViewRows(session.id);
                 if (full !== null) {
                     const fullBySeq = new Map<number, BiliMessage>();
@@ -301,7 +378,7 @@ function loadTranscriptBase(session: Session): TranscriptBase | { reason: string
 /** Anchor synthesis + covered-suppression merge shared by both renderers;
  *  d = number of prefix rows rendered, tailMsgs ride verbatim after them.
  *  null = an uncovered row has no bytes (never render a hole). */
-function assembleView(rows: ViewRow[], blockSeeds: { blockId: string; seqs: Set<number>; retired?: boolean }[], coveredSeqUnion: Set<number>, d: number, tailMsgs: BiliMessage[]): BiliMessage[] | null {
+function assembleView(rows: ViewRow[], blockSeeds: { blockId: string; seqs: Set<number>; retired?: boolean }[], coveredSeqUnion: Set<number>, d: number, tailMsgs: BiliMessage[], evidenced?: Set<number>): BiliMessage[] | null {
     const anchors: { at: number; msg: BiliMessage }[] = [];
     for (const { blockId, seqs: blockSeqs, retired } of blockSeeds) {
         if (retired) continue; // #5765: no summary anchor — covered rows stay suppressed
@@ -331,6 +408,8 @@ function assembleView(rows: ViewRow[], blockSeeds: { blockId: string; seqs: Set<
     for (let i = 0; i < d; i++) {
         while (ai < anchors.length && anchors[ai].at === i) merged.push(anchors[ai++].msg);
         if (coveredSeqUnion.has(rows[i].seq)) continue;
+        // #4126: a complete chain excludes rows the current client no longer claims.
+        if (evidenced && !evidenced.has(i)) continue;
         const m = rows[i].msg;
         if (!m) return null;
         merged.push(m);
@@ -352,6 +431,8 @@ function buildView(session: Session, clientMsgs: BiliMessage[]): ViewResult {
     // unmatched client message bounds the client tail.
     let joinRow = -1; // view index of the TOPMOST matched row — the join point
     let clientJoin = clientMsgs.length; // first client index of the tail
+    const evidenced = new Set<number>(); // #4126: view indices the client's CURRENT view claims (every post-start chain match)
+    let walkComplete = true; // false once the seam breaks mid-history (#4052): rows below the break are unvisited, not unclaimed
     {
         const byId = new Map<string, number>(); // msgId -> view index (last occurrence)
         for (let i = 0; i < rows.length; i++) byId.set(rows[i].msgId, i);
@@ -381,12 +462,14 @@ function buildView(session: Session, clientMsgs: BiliMessage[]): ViewResult {
         let started = false;
         let run = 0; // #3812: consecutive matched messages since the chain started
         let gapped = false; // #3812: one tolerated unmatched message (the reply lag)
+        let idAnchor = false; // #5632: true once any matched cell came from the byId fast path
         for (let k = clientMsgs.length - 1; k >= 0 && clientMsgs.length - 1 - k < MAX_CHAIN_WALK; k--) {
             const m = clientMsgs[k];
             const sig = identitySig(m);
             let hit = -1;
             const byIdHit = byId.get(m.id);
-            if (byIdHit !== undefined && byIdHit < cursor) hit = byIdHit;
+            const hitById = byIdHit !== undefined && byIdHit < cursor;
+            if (hitById) hit = byIdHit;
             else {
                 const cands = bySig.get(sig);
                 if (cands) {
@@ -409,7 +492,7 @@ function buildView(session: Session, clientMsgs: BiliMessage[]): ViewResult {
                 // carries it below an already-observed question). A second
                 // consecutive unmatched message ends the chain (contiguity).
                 if (started) {
-                    if (gapped) break;
+                    if (gapped) { walkComplete = false; break; }
                     gapped = true;
                     continue;
                 }
@@ -422,7 +505,9 @@ function buildView(session: Session, clientMsgs: BiliMessage[]): ViewResult {
                 joinRow = hit; // the join point: the prefix renders every row up to and including it
             }
             run++;
+            if (hitById) idAnchor = true;
             cursor = hit;
+            evidenced.add(hit);
         }
         if (!started) return { ok: false, reason: "chain-not-started" }; // nothing chains: epoch-like rewrite, legacy
         // #3812: a lone match — however it matched — is not a seam. The classic
@@ -431,9 +516,22 @@ function buildView(session: Session, clientMsgs: BiliMessage[]): ViewResult {
         // accepting it renders only the ancient prefix + the one tail message
         // and silently drops everything between. Degrade instead: never guess.
         if (run < MIN_SEAM_RUN) return { ok: false, reason: "seam-too-short" };
+        // #5632: a pure-signature seam (no exact-id cell in the run) may not pin a
+        // non-local join -- one that drops more transcript rows above it than it
+        // verified below. Two adjacent uncovered rows whose byte-identical twins sit
+        // at the client tail boundary (host re-minted their ids => byId miss, bySig
+        // hit) would otherwise chain onto the deep old rows and silently truncate
+        // every genuinely-recent row above them. An id-anchored run is trusted at any
+        // depth (ids are unambiguous); a sig-only run must be local (gapAbove <= run)
+        // or reach MIN_NONLOCAL_SIG_SEAM_RUN before it may drop history. Degrade
+        // instead of guess -- the safe direction.
+        const gapAbove = rows.length - 1 - joinRow;
+        if (!idAnchor && gapAbove > run && run < MIN_NONLOCAL_SIG_SEAM_RUN)
+            return { ok: false, reason: "seam-unverified-depth" };
     }
     const d = joinRow + 1; // prefix = rows[0..d) — everything up to the join; rows beyond (rewound-away tails) never render
-    const merged = assembleView(rows, blockSeeds, coveredSeqUnion, d, clientMsgs.slice(clientJoin));
+    const evidenceGate = walkComplete && clientMsgs.length <= MAX_CHAIN_WALK;
+    const merged = assembleView(rows, blockSeeds, coveredSeqUnion, d, clientMsgs.slice(clientJoin), evidenceGate ? evidenced : undefined);
     if (merged === null) return { ok: false, reason: "row-unparsable" };
 
     // #4241 tailStart is recorded in VIEW domain: the judge indexes its
@@ -520,7 +618,32 @@ export function buildAnchoredView(session: Session, tailMsgs: BiliMessage[], pro
     return { ok: true, view: merged, tailStart: merged.length - tailMsgs.length };
 }
 
+/** #6070: the previous turn's reply rides the client tail (no store ts) in every
+ *  mode — the D-lane doc's "the previous reply before it is re-observed ride the
+ *  client's own bytes". Attach the ts captured at its OWN turn (metadata.handoffReply,
+ *  stamped by handoff-response.ts save()) so the kernel's stamp node uses the carried
+ *  value instead of minting the current turn's Date.now(). Mutates the tail objects
+ *  in place; the array reference is preserved so the `renderMsgs !== msgs`
+ *  discriminator in the prepare lanes still holds. */
+function attachHandoffReplyTimestamps(session: Session, msgs: BiliMessage[]): void {
+    const stash = session.metadata["handoffReply"] as { rows?: Array<{ msgId: string; ts?: number }> } | undefined;
+    const rows = stash?.rows;
+    if (!rows || rows.length === 0) return;
+    const tsById = new Map<string, number>();
+    for (const row of rows) if (typeof row.ts === "number") tsById.set(row.msgId, row.ts);
+    if (tsById.size === 0) return;
+    for (const m of msgs) {
+        if (m.ts === undefined && tsById.has(m.id)) m.ts = tsById.get(m.id)!;
+    }
+}
+
 export function maybeSnapshotView(session: Session, clientMsgs: BiliMessage[], deps: SnapshotRenderDeps): BiliMessage[] {
+    const view = maybeSnapshotViewInner(session, clientMsgs, deps);
+    attachHandoffReplyTimestamps(session, view);
+    return view;
+}
+
+function maybeSnapshotViewInner(session: Session, clientMsgs: BiliMessage[], deps: SnapshotRenderDeps): BiliMessage[] {
     // #4241: the judge reads this to know whether THIS turn's outbound prefix is
     // server-rendered. Clear unconditionally so presence ⟺ this call rendered a
     // live view — every early-return / degrade / shadow path leaves it unset,

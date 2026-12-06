@@ -149,7 +149,7 @@ interface LedgerLine {
      *  of host churn). Sparse: omitted unless booked. The seam arm sets `seam`
      *  above instead. Lets the web trajectory chart paint the same bucket
      *  membership the economics card aggregates. */
-    prov?: "ttl" | "side" | "rewind" | "client" | "orphan-sweep";
+    prov?: "ttl" | "side" | "rewind" | "client" | "orphan-sweep" | "tools";
     /** #1535: 1 iff `model` differs from the previous sample's KNOWN model
      *  (unknown sides never flag); marks the re-billed stable prefix on the
      *  first request after a model switch. Sparse: omitted unless set. */
@@ -323,6 +323,8 @@ interface CacheLedger {
          *  the break — kept out of the unexplained seam tally. */
         orphanSweepSeams: number;
         orphanSweepMissed: number;
+        toolSeams: number;
+        toolSeamMissed: number;
         /** #2929: the provider-side arm split by idle gap — samples settled more
          *  than PROVIDER_TTL_GAP_MS after the previous sample are normal TTL
          *  expiry, not an abnormal provider failure. */
@@ -421,6 +423,7 @@ export interface SeamEvent {
      *  rebuild artifact. Carries the divergent message's role/length/class
      *  (never raw content). */
     client?: { idx: number; role: string; len: number; cls: string };
+    tools?: ToolsDelta;
 }
 
 const SEAM_BODY_CAP = 512 * 1024;
@@ -469,6 +472,7 @@ export interface SeamSlot {
      *  fingerprint of the parsed outbound body that carried this request out.
      *  Preserved across byte-identical re-notes like keyFp. */
     effFp?: string;
+    tools?: ToolEntry[];
     /** #564/#2627: exit-core indexes of THIS body that bili proved are its own
      *  ordering separators, as the invariant judge returned them at send. The
      *  next loop round's continuity verdict reads them as entry-side ownership.
@@ -794,7 +798,7 @@ export function generationParamFp(body: Record<string, unknown> | null | undefin
  *  the outbound credential fingerprint (#2131) — likewise inherited from the
  *  prior slot on a byte-identical re-note without a fresh capture. `effFp` is
  *  the generation-parameter fingerprint (#3803) — same inheritance rule. */
-export function noteForwardedBody(session: Session, body: string, msgs?: number | null, keyFp?: string, effFp?: string): void {
+export function noteForwardedBody(session: Session, body: string, msgs?: number | null, keyFp?: string, effFp?: string, tools?: ToolEntry[]): void {
     // #2868: encode to UTF-8 ONCE here — digest, capped head and retained full
     // body all consume this same buffer, so no later comparison re-encodes.
     // Caps are BYTES (the old code-unit caps overshot them up to 3× on CJK).
@@ -829,6 +833,7 @@ export function noteForwardedBody(session: Session, body: string, msgs?: number 
         full: buf.byteLength <= BODY_FULL_CAP ? buf : samePayload ? prior.full : null,
         keyFp: keyFp ?? (samePayload ? prior.keyFp : undefined),
         effFp: effFp ?? (samePayload ? prior.effFp : undefined),
+        tools: tools ?? (samePayload ? prior.tools : undefined),
         ownedSeparatorCores: samePayload ? prior.ownedSeparatorCores : undefined,
     };
     if ("round" in transient && transient.round > 1) {
@@ -1162,6 +1167,24 @@ function detectSeam(session: Session, led: CacheLedger): void {
     let f: ReturnType<typeof seamLcp> | undefined;
     if (cur !== undefined && prev !== undefined) {
         f = seamLcp(prev.head, cur.head);
+        const tPrev = prev.tools;
+        const tCur = cur.tools;
+        if (tPrev !== undefined && tCur !== undefined) {
+            const td = describeToolsChange(tPrev, tCur);
+            if (td !== null) {
+                line.prov = "tools";
+                agg.toolSeams += 1;
+                agg.toolSeamMissed += line.tr;
+                if (led.seamEvents !== undefined && led.seamEvents.length >= SEAM_EVENTS_CAP) led.seamEvents.shift();
+                const forensics = f ?? seamLcp(prev.head, cur.head);
+                (led.seamEvents ?? (led.seamEvents = [])).push({ seq: line.seq, at: line.at, input: line.input, hitPct: line.hitPct ?? 0, ...forensics, prevMsgs: prev.msgs ?? forensics.prevMsgs, curMsgs: cur.msgs ?? forensics.curMsgs, tools: td });
+                if (agg.toolSeams === 1) {
+                    loggerLog("warn", `[${session.id}] [cache-seam] tools-array change: hit ${line.hitPct}% (input=${line.input}, unexplained=${Math.round(line.tr)} tok) — the request's tools table changed (${td.summary}) ahead of the message prefix, so the cached span broke at the tool boundary, not from client history churn (#5466)`);
+                }
+                return;
+            }
+        }
+
         // #2131: a body stored at full length is readable; one clipped at
         // SEAM_BODY_CAP parses to zero messages, so parse-derived arms below
         // only decide pairs where that side is under the cap. #2868: capped
@@ -1306,6 +1329,7 @@ export function getCacheLedger(session: Session): CacheLedger {
             "nbSamples", "nbInput",
             "seamSuspects", "seamMissed",
             "providerSideMisses", "providerSideMissed", "providerTtlMisses", "providerTtlMissed", "rewinds", "rewindMissed", "abortCorrelated", "clientInserts", "clientInsertMissed", "orphanSweepSeams", "orphanSweepMissed",
+            "toolSeams", "toolSeamMissed",
         ] as const) {
             if (typeof g[key] !== "number") g[key] = 0;
         }
@@ -1322,7 +1346,7 @@ export function getCacheLedger(session: Session): CacheLedger {
         foldSeqCounter: 0,
         folds: [],
         lines: [],
-        agg: { requests: 0, input: 0, cached: 0, output: 0, nc: 0, cr: 0, tr: 0, switches: 0, switchMissed: 0, effSwitches: 0, effSwitchMissed: 0, keySwitches: 0, keySwitchMissed: 0, promptSwitches: 0, promptSwitchMissed: 0, projSwitches: 0, projSwitchMissed: 0, wireSwitches: 0, wireSwitchMissed: 0, upstreamSwitches: 0, upstreamSwitchMissed: 0, restartDrops: 0, restartDropMissed: 0, attributedMissed: 0, unknownSamples: 0, unknownInput: 0, nbSamples: 0, nbInput: 0, seamSuspects: 0, seamMissed: 0, providerSideMisses: 0, providerSideMissed: 0, providerTtlMisses: 0, providerTtlMissed: 0, rewinds: 0, rewindMissed: 0, abortCorrelated: 0, clientInserts: 0, clientInsertMissed: 0, orphanSweepSeams: 0, orphanSweepMissed: 0 },
+        agg: { requests: 0, input: 0, cached: 0, output: 0, nc: 0, cr: 0, tr: 0, switches: 0, switchMissed: 0, effSwitches: 0, effSwitchMissed: 0, keySwitches: 0, keySwitchMissed: 0, promptSwitches: 0, promptSwitchMissed: 0, projSwitches: 0, projSwitchMissed: 0, wireSwitches: 0, wireSwitchMissed: 0, upstreamSwitches: 0, upstreamSwitchMissed: 0, restartDrops: 0, restartDropMissed: 0, attributedMissed: 0, unknownSamples: 0, unknownInput: 0, nbSamples: 0, nbInput: 0, seamSuspects: 0, seamMissed: 0, providerSideMisses: 0, providerSideMissed: 0, providerTtlMisses: 0, providerTtlMissed: 0, rewinds: 0, rewindMissed: 0, abortCorrelated: 0, clientInserts: 0, clientInsertMissed: 0, orphanSweepSeams: 0, orphanSweepMissed: 0, toolSeams: 0, toolSeamMissed: 0 },
     };
     meta[LEDGER_KEY] = led;
     return led;
@@ -1595,15 +1619,22 @@ export function recordCacheSample(
             // slot byte-identically.
             const { sentBody: curB, inBody: curIn } = pendingEvidencePair(session);
             const prevB = session.transient?.settledBody;
-            if (curB !== undefined && prevB !== undefined && curB.bytes <= SEAM_BODY_CAP && prevB.bytes <= SEAM_BODY_CAP) {
+            if (curB !== undefined && prevB !== undefined) {
                 const prevIn = session.transient?.settledInBody;
                 const clientBreak = curIn !== undefined && prevIn !== undefined && curIn.msgs <= INBOUND_MSG_CAP && prevIn.msgs <= INBOUND_MSG_CAP && (() => {
                     const k = firstDivergentInboundMsg(prevIn, curIn);
                     return k !== null && k < Math.min(prevIn.msgs, curIn.msgs);
                 })();
                 if (!clientBreak) {
-                    const lcp = seamLcp(prevB.head, curB.head);
-                    if (lcp.msgIndex !== null && lcp.prevMsgs > 0 && lcp.msgIndex < lcp.prevMsgs && lcp.lcpBytes > 0 && lcp.lcpBytes < curB.head.byteLength) {
+                    // #7528: two clipped heads cannot parse; a break inside the
+                    // recorded head is byte evidence, while a tail append is not.
+                    // Asymmetric clips retain the parse-derived mid-list gate.
+                    const bothClipped = curB.bytes > SEAM_BODY_CAP && prevB.bytes > SEAM_BODY_CAP;
+                    const lcp = bothClipped
+                        ? { lcpBytes: byteLcp(prevB.head, curB.head), msgIndex: null, prevMsgs: 0, curMsgs: 0 }
+                        : seamLcp(prevB.head, curB.head);
+                    const midBreak = lcp.lcpBytes > 0 && lcp.lcpBytes < curB.head.byteLength && (bothClipped || (lcp.msgIndex !== null && lcp.prevMsgs > 0 && lcp.msgIndex < lcp.prevMsgs));
+                    if (midBreak) {
                         const xMeasured = Math.round(s.input * (lcp.lcpBytes / curB.bytes));
                         for (const p of pending) p.firstFoldStartTokens = Math.min(p.firstFoldStartTokens ?? Number.POSITIVE_INFINITY, xMeasured);
                     }
@@ -1940,6 +1971,35 @@ export const CALIBRATION_CLAMP_MAX = 4;
 // One lucky/degenerate pair must not flip every estimate on the route.
 export const CALIBRATION_SAMPLE_WINDOW = 3;
 const CALIBRATION_CONSISTENCY_RATIO = 2;
+// #4504 (round 2, #2313 shim profile): a local OpenAI-compatible endpoint may
+// bill at a divergent caliber — the #2313 incident shim billed ~200 B/token
+// (chars/40), i.e. ~1/10 of the chars/4 body estimate; overhead dilution pulls
+// the observed sample/pair ratio toward ~0.08, below CALIBRATION_SAMPLE_MIN by
+// design (k̂ must not learn such factors). This floor bounds how far below the
+// own-body band a report may sit and still correspond to its own payload when
+// the incumbent is ESTIMATE-sourced (an unmeasured phantom, not evidence).
+const DIVERGENT_CALIBER_FLOOR = 0.05;
+// #4425: write-side twin of the #4383 reader guard (the read side degrades a
+// stale anchor once it sits far below the established load; the write side
+// must be stricter because here the incumbent is EVIDENCE BEING DESTROYED,
+// not a value being read). A usage sample billing less than one order of
+// magnitude below the session's established input scale (lastInputTokens +
+// active compress credit — resetSessionCompression zeroes the baseline at
+// native-compaction boundaries, so post-compaction small settles bootstrap
+// freely) is an auxiliary/sidecar request that slipped past the side-request
+// lane's evidence allowlist and shared the main session id (#2740 documents
+// the claude-code no-stop s2 shape taking the normal lane; any unrecognized
+// aux shape is the same class). Such a sample is billing-only: it must not
+// clear the emergency shrink arm, wipe overflow evidence, burn the
+// post-rebuild anchor, consume or roll the main turn's k̂ pending pair, or
+// book a cache ledger line whose body pairing points at the aux request
+// (#4425 facets 1–5). Margin: aux samples typically bill <2% of session load
+// (rejected), while the smallest legitimate main settle after an armed round
+// still bills ≥ ~23% of the arm estimate — char-based estimator inflation
+// caps around 4.4× on the measured band (#4383 evidence) — so 1/10 separates
+// the two with margin in both directions. A rejected sample self-heals within
+// one main turn: the next accepted settle refreshes the incumbent scale.
+export const NON_MAIN_USAGE_RATIO = 0.1;
 
 /** #2867/#2973: the canonical incoming system fp is a responses-LANE-ONLY
  *  classification input — its sole writer is prepare-responses'
@@ -2009,6 +2069,11 @@ function ingestCalibrationPair(session: Session, billed: number, upstream: strin
             ring.model = settleModel;
         }
         if (rawSample >= CALIBRATION_SAMPLE_MIN && rawSample <= CALIBRATION_SAMPLE_MAX) {
+            // #7778: only eligible text-only wire pairs raise this key's scale.
+            // Utility calls must not evict or clear main-request evidence.
+            const peakEstimate = Math.max(ring.peakEstimate ?? 0, capturePair !== undefined ? pendingEst : 0);
+            if (pendingEst < peakEstimate / 4) return;
+            if (capturePair !== undefined) ring.peakEstimate = peakEstimate;
             ring.values.push(rawSample);
             // #5952: provenances ride in lockstep with values — a legacy
             // ring restored without the array pads with undefined, so the
@@ -2104,11 +2169,90 @@ export function noteOutboundContextEstimates(
     session.stats.contextTokensSource = "estimate";
 }
 
+/** #1933 F1 / #4425: record this request's billed-caliber text estimate as the
+ *  pending k̂ pair (consumed by the next same-route settleUsageReport). Shared
+ *  by all four prepare lanes so the clobber discipline cannot drift per wire.
+ *  #4425: an auxiliary-sized body (< NON_MAIN_USAGE_RATIO × the outstanding
+ *  pair) must NOT replace it — aux requests prepare and settle between main
+ *  turns, and if one swapped in its tiny denominator the main settle would
+ *  consume a (auxEstimate, mainBilled) mispair the plausibility band rejects,
+ *  starving k̂ forever on hosts that fire an aux call before every tool call.
+ *  Keeping the larger pair is safe: append-only histories only grow between
+ *  main turns, so a surviving large pair is either overwritten by the next
+ *  main prepare or consumed in-band by a billed total at least as large as
+ *  its true ratio. */
+export function noteLocalTextEstimate(session: Session, estimate: number, origin?: string): void {
+    const pending = session.stats.lastLocalTextEstimate;
+    if (pending !== undefined && estimate < NON_MAIN_USAGE_RATIO * pending) return;
+    session.stats.lastLocalTextEstimate = estimate;
+    if (origin) session.stats.lastLocalTextEstimateOrigin = origin;
+}
+
 export function settleUsageReport(
     session: Session,
     s: { total: number; reportedCached: number | null; output?: number; protocol?: string; upstream?: string; creation?: number; model?: string; context?: number },
     localTextEstimate?: number,
 ): void {
+    // #4425: non-main sample gate — see NON_MAIN_USAGE_RATIO. An auxiliary
+    // request that slipped past the side lane settles here with a tiny total;
+    // running the effect set below would destroy main-turn decision state
+    // (arm, overflow evidence, post-rebuild anchor, k̂ pair, cache-line
+    // pairing). Raw billing stays honest: the tokens were really billed.
+    // Complements the #4805 membership gate, which catches MAIN-scale foreign
+    // payloads by id evidence; this one catches sub-scale samples regardless
+    // of whether any ids exist at all (id-less shapes are exactly where
+    // #4805 is structurally blind).
+    const establishedScale = (session.stats.lastInputTokens ?? 0) + (session.stats.compressCreditTokens ?? 0);
+    if (s.total > 0 && establishedScale > 0 && s.total < NON_MAIN_USAGE_RATIO * establishedScale) {
+        // #4504 (CI follow-up to #4425): sub-scale w.r.t. the incumbent is not,
+        // by itself, aux-shaped. A MAIN turn whose payload shrank — a model
+        // switch onto a smaller window, a preflight fold off a poisoned or armed
+        // incumbent (#1492 self-heal, preflight-compress e2e) — legitimately
+        // bills far below the previous measurement, and those contracts pin
+        // that its real report overwrites such incumbents. The discriminator is
+        // whether the sample matches the prepared body it bills: the pending k̂
+        // pair noted at prepare time on the SAME route. An aux slip's own pair
+        // was refused by noteLocalTextEstimate's clobber guard (body < 1/10 of
+        // the main pair), so its sample sits far outside the protected main
+        // pair's plausibility band; a same-route sample inside the band is this
+        // request's own report and takes the normal settle path below.
+        const pair = session.stats.lastLocalTextEstimate;
+        const pairOrigin = normalizeUpstreamOrigin(session.stats.lastLocalTextEstimateOrigin);
+        const sampleOrigin = normalizeUpstreamOrigin(s.upstream);
+        const consistentWithOwnBody = pair !== undefined && pair >= CALIBRATION_MIN_ESTIMATE
+            && pairOrigin !== undefined && sampleOrigin !== undefined && pairOrigin === sampleOrigin
+            && s.total >= CALIBRATION_SAMPLE_MIN * pair && s.total <= CALIBRATION_SAMPLE_MAX * pair;
+        // #4504 (round 2): two more legitimate sub-scale MAIN shapes the band
+        // above cannot see through. (b) A report measured on a DIFFERENT
+        // upstream than the incumbent's provenance is a route-change recovery
+        // (#2313: baseline measured on a dead route, current route's real scale
+        // ~1/22 of it) — #1933 F2 already treats cross-origin measurements as
+        // non-comparable evidence, so such a sample cannot be an aux slip of
+        // the incumbent's context. (c) Against an ESTIMATE-sourced incumbent
+        // (an unmeasured phantom — poisoned meter, armed round) there is no
+        // real evidence to protect, so a same-route sample corresponding to
+        // its own prepared body is admitted even at a divergent billing
+        // caliber below the calibration band (#2313 b/d: the probe-400 arms
+        // re-stamp the origin to the live route, leaving only the body match).
+        // USAGE-sourced incumbents keep the strict band above — that is the
+        // #4425/#4805 protection surface.
+        const incumbentOrigin = normalizeUpstreamOrigin(session.stats.lastInputTokensOrigin);
+        const crossOriginRecovery = sampleOrigin !== undefined && incumbentOrigin !== undefined
+            && sampleOrigin !== incumbentOrigin;
+        const divergentCaliberRecovery = !crossOriginRecovery
+            && session.stats.lastInputTokensSource === "estimate"
+            && pair !== undefined && pair >= CALIBRATION_MIN_ESTIMATE
+            && pairOrigin !== undefined && pairOrigin === sampleOrigin
+            && s.total >= DIVERGENT_CALIBER_FLOOR * pair && s.total <= CALIBRATION_SAMPLE_MAX * pair;
+        if (!consistentWithOwnBody && !crossOriginRecovery && !divergentCaliberRecovery) {
+            session.stats.inputTokens += s.total;
+            // #4899 parity: the USD ledger bills on this path too — the tokens
+            // were really spent even though no decision state moves.
+            billInputUsage(session, { total: s.total, cached: s.reportedCached, creation: s.creation });
+            loggerLog("info", `[${session.id}] [acp-usage] non-main sample input=${s.total} (<${Math.round(NON_MAIN_USAGE_RATIO * 100)}% of established ${Math.round(establishedScale)}) — decision state kept, billing only (#4425)`);
+            return;
+        }
+    }
     // #793: a zero-total sample carries no information (gateway placeholder or
     // relay echo) — it must not clobber the last trusted lastInputTokens.
     if (s.total > 0) {
@@ -2467,12 +2611,13 @@ interface RecoveryReport {
 }
 
 interface BiliCacheReport extends CacheReport {
+    priced?: PricedFoldSummary;
     /** #6729: recommended-vs-folded recovery (absent when the session has no
      *  recovery events yet — pre-upgrade ledgers or no injections so far). */
     recovery?: RecoveryReport;
     stability: BodyStability;
     /** #2131: line set widened with the per-call body-stability fields. */
-    lines: Array<CacheReportLine & { captureId?: string; captureRound?: number; evidence?: "out-of-order"; bodyDigest?: string; bodyEqual?: 0 | 1; bodyLcp?: number; bodyClass?: "head" | "append" | "mid" | "tail" | "unknown"; keyFp?: string; sysFp?: string; efp?: string; seam?: 1; prov?: "ttl" | "side" | "rewind" | "client" | "orphan-sweep" }>;
+    lines: Array<CacheReportLine & { captureId?: string; captureRound?: number; evidence?: "out-of-order"; bodyDigest?: string; bodyEqual?: 0 | 1; bodyLcp?: number; bodyClass?: "head" | "append" | "mid" | "tail" | "unknown"; keyFp?: string; sysFp?: string; efp?: string; seam?: 1; prov?: "ttl" | "side" | "rewind" | "client" | "orphan-sweep" | "tools" }>;
     modelSwitches: ModelSwitchStats;
     /** #3803: host generation-parameter switches (reasoning effort / thinking config) — a provider cache-namespace flip that re-bills the whole stable prefix once, distinct from any byte change. */
     effSwitches: ModelSwitchStats;
@@ -2496,8 +2641,13 @@ interface BiliCacheReport extends CacheReport {
      *  is booked as new content, never as a prefix re-pay. */
     initialBills: { samples: number; inputTokens: number };
     invalidation: InvalidationTokenBreakdown;
-    seam: { suspects: number; missed: number; events: SeamEvent[]; providerSide: { count: number; missed: number }; providerTtl: { count: number; missed: number }; rewinds: { count: number; missed: number }; abortCorrelated: number; client: { count: number; missed: number }; orphanSweep: { count: number; missed: number } };
+    seam: { suspects: number; missed: number; events: SeamEvent[]; providerSide: { count: number; missed: number }; providerTtl: { count: number; missed: number }; rewinds: { count: number; missed: number }; abortCorrelated: number; client: { count: number; missed: number }; orphanSweep: { count: number; missed: number }; tools: { count: number; missed: number } };
 }
+
+function stampedPriceSource(session: Session): PriceSourceStamp | undefined {
+    return parsePriceSourceStamp(session.metadata?.cachePriceSource);
+}
+
 
 export function buildSessionCacheReport(session: Session): BiliCacheReport {
     const led = getCacheLedger(session);
@@ -2535,6 +2685,7 @@ export function buildSessionCacheReport(session: Session): BiliCacheReport {
     );
     // Unknown-cache samples are quarantined out of the rendered line set — they
     // carry no measurable hit rate and would show as misleading 0% rows.
+    const priced = summarizePricedFolds(led.folds, effective, stampedPriceSource(session));
     const knownLines = led.lines.filter((l) => l.unk !== 1);
     const switchEvents = (flag: (l: LedgerLine) => boolean, value: (l: LedgerLine | undefined) => string | undefined, dim: "model" | "effort" | "key" | "prompt" | "projection" | "wire" | "upstream"): ModelSwitchEvent[] => {
         const evs: ModelSwitchEvent[] = [];
@@ -2787,9 +2938,10 @@ export function buildSessionCacheReport(session: Session): BiliCacheReport {
         unmeasured: { samples: a.unknownSamples, inputTokens: a.unknownInput },
         initialBills: { samples: a.nbSamples, inputTokens: a.nbInput },
         invalidation,
+        priced,
         stability,
         recovery,
-        seam: { suspects: a.seamSuspects, missed: a.seamMissed, events: led.seamEvents ?? [], providerSide: { count: a.providerSideMisses, missed: a.providerSideMissed }, providerTtl: { count: a.providerTtlMisses, missed: a.providerTtlMissed }, rewinds: { count: a.rewinds, missed: a.rewindMissed }, abortCorrelated: a.abortCorrelated, client: { count: a.clientInserts, missed: a.clientInsertMissed }, orphanSweep: { count: a.orphanSweepSeams, missed: a.orphanSweepMissed } },
+        seam: { suspects: a.seamSuspects, missed: a.seamMissed, events: led.seamEvents ?? [], providerSide: { count: a.providerSideMisses, missed: a.providerSideMissed }, providerTtl: { count: a.providerTtlMisses, missed: a.providerTtlMissed }, rewinds: { count: a.rewinds, missed: a.rewindMissed }, abortCorrelated: a.abortCorrelated, client: { count: a.clientInserts, missed: a.clientInsertMissed }, orphanSweep: { count: a.orphanSweepSeams, missed: a.orphanSweepMissed }, tools: { count: a.toolSeams, missed: a.toolSeamMissed } },
     };
 }
 
@@ -2862,11 +3014,39 @@ function formatStability(st: BodyStability): string {
     return out.join("\n");
 }
 
+function fmtUsd(n: number): string {
+    const sign = n < 0 ? "-" : "";
+    const a = Math.abs(n);
+    if (a >= 1_000_000) return `${sign}$${(a / 1_000_000).toFixed(2)}M`;
+    if (a >= 10_000) return `${sign}$${(a / 1_000).toFixed(1)}K`;
+    if (a >= 100) return `${sign}$${a.toFixed(1)}`;
+    return `${sign}$${a.toFixed(2)}`;
+}
+
+
+function formatPricedEconomics(r: BiliCacheReport): string {
+    const p = r.priced;
+    if (!p) return "";
+    const out: string[] = [`PRICED ECONOMICS (${formatPriceSourceLine(p.source)})`];
+    // #2478 round 2: pair every $ figure with the kernel's token figures so the
+    // two calibers stay side by side (owner: keep both, money may be off).
+    // One-time cost deliberately has no token twin: its $ value nets the −r·S
+    // cache-read-back credit, which the kernel's repay+summary token sums do not.
+    const e = r.economics;
+    out.push(`  gross saved ≈ ${fmtUsd(p.grossUsd)} (${e.grossSaved} tok) · one-time cost ≈ ${fmtUsd(p.oneTimeUsd)} (re-pay premium + summary output) → net ≈ ${fmtUsd(p.netUsd)} (${e.netTokens} tok)`);
+    out.push(`  verdict: ${p.paidBackCount} paid back · ${p.notPaidBackCount} not paid back · ${p.unobservedCount} unobserved`);
+    if (r.modelSwitches.count > 0) out.push("  ⚠ prices are the LAST observed model's listing — this session switched models mid-flight, so earlier folds are priced with the later model (mixed caliber)");
+    out.push("  list-price estimate (models.dev / configured ratios) — not an actual billing statement");
+    return out.join("\n");
+}
+
+
 export function handleAcpCache(session: Session, args?: Record<string, unknown>): ProxyToolResult {
     try {
         const detail = args?.detail === "full" ? "full" : "summary";
         const report = buildSessionCacheReport(session);
         const stabilityText = formatStability(report.stability);
+        const pricedJoin = (() => { const t = formatPricedEconomics(report); return t ? "\n\n" + t : ""; })();
         const tail = (base: string): string => base + (stabilityText ? "\n\n" + stabilityText : "") + (formatSeam(report) ? "\n\n" + formatSeam(report) : "");
         // #2131: key switches get their own section only when observed — the
         // common case (one account, no rotation) stays byte-identical.
@@ -2893,9 +3073,9 @@ export function handleAcpCache(session: Session, args?: Record<string, unknown>)
                 session.id,
                 { detail },
             );
-            return toolOk(tail(capped + "\n\n" + formatModelSwitches(report.modelSwitches, detail) + effText + keyText + promptText + projText + wireText + upstreamText + restartText + "\n\n" + formatInvalidation(report)));
+            return toolOk(tail(capped + pricedJoin + "\n\n" + formatModelSwitches(report.modelSwitches, detail) + effText + keyText + promptText + projText + wireText + upstreamText + restartText + "\n\n" + formatInvalidation(report)));
         }
-        return toolOk(tail(formatCacheReport(report, session.id, { detail }) + "\n\n" + formatModelSwitches(report.modelSwitches, detail) + effText + keyText + promptText + projText + wireText + upstreamText + restartText + "\n\n" + formatInvalidation(report)));
+        return toolOk(tail(formatCacheReport(report, session.id, { detail }) + pricedJoin + "\n\n" + formatModelSwitches(report.modelSwitches, detail) + effText + keyText + promptText + projText + wireText + upstreamText + restartText + "\n\n" + formatInvalidation(report)));
     } catch (err) {
         loggerLog("warn", `[${session.id}] [acp_cache] report failed: ${String(err)}`);
         return toolFail(`[acp_cache FAILED: ${String(err)}]`);
@@ -2946,7 +3126,7 @@ function formatSeam(r: BiliCacheReport): string {
         // rewrites under the "suspected bili rebuild" header — the ✎ CLIENT
         // section below already owns those. List only suspects here so the two
         // sections stay disjoint and a client insert is never misread as a seam.
-        const suspectEvents = r.seam.events.filter((e) => !e.client);
+        const suspectEvents = r.seam.events.filter((e) => !e.client && !e.tools);
         for (const e of suspectEvents) {
             out.push(`    #${e.seq} ${fmtTime(e.at)} hit ${e.hitPct.toFixed(1)}% · input ${fmtTok(e.input)} · divergence ≥${fmtTok(e.lcpBytes)}B at message[${e.msgIndex ?? "?"}] of ${e.prevMsgs}→${e.curMsgs}`);
         }
@@ -2973,6 +3153,13 @@ function formatSeam(r: BiliCacheReport): string {
         out.push(`  ${r.seam.client.count} sample(s) · ${fmtTok(r.seam.client.missed)} tok — the client's own resent history broke mid-list, so bili's faithful rebuild carried the break to the wire (host plugin insert / paste hoisting / re-render). Client-owned re-bill, not a rebuild seam.`);
         for (const e of r.seam.events) {
             if (e.client) out.push(`    #${e.seq} ${fmtTime(e.at)} hit ${e.hitPct.toFixed(1)}% · input ${fmtTok(e.input)} · inbound message[${e.client.idx}] ${e.client.role}/${e.client.cls} ${e.client.len}B JSON · outbound ${fmtTok(e.lcpBytes)}B @ message[${e.msgIndex ?? "?"}] of ${e.prevMsgs}→${e.curMsgs}`);
+        }
+    }
+    if (r.seam.tools.count > 0) {
+        out.push("🔧 TOOLS-ARRAY CHANGE (host flipped the request's tool table — NOT a bili seam)");
+        out.push(`  ${r.seam.tools.count} sample(s) · ${fmtTok(r.seam.tools.missed)} tok re-billed when the request's tools array changed mid-session — the wire prefix is system + tools + messages, so the cached span broke at the tool boundary without any message changing. Host-owned re-bill (late plugin registration / dynamic tool enable), not a rebuild seam.`);
+        for (const e of r.seam.events) {
+            if (e.tools) out.push(`    #${e.seq} ${fmtTime(e.at)} hit ${e.hitPct.toFixed(1)}% · input ${fmtTok(e.input)} · ${e.tools.summary} · outbound ${fmtTok(e.lcpBytes)}B @ message[${e.msgIndex ?? "?"}] of ${e.prevMsgs}→${e.curMsgs}`);
         }
     }
     if (r.seam.orphanSweep.count > 0) {
@@ -3050,7 +3237,7 @@ export function rebuildCacheLedgerFromUsageEvents(
         foldSeqCounter: 0,
         folds: [],
         lines: [],
-        agg: { requests: 0, input: 0, cached: 0, output: 0, nc: 0, cr: 0, tr: 0, switches: 0, switchMissed: 0, effSwitches: 0, effSwitchMissed: 0, keySwitches: 0, keySwitchMissed: 0, promptSwitches: 0, promptSwitchMissed: 0, projSwitches: 0, projSwitchMissed: 0, wireSwitches: 0, wireSwitchMissed: 0, upstreamSwitches: 0, upstreamSwitchMissed: 0, restartDrops: 0, restartDropMissed: 0, attributedMissed: 0, unknownSamples: 0, unknownInput: 0, nbSamples: 0, nbInput: 0, seamSuspects: 0, seamMissed: 0, providerSideMisses: 0, providerSideMissed: 0, providerTtlMisses: 0, providerTtlMissed: 0, rewinds: 0, rewindMissed: 0, abortCorrelated: 0, clientInserts: 0, clientInsertMissed: 0, orphanSweepSeams: 0, orphanSweepMissed: 0 },
+        agg: { requests: 0, input: 0, cached: 0, output: 0, nc: 0, cr: 0, tr: 0, switches: 0, switchMissed: 0, effSwitches: 0, effSwitchMissed: 0, keySwitches: 0, keySwitchMissed: 0, promptSwitches: 0, promptSwitchMissed: 0, projSwitches: 0, projSwitchMissed: 0, wireSwitches: 0, wireSwitchMissed: 0, upstreamSwitches: 0, upstreamSwitchMissed: 0, restartDrops: 0, restartDropMissed: 0, attributedMissed: 0, unknownSamples: 0, unknownInput: 0, nbSamples: 0, nbInput: 0, seamSuspects: 0, seamMissed: 0, providerSideMisses: 0, providerSideMissed: 0, providerTtlMisses: 0, providerTtlMissed: 0, rewinds: 0, rewindMissed: 0, abortCorrelated: 0, clientInserts: 0, clientInsertMissed: 0, orphanSweepSeams: 0, orphanSweepMissed: 0, toolSeams: 0, toolSeamMissed: 0 },
     };
     meta[LEDGER_KEY] = led;
     // The loaded session's state.blocks is ALREADY fully materialized (the
@@ -3094,4 +3281,224 @@ export function rebuildCacheLedgerFromUsageEvents(
     }
     if (appliedS > 0) led.lastBoot = BOOT_ID;
     return { lines: led.lines.length, folds: led.folds.length };
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export type BlockLivenessView = { blockId?: unknown; active?: boolean; directBlockIds?: readonly string[] };
+// integration/final: restored from the merged branch that owned it.
+export function liveBlockIds(blocks: readonly BlockLivenessView[]): Set<string> {
+    const byId = new Map<string, BlockLivenessView>();
+    for (const b of blocks) if (typeof b.blockId === "string") byId.set(b.blockId, b);
+    const alive = new Set<string>();
+    const stack: BlockLivenessView[] = [];
+    for (const b of blocks) {
+        if (b.active !== false && typeof b.blockId === "string" && !alive.has(b.blockId)) {
+            alive.add(b.blockId);
+            stack.push(b);
+        }
+    }
+    while (stack.length > 0) {
+        const cur = stack.pop()!;
+        for (const cid of cur.directBlockIds ?? []) {
+            if (!alive.has(cid)) {
+                const child = byId.get(cid);
+                if (child !== undefined) {
+                    alive.add(cid);
+                    stack.push(child);
+                }
+            }
+        }
+    }
+    return alive;
+}
+// integration/final: restored from the merged branch that owned it.
+interface PriceSourceStamp {
+    kind: "config" | "registry";
+    /** #2478 round 2: user-configured ABSOLUTE $/Mtok unit prices (costPerMtok
+     *  config) — the stamped profile is already real money, so scale is 1 and
+     *  no models.dev anchor exists (modelKey absent by construction). */
+    absolute?: boolean;
+    /** models.dev catalog key that resolved ("provider/model-id") — display identity. */
+    modelKey?: string;
+    /** Input list price in $/Mtok — the anchor converting ratio-profile units to $. */
+    inputPerMtok?: number;
+    /** Output list price in $/Mtok (display only). */
+    outputPerMtok?: number;
+    /** Cache-read list price in $/Mtok (display only). */
+    cacheReadPerMtok?: number;
+    /** Cache-write list price in $/Mtok (display only; absent when no write premium). */
+    cacheWritePerMtok?: number;
+}
+
+
+export function parsePriceSourceStamp(raw: unknown): PriceSourceStamp | undefined {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+    const o = raw as Record<string, unknown>;
+    if (o.kind !== "config" && o.kind !== "registry") return undefined;
+    const out: PriceSourceStamp = { kind: o.kind };
+    if (o.absolute === true) out.absolute = true;
+    if (typeof o.modelKey === "string" && o.modelKey !== "") out.modelKey = o.modelKey;
+    for (const key of ["inputPerMtok", "outputPerMtok", "cacheReadPerMtok", "cacheWritePerMtok"] as const) {
+        const n = o[key];
+        if (typeof n === "number" && Number.isFinite(n) && n >= 0) out[key] = n;
+    }
+    return out;
+}
+// integration/final: restored from the merged branch that owned it.
+export function formatPriceSourceLine(src: PriceSourceStamp): string {
+    const money = (n: number): string => `$${n < 10 ? n.toFixed(2) : n.toFixed(n >= 100 ? 0 : 1)}`;
+    if (src.kind === "registry") {
+        const parts = [`in ${money(src.inputPerMtok ?? 0)}`];
+        if (src.cacheReadPerMtok !== undefined) parts.push(`read ${money(src.cacheReadPerMtok)}`);
+        if (src.cacheWritePerMtok !== undefined) parts.push(`write ${money(src.cacheWritePerMtok)}`);
+        if (src.outputPerMtok !== undefined) parts.push(`out ${money(src.outputPerMtok)}`);
+        return `models.dev ${src.modelKey ?? "?"} @ ${parts.join(" · ")} per Mtok`;
+    }
+    if (src.absolute === true) {
+        // #2478 round 2: user-supplied $/Mtok unit prices — same part order as
+        // the registry line, but no models.dev identity (the user IS the source).
+        const parts = [`in ${money(src.inputPerMtok ?? 0)}`];
+        if (src.cacheReadPerMtok !== undefined) parts.push(`read ${money(src.cacheReadPerMtok)}`);
+        if (src.cacheWritePerMtok !== undefined) parts.push(`write ${money(src.cacheWritePerMtok)}`);
+        if (src.outputPerMtok !== undefined) parts.push(`out ${money(src.outputPerMtok)}`);
+        return `configured costPerMtok @ ${parts.join(" · ")}`;
+    }
+    const anchor = src.inputPerMtok !== undefined ? ` anchored at ${money(src.inputPerMtok)}/Mtok input${src.modelKey ? ` (models.dev ${src.modelKey})` : ""}` : "";
+    return `configured priceProfile (input-ratio)${anchor}`;
+}
+// integration/final: restored from the merged branch that owned it.
+interface ToolEntry {
+    name: string;
+    fp: string;
+}
+
+
+interface ToolsDelta {
+    /** First divergent tool index (a positional mismatch, or the shorter array's
+     *  length when the difference is purely a trailing add/remove). */
+    idx: number;
+    /** Tool names present in the later request but not the earlier. */
+    appeared: string[];
+    /** Tool names present in the earlier request but not the later. */
+    disappeared: string[];
+    /** Same name in both, but its entry fingerprint differs (schema/description
+     *  rewrite under an unchanged name). */
+    edited: string[];
+    /** Entries present in both (stable set) whose order shifted. Counted only when
+     *  nothing appeared/disappeared/was redefined, so it reads as "reordered". */
+    moved: number;
+    /** One-line human summary for the log/report. */
+    summary: string;
+}
+
+
+function describeToolsChange(prev: ToolEntry[], cur: ToolEntry[]): ToolsDelta | null {
+    const n = Math.min(prev.length, cur.length);
+    let identical = prev.length === cur.length;
+    if (identical) {
+        for (let i = 0; i < n; i++) {
+            if (prev[i].fp !== cur[i].fp) { identical = false; break; }
+        }
+    }
+    if (identical) return null;
+    let idx = n;
+    for (let i = 0; i < n; i++) {
+        if (prev[i].fp !== cur[i].fp) { idx = i; break; }
+    }
+    const prevByName = new Map<string, string>();
+    for (const e of prev) prevByName.set(e.name, e.fp);
+    const curByName = new Map<string, string>();
+    for (const e of cur) curByName.set(e.name, e.fp);
+    const appeared: string[] = [];
+    const disappeared: string[] = [];
+    const edited: string[] = [];
+    for (const [name, fp] of curByName) {
+        if (!prevByName.has(name)) appeared.push(name);
+        else if (prevByName.get(name) !== fp) edited.push(name);
+    }
+    for (const [name] of prevByName) if (!curByName.has(name)) disappeared.push(name);
+    let moved = 0;
+    if (appeared.length === 0 && disappeared.length === 0 && edited.length === 0) {
+        for (let i = 0; i < n; i++) if (prev[i].name !== cur[i].name) moved++;
+    }
+    const bits: string[] = [];
+    if (appeared.length) bits.push(`added ${appeared.join(", ")}`);
+    if (disappeared.length) bits.push(`removed ${disappeared.join(", ")}`);
+    if (edited.length) bits.push(`redefined ${edited.join(", ")}`);
+    if (moved > 0) bits.push(`${moved} reordered`);
+    const summary = bits.length > 0 ? bits.join("; ") : "tool table changed";
+    return { idx, appeared, disappeared, edited, moved, summary };
+}
+
+
+export function toolsArrayFps(body: Record<string, unknown> | null | undefined): ToolEntry[] | undefined {
+    if (!body || typeof body !== "object") return undefined;
+    const t = body.tools;
+    if (!Array.isArray(t)) return undefined;
+    return t.map((entry) => {
+        const e = (entry ?? {}) as Record<string, unknown>;
+        const fn = e.function;
+        const nested = fn !== null && typeof fn === "object" ? (fn as Record<string, unknown>).name : undefined;
+        const rawName = typeof e.name === "string" ? e.name : typeof nested === "string" ? nested : undefined;
+        const name = rawName ?? "?";
+        const fp = "sha256:" + createHash("sha256").update(canonicalJson(entry), "utf8").digest("hex").slice(0, 16);
+        return { name, fp };
+    });
+}
+
+
+// integration/final: restored from integ/m03.
+interface PricedFoldSummary {
+    source: PriceSourceStamp;
+    /** μ$ per unit of the effective profile (1 = absolute, else input anchor $/Mtok). */
+    scale: number;
+    grossUsd: number;
+    /** Σ one-time fold costs ((w−r)·T re-pay premium + q·σ summary output − r·S read-back credit). */
+    oneTimeUsd: number;
+    netUsd: number;
+    paidBackCount: number;
+    notPaidBackCount: number;
+    unobservedCount: number;
+}
+
+
+export function summarizePricedFolds(
+    folds: readonly { S: number; sigma: number; T: number; requestsAfter: number }[],
+    profile: Required<PriceProfile>,
+    source: PriceSourceStamp | undefined,
+): PricedFoldSummary | undefined {
+    if (source === undefined) return undefined;
+    const scale = source.kind === "registry" || source.absolute === true ? 1 : source.inputPerMtok;
+    if (typeof scale !== "number" || !Number.isFinite(scale) || !(scale > 0)) return undefined;
+    const { w, r, q } = profile;
+    let grossUnits = 0;
+    let oneTimeUnits = 0;
+    let paidBack = 0;
+    let notPaidBack = 0;
+    let unobserved = 0;
+    for (const f of folds) {
+        const oneTime = (w - r) * f.T + q * f.sigma - r * f.S;
+        oneTimeUnits += oneTime;
+        const perTurn = (f.S - f.sigma) * r;
+        if (perTurn > 0) {
+            grossUnits += perTurn * f.requestsAfter;
+            const breakevenTurns = Math.max(0, oneTime) / perTurn;
+            if (f.requestsAfter >= breakevenTurns) paidBack += 1;
+            else notPaidBack += 1;
+        } else {
+            unobserved += 1;
+        }
+    }
+    const usd = (units: number): number => (units * scale) / 1_000_000;
+    return {
+        source,
+        scale,
+        grossUsd: usd(grossUnits),
+        oneTimeUsd: usd(oneTimeUnits),
+        netUsd: usd(grossUnits - oneTimeUnits),
+        paidBackCount: paidBack,
+        notPaidBackCount: notPaidBack,
+        unobservedCount: unobserved,
+    };
 }

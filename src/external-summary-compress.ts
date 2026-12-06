@@ -1,14 +1,16 @@
-import { collectBlockContent } from "acp-kernel";
+import { collectBlockContent, defaultCountTokens, type CompressionState } from "acp-kernel";
 import { blockContentSnapshot } from "./session.js";
 import { buildCompressSystemPrompt, parseCompressInput, type ParsedRange } from "./compress-tool.js";
 import { messageTimestampSections } from "./external-summary-surface.js";
 import { configuredSummaryPlan } from "./external-summary-runtime.js";
 import type { ResolvedKernelConfig } from "./compress-settings.js";
-import { applyRanges, externalSummaryBreakerRefusal, recordExternalSummaryFailure, noVisibleContextRefusal, normalizeRangeOrder, recoverEvictedView, supersededRefRejection, type RewriteCtx } from "./stream.js";
+import { applyRanges, refLedgerConflictRefusal, externalSummaryBreakerRefusal, recordExternalSummaryFailure, noVisibleContextRefusal, normalizeRangeOrder, recoverEvictedView, supersededRefRejection, type RewriteCtx } from "./stream.js";
 import { compressResult, type ProxyToolResult } from "./proxy-tool-result.js";
 import { imagePlaceholders } from "./image-note.js";
-import { describeExternalSummaryFailure, externalSummaryFailureAdvice, summaryLengthBudgetClause, type SummaryWork } from "./external-summary.js";
+import { describeExternalSummaryFailure, externalSummaryFailureAdvice, summaryInputTokenEstimate, summaryLengthBudgetClause, type SummaryWork } from "./external-summary.js";
 import { newExternalCallId } from "./external-summary-marker.js";
+import { NET_SHRINK_TOLERANCE } from "./preflight.js";
+import { currentBlockView } from "./session.js";
 
 // Re-exported for callers that historically imported it here; the canonical
 // home is the leaf module (kept import-graph-light for display surfaces).
@@ -34,8 +36,17 @@ function withOptionalSummaries(input: unknown): unknown {
     return Array.isArray(content) ? { ...object, content: content.map(fill) } : fill(object);
 }
 
+/** Fingerprint of the conversation's raw message ids. Catches in-place state
+ *  mutation (new message added/removed) without firing on bookkeeping
+ *  markDirty, which bumps revisionEpoch without touching messageRefs. (#7655) */
+function stateFingerprint(state: CompressionState): string {
+    return Object.keys(state.messageRefs.byRaw).sort().join("\n");
+}
+
 /** Called under the host session lock; generation is separate from kernel commit. */
 export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx, callId?: string, signal?: AbortSignal): Promise<ProxyToolResult> {
+    const conflict = refLedgerConflictRefusal(ctx);
+    if (conflict) return conflict;
     if (signal?.aborted) return compressResult("[Compression FAILED: cancelled. Nothing compressed.]", "refused", 0);
     // The plan rides the request Config rail (#833: ctx.config is the
     // session's effective Config — same cascade that produced the wire).
@@ -51,8 +62,8 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
     const parsed = parseCompressInput(withOptionalSummaries(input), callId);
     if (parsed.ranges.length === 0) return applyRanges(parsed, ctx);
     normalizeRangeOrder(parsed.ranges);
-    recoverEvictedView(ctx);
-    const noView = noVisibleContextRefusal(ctx, parsed.ranges);
+    const tailViewReason = recoverEvictedView(ctx);
+    const noView = noVisibleContextRefusal(ctx, parsed.ranges, { tailViewReason });
     if (noView) return noView;
     // #5558: resolve superseded refs BEFORE the probe preview — the preview
     // judges foldability while applyRanges re-resolves refs on every entry, so
@@ -65,7 +76,7 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
     const breaker = externalSummaryBreakerRefusal(ctx, plan.fingerprint, parsed.ranges);
     if (breaker) return compressResult(`[Compression FAILED: external summary requests paused. Nothing compressed.]${breaker}`, "refused", 0);
     const state = ctx.session.state;
-    const revision = ctx.session.revisionEpoch;
+    const fingerprint = stateFingerprint(state);
     const messages = (ctx.compressMessages ?? ctx.messages).map((message) => {
         const notes = imagePlaceholders(message);
         return notes.length > 0 ? { ...message, text: `${message.text ?? ""}\n${notes.join(" ")}` } : message;
@@ -73,6 +84,7 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
     const work: SummaryWork[] = [];
     const valid: ParsedRange[] = [];
     let hasProbeChanges = false;
+    const noRoom: string[] = [];
     // Kernel protection and aggregate size checks must see the complete batch.
     const probes = resolved.translatedRanges.map((range, index) => {
         const maximum = Math.min(ctx.config.compress.maxSummaryLength, range.summaryMaxChars ?? Infinity);
@@ -93,7 +105,7 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
             if (collected.trim()) return collected;
             // An inline-restored block may no longer have originals in the wire view.
             const cached = blockContentSnapshot(ctx.session.blockContents, block);
-            return cached?.one?.text ?? cached?.full?.text ?? "";
+            return cached ? currentBlockView(ctx.session, block, cached.one ?? cached.full, !cached.one).text : "";
         }).join("\n\n");
         if (!content.trim()) continue;
         const covered = new Set(blocks.flatMap((block) => block.effectiveMessageIds));
@@ -105,26 +117,45 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
             otherSummaries: state.blocks.filter((candidate) => candidate.active && !directBlockIds.has(candidate.blockId))
                 .map(({ topic, summary }) => ({ topic, summary })),
         });
-        valid.push(range);
+        // The net-shrink gate (stream.ts) refuses a fold that creates a block unless the summary is
+        // smaller than the mass it credits: the direct messages it folds plus the summaries of the
+        // blocks it consumes. `content` can carry more than that (originals that stay visible
+        // elsewhere), so a flat cap lets the summarizer write a summary the gate must refuse after
+        // the fact. Bound the ask by the credited mass, as preflight does (#1819), in characters at
+        // the content's own chars-per-token. A pure in-place refold is not gated: it keeps the flat cap.
         // #3635: state the EXACT cap the validator enforces in the instructions
         // — the preflight path has told its summarizers this number since #1775;
         // without it the compress path asked for output it could never accept.
-        const maxSummaryChars = Math.min(range.summaryMaxChars ?? Infinity, ctx.config.compress.maxSummaryLength);
+        const configuredCap = Math.min(range.summaryMaxChars ?? Infinity, ctx.config.compress.maxSummaryLength);
+        const gated = blocks.every((block) => !before.has(block.blockId));
+        const credited = blocks.reduce((sum, block) => sum + block.compressedTokens, 0);
+        const shrinkChars = Math.floor(credited / NET_SHRINK_TOLERANCE * (content.length / Math.max(1, defaultCountTokens(content))));
+        const maxSummaryChars = !gated ? configuredCap : configuredCap > 0 ? Math.min(configuredCap, shrinkChars) : shrinkChars;
+        if (maxSummaryChars < ctx.config.compress.minSummaryLength) {
+            noRoom.push(`${range.startRef}–${range.endRef} (replaces ~${credited} tokens; room ${shrinkChars} chars, floor ${ctx.config.compress.minSummaryLength})`);
+            continue;
+        }
+        valid.push(range);
         work.push({ content, reference, minSummaryChars: ctx.config.compress.minSummaryLength, maxSummaryChars,
             instructions: `${ctx.session.meta.summaryInstructions ?? buildCompressSystemPrompt(undefined, messageTimestampSections(undefined))}\nWrite a faithful summary of the selected range ${range.startRef}-${range.endRef}. Preserve task status, constraints, decisions, exact code identifiers, paths and errors, and unfinished objectives with their source message refs. Submitted summary hints are non-authoritative. Never summarize or change the read-only reference.`
                 + summaryLengthBudgetClause(maxSummaryChars, ctx.config.compress.minSummaryLength) });
     }
+    // #5541: when the whole batch was rejected atomically (overlapping ranges),
+    // surface the kernel's named conflict instead of the generic protection text.
+    const overlapError = preview.result.errors.find((error) => /overlap another range/i.test(error));
     if (work.length === 0) {
+        if (overlapError) return compressResult(`[Compression FAILED: ${overlapError} Nothing compressed.]`, "refused", 0);
         // #5558: an unchanged preview can be an already-covered/protected no-op
         // or a kernel refusal; the normal path supplies that truthful receipt.
         // If a probe changed state but yielded no content, never fold a hint
         // without the configured external summary.
         if (!hasProbeChanges) return applyRanges({ ...parsed, ranges: probes }, ctx);
+        if (noRoom.length > 0) return compressResult(`[Compression refused: no room to shrink — ${noRoom.join("; ")}: a summary that nets a shrink would fall below the summary floor, so no summary was requested. Nothing was folded. Target a span with more raw content; do not retry this one.]`, "refused", 0, "gate:no-net-shrink-room");
         return compressResult("[Compression FAILED: no selected range passed the existing kernel protection checks. Nothing compressed.]", "refused", 0);
     }
     const batch = await plan.summarize(work, signal);
-    if (signal?.aborted || ctx.session.state !== state || ctx.session.revisionEpoch !== revision) {
-        // #8146: split the two reasons apart. A SESSION CHANGE (the revision
+    if (signal?.aborted || ctx.session.state !== state || stateFingerprint(ctx.session.state) !== fingerprint) {
+        // #8146: split the two reasons apart. A SESSION CHANGE (the raw message-id fingerprint
         // moved under the summary) is benign — the conversation advanced, the
         // model may legitimately retry on the new revision — so it keeps its
         // receipt and stays OUT of the consecutive-failure count. A CALLER
@@ -135,8 +166,8 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
         // streak grows, the breaker arms, and the next call is refused BEFORE
         // another dispatch instead of repeating forever. Nothing is folded
         // either way — a cancelled summary is never applied (no stale summary
-        // reaches a newer revision).
-        const sessionMoved = ctx.session.state !== state || ctx.session.revisionEpoch !== revision;
+        // reaches a changed conversation).
+        const sessionMoved = ctx.session.state !== state || stateFingerprint(ctx.session.state) !== fingerprint;
         const dispatched = batch.results.some((result) => result.attempts.length > 0);
         if (!sessionMoved && signal?.aborted === true && dispatched) {
             const advice = "the call that asked for the summary ended before the summary did, so the external-summary budget is longer than the caller's own timeout — raise the host's tool timeout or lower budget.targetTimeoutMs / budget.totalTimeoutMs; the fold cannot land until one of them fits";
@@ -161,7 +192,21 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
     if (successful.length === 0) {
         const advice = externalSummaryFailureAdvice(batch);
         const guard = plan.stats.attempts > 0 ? recordExternalSummaryFailure(ctx, parsed.ranges, advice) : "";
-        return compressResult(`[Compression FAILED: all configured external summary candidates failed or exceeded their budget. Nothing compressed; do not retry unchanged configuration — ${advice}] [${describeExternalSummaryFailure(batch)}]${guard}`, "refused", 0);
+        // #6945: name the oversized range(s) so the refusal is actionable — a
+        // generic "exhausted" left the user guessing which range to split. The
+        // estimate matches the guard's byte-for-byte (same system + payload +
+        // defaultCountTokens), so a range flagged here is one the smallest
+        // target would have rejected before any fetch.
+        let oversizedDiag = "";
+        const budget = plan.tightestInputBudget;
+        if (budget !== undefined) {
+            const oversized = work.map((item, index) => ({ index, tokens: summaryInputTokenEstimate(item) }))
+                .filter((entry) => entry.tokens > budget);
+            if (oversized.length > 0) {
+                oversizedDiag = ` [oversized: ${oversized.map((entry) => `${valid[entry.index].startRef}-${valid[entry.index].endRef} ≈${entry.tokens}tok, split ≥${Math.ceil(entry.tokens / budget)}`).join("; ")} — each exceeds the tightest target input budget (${budget}tok); split each into the stated number of smaller ranges]`;
+            }
+        }
+        return compressResult(`[Compression FAILED: all configured external summary candidates failed or exceeded their budget. Nothing compressed; do not retry unchanged configuration — ${advice}] [${describeExternalSummaryFailure(batch)}]${oversizedDiag}${guard}`, "refused", 0);
     }
     const applied = applyRanges({ ...parsed, ranges: successful }, ctx);
     // Client call arguments carry only an optional hint, never the generated summary.

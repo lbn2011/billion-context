@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { dirname } from "node:path";
 import { configFile } from "./paths.js";
 import { log as loggerLog } from "./logger.js";
-import { validateHttpProxy, type ProxyFallbackOptions } from "./upstream-proxy.js";
+import { resetProxyCache, validateHttpProxy, type ProxyFallbackOptions } from "./upstream-proxy.js";
 import { maskUrlForLog } from "./log-mask.js";
 import { resolveOutputHeadroomCap, type WireProtocol } from "./util.js";
 import { DEFAULT_MITM_DOMAINS, matchesAnyMitmDomain } from "./mitm-domains.js";
@@ -70,6 +70,7 @@ export type ProviderRoute = {
     protocol?: WireProtocol;
     /** Per-provider compression overrides (level 2 of 3). See CompressSettings. */
     compress?: CompressSettings;
+    strictReasoningEcho?: boolean;
     /** Per-provider wire-compat overrides. `roles` maps message roles to the
      *  role name this upstream accepts (e.g. `"developer": "system"`) —
      *  applied at the forward boundary to the FINAL wire body, covering
@@ -145,6 +146,8 @@ export type ProviderRoute = {
      *  deepest wins over the global `cacheKeepalive`; env still wins over
      *  both). See {@link CacheKeepaliveSettings}. */
     cacheKeepalive?: CacheKeepaliveSettings;
+    firstContentTimeoutMs?: number;
+    contentGapTimeoutMs?: number;
 };
 export type ProviderRoutes = Record<string, ProviderRoute>; // key = upstream URL prefix (the /bili/<this> string)
 
@@ -201,6 +204,9 @@ export type ModelEntry = {
     /** #3376 per-model idle-cache-keepalive override — the deepest config
      *  tier (env > model > provider > global) for that model's snapshots. */
     cacheKeepalive?: CacheKeepaliveSettings;
+    strictReasoningEcho?: boolean;
+    firstContentTimeoutMs?: number;
+    contentGapTimeoutMs?: number;
 };
 
 /** User-facing compression tuning. Configurable at three levels — global
@@ -252,6 +258,9 @@ export type CompressSettings = {
      *  adaptive band to a fixed step (sets both `nudge.growthFloor` and
      *  `nudge.growthCap`). */
     nudgeGrowthTokens?: number;
+    nudgeAdaptive?: boolean;
+    nudgeGrowthMin?: number;
+    nudgeGrowthMax?: number;
     /** #3211: minimum reclaimable tokens a pressure-band nudge must have to
      *  fire (usage already ≥ `maxContextLimit`). Default when unset at every
      *  level: `max(5000, context limit × 1%)`. On routes whose decision meter
@@ -520,9 +529,10 @@ export type CompressSettings = {
     /** Emit 📦/❌ ACP visibility markers after proxy tool executions
      *  (compress / decompress / search_context / acp_status) — both the marker
      *  line streamed to the client and the marker message re-injected into
-     *  rebuilt history. `false` suppresses them entirely, for deployments where
-     *  models imitate or narrate around the markers (#862). Default `true`. */
-    visibilityMarkers?: boolean;
+     *  rebuilt history. `true`/"stream" is the default; "model-only" keeps
+     *  model injection but suppresses client receipts except terminal failure;
+     *  `false`/"off" suppresses both channels (#862/#1701). */
+    visibilityMarkers?: boolean | "stream" | "model-only" | "off";
     /** #4313 (PR #5236; default-on follow-up): stamp each message with its
      *  immutable local time-of-occurrence and render it in the <acp> tag
      *  (`time="..."`) — DEFAULT ON since the leak-audit follow-up: stamps are
@@ -997,6 +1007,20 @@ export function resolveConfiguredContextLimit(
     return undefined;
 }
 
+export function resolveStrictReasoningEcho(
+    routes: ProviderRoutes,
+    upstreamUrl: string | undefined,
+    model?: string,
+): boolean | undefined {
+    const route = findRoute(routes, upstreamUrl);
+    if (!route) return undefined;
+    if (model && route.models) {
+        const m = resolveModelEntryOnModels(route.models, model).entry;
+        if (typeof m?.strictReasoningEcho === "boolean") return m.strictReasoningEcho;
+    }
+    return route.strictReasoningEcho;
+}
+
 /** #924: the operator-declared max OUTPUT of a model (ModelEntry.output,
  *  documented as the model's max output size) — the mirror of
  *  resolveConfiguredContextLimit for the output-headroom fallback chain. When
@@ -1246,12 +1270,17 @@ export type ProxyOptions = {
  *  `allowDshCompaction` escape hatch was REMOVED (#3651) — dsh native
  *  compaction is now refused unconditionally by the #1729 wire guard on every
  *  lane, and a landed checkpoint durably shadows the raw history
- *  (irreversible), so no opt-in remains. The one live key is
- *  `authoredCompaction` (#3723/#3901). Leftover removed keys still sit in old
+ *  (irreversible), so no general opt-in remains. Live keys include authored
+ *  compaction, model-specific native compaction and display/command settings.
+ *  Leftover removed keys still sit in old
  *  files: the section stays RECOGNIZED so they don't trip the unknown-key
  *  warning, and each is ignored with a once-per-process deprecation note
  *  (warnRemovedDshAllowKey). */
 interface DshFileSettings {
+    nativeCompactionModels?: Array<{ provider?: string; model: string }>;
+    autoReviewBlock?: boolean;
+    settingsTab?: boolean;
+    keepCommandCompact?: boolean;
     /** #3723/#3901: bili-authored compaction answers (ON by default since
      *  the 0.1.203 dogfood window; `false` or env `BILI_DSH_AUTHORED_COMPACTION=0`
      *  restores the #1729 refusal path). */
@@ -1789,7 +1818,10 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
     const host = rawHost === "localhost" ? "127.0.0.1" : rawHost;
     const upstream = (env.ACP_UPSTREAM ?? fileConfig.upstream ?? "https://api.anthropic.com").replace(/\/$/, "");
     const routes = loadRoutes(env);
+    parseDeadlineMs("network.firstContentTimeoutMs", fileConfig.network?.firstContentTimeoutMs);
+    parseDeadlineMs("network.contentGapTimeoutMs", fileConfig.network?.contentGapTimeoutMs);
     const namedProviders = loadNamedProviders(env);
+    lastAppliedRouteConfigRaw = currentConfigRawText();
     warnAbsorbPluginDivergences(routes, fileConfig.compress?.absorb);
     warnCcrPluginDivergences(routes, fileConfig.compress);
     const modelEndpoints = parseModelEndpointPatterns(fileConfig.modelEndpointPatterns);
@@ -2472,6 +2504,8 @@ type FileConfig = {
         proxyKeepAliveMaxMs?: number;
         /** Post-response close linger budget (#1982; was env-only BILI_POST_RESPONSE_LINGER_MS; default 5000). */
         postResponseLingerMs?: number;
+        firstContentTimeoutMs?: number;
+        contentGapTimeoutMs?: number;
         /** Opt-in plain-HTTP trust for private networks (#2984): when true, private hosts
          *  (RFC1918, 127/8, link-local, ULA, *.local/.lan/.internal) may be admitted over
          *  plaintext by the #2585 gates — agent-registry intake and the summary-endpoint
@@ -2630,6 +2664,10 @@ type FileConfig = {
      *  (no env tier); hot-reloaded via POST /__bili/config/reload. See
      *  docs/configuration.md "Egress transforms". */
     egressTransforms?: unknown;
+    watchdog?: { intervalMs?: number; failureLimit?: number };
+    audit?: { offline?: { enabled?: boolean } };
+    handoff?: { reveal?: boolean };
+    degenerateRetry?: { exemptEnvelopes?: string[] };
 };
 
 function nonEmpty(value: string | undefined): string | undefined {
@@ -2685,7 +2723,8 @@ const KNOWN_TOP_LEVEL_KEYS = new Set([
     // #3376:
     "cacheKeepalive",
     // #6003 phase 2: user-registerable egress body-rewrite pipeline.
-    "egressTransforms",
+    "egressTransforms", "watchdog", "audit", "handoff", "degenerateRetry",
+    "modelEndpointPatterns", "snapshot",
 ]);
 
 // Every field parseCompressSettings accepts — hint source for misplaced keys:
@@ -2693,7 +2732,7 @@ const KNOWN_TOP_LEVEL_KEYS = new Set([
 // level down under "compress". Keep in sync with parseCompressSettings.
 const COMPRESS_SETTING_FIELDS = new Set([
     "modelContextLimit", "maxContextLimit", "emergencyThresholdPercent",
-    "nudgeGrowthTokens", "minPressureBenefitTokens", "requireUsageSampleForPressure", "maxEstimateHoldRounds", "tierNudgeTokens", "nudgeModelDecided", "nudgeDecisionMaxTokens",
+    "nudgeGrowthTokens", "nudgeAdaptive", "nudgeGrowthMin", "nudgeGrowthMax", "minPressureBenefitTokens", "requireUsageSampleForPressure", "maxEstimateHoldRounds", "tierNudgeTokens", "nudgeModelDecided", "nudgeDecisionMaxTokens",
     "requireNudge", "requireRecommendation", "postComPressTail",
     "preserveRecentMessages", "preserveRecentTokens",
     "minCompressRange", "minCompressRangeChars",
@@ -2748,6 +2787,7 @@ export function warnUnknownTopLevelKeys(obj: Record<string, unknown>): void {
 // calls until the content changes) — audited: all current consumers only read
 // fields.
 let configFileCache: { raw: string; value: FileConfig } | null = null;
+let lastAppliedRouteConfigRaw: string | null = null;
 
 // #3572: bili's own config file is documented as JSONC — CONFIGURATION*.md show
 // ```jsonc blocks whose first line is a // comment — but this reader used bare
@@ -2854,10 +2894,7 @@ function warnRemovedDshAllowKey(obj: Record<string, unknown>): void {
     }
     const d = obj.dsh;
     if (d !== null && typeof d === "object" && !Array.isArray(d)) {
-        // authoredCompaction (#3723/#3901), contextTab + contextTabLabel
-        // (#4237) are the LIVE keys in the section — everything else found
-        // here is removed/unknown and gets named.
-        const live = new Set(["authoredCompaction", "contextTab", "contextTabLabel"]);
+        const live = new Set(["authoredCompaction", "contextTab", "contextTabLabel", "nativeCompactionModels", "autoReviewBlock", "settingsTab", "keepCommandCompact"]);
         for (const key of Object.keys(d as Record<string, unknown>)) if (!live.has(key)) hits.push(`dsh.${key}`);
     }
     hits.sort();
@@ -3263,13 +3300,14 @@ export function parseRouteEntry(v: unknown): ProviderRoute | undefined {
     // is the KEY in the providers map (identical to the /bili/<url> string),
     // so it is NOT repeated inside the value.
     if (v && typeof v === "object" && !Array.isArray(v)) {
-        const obj = v as { models?: Record<string, ModelEntry>; proxy?: string; compressProtocol?: string; protocol?: unknown; compress?: CompressSettings; cacheKeepalive?: unknown; compat?: { roles?: unknown; dropFields?: unknown }; passthrough?: boolean; direct?: boolean; imageBilling?: unknown; imageTokenCap?: unknown; calibration?: unknown; baseUrl?: unknown; api?: unknown; apiKeyEnv?: unknown; credentialRef?: unknown };
+        const obj = v as { models?: Record<string, ModelEntry>; proxy?: string; compressProtocol?: string; protocol?: unknown; compress?: CompressSettings; cacheKeepalive?: unknown; compat?: { roles?: unknown; dropFields?: unknown }; passthrough?: boolean; direct?: boolean; imageBilling?: unknown; imageTokenCap?: unknown; calibration?: unknown; baseUrl?: unknown; api?: unknown; apiKeyEnv?: unknown; credentialRef?: unknown; strictReasoningEcho?: unknown; firstContentTimeoutMs?: unknown; contentGapTimeoutMs?: unknown };
         const route: ProviderRoute = { models: obj.models };
         if (typeof obj.proxy === "string") route.proxy = obj.proxy;
         if (obj.compressProtocol === "marker" || obj.compressProtocol === "tools") route.compressProtocol = obj.compressProtocol;
         const declaredProtocol = parseDeclaredWireProtocol(obj.protocol);
         if (declaredProtocol !== undefined) route.protocol = declaredProtocol;
         if (obj.compress) route.compress = obj.compress;
+        if (obj.strictReasoningEcho === true || obj.strictReasoningEcho === false) route.strictReasoningEcho = obj.strictReasoningEcho;
         const cacheKeepalive = parseCacheKeepaliveSettings(obj.cacheKeepalive);
         if (cacheKeepalive) route.cacheKeepalive = cacheKeepalive;
         // Per-model keepalive blocks share the same strict parser (#1909
@@ -3293,6 +3331,14 @@ export function parseRouteEntry(v: unknown): ProviderRoute | undefined {
         if (imageTokenCap !== undefined) route.imageTokenCap = imageTokenCap;
         const calibration = parseCalibrationPolicy(obj.calibration);
         if (calibration) route.calibration = calibration;
+        route.firstContentTimeoutMs = parseDeadlineMs("providers entry firstContentTimeoutMs", obj.firstContentTimeoutMs);
+        route.contentGapTimeoutMs = parseDeadlineMs("providers entry contentGapTimeoutMs", obj.contentGapTimeoutMs);
+        for (const [modelName, entry] of Object.entries(obj.models ?? {})) {
+            if (!entry || typeof entry !== "object") continue;
+            const me = entry as Record<string, unknown>;
+            parseDeadlineMs(`providers entry models.${modelName}.firstContentTimeoutMs`, me.firstContentTimeoutMs);
+            parseDeadlineMs(`providers entry models.${modelName}.contentGapTimeoutMs`, me.contentGapTimeoutMs);
+        }
         // #2336 lane credential override. Only parsed for NON-recipe-shaped
         // entries: a dialing recipe (baseUrl/api present) validates its own
         // credential fields in parseNamedProviderRecipe, and letting this
@@ -3445,7 +3491,10 @@ export function parseUpstreamProxyMode(value: string | undefined): UpstreamProxy
     return value === "manual" || value === "auto" ? value : "direct";
 }
 
+let compressValidationError: string | undefined;
+
 export function parseCompressSettings(v: unknown): (CompressSettings & { injectTool?: boolean; injectNudge?: boolean }) | undefined {
+    compressValidationError = undefined;
     if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
     const obj = v as Record<string, unknown>;
     const out: CompressSettings = {};
@@ -3456,7 +3505,7 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
             // contract, but make the rejection VISIBLE with the specific
             // reason — silently dropping the block also reverts custom
             // prompts/knobs to defaults, which must never pass unnoticed.
-            loggerLog("warn", `[config] compress.externalSummary is invalid (${error instanceof Error ? error.message : String(error)}); ignoring the whole compress section`);
+            compressValidationError = `[config] compress.externalSummary is invalid (${error instanceof Error ? error.message : String(error)}); ignoring the whole compress section`;
             return undefined;
         }
     }
@@ -3474,7 +3523,7 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
         if (!numberOrPercent(obj[key])) { ok = false; continue; }
         (out as Record<string, unknown>)[key] = typeof obj[key] === "string" ? (obj[key] as string).trim() : obj[key];
     }
-    for (const key of ["nudgeGrowthTokens", "preserveRecentMessages", "preserveRecentTokens", "minCompressRange", "minCompressRangeChars"] as const) {
+    for (const key of ["nudgeGrowthTokens", "nudgeGrowthMin", "nudgeGrowthMax", "preserveRecentMessages", "preserveRecentTokens", "minCompressRange", "minCompressRangeChars"] as const) {
         takeNumber(key);
     }
     // Host-side retention caps for engine state kept inside session.metadata.
@@ -3509,6 +3558,10 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
         } else {
             out.nudgeDecisionMaxTokens = Math.floor(v);
         }
+    }
+    if ("nudgeAdaptive" in obj) {
+        if (typeof obj.nudgeAdaptive !== "boolean") ok = false;
+        else out.nudgeAdaptive = obj.nudgeAdaptive;
     }
     if ("outputHeadroomMaxPct" in obj) {
         const v = obj.outputHeadroomMaxPct;
@@ -3596,8 +3649,10 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
         else out.preserveRecentTools = (v as string[]).map((x) => x.trim());
     }
     if ("visibilityMarkers" in obj) {
-        if (typeof obj.visibilityMarkers !== "boolean") ok = false;
-        else out.visibilityMarkers = obj.visibilityMarkers;
+        const vm = obj.visibilityMarkers;
+        if (typeof vm === "boolean") out.visibilityMarkers = vm;
+        else if (vm === "stream" || vm === "model-only" || vm === "off") out.visibilityMarkers = vm;
+        else ok = false;
     }
     if ("messageTimestamps" in obj) {
         if (typeof obj.messageTimestamps !== "boolean") ok = false;
@@ -3824,4 +3879,103 @@ export function rejectLegacyRoute(key: string, value: unknown): void {
         `[acp-config] legacy provider route \"${key}\": \"${masked}\" is no longer valid; ` +
         `use the upstream URL as the key, for example { \"${masked.replace(/\/+$/, "")}\": {} }`,
     );
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function pendingCompressValidationError(): string | undefined {
+    return compressValidationError;
+}
+// integration/final: restored from the merged branch that owned it.
+export function handoffRevealEnabled(): boolean {
+    const block = loadConfigFile().handoff;
+    return Boolean(block && typeof block === "object" && !Array.isArray(block)
+        && (block as { reveal?: unknown }).reveal === true);
+}
+// integration/final: restored from the merged branch that owned it.
+export function adaptiveDeadlineMs(samples: number[] | undefined, ceilingMs: number): number | undefined {
+    if (!samples || samples.length < FC_ADAPTIVE_MIN_SAMPLES) return undefined;
+    return Math.min(Math.max(3 * fcP95(samples), FC_ADAPTIVE_FLOOR_MS), ceilingMs);
+}
+// integration/final: restored from the merged branch that owned it.
+const FC_BUILTIN_DEFAULT_MS = 720_000;
+const FC_ADAPTIVE_FLOOR_MS = 120_000;
+export const FC_ADAPTIVE_MIN_SAMPLES = 8;
+// integration/final: restored from the merged branch that owned it.
+export const FC_ADAPTIVE_WINDOW = 32;
+// integration/final: restored from the merged branch that owned it.
+export function fcP95(values: number[]): number {
+    const sorted = [...values].sort((a, b) => a - b);
+    return sorted[Math.max(0, Math.min(sorted.length - 1, Math.ceil(0.95 * sorted.length) - 1))];
+}
+// integration/final: restored from the merged branch that owned it.
+export function parseDeadlineMs(fieldPath: string, value: unknown): number | undefined {
+    if (value === undefined) return undefined;
+    if (typeof value === "number" && Number.isInteger(value) && value >= 0) return value;
+    throw new Error(`[acp-config] ${fieldPath} must be a non-negative integer number of milliseconds (got ${JSON.stringify(value)})`);
+}
+// integration/final: restored from the merged branch that owned it.
+export function applyRouteTables(opts: ProxyOptions): string[] {
+    const fresh = loadRoutes();
+    for (const k of Object.keys(opts.routes)) delete opts.routes[k];
+    Object.assign(opts.routes, fresh);
+    opts.namedProviders ??= {};
+    for (const k of Object.keys(opts.namedProviders)) delete opts.namedProviders[k];
+    Object.assign(opts.namedProviders, loadNamedProviders());
+    lastAppliedRouteConfigRaw = currentConfigRawText();
+    return Object.keys(fresh);
+}
+// integration/final: restored from the merged branch that owned it.
+export function currentConfigRawText(): string {
+    try { return readFileSync(configFile(), "utf8").replace(/^\uFEFF/, ""); }
+    catch { return ""; }
+}
+// integration/final: restored from the merged branch that owned it.
+export function refreshRouteTablesIfFileChanged(opts: ProxyOptions, log: (level: string, msg: string) => void): boolean {
+    if (lastAppliedRouteConfigRaw === null) return false;
+    const raw = currentConfigRawText();
+    if (raw === lastAppliedRouteConfigRaw) return false;
+    const names = applyRouteTables(opts);
+    resetProxyCache();
+    log("info", `[acp-config] route tables applied from config file (${names.length} providers): ${names.join(", ") || "(none)"}`);
+    return true;
+}
+// integration/final: restored from the merged branch that owned it.
+export function _resetRouteRefreshTrackerForTest(): void {
+    lastAppliedRouteConfigRaw = "\u0000__bili_route_refresh_forced__\u0000";
+}
+
+interface FirstContentDeadlines {
+    initialMs?: number;
+    gapMs?: number;
+    initialSource?: "config" | "adaptive" | "builtin";
+    gapSource?: "config" | "adaptive" | "builtin";
+}
+
+export function resolveFirstContentDeadlines(
+    routes: ProviderRoutes,
+    upstreamUrl: string | undefined,
+    model: string | undefined,
+    globals: { firstContentTimeoutMs?: unknown; contentGapTimeoutMs?: unknown } | undefined,
+    samples?: { init: number[]; gap: number[] },
+): FirstContentDeadlines | undefined {
+    const route = findRoute(routes, upstreamUrl);
+    const entry = model ? route?.models?.[model] : undefined;
+    const initialRaw = parseDeadlineMs("firstContentTimeoutMs", entry?.firstContentTimeoutMs ?? route?.firstContentTimeoutMs ?? globals?.firstContentTimeoutMs);
+    const gapRaw = parseDeadlineMs("contentGapTimeoutMs", entry?.contentGapTimeoutMs ?? route?.contentGapTimeoutMs ?? globals?.contentGapTimeoutMs);
+    const initialCeiling = initialRaw === undefined ? FC_BUILTIN_DEFAULT_MS : initialRaw;
+    const gapCeiling = gapRaw === undefined ? initialCeiling : gapRaw;
+    const out: FirstContentDeadlines = {};
+    if (initialCeiling > 0) {
+        const adaptive = adaptiveDeadlineMs(samples?.init, initialCeiling);
+        out.initialMs = adaptive !== undefined ? adaptive : initialCeiling;
+        out.initialSource = adaptive !== undefined ? "adaptive" : (initialRaw === undefined ? "builtin" : "config");
+    }
+    if (gapCeiling > 0) {
+        const adaptive = adaptiveDeadlineMs(samples?.gap, gapCeiling);
+        out.gapMs = adaptive !== undefined ? adaptive : gapCeiling;
+        const baseSource = gapRaw === undefined ? (initialRaw === undefined ? "builtin" : "config") : "config";
+        out.gapSource = adaptive !== undefined ? "adaptive" : baseSource;
+    }
+    return out.initialMs !== undefined || out.gapMs !== undefined ? out : undefined;
 }

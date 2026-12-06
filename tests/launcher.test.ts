@@ -22,14 +22,17 @@ import {
 } from "../src/instance.ts";
 import { resolveNonHttpProviders } from "../src/config.js";
 import { dataDirName } from "../src/paths.js";
+import { VERSION } from "../src/version.ts";
 import {
     LAUNCHER_DEFAULT_HOST,
     findLiveAttachableInstance,
+    isOrphanedWatchdog,
     isLaunchClient,
     baseClientName,
     piTestArgs,
     proxyOrigin,
     healthUrl,
+    STALE_CLIENT_RESTART_SIGNAL,
     wrapUpstream,
     unwrapUpstream,
     isLoopbackHost,
@@ -77,6 +80,7 @@ import {
     writeDshAcpPatch,
     dshPluginEntry,
     writeDshClientShimFiles,
+    writeDshGateShimFiles,
     writeDshClientShim,
     dshArgsWithPatch,
     prepareCodexHome,
@@ -876,6 +880,9 @@ test("runLaunch hermes #535: proxy env routing, no HERMES_HOME overlay, real con
         assert.deepEqual(exitCalls, [0]);
         assert.ok(childEnv, "client spawned");
         assert.match(childEnv!.HTTPS_PROXY ?? "", /^http:\/\/127\.0\.0\.1:\d+$/);
+        // #5116: per-scheme proxy resolution — plain-http upstreams read HTTP_PROXY (HTTPS_PROXY
+        // alone left them going straight out).
+        assert.equal(childEnv!.HTTP_PROXY, childEnv!.HTTPS_PROXY, "plain-http upstreams ride the same origin");
         assert.ok(childEnv!.HERMES_CA_BUNDLE, "CA bundle exported");
         assert.ok(
             String(childEnv!.SSL_CERT_FILE).endsWith(path.join(dataDirName(), "ca", "combined-ca.pem")),
@@ -1590,15 +1597,15 @@ test("ensureProxyRunning: armed daemon (no lane) stays shareable with any client
     assert.equal(handle.attached, true);
 });
 
-// #1335: the attach gate — an unarmed listener is never attached by
+// #1335: the attach gate — an unarmed LAUNCHED listener is never attached by
 // default; the hook spawns its own session-owned proxy so every session runs
 // the currently installed bili and the proxy dies with the last session
-// (#1186 semantics). #1660 narrows the gate to LANE'D instances: a lane'd
-// proxy with a dead/unarmed watchdog is a lifecycle-drift symptom and is
-// refused; a USER-ZONE instance (manual `bili start`: no lane, no launch
-// token) is deliberately maintained by the user and IS attachable — see the
-// dedicated user-zone test below.
-test("ensureProxyRunning: unarmed LANE'D listener is not attached by default — self-managed spawn (#1335/#1660)", async () => {
+// (#1186 semantics). The exemption is the USER ZONE: token-less manual
+// `bili start` daemons — with or WITHOUT a declared lane (#1660/#4368) — are
+// deliberately maintained by the user and ARE attachable; see the dedicated
+// user-zone tests below. A launch token marks a launcher-spawned child, so
+// an orphaned one (dead parent) keeps being refused here.
+test("ensureProxyRunning: unarmed SPAWNED lane'd listener (launch token present) is not attached by default — self-managed spawn (#1335)", async () => {
     let spawnCalls = 0;
     let registered = 0;
     let childToken = "";
@@ -1614,7 +1621,7 @@ test("ensureProxyRunning: unarmed LANE'D listener is not attached by default —
             },
             fetchImpl: async () => ({ ok: true }),
             fetchHealthInfo: async () => ({ ok: true, instanceId: "daemon-1", watchdog: { armed: false } }),
-            readInstanceFile: () => (spawned ? recordedInstance({ launchToken: childToken }) : recordedInstance({ instanceId: "daemon-1", lane: "claude-native" })),
+            readInstanceFile: () => (spawned ? recordedInstance({ launchToken: childToken }) : recordedInstance({ instanceId: "daemon-1", lane: "claude-native", launchToken: "orphan-token" })),
             registerWatcher: async () => {
                 registered++;
                 return "refused";
@@ -1628,7 +1635,7 @@ test("ensureProxyRunning: unarmed LANE'D listener is not attached by default —
             isPidAlive: () => false,
         },
     );
-    assert.equal(spawnCalls, 1, "self-managed proxy spawned instead of attaching to the unarmed lane'd daemon");
+    assert.equal(spawnCalls, 1, "self-managed proxy spawned instead of attaching to the unarmed launched daemon");
     assert.ok(handle.child);
     assert.equal(handle.attached, undefined);
     assert.equal(registered, 0, "no watcher registration is attempted against the refused daemon");
@@ -1699,6 +1706,96 @@ test("ensureProxyRunning: unarmed USER-ZONE daemon (manual `bili start`) is atta
     assert.equal(registered, 1);
 });
 
+// #4368: a MANUAL daemon that declares its own lane (`bili start --lane`,
+// BILI_LAUNCHER_LANE) keeps the #1660 user-zone exemption — its own-lane hook
+// attaches despite the unarmed watchdog instead of spawning a duplicate.
+// The manual daemon takes no watchers (no parent pid), so the attach lands
+// with refusedWatcher set — the #1322 host-visible warning path stays live.
+test("ensureProxyRunning: unarmed LANE'd MANUAL daemon (no launch token) attaches by its own lane (#4368/#1335/#1660)", async () => {
+    let spawnCalls = 0;
+    let registered = 0;
+    const handle = await ensureProxyRunning(
+        { host: "127.0.0.1", port: 8787, passthrough: false, debug: false, lane: "zcode" },
+        {
+            spawnImpl: () => {
+                spawnCalls++;
+                return makeFakeChild(42507);
+            },
+            fetchImpl: async () => ({ ok: true }),
+            fetchHealthInfo: async () => ({ ok: true, instanceId: "manual-lane-1", watchdog: { armed: false } }),
+            readInstanceFile: () => recordedInstance({ instanceId: "manual-lane-1", lane: "zcode" }),
+            registerWatcher: async () => {
+                registered++;
+                return "refused";
+            },
+            sleep: () => Promise.resolve(),
+            scriptPath: FP_SCRIPT,
+        },
+    );
+    assert.equal(spawnCalls, 0, "the user-declared lane daemon is reused, not doubled");
+    assert.equal(handle.attached, true);
+    assert.equal(registered, 1);
+    assert.equal(handle.refusedWatcher, true, "a manual daemon takes no watchers — the #1322 warning path stays live");
+});
+
+// Negative twin: the #4368 exemption is MANUAL-only. A launcher-spawned
+// instance always carries a launch token, so an unarmed LANE'D spawned proxy
+// (a crashed session's orphan) is still refused loudly (#1335).
+test("ensureProxyRunning: unarmed LANE'd SPAWNED daemon (launch token present) is still refused (#4368/#1335)", async () => {
+    let spawnCalls = 0;
+    let childToken = "";
+    let registered = 0;
+    const handle = await ensureProxyRunning(
+        { host: "127.0.0.1", port: 8787, passthrough: false, debug: false, lane: "claude-native" },
+        {
+            spawnImpl: (_cmd, _args, options) => {
+                childToken = options.env?.BILI_LAUNCH_TOKEN ?? "";
+                spawnCalls++;
+                return makeFakeChild(42508);
+            },
+            fetchImpl: async () => ({ ok: true }),
+            fetchHealthInfo: async () => ({ ok: true, instanceId: "orphan-1", watchdog: { armed: false } }),
+            readInstanceFile: () => (spawnCalls > 0 ? recordedInstance({ launchToken: childToken }) : recordedInstance({ instanceId: "orphan-1", lane: "claude-native", launchToken: "tok-orphan" })),
+            registerWatcher: async () => {
+                registered++;
+                return "ok";
+            },
+            sleep: () => new Promise((r) => setTimeout(r, 0)),
+            scriptPath: FP_SCRIPT,
+        },
+    );
+    assert.equal(spawnCalls, 1, "the orphan is refused — self-managed spawn instead");
+    assert.ok(handle.child);
+    assert.equal(handle.attached, undefined);
+    assert.equal(registered, 0, "no watcher registration against the refused orphan");
+});
+
+// Cross-lane negative: a lane-tagged manual daemon is NOT ridden by a
+// DIFFERENT lane's hook under the default own-lane policy — lane isolation
+// holds even though the candidate is user-zone-exempt from the lifecycle gate.
+test("ensureProxyRunning: a lane-tagged manual daemon is not ridden by a different lane by default (#4368/#2877)", async () => {
+    let spawnCalls = 0;
+    let childToken = "";
+    const handle = await ensureProxyRunning(
+        { host: "127.0.0.1", port: 8787, passthrough: false, debug: false, lane: "codex" },
+        {
+            spawnImpl: (_cmd, _args, options) => {
+                childToken = options.env?.BILI_LAUNCH_TOKEN ?? "";
+                spawnCalls++;
+                return makeFakeChild(42509);
+            },
+            fetchImpl: async () => ({ ok: true }),
+            fetchHealthInfo: async () => ({ ok: true, instanceId: "manual-zcode-1", watchdog: { armed: false } }),
+            readInstanceFile: () => (spawnCalls > 0 ? recordedInstance({ launchToken: childToken }) : recordedInstance({ instanceId: "manual-zcode-1", lane: "zcode" })),
+            registerWatcher: async () => "ok",
+            sleep: () => new Promise((r) => setTimeout(r, 0)),
+            scriptPath: FP_SCRIPT,
+        },
+    );
+    assert.equal(spawnCalls, 1, "own-lane policy: a different lane's manual daemon is skipped, not ridden");
+    assert.ok(handle.child);
+});
+
 test("ensureProxyRunning: a lane'd launch with port 0 binds the zone preference and settles it sticky (#1660)", async () => {
     let spawnedArgs: string[] | null = null;
     const preferred: string[] = [];
@@ -1760,7 +1857,7 @@ test("ensureProxyRunning: an unlane'd launch keeps the OS ephemeral default — 
     assert.deepEqual(settled, [], "no sticky write without a lane");
 });
 
-test("ensureProxyRunning: unverifiable lane'd listener (no watchdog field, pre-#1330 build) is treated as unarmed (#1335)", async () => {
+test("ensureProxyRunning: unverifiable LAUNCHED lane'd listener (missing watchdog field) is treated as unarmed (#1335)", async () => {
     let spawnCalls = 0;
     let childToken = "";
     let spawned = false;
@@ -1775,7 +1872,7 @@ test("ensureProxyRunning: unverifiable lane'd listener (no watchdog field, pre-#
             },
             fetchImpl: async () => ({ ok: true }),
             fetchHealthInfo: async () => ({ ok: true, instanceId: "stale-daemon" }),
-            readInstanceFile: () => (spawned ? recordedInstance({ launchToken: childToken }) : recordedInstance({ instanceId: "stale-daemon", lane: "zcode" })),
+            readInstanceFile: () => (spawned ? recordedInstance({ launchToken: childToken }) : recordedInstance({ instanceId: "stale-daemon", lane: "zcode", launchToken: "orphan-stale" })),
             sleep: () => new Promise((r) => setTimeout(r, 0)),
             scriptPath: FP_SCRIPT,
         },
@@ -1860,7 +1957,7 @@ test("ensureProxyRunning: strictPort launch fails fast when its pinned port is h
                 },
                 fetchImpl: async () => ({ ok: true }),
                 fetchHealthInfo: async () => ({ ok: true, instanceId: "daemon-1", watchdog: { armed: false } }),
-                readInstanceFile: () => recordedInstance({ origin: "http://127.0.0.1:8799", port: 8799, instanceId: "daemon-1", lane: "claude-native" }),
+                readInstanceFile: () => recordedInstance({ origin: "http://127.0.0.1:8799", port: 8799, instanceId: "daemon-1", lane: "claude-native", launchToken: "orphan-strict" }),
                 sleep: () => Promise.resolve(),
                 scriptPath: FP_SCRIPT,
             },
@@ -2387,6 +2484,214 @@ test("findLiveAttachableInstance: attachUrl pointing elsewhere leaves no candida
         },
     );
     assert.equal(inst, undefined, "target mismatch → nothing to attach to");
+});
+
+// #6257: orphan gate. An armed resident whose declared spawner (BILI_PARENT_PID
+// at boot, reported as watchdog.parentPid) is dead and which has no other live
+// watcher is a zombie — on macOS it has lost Local Network authorization
+// (every LAN upstream EHOSTUNREACH) and re-attaching to it never heals.
+// Gate discipline (#3617): both directions — refuses when it should, and does
+// NOT refuse when it should not (live parent, live co-owner, attachExternal).
+test("isOrphanedWatchdog: orphan only when armed, parent dead, and no other live watcher (#6257)", () => {
+    const alive = (pid: number) => pid === 1000 || pid === 2000;
+    const health = (wd?: { armed: boolean; parentPid?: number; watchers?: number[] }) => ({ ok: true, watchdog: wd });
+    // armed, parent dead, no watchers → orphan
+    assert.equal(isOrphanedWatchdog(health({ armed: true, parentPid: 3000, watchers: [] }), 1000, alive), true, "dead parent, no watchers → orphan");
+    // a watcher entry that is OURSELF is excluded from the scan (a previous
+    // bring-up cycle of this same host may already have registered us)
+    assert.equal(isOrphanedWatchdog(health({ armed: true, parentPid: 3000, watchers: [1000] }), 1000, alive), true, "self-only watcher set → still orphan");
+    // a LIVE co-owner keeps it attachable — legitimate multi-owner sharing (#1190)
+    assert.equal(isOrphanedWatchdog(health({ armed: true, parentPid: 3000, watchers: [2000] }), 1000, alive), false, "live co-owner → not orphan");
+    // live declared parent → not orphan
+    assert.equal(isOrphanedWatchdog(health({ armed: true, parentPid: 1000, watchers: [] }), 3000, alive), false, "live parent → not orphan");
+    // unarmed → never orphaned (the #1335 gate covers that case)
+    assert.equal(isOrphanedWatchdog(health({ armed: false, parentPid: 3000, watchers: [] }), 1000, alive), false, "unarmed → not orphan");
+    // older build: armed but parentPid absent → unverifiable, not orphaned
+    assert.equal(isOrphanedWatchdog(health({ armed: true, watchers: [] }), 1000, alive), false, "armed without parentPid (older build) → not orphan");
+    // no watchdog field at all
+    assert.equal(isOrphanedWatchdog(health(undefined), 1000, alive), false, "no watchdog → not orphan");
+});
+
+test("findLiveAttachableInstance: orphaned same-lane daemon is refused (#6257)", async () => {
+    const diag: string[] = [];
+    const inst = await findLiveAttachableInstance(
+        { host: "127.0.0.1", port: 0, passthrough: false, debug: false, lane: "pi" },
+        {
+            fetchHealthInfo: async () => ({ ok: true, watchdog: { armed: true, parentPid: 424242, watchers: [] } }),
+            readInstanceFile: () => recordedInstance({ origin: "http://127.0.0.1:18788", port: 18788, lane: "pi" }),
+            resolveAttachPolicy: () => "own-lane",
+            scriptPath: FP_SCRIPT,
+            isPidAlive: (pid: number) => pid === process.pid,
+            attachDiag: (msg: string) => { diag.push(msg); },
+        },
+    );
+    assert.equal(inst, undefined, "dead declared owner + no other live watcher → refused");
+    assert.ok(diag.some((m) => m.includes("refusing to attach") && m.includes("6257")), "refusal is logged once with the #6257 reason");
+});
+
+test("findLiveAttachableInstance: armed daemon with a LIVE co-owner is still attachable (#6257)", async () => {
+    const inst = await findLiveAttachableInstance(
+        { host: "127.0.0.1", port: 0, passthrough: false, debug: false, lane: "pi" },
+        {
+            fetchHealthInfo: async () => ({ ok: true, watchdog: { armed: true, parentPid: 424242, watchers: [424243] } }),
+            readInstanceFile: () => recordedInstance({ origin: "http://127.0.0.1:18788", port: 18788, lane: "pi" }),
+            resolveAttachPolicy: () => "own-lane",
+            scriptPath: FP_SCRIPT,
+            isPidAlive: (pid: number) => pid === process.pid || pid === 424243,
+        },
+    );
+    assert.ok(inst, "a live co-owner keeps the daemon attachable (#1190 multi-owner sharing)");
+    assert.equal(inst?.origin, "http://127.0.0.1:18788");
+});
+
+test("findLiveAttachableInstance: armed daemon with a live declared parent is still attachable (#6257)", async () => {
+    const inst = await findLiveAttachableInstance(
+        { host: "127.0.0.1", port: 0, passthrough: false, debug: false, lane: "pi" },
+        {
+            fetchHealthInfo: async () => ({ ok: true, watchdog: { armed: true, parentPid: process.pid, watchers: [] } }),
+            readInstanceFile: () => recordedInstance({ origin: "http://127.0.0.1:18788", port: 18788, lane: "pi" }),
+            resolveAttachPolicy: () => "own-lane",
+            scriptPath: FP_SCRIPT,
+            isPidAlive: (pid: number) => pid === process.pid,
+        },
+    );
+    assert.ok(inst, "live declared parent → the daemon is not orphaned");
+    assert.equal(inst?.origin, "http://127.0.0.1:18788");
+});
+
+test("findLiveAttachableInstance: attachExternal bypasses the orphan gate (#6257)", async () => {
+    const inst = await findLiveAttachableInstance(
+        { host: "127.0.0.1", port: 0, passthrough: false, debug: false, lane: "pi" },
+        {
+            fetchHealthInfo: async () => ({ ok: true, watchdog: { armed: true, parentPid: 424242, watchers: [] } }),
+            readInstanceFile: () => recordedInstance({ origin: "http://127.0.0.1:18788", port: 18788, lane: "pi" }),
+            resolveAttachPolicy: () => "own-lane",
+            resolveAttachExternal: () => true,
+            scriptPath: FP_SCRIPT,
+            isPidAlive: (pid: number) => pid === process.pid,
+        },
+    );
+    assert.ok(inst, "the #1335 permissive opt-in stays fully permissive — orphan included");
+    assert.equal(inst?.origin, "http://127.0.0.1:18788");
+});
+
+test("ensureProxyRunning: orphaned same-lane holder on the pinned port is reaped (graceful shutdown) before spawn (#6257)", async () => {
+    const st = isoStateDir();
+    try {
+        // The repro from the issue: the host restarted, the surviving proxy's
+        // declared spawner is dead, no other watcher remains, and it still
+        // holds the lane's canonical port. The #6257 gate refuses to attach;
+        // reapOrphanedPredecessor must free the port (supervised graceful
+        // shutdown) so the spawn binds the canonical port instead of laddering
+        // to a sticky drift (#1660).
+        const O = liveRegistryInstance({ instanceId: "inst-6257-o", origin: "http://127.0.0.1:8787", port: 8787, lane: "pi" });
+        registerInstanceAndWarn(O, () => {});
+        // The orphan's listener (and its instance record) vanish once the
+        // graceful shutdown is accepted; afterwards the spawned child answers
+        // health on the freed port under its own pid.
+        let orphanAlive = true;
+        const orphanHealth = () => ({ ok: true, instanceId: "inst-6257-o", watchdog: { armed: true, parentPid: 424242, watchers: [] } });
+        let noReuseCalls = 0;
+        const shutdownCalls: string[] = [];
+        let spawnCalls = 0;
+        const handle = await ensureProxyRunning(
+            { host: "127.0.0.1", port: 8787, passthrough: false, debug: false, lane: "pi", strictPort: true },
+            {
+                spawnImpl: () => {
+                    spawnCalls++;
+                    return makeFakeChild(42470);
+                },
+                fetchImpl: async () => ({ ok: true }),
+                fetchHealthInfo: async (origin) =>
+                    origin.endsWith(":8787") && orphanAlive
+                        ? orphanHealth()
+                        : { ok: true, pid: 42470 },
+                // First call = the pre-shutdown re-probe (still orphaned); after
+                // the shutdown is accepted the listener closes → undefined.
+                fetchHealthInfoNoReuse: async (origin) => {
+                    noReuseCalls++;
+                    return noReuseCalls === 1 && origin.endsWith(":8787") && orphanAlive ? orphanHealth() : undefined;
+                },
+                requestInstanceShutdown: async (origin) => {
+                    shutdownCalls.push(origin);
+                    orphanAlive = false;
+                    return true;
+                },
+                readInstanceFile: () => (orphanAlive ? O : undefined),
+                scriptPath: FP_SCRIPT,
+                // #7156: graceful shutdown ends the mocked predecessor's life,
+                // not only its listener; no second writer may precede its exit.
+                isPidAlive: (pid: number) => pid === process.pid && orphanAlive,
+            },
+        );
+        assert.deepEqual(shutdownCalls, ["http://127.0.0.1:8787"], "the orphan's graceful shutdown is requested exactly once");
+        assert.ok(noReuseCalls >= 2, "the re-probe and the post-shutdown poll both ran on fresh connections");
+        assert.equal(spawnCalls, 1, "a fresh session-owned proxy is spawned after the reap");
+        assert.equal(handle.origin, "http://127.0.0.1:8787", "the client dials the freed canonical port");
+        assert.ok(handle.child, "the result is a spawned child, not an attach to the orphan");
+    } finally {
+        unregisterInstance("inst-6257-o");
+        st.restore();
+    }
+});
+
+test("ensureProxyRunning: orphan reap aborts when a live owner appears before the shutdown (#6257)", async () => {
+    const st = isoStateDir();
+    try {
+        // Discovery sees an orphan, but by the time the pre-shutdown re-probe
+        // runs a NEW owner has registered (watchers: [424243], alive) — the
+        // candidate is no longer orphaned. No shutdown may be requested. If its
+        // listener then closes while its pid survives, #7156 also forbids a
+        // second writer until the predecessor has actually exited.
+        const O = liveRegistryInstance({ instanceId: "inst-6257-o2", origin: "http://127.0.0.1:8787", port: 8787, lane: "pi" });
+        registerInstanceAndWarn(O, () => {});
+        const orphanHealth = () => ({ ok: true, instanceId: "inst-6257-o2", watchdog: { armed: true, parentPid: 424242, watchers: [] } });
+        const adoptedHealth = () => ({ ok: true, instanceId: "inst-6257-o2", watchdog: { armed: true, parentPid: 424242, watchers: [424243] } });
+        const shutdownCalls: string[] = [];
+        let spawnCalls = 0;
+        let spawned = false;
+        let freshReprobes = 0;
+        let clock = 0;
+        await assert.rejects(ensureProxyRunning(
+            { host: "127.0.0.1", port: 8787, passthrough: false, debug: false, lane: "pi", strictPort: true },
+            {
+                spawnImpl: () => {
+                    spawned = true;
+                    spawnCalls++;
+                    return makeFakeChild(42471);
+                },
+                fetchImpl: async () => ({ ok: true }),
+                // Discovery sees the orphan; the fresh pre-shutdown probe sees
+                // the live co-owner. The closed listener is not proof of pid
+                // death, so the second-writer gate must still refuse the spawn.
+                fetchHealthInfo: async (origin) =>
+                    origin.endsWith(":8787") && !spawned
+                        ? orphanHealth()
+                        : { ok: true, pid: 42471 },
+                fetchHealthInfoNoReuse: async () => {
+                    freshReprobes++;
+                    return adoptedHealth();
+                },
+                requestInstanceShutdown: async (origin) => {
+                    shutdownCalls.push(origin);
+                    return true;
+                },
+                readInstanceFile: () => undefined,
+                scriptPath: FP_SCRIPT,
+                isPidAlive: (pid: number) => pid === process.pid || pid === 424243,
+                isConnectable: async () => false,
+                now: () => clock,
+                sleep: async (ms) => { clock += ms; },
+            },
+        ), /refusing to spawn a second writer.*still draining/);
+        assert.ok(freshReprobes >= 1, "the pre-shutdown probe observes the newly registered live owner");
+        assert.deepEqual(shutdownCalls, [], "no shutdown may be requested once a live owner exists");
+        assert.equal(spawnCalls, 0, "a surviving predecessor must not be doubled by a second writer");
+        assert.equal(spawned, false, "the refusal happens before any child spawn");
+    } finally {
+        unregisterInstance("inst-6257-o2");
+        st.restore();
+    }
 });
 
 test("runLaunch: omitted ACP_PORT rides a lane-less user-zone daemon only when attachPolicy=global-fallback (#2877)", async () => {
@@ -4343,6 +4648,68 @@ test("parseHermesYaml: top-level base_url next to provider: is the stock config 
     assert.deepEqual(Object.keys(dup.providers).sort(), ["alpha"]);
 });
 
+test("parseHermesYaml: model: block nests the active endpoint (Hermes 0.23+, #7063)", () => {
+    // Hermes 0.23+ shape: no providers map — provider + endpoint nested under model:.
+    const modelOnly = parseHermesYaml([
+        "model:",
+        "  provider: Deepseek",
+        "  base_url: https://api.deepseek.com/v1",
+    ].join("\n"));
+    assert.equal(modelOnly.providers.Deepseek?.api, "https://api.deepseek.com/v1",
+        "model block base_url attributes to the model's provider");
+
+    // No provider in the block → synthetic "model" entry.
+    const unnamed = parseHermesYaml("model:\n  base_url: https://m.example.com/v1\n");
+    assert.equal(unnamed.providers["model"]?.api, "https://m.example.com/v1");
+
+    // A scalar `model: <name>` (bare model name) is not a block — the top-level
+    // base_url still answers, and no synthetic model entry appears.
+    const scalar = parseHermesYaml([
+        "model: deepseek-flash",
+        "provider: deepseek",
+        "base_url: https://api.deepseek.com/v1",
+    ].join("\n"));
+    assert.equal(scalar.providers.deepseek?.api, "https://api.deepseek.com/v1",
+        "scalar model: is not a block; top-level base_url attributes to provider");
+    assert.equal(scalar.providers["model"], undefined, "no synthetic model entry for a scalar");
+
+    // Coexists with a providers map: keep BOTH hosts routable (a missing entry = blind tunnel).
+    const mixed = parseHermesYaml([
+        "providers:",
+        "  beta:",
+        "    base_url: https://beta.example.com/v1",
+        "model:",
+        "  provider: deepseek",
+        "  base_url: https://api.deepseek.com/v1",
+    ].join("\n"));
+    assert.equal(mixed.providers.beta?.api, "https://beta.example.com/v1");
+    assert.equal(mixed.providers.deepseek?.api, "https://api.deepseek.com/v1",
+        "model block URL lands under the model's provider name");
+
+    // Model provider DOES have an entry with a different URL: never overwrite.
+    const both = parseHermesYaml([
+        "providers:",
+        "  deepseek:",
+        "    base_url: https://map.example.com/v1",
+        "model:",
+        "  provider: deepseek",
+        "  base_url: https://model.example.com/v1",
+    ].join("\n"));
+    assert.equal(both.providers.deepseek?.api, "https://map.example.com/v1", "existing entry survives");
+    assert.equal(both.providers["model"]?.api, "https://model.example.com/v1");
+
+    // Same URL in both shapes → deduped to one entry.
+    const dup = parseHermesYaml([
+        "providers:",
+        "  deepseek:",
+        "    base_url: https://same.example.com/v1",
+        "model:",
+        "  provider: deepseek",
+        "  base_url: https://same.example.com/v1",
+    ].join("\n"));
+    assert.deepEqual(Object.keys(dup.providers).sort(), ["deepseek"]);
+});
+
 test("parseHermesYaml: quoted endpoint values survive (new URL() rejects quotes)", () => {
     const q = parseHermesYaml([
         "providers:",
@@ -4535,7 +4902,7 @@ test("writeDshAcpPatch: writes insert overlay with file:// plugin URL into <home
         assert.ok(txt.startsWith("- insert:\n"));
         assert.match(txt, /^ {4}- id: bili-native\n {6}name: file:\/\/.+dsh-native\.js$/m);
         // #3662: the always-on gate entry mounts alongside bili-native in the URL lane too
-        assert.match(txt, /^ {4}- id: bili-compaction-gate\n {6}name: file:\/\/.+dsh-compaction-gate\.js$/m);
+        assert.match(txt, /^ {4}- id: bili-compaction-gate\n {6}name: file:\/\/.+dsh-gate\/index\.js$/m);
         assert.match(txt, /^- id: compaction-basic\n  config:\n    auto: false\n/m);
         assert.match(txt, /^- id: llm-deepseek\n  config:\n    retryPolicy:\n      mode: normal\n      retryableCodes: \[EMPTY_RESPONSE, RATE_LIMIT, SERVER, TIMEOUT, TRANSPORT, MALFORMED_RESPONSE\]\n/m);
         assert.match(txt, /^- id: llm-deepseek-account\n  config:\n    retryPolicy:\n      mode: normal\n      retryableCodes: \[EMPTY_RESPONSE, RATE_LIMIT, SERVER, TIMEOUT, TRANSPORT, MALFORMED_RESPONSE\]\n$/m);
@@ -4553,7 +4920,7 @@ test("writeDshAcpPatch: honors an explicit bare-specifier entry name (#1590)", (
         const txt = fs.readFileSync(file, "utf8");
         assert.match(txt, /^ {4}- id: bili-native\n {6}name: billion-context$/m);
         // #3662: the bare lane resolves the gate through the shim's subpath export
-        assert.match(txt, /^ {4}- id: bili-compaction-gate\n {6}name: billion-context\/dsh-compaction-gate$/m);
+        assert.match(txt, /^ {4}- id: bili-compaction-gate\n {6}name: billion-context-dsh-gate$/m);
         rmrf(`${dir}-bili`);
     } finally {
         rmrf(dir);
@@ -4575,24 +4942,39 @@ test("writeDshClientShimFiles + dshPluginEntry: resolvable shim yields the bare 
         fs.mkdirSync(home);
         const hostBundle = path.join(dir, "agent", "dsh-native.js");
         const clientBundle = path.join(dir, "agent", "dsh-native-client.js");
-        const gateBundle = path.join(dir, "agent", "dsh-compaction-gate.js");
+        const gateBundle = path.join(dir, "agent", "dsh-gate-index.js");
+        const bundlePatch = path.join(dir, "dsh.bundle.patch.yml");
         fs.mkdirSync(path.dirname(hostBundle), { recursive: true });
         fs.writeFileSync(hostBundle, "// host\n");
         fs.writeFileSync(clientBundle, "// client\n");
         fs.writeFileSync(gateBundle, "// gate\n");
+        fs.writeFileSync(bundlePatch, "- insert: []\n");
         const shimDir = path.join(home, "node_modules", "billion-context");
 
-        assert.equal(writeDshClientShimFiles(shimDir, hostBundle, clientBundle, "0.1.169", gateBundle), true);
+        assert.equal(writeDshClientShimFiles(shimDir, hostBundle, clientBundle, "0.1.169", bundlePatch), true);
         const shimPkg = JSON.parse(fs.readFileSync(path.join(shimDir, "package.json"), "utf8"));
         assert.equal(shimPkg.name, "billion-context");
-        // #3662: the bare lane resolves the gate entry through this subpath export
-        assert.deepEqual(shimPkg.exports, { ".": "./index.js", "./dsh": "./index.js", "./package.json": "./package.json", "./dsh/package.json": "./package.json", "./client": "./bundle.js", "./dsh-compaction-gate": "./gate.js" });
-        assert.equal(shimPkg.dsh.client.platform, "web");
+        // #4627: the host shim carries no gate export; its bundle declaration stays live.
+        assert.deepEqual(shimPkg.exports, { ".": "./index.js", "./dsh": "./index.js", "./package.json": "./package.json", "./dsh/package.json": "./package.json", "./client": "./bundle.js" });
+        assert.deepEqual(shimPkg.dsh, {
+            bundle: { patch: "./dsh.bundle.patch.yml" },
+            client: { platform: "web" },
+        });
         // The bundles are SYMLINKS into bili's live dist — an auto-update that
         // moves dist self-heals on the next launch without rewriting the shim.
         assert.equal(fs.realpathSync(path.join(shimDir, "index.js")), fs.realpathSync(hostBundle));
         assert.equal(fs.realpathSync(path.join(shimDir, "bundle.js")), fs.realpathSync(clientBundle));
-        assert.equal(fs.realpathSync(path.join(shimDir, "gate.js")), fs.realpathSync(gateBundle));
+        assert.equal(fs.realpathSync(path.join(shimDir, "dsh.bundle.patch.yml")), fs.realpathSync(bundlePatch));
+        // #4627: the gate rides its OWN sibling shim package with NO dsh.client
+        // declaration, resolvable through the same walk-up chain.
+        const gateShimDir = path.join(home, "node_modules", "billion-context-dsh-gate");
+        assert.equal(writeDshGateShimFiles(gateShimDir, gateBundle, "0.1.169"), true);
+        const gatePkg = JSON.parse(fs.readFileSync(path.join(gateShimDir, "package.json"), "utf8"));
+        assert.equal(gatePkg.name, "billion-context-dsh-gate");
+        assert.equal(gatePkg.version, "0.1.169");
+        assert.deepEqual(gatePkg.exports, { ".": "./index.js", "./package.json": "./package.json" });
+        assert.ok(!("dsh" in gatePkg), "the gate shim must declare no dsh.client (#4627)");
+        assert.equal(fs.realpathSync(path.join(gateShimDir, "index.js")), fs.realpathSync(gateBundle));
 
         // Resolvable from the home's walk-up chain, and the root import
         // lands on the host module itself ⇒ the bare entry.
@@ -4604,7 +4986,9 @@ test("writeDshClientShimFiles + dshPluginEntry: resolvable shim yields the bare 
         // unlisted subpath — omit "./package.json" here (as in the published pkg)
         // and the scanner swallows the throw, so the browser half never registers.
         const shimRequire = createRequire(path.join(home, "probe.cjs"));
-        assert.equal(shimRequire.resolve("billion-context/package.json"), path.join(shimDir, "package.json"));
+        assert.equal(fs.realpathSync(shimRequire.resolve("billion-context/package.json")), fs.realpathSync(path.join(shimDir, "package.json")));
+        // CJS resolve realpaths the final symlinked file — expect the bundle, not the shim path
+        assert.equal(shimRequire.resolve("billion-context-dsh-gate"), fs.realpathSync(gateBundle));
 
         // A shim whose root "." export points elsewhere (e.g. a real install
         // whose root is the CLI entry, not the dsh host half) must NOT claim
@@ -4615,7 +4999,7 @@ test("writeDshClientShimFiles + dshPluginEntry: resolvable shim yields the bare 
         const home2 = path.join(dir, ".dsh2");
         fs.mkdirSync(home2);
         const shimDir2 = path.join(home2, "node_modules", "billion-context");
-        assert.equal(writeDshClientShimFiles(shimDir2, hostBundle, clientBundle, "0.1.169"), true);
+        assert.equal(writeDshClientShimFiles(shimDir2, hostBundle, clientBundle, "0.1.169", bundlePatch), true);
         const pkg2 = path.join(shimDir2, "package.json");
         fs.writeFileSync(pkg2, JSON.stringify({ ...JSON.parse(fs.readFileSync(pkg2, "utf8")), exports: { ".": "./other.js" } }));
         fs.writeFileSync(path.join(shimDir2, "other.js"), "// not the host half\n");
@@ -4634,17 +5018,33 @@ test("writeDshClientShimFiles + dshPluginEntry: resolvable shim yields the bare 
         const other = path.join(dir, "nm", "billion-context");
         fs.mkdirSync(other, { recursive: true });
         fs.writeFileSync(path.join(other, "keep.txt"), "x");
-        assert.equal(writeDshClientShimFiles(other, path.join(dir, "missing.js"), clientBundle, "0.0.0"), false);
+        assert.equal(writeDshClientShimFiles(other, path.join(dir, "missing.js"), clientBundle, "0.0.0", bundlePatch), false);
         assert.equal(fs.readFileSync(path.join(other, "keep.txt"), "utf8"), "x");
 
-        // #3662: a missing gate bundle degrades to the pre-gate shim (no export,
-        // no dangling symlink) instead of failing the whole shim.
+        // #4627: the host shim never carries a gate export or a gate symlink.
         const other2 = path.join(dir, "nm2", "billion-context");
         fs.mkdirSync(other2, { recursive: true });
-        assert.equal(writeDshClientShimFiles(other2, hostBundle, clientBundle, "0.0.0", path.join(dir, "missing-gate.js")), true);
+        assert.equal(writeDshClientShimFiles(other2, hostBundle, clientBundle, "0.0.0", bundlePatch), true);
         const shimPkg3 = JSON.parse(fs.readFileSync(path.join(other2, "package.json"), "utf8"));
         assert.ok(!Object.hasOwn(shimPkg3.exports, "./dsh-compaction-gate"));
         assert.ok(!fs.existsSync(path.join(other2, "gate.js")));
+
+        // #7643: a missing bundle patch must not create a client-only shadow: dsh
+        // would resolve that copy first and reject the selected bundle as
+        // `not-bundle`. Leave the existing directory untouched instead.
+        const other3 = path.join(dir, "nm3", "billion-context");
+        fs.mkdirSync(other3, { recursive: true });
+        fs.writeFileSync(path.join(other3, "keep.txt"), "x");
+        assert.equal(writeDshClientShimFiles(other3, hostBundle, clientBundle, "0.0.0", path.join(dir, "missing-patch.yml")), false);
+        assert.equal(fs.readFileSync(path.join(other3, "keep.txt"), "utf8"), "x");
+
+        // #4627: a missing gate bundle writes no gate shim at all — nothing
+        // dangling, nothing clobbered.
+        const otherGate = path.join(dir, "nm2", "billion-context-dsh-gate");
+        fs.mkdirSync(otherGate, { recursive: true });
+        fs.writeFileSync(path.join(otherGate, "keep.txt"), "x");
+        assert.equal(writeDshGateShimFiles(otherGate, path.join(dir, "missing-gate.js"), "0.0.0"), false);
+        assert.equal(fs.readFileSync(path.join(otherGate, "keep.txt"), "utf8"), "x");
     } finally {
         rmrf(dir);
     }
@@ -4652,7 +5052,7 @@ test("writeDshClientShimFiles + dshPluginEntry: resolvable shim yields the bare 
 
 test("writeDshClientShim: stamps the real bili version into the shim package.json (#1590)", (t) => {
     const root = selfPackageRoot();
-    if (!fs.existsSync(path.join(root, "dist", "agent", "dsh-native.js")) || !fs.existsSync(path.join(root, "dist", "agent", "dsh-native-client.js")) || !fs.existsSync(path.join(root, "dist", "agent", "dsh-compaction-gate.js"))) {
+    if (!fs.existsSync(path.join(root, "dist", "agent", "dsh-native.js")) || !fs.existsSync(path.join(root, "dist", "agent", "dsh-native-client.js")) || !fs.existsSync(path.join(root, "dist", "agent", "dsh-gate", "index.js"))) {
         t.skip("needs a built dist (npm run build first)");
         return;
     }
@@ -4668,8 +5068,19 @@ test("writeDshClientShim: stamps the real bili version into the shim package.jso
         const shimPkg = JSON.parse(fs.readFileSync(path.join(home, "node_modules", "billion-context", "package.json"), "utf8"));
         const repoPkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
         assert.equal(shimPkg.version, repoPkg.version);
-        // #3662: the real-dist shim carries the gate subpath export for the bare lane
-        assert.equal(shimPkg.exports["./dsh-compaction-gate"], "./gate.js");
+        // The DSH_HOME shim shadows the profile copy during bundle resolution,
+        // so it must carry the same bundle declaration as the published package.
+        assert.deepEqual(shimPkg.dsh.bundle, { patch: "./dsh.bundle.patch.yml" });
+        assert.equal(
+            fs.realpathSync(path.join(home, "node_modules", "billion-context", "dsh.bundle.patch.yml")),
+            fs.realpathSync(path.join(root, "dsh.bundle.patch.yml")),
+        );
+        // #4627: the real-dist gate rides its own sibling shim package, version-stamped
+        // like the host shim and declaring no dsh.client.
+        const gatePkg = JSON.parse(fs.readFileSync(path.join(home, "node_modules", "billion-context-dsh-gate", "package.json"), "utf8"));
+        assert.equal(gatePkg.name, "billion-context-dsh-gate");
+        assert.equal(gatePkg.version, repoPkg.version);
+        assert.ok(!("dsh" in gatePkg), "the gate shim must declare no dsh.client (#4627)");
     } finally {
         rmrf(dir);
     }
@@ -4875,7 +5286,9 @@ test("runLaunch dsh: non-loopback upstreams ride proxy envs, loopback keeps the 
     fs.mkdirSync(path.dirname(hostFixture), { recursive: true });
     fs.writeFileSync(hostFixture, "// host\n");
     fs.writeFileSync(clientFixture, "// client\n");
-    assert.equal(writeDshClientShimFiles(path.join(`${dshHome}-bili`, "node_modules", "billion-context"), hostFixture, clientFixture, "0.1.169"), true);
+    const bundlePatchFixture = path.join(home, "dsh.bundle.patch.yml");
+    fs.writeFileSync(bundlePatchFixture, "- insert: []\n");
+    assert.equal(writeDshClientShimFiles(path.join(`${dshHome}-bili`, "node_modules", "billion-context"), hostFixture, clientFixture, "0.1.169", bundlePatchFixture), true);
     const fakeDsh = path.join(dshTree, "bin", process.platform === "win32" ? "fake-dsh.exe" : "fake-dsh");
     fs.writeFileSync(fakeDsh, "");
     process.env.BILI_CLIENT_BIN = fakeDsh;
@@ -4920,7 +5333,9 @@ test("runLaunch dsh: non-loopback upstreams ride proxy envs, loopback keeps the 
         const seenEnv = envSeen[0];
         const origin = seenEnv.BILLION_CONTEXT_PROXY;
         assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(String(origin)));
-        assert.equal(seenEnv.DEEPSEEK_BASE_URL, `${origin}/bili/https://api.deepseek.com`);
+        // #8111: dsh-llm-deepseek appends /v1/messages; its zero-config
+        // fallback must preserve the Anthropic-compatible /anthropic base.
+        assert.equal(seenEnv.DEEPSEEK_BASE_URL, `${origin}/bili/https://api.deepseek.com/anthropic`);
         // Session identity for the proxy: forces dsh's pi-ai stack to stamp
         // prompt_cache_key (the dsh session id) on every request.
         assert.equal(seenEnv.PI_CACHE_RETENTION, "long");
@@ -7855,6 +8270,80 @@ test("resolveClientCommand: antigravity/mcode honor the injectable platform para
     }
 });
 
+test("resolveClientCommand: antigravity-desktop probes standard desktop install paths (#4675)", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-agydesk-home-"));
+    const localAppData = fs.mkdtempSync(path.join(os.tmpdir(), "bili-agydesk-lad-"));
+    const programFiles = fs.mkdtempSync(path.join(os.tmpdir(), "bili-agydesk-pf-"));
+    const prevHome = process.env.HOME;
+    const prevUserProfile = process.env.USERPROFILE;
+    try {
+        process.env.HOME = home;
+        // os.homedir() reads USERPROFILE on win32, not HOME — seal it so the
+        // non-win32 expectations hold on every host (CI runs on Windows).
+        if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+        else process.env.USERPROFILE = home;
+        // win32: %LOCALAPPDATA%\Programs\antigravity\Antigravity.exe is preferred.
+        const winLocal = path.join(localAppData, "Programs", "antigravity", "Antigravity.exe");
+        fs.mkdirSync(path.dirname(winLocal), { recursive: true });
+        fs.writeFileSync(winLocal, "");
+        assert.deepEqual(
+            resolveClientCommand("antigravity", { PATH: "/nonexistent-dir-zzz", LOCALAPPDATA: localAppData, PROGRAMFILES: programFiles }, "win32", { desktop: true }),
+            { command: winLocal, prefixArgs: [] },
+        );
+        // win32: falls back to %PROGRAMFILES%\antigravity\Antigravity.exe when the
+        // LOCALAPPDATA candidate is absent (no LOCALAPPDATA in env → home fallback).
+        const winPf = path.join(programFiles, "antigravity", "Antigravity.exe");
+        fs.mkdirSync(path.dirname(winPf), { recursive: true });
+        fs.writeFileSync(winPf, "");
+        assert.deepEqual(
+            resolveClientCommand("antigravity", { PATH: "/nonexistent-dir-zzz", PROGRAMFILES: programFiles }, "win32", { desktop: true }),
+            { command: winPf, prefixArgs: [] },
+        );
+        // darwin: /Applications/Antigravity.app/Contents/MacOS/Antigravity (the
+        // bare first candidate is returned when the app is not installed).
+        // Expected value built with path.join (same as the #2260 test) so the
+        // host-independent platform injection holds on Windows runners too —
+        // the production darwin branch path.joins, which yields backslashes
+        // on a win32 host.
+        assert.deepEqual(
+            resolveClientCommand("antigravity", { PATH: "/nonexistent-dir-zzz" }, "darwin", { desktop: true }),
+            { command: path.join("/Applications", "Antigravity.app", "Contents", "MacOS", "Antigravity"), prefixArgs: [] },
+        );
+        // linux: /usr/bin/antigravity is the first candidate (returned when absent).
+        assert.deepEqual(
+            resolveClientCommand("antigravity", { PATH: "/nonexistent-dir-zzz" }, "linux", { desktop: true }),
+            { command: "/usr/bin/antigravity", prefixArgs: [] },
+        );
+        // linux: falls back to ~/.local/share/antigravity/antigravity when
+        // /usr/bin/antigravity is absent.
+        const linuxLocal = path.join(home, ".local", "share", "antigravity", "antigravity");
+        fs.mkdirSync(path.dirname(linuxLocal), { recursive: true });
+        fs.writeFileSync(linuxLocal, "");
+        assert.deepEqual(
+            resolveClientCommand("antigravity", { PATH: "/nonexistent-dir-zzz" }, "linux", { desktop: true }),
+            { command: linuxLocal, prefixArgs: [] },
+        );
+        // BILI_CLIENT_BIN (--bin) override still wins for the desktop lane.
+        assert.deepEqual(
+            resolveClientCommand("antigravity", { PATH: "/nonexistent-dir-zzz", BILI_CLIENT_BIN: "/custom/Antigravity" }, "win32", { desktop: true }),
+            { command: "/custom/Antigravity", prefixArgs: [] },
+        );
+        // the CLI lane is unchanged: without { desktop: true } it still resolves agy.
+        assert.deepEqual(
+            resolveClientCommand("antigravity", { PATH: "/nonexistent-dir-zzz", LOCALAPPDATA: localAppData }, "win32"),
+            { command: path.join(localAppData, "agy", "bin", "agy"), prefixArgs: [] },
+        );
+    } finally {
+        if (prevHome === undefined) delete process.env.HOME;
+        else process.env.HOME = prevHome;
+        if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+        else process.env.USERPROFILE = prevUserProfile;
+        rmrf(home);
+        rmrf(localAppData);
+        rmrf(programFiles);
+    }
+});
+
 test("runLaunch mcode: cert-MITM envs (combined CA on SSL_CERT_FILE + NODE_EXTRA_CA_CERTS), discovered host whitelist, model windows (#1050)", async () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-mcode-launch-"));
     const prevHome = process.env.HOME;
@@ -8231,13 +8720,13 @@ test("attach diagnostics record a fingerprint-mismatch skip (#1623)", async () =
 
 test("attach diagnostics record a lifecycle-gate refusal (#1623)", async () => {
     const diag: string[] = [];
-    // #1660: an unarmed instance WITHOUT a lane is a user-zone manual start
-    // and attaches by default — the refusal path needs a lane'd one.
+    // #1660/#4368: a token-less manual start attaches by default even WITH a
+    // declared lane — the refusal path needs a launched (token'd) one.
     const inst = await findLiveAttachableInstance(
         { host: "127.0.0.1", port: 0, passthrough: false, debug: false },
         {
             fetchHealthInfo: async () => ({ ok: true, instanceId: "inst-1" }),
-            readInstanceFile: () => recordedInstance({ lane: "zcode" }),
+            readInstanceFile: () => recordedInstance({ lane: "zcode", launchToken: "orphan-diag" }),
             attachDiag: (m) => diag.push(m),
             scriptPath: FP_SCRIPT,
         },
@@ -8279,14 +8768,22 @@ test("default attach diagnostics go to the log file, never the terminal (#3200)"
             },
         );
         assert.equal(inst, undefined, "incompatible candidate stays skipped");
-        assert.equal(stderrWrites.length, 0, `terminal got bytes: ${JSON.stringify(stderrWrites)}`);
+        // #8006: the per-poll info skip stays file-only (#3200), but the NEW
+        // one-shot actionable stale-instance warn rides the visible channel
+        // (failure-path console.error, like #5103 / gate refusals — #3404
+        // keeps those visible). Assert the two channels separately.
+        assert.ok(!stderrWrites.some((w) => w.includes("native-attach: skip")), "per-poll info stays file-only; terminal got: " + JSON.stringify(stderrWrites));
+        assert.ok(stderrWrites.some((w) => w.includes("different-build bili instance is still serving")), "the actionable stale warn is visible; terminal got: " + JSON.stringify(stderrWrites));
         const logFile = path.join(process.env.XDG_STATE_HOME!, "billion-context", "bili.log");
         const content = fs.readFileSync(logFile, "utf8");
         assert.ok(content.includes("native-attach: skip"), `log was: ${content}`);
         assert.ok(content.includes("code-fingerprint-mismatch"), `log was: ${content}`);
 
         // explicit debug: one controlled stderr copy, same head format as the
-        // legacy teeLog line, file record still written
+        // legacy teeLog line, file record still written. #8006: the actionable
+        // warn also fires on the visible channel (fresh bring-up), so reset the
+        // capture and assert the debug copy of the per-poll info separately.
+        stderrWrites.length = 0;
         const dbg = await findLiveAttachableInstance(
             { host: "127.0.0.1", port: 0, passthrough: false, debug: true },
             {
@@ -8296,9 +8793,10 @@ test("default attach diagnostics go to the log file, never the terminal (#3200)"
             },
         );
         assert.equal(dbg, undefined);
-        assert.equal(stderrWrites.length, 1, `debug stderr was: ${JSON.stringify(stderrWrites)}`);
-        assert.ok(stderrWrites[0]!.includes("code-fingerprint-mismatch"), stderrWrites[0]);
-        assert.ok(/^\d{4}-\d{2}-\d{2}T[\d:.]+ \[info\] \[v=\d+\.\d+\.\d+\] native-attach: skip /.test(stderrWrites[0]!), `head format: ${stderrWrites[0]}`);
+        assert.ok(stderrWrites.some((w) => w.includes("different-build bili instance is still serving")), "warn visible in debug too; stderr was: " + JSON.stringify(stderrWrites));
+        const dbgCopy = stderrWrites.find((w) => w.includes("native-attach: skip"));
+        assert.ok(dbgCopy, "debug copy of the per-poll info is visible; stderr was: " + JSON.stringify(stderrWrites));
+        assert.ok(/^\d{4}-\d{2}-\d{2}T[\d:.]+ \[info\] \[v=\d+\.\d+\.\d+\] native-attach: skip /.test(dbgCopy!), `head format: ${dbgCopy}`);
         const content2 = fs.readFileSync(logFile, "utf8");
         assert.equal(content2.split("code-fingerprint-mismatch").length - 1, 2, "one file line per run");
     } finally {
@@ -8357,7 +8855,12 @@ test("ensureProxyRunning non-debug: incompatible candidate skipped silently, rea
         );
         assert.equal(spawned, 1, "no attach target → fresh proxy spawned");
         assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(handle.origin), `origin: ${handle.origin}`);
-        assert.equal(stderrWrites.length, 0, `terminal got bytes: ${JSON.stringify(stderrWrites)}`);
+        // #8006: the per-poll info skip stays file-only (#3200), but the NEW
+        // one-shot actionable stale-instance warn rides the visible channel
+        // (failure-path console.error, like #5103 / gate refusals — #3404
+        // keeps those visible). Assert the two channels separately.
+        assert.ok(!stderrWrites.some((w) => w.includes("native-attach: skip")), "per-poll info stays file-only; terminal got: " + JSON.stringify(stderrWrites));
+        assert.ok(stderrWrites.some((w) => w.includes("different-build bili instance is still serving")), "the actionable stale warn is visible; terminal got: " + JSON.stringify(stderrWrites));
         const content = fs.readFileSync(path.join(process.env.XDG_STATE_HOME!, "billion-context", "bili.log"), "utf8");
         assert.ok(content.includes("native-attach: skip"), `log was: ${content}`);
         assert.ok(content.includes("code-fingerprint-mismatch"), `log was: ${content}`);
@@ -8506,11 +9009,11 @@ test("user-actionable gate refusal stays on the terminal — not hidden with the
             { host: "127.0.0.1", port: 0, passthrough: false, debug: false },
             {
                 fetchHealthInfo: async () => ({ ok: true, instanceId: "inst-1" }),
-                readInstanceFile: () => recordedInstance({ lane: "opencode" }),
+                readInstanceFile: () => recordedInstance({ lane: "opencode", launchToken: "orphan-term" }),
                 scriptPath: FP_SCRIPT,
             },
         );
-        assert.equal(inst, undefined, "unverifiable-watchdog lane instance is still refused");
+        assert.equal(inst, undefined, "unverifiable-watchdog launched lane instance is still refused");
         assert.ok(stderrWrites.some((m) => m.includes("refusing to attach")), `stderr was: ${JSON.stringify(stderrWrites)}`);
         assert.ok(stateLog(home).includes("refusing to attach"), "file record kept as well");
     });
@@ -8781,5 +9284,144 @@ test("ensureProxyRunning explicit debug: squatter diagnostic keeps one controlle
         } finally {
             restore();
         }
+    });
+});
+
+// ---------------------------------------------------------------------------
+// #5072: rotation + adoption gates flanking the stale-client terminal signal.
+// The signal itself (rejection text with every element) is pinned in
+// tests/issue5072-stale-client-restart-signal.test.ts; here the four boundary
+// decisions it sits between: rotation still requires a STRICTLY older holder,
+// adoption rides a same-build twin and NEVER adopts a fingerprint-mismatched
+// one (that mismatch is what makes the whole incident unrecoverable without a
+// host restart).
+test("#5072 rotation negative: an equal-version lane owner is never rotated out", async () => {
+    await withHomeSandbox(async () => {
+        const { writes, restore } = captureStderr();
+        let ticks = 0;
+        let shutdownCalls = 0;
+        try {
+            await assert.rejects(
+                ensureProxyRunning(
+                    { host: "127.0.0.1", port: 8787, passthrough: false, debug: false, lane: "pi" },
+                    {
+                        scriptPath: FP_SCRIPT,
+                        readInstanceFile: () => recordedInstance({ lane: "pi", codeFingerprint: "deadbeef" }),
+                        fetchHealthInfo: async () => ({ ok: true, instanceId: "inst-1", watchdog: { armed: true }, version: VERSION }),
+                        fetchDetailImpl: async () => ({ ok: false, detail: "ECONNREFUSED" }),
+                        spawnImpl: () => makeFastExitChild(1),
+                        now: () => ticks * 1000,
+                        sleep: async () => { ticks += 10; },
+                        registerWatcher: async () => "ok",
+                        requestInstanceShutdown: async () => { shutdownCalls++; return true; },
+                    },
+                ),
+                /proxy child exited before becoming healthy/,
+            );
+            assert.equal(shutdownCalls, 0, "equal version is not STRICTLY older — no shutdown request may go out");
+            assert.ok(writes.every((w) => !w.includes("rotating stale proxy")), `stderr: ${JSON.stringify(writes)}`);
+        } finally {
+            restore();
+        }
+    });
+});
+
+test("#5072 rotation positive: a strictly-older compatible lane owner IS rotated out before spawn", async () => {
+    await withHomeSandbox(async () => {
+        const { writes, restore } = captureStderr();
+        let ticks = 0;
+        let shutdownAsked = false;
+        let shutdownCalls = 0;
+        try {
+            await assert.rejects(
+                ensureProxyRunning(
+                    { host: "127.0.0.1", port: 8787, passthrough: false, debug: false, lane: "pi" },
+                    {
+                        scriptPath: FP_SCRIPT,
+                        readInstanceFile: () => recordedInstance({ lane: "pi", codeFingerprint: "deadbeef" }),
+                        fetchHealthInfo: async () => shutdownAsked ? undefined : { ok: true, instanceId: "inst-1", watchdog: { armed: true }, version: "0.0.1" },
+                        fetchDetailImpl: async () => ({ ok: false, detail: "ECONNREFUSED" }),
+                        spawnImpl: () => makeFastExitChild(1),
+                        now: () => ticks * 1000,
+                        sleep: async () => { ticks += 10; },
+                        registerWatcher: async () => "ok",
+                        requestInstanceShutdown: async (origin) => {
+                            shutdownCalls++;
+                            assert.equal(origin, "http://127.0.0.1:8787", "shutdown targets the stale holder");
+                            shutdownAsked = true;
+                            return true;
+                        },
+                    },
+                ),
+                /proxy child exited before becoming healthy/,
+            );
+            assert.equal(shutdownCalls, 1, "the older generation is shut down exactly once");
+            assert.ok(writes.some((w) => w.includes("rotating stale proxy")), `stderr had no rotation notice: ${JSON.stringify(writes)}`);
+        } finally {
+            restore();
+        }
+    });
+});
+
+test("#5072 adopt positive: a same-build lane twin missed by discovery is adopted after exit-3", async () => {
+    await withHomeSandbox(async () => {
+        const diag: string[] = [];
+        const holder = recordedInstance({ lane: "pi" });
+        let spawnCalls = 0;
+        const handle = await ensureProxyRunning(
+            // parentPid ≠ process.pid so attachTo's owner heartbeat stays off
+            // (no live timer/post in this hermetic test).
+            { host: "127.0.0.1", port: 8787, passthrough: false, debug: false, lane: "pi", parentPid: 42424 },
+            {
+                scriptPath: FP_SCRIPT,
+                readInstanceFile: () => undefined,   // discovery snapshot misses the late publisher
+                listAdoptCandidates: () => [holder], // registry gained it by bind time
+                isConnectable: async () => true,
+                fetchHealthInfo: async () => undefined,
+                fetchImpl: async () => ({ ok: false }),
+                spawnImpl: () => { spawnCalls++; return makeFastExitChild(3); },
+                registerWatcher: async () => "ok",
+                attachDiag: (m) => diag.push(m),
+            },
+        );
+        assert.equal(spawnCalls, 1, "spawn ran, lost the twin race, signaled exit 3");
+        assert.equal(handle.attached, true);
+        assert.equal(handle.origin, holder.origin, "the adopted twin serves this launch");
+        assert.ok(diag.some((m) => m.includes("adopting serving twin")), `diag: ${JSON.stringify(diag)}`);
+        assert.ok(diag.every((m) => !m.includes(STALE_CLIENT_RESTART_SIGNAL)), "a successful adoption carries no restart signal");
+    });
+});
+
+test("#5072 adopt negative: a fingerprint-mismatched holder is never adopted after exit-3", async () => {
+    await withHomeSandbox(async () => {
+        const diag: string[] = [];
+        const holder = recordedInstance({ lane: "pi", codeFingerprint: "deadbeef" });
+        let ticks = 0;
+        let thrown: unknown;
+        try {
+            await ensureProxyRunning(
+                { host: "127.0.0.1", port: 8787, passthrough: false, debug: false, lane: "pi", parentPid: 42424 },
+                {
+                    scriptPath: FP_SCRIPT,
+                    readInstanceFile: () => holder,
+                    listAdoptCandidates: () => [holder],
+                    isConnectable: async () => true,
+                    fetchHealthInfo: async () => undefined,
+                    fetchImpl: async () => ({ ok: false }),
+                    spawnImpl: () => makeFastExitChild(3),
+                    registerWatcher: async () => "refused",
+                    attachDiag: (m) => diag.push(m),
+                    now: () => ticks * 1000,
+                    sleep: async () => { ticks += 10; },
+                },
+            );
+            throw new Error("expected ensureProxyRunning to reject");
+        } catch (e) {
+            thrown = e;
+        }
+        const err = thrown instanceof Error ? thrown : new Error(String(thrown));
+        assert.match(err.message, /twin-collision signal/, "the child's exit-3 twin proof is preserved in the terminal error");
+        assert.ok(diag.every((m) => !m.includes("adopting serving twin")), `mismatched holder was adopted: ${JSON.stringify(diag)}`);
+        assert.ok(diag.some((m) => m.includes("serving-twin adoption failed verification")), `diag: ${JSON.stringify(diag)}`);
     });
 });

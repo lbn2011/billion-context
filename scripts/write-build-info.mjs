@@ -95,3 +95,25 @@ if (fs.existsSync(snapSrc)) {
 }
 
 console.log(`build-info: commit=${info.commit} builtAt=${info.builtAt} source=${source ? `git:${source.ref}` : "-"}`);
+
+// #4627: the compaction gate ships under its OWN package identity so dsh's
+// ClientModuleRegistry.reconcilePackage (>= 0.2.0-rc.x) sees one client
+// package per active Loader source. No dsh.client declaration on purpose —
+// it is a loader target, not a client platform.
+const gateDir = path.resolve(dir, "agent", "dsh-gate");
+if (!fs.existsSync(path.resolve(gateDir, "index.js"))) {
+    throw new Error("dist/agent/dsh-gate/index.js missing — tsup did not emit the gate bundle; refusing to ship a tarball that re-triggers #4627");
+}
+const biliVersion = JSON.parse(fs.readFileSync(path.resolve(root, "package.json"), "utf8")).version;
+fs.writeFileSync(
+    path.resolve(gateDir, "package.json"),
+    `${JSON.stringify({
+        name: "billion-context-dsh-gate",
+        version: biliVersion,
+        description: "dsh compaction gate for billion-context — standalone package identity on purpose (#4627); declares no dsh.client",
+        type: "module",
+        main: "./index.js",
+        exports: { ".": "./index.js", "./package.json": "./package.json" },
+    }, null, 2)}\n`,
+);
+console.log(`gate manifest: billion-context-dsh-gate@${biliVersion}`);

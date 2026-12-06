@@ -6,6 +6,7 @@ import type { Session } from "../src/session.ts";
 import { runCompressLoop, createResponsesAdapter } from "../src/loop/index.ts";
 import { buildCompressSystemPrompt } from "../src/compress-tool.ts";
 import { REPLAY_MAX_ATTEMPTS } from "../src/fetch-util.ts";
+import type { ResolvedKernelConfig } from "../src/compress-settings.ts";
 
 function makeCtx(messages: CoreMessage[] = []): {
     core: ReturnType<typeof createCore>;
@@ -18,12 +19,12 @@ function makeCtx(messages: CoreMessage[] = []): {
 } {
     return {
         core: createCore(),
-        config: defaultConfig(200000),
+        config: { ...defaultConfig(200000), minFoldBenefitTokens: 0 } as ResolvedKernelConfig,
         messages,
         session: {
             id: "issue1453-test",
             meta: {},
-            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, rangeRestores: 0 },
             metadata: {},
             state: createInitialState(),
             createdAt: Date.now(),
@@ -71,7 +72,7 @@ function textMsg(id: string, role: "user" | "assistant", text: string): CoreMess
     return { id, role, contentType: "text", text };
 }
 
-// Kernel default compress.minCompressRange is 5000 chars; ranges below that are
+// Kernel default compress.minCompressRange is 1250 tokens; ranges below that are
 // rejected with "content too small" and create NO block. Use big text so a real
 // active block is created.
 function bigText(n: number): string {

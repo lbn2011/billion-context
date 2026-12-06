@@ -33,7 +33,7 @@
 import { log as loggerLog } from "../logger.js";
 import { planIngest, planIngestDelta, planIngestReanchor, loadLegacyView, LegacyViewBuilder, appendBlockContents, mergeOrphanBlockContents, completeBlockContents, type LegacySessionLike } from "./ingest.ts";
 import type { CcrLedgerRow } from "./slim.ts";
-import { splitMediaContent } from "./identity.js";
+import { identityOfStoredContent, splitMediaContent } from "./identity.js";
 import { rebuildEgressKstateOverlay, type EgressBlockSnapshot } from "./egress-block.ts";
 import type { BlockView } from "../session.js";
 import { effectiveJsonWriterOff, egressPlaneGateOn, resolveStorageMode, resolveStorageWalJournalSizeLimit, unifiedSelectionIsSqlite, type StorageMode } from "../knobs.js";
@@ -46,7 +46,7 @@ import { sqliteCorruptionDetail } from "./sqlite-errors.ts";
 import { recordSidecarInstance, recordSidecarOpenFailure } from "./runtime-status.ts";
 import type { SqliteEngineName, SqliteEngineSource } from "./driver.ts";
 import type { MessageRow, BlockRow, SessionRow, RefRow, MessageRefContentRow, MessageIdContentRow } from "./store.js";
-import type { CoreMessage, MessageContentStore } from "acp-kernel";
+import type { CompressionBlock, CoreMessage, MessageContentStore } from "acp-kernel";
 
 // True once quick_check proved this process's index corrupt. such a boot is
 // alarm-only by design (files stay put; the operator repairs/moves them by
@@ -975,6 +975,7 @@ export class UnifiedShadow {
                 // getOrphanViews also unions any legacy column entries.
                 builder.addOrphanViews(store.getOrphanViews(id) ?? {});
                 builder.addStateFields(store.getStateFields(id) ?? {});
+                warnCorruptSkips(id, builder);
                 // The builder preserves every MERGE_STATE_FIELDS key; its
                 // generic state declaration only needs widening here.
                 const view = builder.finish();
@@ -1045,11 +1046,15 @@ export class UnifiedShadow {
                 }
                 if (fields.blockContents) {
                     const contents: NonNullable<ResidentFields["blockContents"]> = new Map();
+                    const corruptSkips: { table: "messages" | "blocks"; key: string; error: string }[] = [];
                     for (let offset = 0; ; offset += VIEW_READ_BATCH_SIZE) {
                         const page = store.getBlockContents(id, { limit: VIEW_READ_BATCH_SIZE, offset });
                         const blocks = Array.isArray(page) ? page : [];
-                        appendBlockContents(contents, blocks);
+                        appendBlockContents(contents, blocks, corruptSkips);
                         if (blocks.length < VIEW_READ_BATCH_SIZE) break;
+                    }
+                    if (corruptSkips.length > 0) {
+                        loggerLog("warn", `[storage] resident block contents degraded for ${id}: ${corruptSkips.length} unparseable row(s) skipped (${corruptSkips.map((s) => s.key).join(", ")})`);
                     }
                     mergeOrphanBlockContents(contents, JSON.stringify(store.getOrphanViews(id) ?? {}));
                     result.blockContents = contents;
@@ -1677,6 +1682,7 @@ export class UnifiedShadow {
                     // #6785 step 7: same orphan-journal union on the async leg.
                     builder.addOrphanViews(await reader.getOrphanViews(id) ?? {});
                     builder.addStateFields(await reader.getStateFields(id) ?? {});
+                    warnCorruptSkips(id, builder);
                     return builder.finish() as LegacySessionLike;
                 });
                 if (!loaded) return null;
@@ -1716,6 +1722,45 @@ export class UnifiedShadow {
         return this.viaAsync([], () => this.listSessionIds(), () => this.backend!.listSessionIds());
     }
 
+    listSubLanesAfterAsync(rawId: string, afterUpdatedAt: number): Promise<{ sessionId: string; updatedAt: number; blocks: number }[]> {
+        const prefix = `${rawId}|sub:`;
+        return this.viaAsync(
+            [],
+            () => (this.sync === null ? [] : this.sync.listSubLanesAfter(rawId, afterUpdatedAt)),
+            async () => {
+                const rows = await this.backend!.sessionSummaries();
+                return rows
+                    .filter((r) => r.sessionId.startsWith(prefix) && r.updatedAt > afterUpdatedAt)
+                    .sort((a, b) => b.updatedAt - a.updatedAt)
+                    .map((r) => ({ sessionId: r.sessionId, updatedAt: r.updatedAt, blocks: r.blocks }));
+            },
+        );
+    }
+
+    tailMessageIdentitiesAsync(sessionId: string, limit: number): Promise<{ msgId: string; identity: string }[]> {
+        return this.viaAsync(
+            [],
+            () => (this.sync === null ? [] : this.sync.tailMessageIdentities(sessionId, limit)),
+            async () => {
+                if (limit <= 0) return [];
+                const rows = (await this.backend!.getMessages(sessionId))
+                    .filter((r) => r.retiredAt === null && !r.msgId.startsWith("acp_summary_"));
+                return rows.slice(-limit).map((r) => ({
+                    msgId: r.msgId,
+                    identity: identityOfStoredContent(splitMediaContent(r.content).content),
+                }));
+            },
+        );
+    }
+
+    clearIngestWatermark(sessionId: string): void {
+        if (this.sync !== null) {
+            this.sync.clearIngestWatermark(sessionId);
+        } else if (this.backend !== null) {
+            void this.enqueue(() => this.backend!.clearIngestWatermark(sessionId)).catch(() => {});
+        }
+    }
+
     sessionSummariesAsync(): Promise<SessionSummaryRow[]> {
         return this.viaAsync([], () => this.sessionSummaries(), () => this.backend!.sessionSummaries());
     }
@@ -1738,6 +1783,15 @@ export class UnifiedShadow {
 
     sessionUpdatedAtAsync(sessionId: string): Promise<number | null> {
         return this.viaAsync(null, () => this.sessionUpdatedAt(sessionId), () => this.backend!.sessionUpdatedAt(sessionId));
+    }
+
+    /** #8212 lane-ownership probe for the legacy-fork-adopt gate: true when
+     *  the session has an "inc:"-prefixed session_ext key (the incremental
+     *  lane consumes its messages table positionally). Async backends have
+     *  no equivalent probe and report false (the gate is a safety net; the
+     *  sync SQLite path is the one that matters for cold-load adoption). */
+    isIncrementalLaneOwnedAsync(sessionId: string): Promise<boolean> {
+        return this.viaAsync(false, () => this.sync!.hasLaneExt(sessionId), async () => false);
     }
 
     sessionTipSeqAsync(sessionId: string): Promise<number> {
@@ -1818,17 +1872,21 @@ export class UnifiedShadow {
         });
     }
 
+    forkMessageRowsAsync(sessionId: string): Promise<{ seq: number; msgId: string; content: string }[]> {
+        return this.viaAsync([], () => this.sync!.getMessages(sessionId, { includeRetired: true }), () => this.backend!.getMessages(sessionId, { includeRetired: true }));
+    }
+
     /** Fork publication is strict: clone and initial state land together, or
      * nothing lands. Unlike shadow mirrors, an error cannot mean success. */
-    createForkAsync(parentId: string, child: LegacySessionLike): Promise<boolean> {
+    createForkAsync(parentId: string, child: LegacySessionLike, throughSeq?: number): Promise<boolean> {
         const initial = planIngest(child);
         if (this.sync !== null) {
-            const throughSeq = this.sync.lastLiveSeq(parentId);
-            return Promise.resolve(this.sync.cloneSessionRows(parentId, child.id, throughSeq ?? -1, initial));
+            const bound = throughSeq ?? this.sync.lastLiveSeq(parentId) ?? -1;
+            return Promise.resolve(this.sync.cloneSessionRows(parentId, child.id, bound, initial));
         }
         return this.enqueue(async () => {
-            const throughSeq = await this.backend!.lastLiveSeq(parentId);
-            return this.backend!.cloneSessionRows(parentId, child.id, throughSeq ?? -1, initial);
+            const bound = throughSeq ?? await this.backend!.lastLiveSeq(parentId) ?? -1;
+            return this.backend!.cloneSessionRows(parentId, child.id, bound, initial);
         });
     }
 
@@ -1899,8 +1957,28 @@ export class UnifiedShadow {
  *  silently dropped — the view shrank with no trace (legacy tail 缺行静默
  *  缩水). Make it loud: every load path reports the gap count. */
 function warnTailGaps(id: string, view: { tailGaps?: number }): void {
-    if ((view.tailGaps ?? 0) > 0) {
-        loggerLog("warn", `[storage] ${view.tailGaps} tail pointer(s) for ${id} reference missing rows — view is shorter than the recorded tail (#4390)`);
+    const gaps = view.tailGaps ?? 0;
+    if (gaps > 0) {
+        tailGapSink(id, gaps);
+    }
+}
+
+/** #7335: poison-row isolation report — unparseable rows the builder skipped
+ *  so a single corrupt row cannot abort the whole load (previously one bad
+ *  row threw out of finish(), the session was rebuilt from scratch and every
+ *  block and ref was discarded). */
+function warnCorruptSkips(
+    id: string,
+    builder: { skippedCorruptRows: { table: string; key: string; error: string }[] },
+): void {
+    const rows = builder.skippedCorruptRows;
+    if (rows.length > 0) {
+        loggerLog(
+            "warn",
+            `[storage] unified view degraded for ${id}: ${rows.length} unparseable row(s) skipped (${rows
+                .map((r) => `${r.table} ${r.key}: ${r.error}`)
+                .join("; ")}); the session loaded without them (#7335)`,
+        );
     }
 }
 
@@ -1975,11 +2053,28 @@ class BatchedViewVerification {
 
     addBlocks(rows: BlockRow[]): void {
         for (const row of rows) {
-            const payload = JSON.parse(row.payloadJson);
+            let payload: CompressionBlock;
+            try {
+                payload = JSON.parse(row.payloadJson);
+            } catch {
+                // #7335: a poisoned block row must not abort the whole save —
+                // mark drift so the comparison surfaces it loudly, and keep
+                // positional alignment for the slots that follow.
+                this.changed("state");
+                this.blockCount++;
+                continue;
+            }
             if (payload?.active === true) this.activeBlocks++;
             if (this.blockCount >= this.legacy.state.blocks.length || shadowDigest(payload) !== shadowDigest(this.legacy.state.blocks[this.blockCount])) this.changed("state");
             this.blockCount++;
-            this.compareContents(row.blockId, { one: row.one === null ? null : JSON.parse(row.one), full: JSON.parse(row.summary) });
+            try {
+                this.compareContents(row.blockId, { one: row.one === null ? null : JSON.parse(row.one), full: JSON.parse(row.summary) });
+            } catch {
+                // #7335: poisoned summary/one CAS row — the block slot above
+                // already compared; the unreadable text is drift, not a crash.
+                this.changed("blockContents");
+                this.remainingContents.delete(row.blockId);
+            }
             // A current block wins over an identically named journal entry.
             this.orphans.delete(row.blockId);
         }
@@ -1987,7 +2082,17 @@ class BatchedViewVerification {
 
     addMessages(rows: MessageRow[]): void {
         for (const row of rows) {
-            const raw = JSON.parse(row.content);
+            let raw: unknown;
+            try {
+                raw = JSON.parse(row.content);
+            } catch {
+                // #7335: a poisoned row must not abort the whole save — the
+                // verify-sample throw retried on every subsequent save until
+                // the store was cleaned. Skip it and mark drift so the
+                // comparison surfaces the disagreement loudly instead.
+                this.changed("messages");
+                continue;
+            }
             this.messages.set(row.seq, { sig: messageSignature(raw), raw });
         }
     }
@@ -2209,4 +2314,42 @@ export function formatDriftDiagnostics(d: DriftDiagnostics): string {
         parts.push(`tail slot ${index}: expect ${ex.id}/${ex.role} len=${ex.length} sha=${ex.sha8}, got ${go.id}/${go.role} len=${go.length} sha=${go.sha8}${fields ? `; fields: ${fields.join(",")}` : ""}`);
     }
     return " [" + parts.join("; ") + "]";
+}
+
+
+export async function withTailGapSummary<T>(fn: () => T | Promise<T>): Promise<T> {
+    const collected = new Map<string, number>();
+    const prev = tailGapSink;
+    tailGapSink = (id, gaps) => {
+        collected.set(id, (collected.get(id) ?? 0) + gaps);
+    };
+    try {
+        return await fn();
+    } finally {
+        tailGapSink = prev;
+        if (collected.size > 0) {
+            const total = [...collected.values()].reduce((a, b) => a + b, 0);
+            loggerLog("warn", `[storage] ${collected.size} session(s) with ${total} tail pointer(s) referencing missing rows — view is shorter than the recorded tail (#4390)`);
+        }
+    }
+}
+
+/** Test seam: route one tail-gap observation through the active sink (the
+ *  exact path every load/verify call site uses) so the collect-vs-log switch
+ *  is testable without standing up a full store. */
+
+
+// integration/final: restored from the merged branch that owned it.
+type TailGapSink = (id: string, gaps: number) => void;
+
+const LOG_TAIL_GAP: TailGapSink = (id, gaps) => {
+    loggerLog("warn", `[storage] ${gaps} tail pointer(s) for ${id} reference missing rows — view is shorter than the recorded tail (#4390)`);
+};
+
+let tailGapSink: TailGapSink = LOG_TAIL_GAP;
+
+
+// integration/final: restored from the merged branch that owned it.
+export function reportTailGapsForTests(id: string, gaps: number): void {
+    warnTailGaps(id, { tailGaps: gaps });
 }

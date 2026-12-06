@@ -273,6 +273,19 @@ export interface RulesConfig {
   maxRuleChars?: number;
 }
 
+export interface CrushStrategyConfig {
+  enabled?: boolean;
+  excludeTools?: string[];
+}
+
+export interface CrushConfig {
+  enabled: boolean;
+  /** Minimum fraction of tokens saved for a crush to be accepted. */
+  minReduction: number;
+  /** Per-plugin overrides, keyed by plugin id. */
+  strategies?: Record<string, CrushStrategyConfig>;
+}
+
 export interface CcrConfig {
   enabled: boolean;
   /** Model-facing retrieve tool name (adapters may rename, e.g. acp_retrieve). */
@@ -289,6 +302,7 @@ export interface CcrConfig {
    *  4000 (RETRIEVE_INLINE_TOKENS_DEFAULT). */
   retrieveInlineTokens?: number;
 }
+
 
 export interface CompressionState {
   blocks: CompressionBlock[];
@@ -552,8 +566,9 @@ export interface CompressValidationConfig {
 export interface Config {
   tiers: TierConfig;
   nudge: NudgeConfig;
-  // young→old promotion after N survivals (drives merge-blocks). Age-based
-  // deactivation is GONE — blocks are never dropped for being old.
+  // young→old promotion after N survivals (drives a display-only generation
+  // label: written once in advanceSurvival, read only by the status report).
+  // Age-based deactivation is GONE — blocks are never dropped for being old.
   promotionThreshold: number;
   truncate: TruncateConfig;
   compress: CompressValidationConfig;
@@ -636,9 +651,25 @@ export interface Config {
   blockOps?: BlockOpsConfig;
   /** Persistent acp_rule reminders (see rules.ts). Absent/disabled = feature off. */
   rules?: RulesConfig;
+  /** Deterministic tool-result compression, tier 1 of the absorb gate (see crush.ts). Requires absorb enabled. */
+  crush?: Partial<CrushConfig>;
   /** Lossless content-cached retrieval for oversized tool results (see ccr.ts). Absent/disabled = feature off. */
   ccr?: CcrConfig;
   messageFilters?: import("./filter/types.js").MessageFiltersConfig;
+  /** #4593: per-turn retention window (kernel-only; see turn-retention.ts). */
+  preserveRecentTurns?: number;
+  /** #4593: hard-protect user messages from folding. */
+  protectUserMessages?: boolean;
+  /** #8153: opt-in deterministic anchor sidecar for folded blocks. */
+  anchorSidecar?: AnchorSidecarConfig;
+}
+
+export interface AnchorSidecarConfig {
+  enabled: boolean;
+  /** Maximum anchors emitted per block (default 16). */
+  maxAnchors?: number;
+  /** Maximum characters for the appended ANCHORS section (default 1200). */
+  maxSectionChars?: number;
 }
 
 export type CompressMode = "range" | "message";

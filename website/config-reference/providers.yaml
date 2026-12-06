@@ -41,6 +41,13 @@ entries:
     desc_en: "Marks free-quota billing for this model in the economics ledger."
     desc_zh: "在经济学账本中标记该模型为免费额度计费。"
     desc_ja: "エコノミクス台帳において、このモデルの無料クォータ課金をマークする。"
+  - key: models.strictReasoningEcho
+    type: boolean
+    default: "unset (provider-level, then static detection)"
+    group: providers
+    desc_en: "Per-model strict-echo opt in/out (#5257, deepest tier): false stops bili from injecting the blank reasoning_content echo for THIS model even when its id matches /deepseek/i (gateways like Mistral reject the field with 422); true forces the echo. Wins over the provider-level entry, loses to the session's learned flag."
+    desc_zh: "逐模型 strict-echo 开关（#5257，最深层）：false 表示即使该模型 id 匹配 /deepseek/i 也不注入空白 reasoning_content（Mistral 等网关会以 422 拒绝该字段）；true 强制注入。优先于 provider 级设置，但让位于会话学习到的标志。"
+    desc_ja: "モデルごとの strict-echo の opt in/out（#5257、最深层）: false はモデル ID が /deepseek/i に一致しても空の reasoning_content 注入を止めます（Mistral 系のゲートウェイは 422 で拒否）。true は強制。プロバイダ単位より優先、学習フラグには譲る。"
   - key: proxy
     type: "string (\"\" = explicit direct)"
     default: "unset"
@@ -118,6 +125,17 @@ entries:
     desc_ja: "セッション状態なしのルートスコープのバイト単位リレー — 不正防止アップストリーム向け。"
     site_en: "Route-scoped byte-for-byte relay with no session state — for anti-fraud upstreams."
     site_zh: "路由级逐字节透传、无会话状态——面向反作弊上游。"
+  - key: renderNone
+    type: boolean
+    default: "unset (follows diagnostics.renderNone)"
+    group: providers
+    id: cr.rn
+    render: route-row
+    desc_en: "Route-scoped render tags: true renders no ACP tags into this route's history, false forces them on (#2483)."
+    desc_zh: "路由级渲染标记：true 时本路由历史不渲染 ACP 标签，false 强制开启（#2483）。"
+    desc_ja: "ルートスコープのレンダータグ：true でこのルートの履歴に ACP タグを描画せず、false で強制的に有効化（#2483）。"
+    site_en: "Route-scoped render tags (#2483): true renders no ACP tags into this route's history — for stateful claude-code relays such as magpie, which validate the echoed history against their own transcript — false forces them on; unset follows diagnostics.renderNone. ACP_RENDER_NONE still wins."
+    site_zh: "路由级渲染标记（#2483）：true 时本路由历史不渲染 ACP 标签——面向 magpie 这类会把回传历史与自身 transcript 比对的有状态 claude-code 中继；false 强制开启；不设则跟随 diagnostics.renderNone。ACP_RENDER_NONE 仍然优先。"
   - key: imageBilling
     type: "\"auto\" | \"pixels\" | \"bytes\""
     default: "auto (→ pixels)"
@@ -195,6 +213,28 @@ entries:
     desc_ja: "ルート単位の k̂ 較正ポリシー (#3211)：使用量レポートが膨張するルートに対するオプトアウトまたはクランプ；[Route-level k̂ calibration policy](#route-level-k-calibration-policy) を参照。"
     site_en: "Per-route k̂ calibration policy (#3211): `disabled` suppresses the learned factor on this route; `max` clamps it (0 < max ≤ 4). Applied at publication time — the learned ring stays raw."
     site_zh: "按路由的 k̂ 校准策略（#3211）：`disabled` 在该线路禁用学习系数；`max` 钳制学习系数（0 < max ≤ 4）。作用于发布环节——学习环保持原始值。"
+  - key: firstContentTimeoutMs
+    type: number
+    default: "unset (→ global, else 720000 builtin)"
+    group: providers
+    id: cr.fcdeadline
+    render: route-row
+    desc_en: "Per-route model-content deadline, phase 1 (#3254): max ms without model content from response start before bili aborts the stalled upstream and ends the turn in-band. On by default via the built-in (unset falls through to global then the 720000 builtin); set here to override per route, or 0 to disable for this route. Also settable per model under models[<m>]; cascade model > route > global network.*, explicit 0 wins at its level. Once the route has ≥8 healthy attempts the resolved value becomes a ceiling and the effective deadline tightens to clamp(3 × p95 of this route's recent healthy first-content durations, 120s, that resolved ceiling); stalled/killed attempts are never sampled. File-only (no env)."
+    desc_zh: "按线路的模型内容期限，阶段一（#3254）：响应开始后无模型内容的上限毫秒数；超时则中止卡死上游并以带内错误结束回合。通过内置值默认开启（缺省落到 global 再到内置 720000）；在此按线路覆盖，或设 0 对该线路关闭。也可在 models[<m>] 按模型设置；级联 model > route > global network.*，显式 0 在所在层生效。线路积累 ≥8 次健康尝试后，解析值转为上限，有效期限收紧为 clamp(该线路近期健康首内容耗时的 3 × p95, 120s, 该解析上限)；卡死或被中止的尝试从不采样。仅配置文件可设（无 env）。"
+    desc_ja: "ルート単位のモデルコンテンツ期限、フェーズ 1 (#3254)：応答開始後にモデルコンテンツなしで許容される最大ミリ秒数。期限を超えると停滞した上流を中止し、帯域内エラーでターンを終了する。未設定は global、次に組み込みの 720000 へフォールバックして既定で有効；ここでルート単位に上書きでき、0 はこのルートで無効化する。models[<m>] でモデル単位にも指定でき、model > route > global network.* の順で解決し、その階層の明示的な 0 が優先される。健全な試行が 8 回以上のルートでは、解決値を上限として最近の初回コンテンツ時間の 3 × p95（下限 120 秒）へ調整する。停滞または中止された試行はサンプルに含めない。設定ファイルのみで指定する。"
+    site_en: "Model-content deadline, phase 1 (#3254), per route and per model (`models[<m>]`); on expiry bili aborts the stalled upstream stream and ends the turn with one clean in-band error — no internal refetch. On by default via the built-in (unset → global → 720000 builtin); explicit 0 disables for this route. Cascade model > route > global `network.*`; once warmed (≥8 healthy attempts) the resolved value acts as a ceiling tightened toward the route's measured first-content pace (clamp 3×p95, floor 120s, capped at the resolved value); file-only."
+    site_zh: "模型内容期限，阶段一（#3254），按线路与按模型（`models[<m>]`）；到期则中止卡死的上游流并以一条干净的带内错误结束回合——不做内部盲重取。通过内置值默认开启（缺省 → global → 内置 720000）；显式 0 对该线路关闭。级联 model > route > global `network.*`；线路预热后（≥8 次健康尝试）解析值转为上限，向该线路实测首内容水位收紧（clamp 3×p95，下限 120s，上限为解析值）；仅文件可设。"
+  - key: contentGapTimeoutMs
+    type: number
+    default: "unset (inherits firstContentTimeoutMs)"
+    group: providers
+    id: cr.gapdeadline
+    render: route-row
+    desc_en: "Per-route model-content deadline, phase 2 (#3254): max ms between consecutive model-content events after the first arrived; re-armed on every content event. Absent inherits the resolved firstContentTimeoutMs; explicit 0 disables the gap phase only. Same cascade, same route-adaptive ceiling (its own inter-content-gap samples) and file-only rationale as firstContentTimeoutMs."
+    desc_zh: "按线路的模型内容期限，阶段二（#3254）：首个内容之后相邻模型内容事件间的上限毫秒数，逐事件重新计时。缺省继承解析后的 firstContentTimeoutMs；显式 0 仅禁用阶段二。级联、线路自适应上限（用自己的内容间隔样本）与仅文件可设的理由同 firstContentTimeoutMs。"
+    desc_ja: "ルート単位のモデルコンテンツ期限、フェーズ 2 (#3254)：最初のコンテンツ到着後、連続するモデルコンテンツイベント間に許容される最大ミリ秒数。イベントごとにタイマーを再設定する。未設定は解決済みの firstContentTimeoutMs を継承し、明示的な 0 はフェーズ 2 のみを無効化する。model > route > global のカスケード、ルート適応上限（独自のコンテンツ間隔サンプル）、設定ファイルのみという理由は firstContentTimeoutMs と同じ。"
+    site_en: "Model-content deadline, phase 2 (#3254), per route and per model (`models[<m>]`); bounds silence between content events after the first arrived (pings/comments never count); absent inherits the resolved `firstContentTimeoutMs`; same route-adaptive ceiling as `firstContentTimeoutMs`. File-only."
+    site_zh: "模型内容期限，阶段二（#3254），按线路与按模型（`models[<m>]`）；约束首个内容之后相邻内容事件间的静默（ping/注释不算内容）；缺省继承解析后的 `firstContentTimeoutMs`；线路自适应上限同 `firstContentTimeoutMs`。仅文件可设。"
   - key: compactionOptIn
     type: boolean
     default: "false"
@@ -207,3 +247,10 @@ entries:
     desc_ja: "名前付きエントリのみ：非 http(s)-baseUrl のプロバイダーを compaction 所有権にオプトイン（pi/omp レーン）；環境変数 BILI_NON_HTTP_PROVIDERS と union します。"
     site_en: "Named entries only: opt a non-http(s)-baseUrl provider into compaction ownership (pi/omp lanes); unions with env BILI_NON_HTTP_PROVIDERS."
     site_zh: "仅命名条目：把非 http(s) baseUrl 供应商纳入压缩所有权（pi/omp 车道）；与 env BILI_NON_HTTP_PROVIDERS 取并集。"
+  - key: strictReasoningEcho
+    type: boolean
+    default: "unset (static /deepseek/ detection + learned flag)"
+    group: providers
+    desc_en: "Per-provider strict-echo opt in/out (#5257): false stops bili from injecting the blank reasoning_content echo on this route even when the model id matches /deepseek/i (for gateways like Mistral whose schema rejects the field with 422); true forces the echo. Loses to a per-model entry and to the session's learned flag."
+    desc_zh: "逐 provider 的 strict-echo 开关（#5257）：false 表示即使模型 id 匹配 /deepseek/i 也不在该路由注入空白 reasoning_content（针对 Mistral 等以 422 拒绝该字段的网关）；true 强制注入。让位于逐模型条目与会话学习到的标志。"
+    desc_ja: "プロバイダ単位の strict-echo の opt in/out（#5257）: false はモデル ID が /deepseek/i に一致してもこのルートの空の reasoning_content 注入を止めます（422 で拒否する Mistral 系ゲートウェイ向け）。true は強制。モデル単位エントリと学習フラグには譲る。"

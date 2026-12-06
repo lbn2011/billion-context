@@ -2,12 +2,30 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { mkdtempSync, mkdirSync } from "node:fs";
 import type { Config, CoreMessage } from "acp-kernel";
 import { createCore, createInitialState, assignRefs, emptyRefMap, defaultConfig } from "acp-kernel";
 import type { Session } from "../src/session.ts";
 import { runCompressLoop, createResponsesAdapter, createAnthropicAdapter } from "../src/loop/index.ts";
 import { buildCompressSystemPrompt } from "../src/compress-tool.ts";
 import { REPLAY_MAX_ATTEMPTS } from "../src/fetch-util.ts";
+import type { ResolvedKernelConfig } from "../src/compress-settings.ts";
+
+// Test isolation: every test in this file shares the session id
+// "loop-compress-test". Without a private sessions dir, the unified store
+// (index.db) accumulates rows for that id across runs; on the NEXT run the
+// debounced save's stale-snapshot guard sees the foreign (previous-process)
+// record as strictly newer and convergeToDisk swaps the test's fresh state
+// for it — the compress tool then no-ops on the already-covered range and
+// six assertions fail non-deterministically (fresh CI runners pass).
+const ISOLATE_ENV_KEYS = ["BILI_SESSIONS_DIR", "BILI_CONFIG_FILE", "XDG_CACHE_HOME", "XDG_STATE_HOME", "BILI_STORAGE_UNIFIED", "BILI_ENCRYPTION_KEY"] as const;
+const ISOLATE_BASE = mkdtempSync(join(tmpdir(), "loop-compress-test-"));
+for (const k of ISOLATE_ENV_KEYS) delete process.env[k];
+process.env.BILI_SESSIONS_DIR = join(ISOLATE_BASE, "sessions");
+mkdirSync(process.env.BILI_SESSIONS_DIR);
+process.env.BILI_CONFIG_FILE = join(ISOLATE_BASE, "absent-config.json");
+process.env.XDG_CACHE_HOME = join(ISOLATE_BASE, "cache");
+process.env.XDG_STATE_HOME = join(ISOLATE_BASE, "state");
 
 function makeCtx(messages: CoreMessage[] = []): {
     core: ReturnType<typeof createCore>;
@@ -22,12 +40,12 @@ function makeCtx(messages: CoreMessage[] = []): {
 } {
     return {
         core: createCore(),
-        config: defaultConfig(200000),
+        config: { ...defaultConfig(200000), minFoldBenefitTokens: 0 } as ResolvedKernelConfig,
         messages,
         session: {
             id: "loop-compress-test",
             meta: {},
-            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0 , compressCreditTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0 , compressCreditTokens: 0, rangeRestores: 0 },
             pendingRetrievals: [],
             metadata: {},
             state: createInitialState(),
@@ -92,7 +110,7 @@ test("successful compress keeps every message in a large refreshed history", asy
 
 test("successful compress accepts a refresh hook returning its current view", async () => {
     const ctx = withRefs(makeCtx(Array.from({ length: 7 }, (_, i) =>
-        textMsg(`raw_${i}`, i % 2 === 0 ? "user" : "assistant", `identity history ${i} ${bigText(5000)}`),
+        textMsg(`raw_${i}`, i % 2 === 0 ? "user" : "assistant", `identity history ${i} ${bigText(10000)}`),
     )));
     let refreshCalls = 0;
     ctx.refreshFolded = (current) => { refreshCalls++; return current; };
@@ -221,7 +239,7 @@ function textMsg(id: string, role: "user" | "assistant", text: string): CoreMess
     return { id, role, contentType: "text", text };
 }
 
-// Kernel default compress.minCompressRange is 5000 chars; ranges below that are
+// Kernel default compress.minCompressRange is 1250 tokens; ranges below that are
 // rejected with "content too small" and create NO block. Use big text so a real
 // active block is created.
 function bigText(n: number): string {
@@ -333,13 +351,13 @@ test("loop #6: philosophy systemPrompt is transient — appears in the ONE re-re
 test("loop #7: successful compress (real block) → re-request fires (model continues; one-compress guard prevents a second mutate)", async () => {
     // 7 messages: kernel protects the last 5, so m00001/m00002 are compressible.
     const ctx = withRefs(makeCtx([
-        textMsg("raw_1", "user", bigText(5000)),
-        textMsg("raw_2", "assistant", bigText(5000)),
-        textMsg("raw_3", "user", bigText(5000)),
-        textMsg("raw_4", "assistant", bigText(5000)),
-        textMsg("raw_5", "user", bigText(5000)),
-        textMsg("raw_6", "assistant", bigText(5000)),
-        textMsg("raw_7", "user", bigText(5000)),
+        textMsg("raw_1", "user", bigText(10000)),
+        textMsg("raw_2", "assistant", bigText(10000)),
+        textMsg("raw_3", "user", bigText(10000)),
+        textMsg("raw_4", "assistant", bigText(10000)),
+        textMsg("raw_5", "user", bigText(10000)),
+        textMsg("raw_6", "assistant", bigText(10000)),
+        textMsg("raw_7", "user", bigText(10000)),
     ]));
     const compressArgs = JSON.stringify({ content: [{ startId: "m00001", endId: "m00002", summary: "PAIR-SUMMARY-PAYLOAD-THAT-IS-LONG-ENOUGH-FOR-THE-KERNEL-MIN-LENGTH-CHECK" }] });
     const round1 = [
@@ -368,13 +386,13 @@ test("loop external summary: streaming compress uses the configured model and cr
     const previousKey = process.env.E2E_SUMMARY_KEY;
     const originalFetch = globalThis.fetch;
     const ctx = withRefs(makeCtx([
-        textMsg("raw_1", "user", bigText(5000)),
-        textMsg("raw_2", "assistant", bigText(5000)),
-        textMsg("raw_3", "user", bigText(5000)),
-        textMsg("raw_4", "assistant", bigText(5000)),
-        textMsg("raw_5", "user", bigText(5000)),
-        textMsg("raw_6", "assistant", bigText(5000)),
-        textMsg("raw_7", "user", bigText(5000)),
+        textMsg("raw_1", "user", bigText(10000)),
+        textMsg("raw_2", "assistant", bigText(10000)),
+        textMsg("raw_3", "user", bigText(10000)),
+        textMsg("raw_4", "assistant", bigText(10000)),
+        textMsg("raw_5", "user", bigText(10000)),
+        textMsg("raw_6", "assistant", bigText(10000)),
+        textMsg("raw_7", "user", bigText(10000)),
     ]));
     const summary = "Dedicated summary: preserve src/example.ts:27 and the pending test task.".repeat(3);
     const round1 = [
@@ -702,13 +720,48 @@ test("loop #10 (S3): upstream 500 mid-loop terminates cleanly (timer cleared, no
 // compress fold (host refreshFolded hook), not the stale pre-compress view.
 // The stale view is what made the model stop: it was told "~N tokens saved"
 // while staring at the identical context it had just compressed.
+test("loop: content rejection after committed compression preserves error identity and the committed block", async () => {
+    const ctx = withRefs(makeCtx([
+        textMsg("raw_1", "user", bigText(5000)),
+        textMsg("raw_2", "assistant", bigText(5000)),
+        textMsg("raw_3", "user", bigText(5000)),
+        textMsg("raw_4", "assistant", bigText(5000)),
+        textMsg("raw_5", "user", bigText(5000)),
+        textMsg("raw_6", "assistant", bigText(5000)),
+        textMsg("raw_7", "user", bigText(5000)),
+    ]));
+    const summary = "Synthetic migration task: continue the authorized implementation; earlier analysis is complete.";
+    const args = JSON.stringify({ content: [{ startId: "m00001", endId: "m00002", summary }] });
+    const round1 = sse("response.created", { response: { id: "resp_1", status: "in_progress" } })
+        + fcEvents(0, "call_content_reject", "compress", args) + COMPLETED;
+    const error = { code: "content-blocked", type: "agent_router_content_blocked", message: "Synthetic rejection. " + "detail ".repeat(40) + "request id: fixture-after-compress" };
+    const originalFetch = globalThis.fetch;
+    let sends = 0;
+    let refreshes = 0;
+    ctx.refreshFolded = (messages) => { refreshes++; return messages; };
+    globalThis.fetch = async () => { sends++; return new Response(JSON.stringify({ error }), { status: 400 }); };
+    try {
+        const output = await drain(new Response(round1).body!, ctx,
+            { model: "gpt-test", input: [], stream: true }, { url: "http://mock", headers: {} });
+        assert.equal(sends, 1, "explicit rejection must not replay the committed operation");
+        assert.equal(refreshes, 1, "compression completed before rejection");
+        assert.ok(ctx.session.state.blocks.some((block) => block.summary === summary), "keep the committed summary");
+        const events = output.split("\n").filter((line) => line.startsWith("data: {")).map((line) => JSON.parse(line.slice(6)));
+        const failure = events.find((event) => event.type === "response.failed");
+        assert.equal(failure?.response.error.code, error.code, "do not relabel a content rejection as server_error");
+        assert.equal(failure?.response.error.message, error.message, "retain the full diagnostic and trailing request id");
+    } finally {
+        globalThis.fetch = originalFetch;
+    }
+});
+
 test("loop #422a: successful compress → re-request carries the refreshed fold + round records", async () => {
     // 7 messages: kernel protects the last 5, so m00001/m00002 are compressible.
     const ctx = withRefs(
         makeCtx([
-            textMsg("raw_1", "user", "task: audit files. " + bigText(5000)),
-            textMsg("raw_2", "user", "consumed content " + bigText(5000)),
-            textMsg("raw_3", "user", bigText(5000)),
+            textMsg("raw_1", "user", "task: audit files. " + bigText(10000)),
+            textMsg("raw_2", "user", "consumed content " + bigText(10000)),
+            textMsg("raw_3", "user", bigText(10000)),
             textMsg("raw_4", "assistant", bigText(5000)),
             textMsg("raw_5", "user", bigText(5000)),
             textMsg("raw_6", "assistant", bigText(5000)),

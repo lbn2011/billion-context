@@ -8,11 +8,11 @@ entries:
     group: compress
     id: cw.mcl
     render: compress-row
-    desc_en: "Effective context window (tokens or N%): denominator of the usage ratio and a hard preflight wall; highest-priority window source."
-    desc_zh: "有效上下文窗口（token 数或 N%）：使用率的分母，也是硬性 preflight 墙；窗口来源中优先级最高。"
+    desc_en: "Effective context window (tokens or N%): denominator of the usage ratio, hard preflight wall, and the wall for every token-measured egress guard (#5937); highest-priority window source below upstream 400 evidence."
+    desc_zh: "有效上下文窗口（token 数或 N%）：使用率的分母、硬性 preflight 墙，以及所有按 token 计量的出站守卫的墙（#5937）；除上游 400 证据外优先级最高的窗口来源。"
     desc_ja: "有効コンテキストウィンドウ（トークン数または N%）：使用率の分母であり、事前チェックのハードウォール。最優先のウィンドウソース。"
-    site_en: "Effective context window (tokens or \"N%\"): denominator of the usage ratio and a hard preflight wall. Highest-priority window source — overrides per-route / per-model declarations plus the top-level default."
-    site_zh: "有效上下文窗口（token 数或 \"N%\"）：使用率的分母，也是硬性 preflight 墙。窗口来源中优先级最高——覆盖路由/模型声明与顶层默认值。"
+    site_en: "Effective context window (tokens or \"N%\"): denominator of the usage ratio and a hard preflight wall. Highest-priority window source below upstream 400 evidence — overrides per-route / per-model declarations plus the top-level default; also the wall for every token-measured egress guard (post-fold fit proof, relay egress fuse, DSH host-side oversize gate), where an explicit declaration disables the fuse's 1M anti-guess floor (#5937)."
+    site_zh: "有效上下文窗口（token 数或 \"N%\"）：使用率的分母，也是硬性 preflight 墙。除上游 400 证据外优先级最高的窗口来源——覆盖路由/模型声明与顶层默认值；同时是所有按 token 计量的出站守卫（折后装得下证明、relay 出站熔断、DSH 宿主侧超尺寸闸门）的墙，显式声明时熔断不再套用 1M 防猜测下限（#5937）。"
   - key: compress.maxContextLimit
     type: "number | \"N%\""
     default: "\"75%\""
@@ -24,6 +24,17 @@ entries:
     desc_ja: "強制圧縮のナッジ閾値：履歴がこのウィンドウの割合を超えると、ナッジが即座に発火し、成長ゲートをバイパスする。ハードキャップではない。"
     site_en: "Forced-compression nudge threshold (default \"75%\"): once history passes this share of the window the nudge fires immediately, bypassing the growth gates. Not a hard cap."
     site_zh: "强制压缩提醒阈值（默认 \"75%\"）：历史超过窗口的该占比时提醒立即触发，绕过增长门槛。不是硬上限。"
+  - key: compress.nudgeEscalationPct
+    type: "number | \"N%\""
+    default: 0.7
+    group: compress
+    id: cw.nesc
+    render: compress-row
+    desc_en: "Host-side escalation-nudge line: injects a compression nudge once usage crosses this ratio even while the kernel cadence stays silent (covers the climb below maxContextLimit). Host-only; if set at/above maxContextLimit the kernel pressure band takes over first."
+    desc_zh: "宿主侧升级提醒线：使用率越过该比例时，即使内核节奏仍静默也注入一次压缩提醒（覆盖 maxContextLimit 之下的爬升段）。仅宿主侧；若设到 >= maxContextLimit，内核压力带会先触发。"
+    desc_ja: "ホスト側のエスカレーション・ナッジライン：使用率がこの比率を超えた時点で、カーネルの周期が沈黙している間でも圧縮ナッジを注入する（maxContextLimit 未満の上昇をカバー）。ホスト専用；maxContextLimit 以上で設定した場合、カーネルの圧力帯が先に引き継ぐ。"
+    site_en: "Host-side escalation-nudge line (default 0.7): injects a compression nudge once usage crosses this ratio even while the kernel cadence stays silent — covers the climb below maxContextLimit (#5230). Host-only, never sent to the kernel; an absent or non-positive value keeps the 0.7 default byte-for-byte."
+    site_zh: "宿主侧升级提醒线（默认 0.7）：使用率越过该比例时，即使内核节奏仍静默也注入一次压缩提醒——覆盖 maxContextLimit 之下的爬升段（#5230）。仅宿主使用，不下发内核；缺省或非正值保持 0.7 默认（逐字节不变）。"
   - key: compress.emergencyThresholdPercent
     type: "number | %"
     default: "\"95%\""
@@ -85,8 +96,8 @@ entries:
     group: compress
     id: cw.rusfp
     render: compress-row
-    desc_en: "Phantom-pressure guard: when this round's meter is a local estimate (no billing sample — aborted turn, TTL expiry), the pressure band waits up to compress.maxEstimateHoldRounds rounds (default 2) for the real sample instead of firing EMERGENCY off an inflated reading, then falls back to the legacy estimate-driven decision so never-reporting upstreams cannot starve it forever. false = always legacy."
-    desc_zh: "幻影压力守卫：本轮读数为本地估算（无计费样本——中断/TTL 丢 usage）时，压力带延后至多 compress.maxEstimateHoldRounds 轮（默认 2）等真样本，再回落到老的估算驱动决定，防止永不回传计费的线路被无限挂起。false＝始终老行为。"
+    desc_en: "Phantom-pressure guard: when this round's meter is a local estimate (no billing sample — aborted turn, TTL expiry), the pressure band AND the emergency-truncate watermark (#6882) wait up to compress.maxEstimateHoldRounds rounds (default 2) for the real sample instead of firing EMERGENCY / latching truncation off an inflated reading, then fall back to the legacy estimate-driven decision so never-reporting upstreams cannot starve them forever. false = always legacy."
+    desc_zh: "幻影压力守卫：本轮读数为本地估算（无计费样本——中断/TTL 丢 usage）时，压力带与紧急截断水位（#6882）延后至多 compress.maxEstimateHoldRounds 轮（默认 2）等真样本，而不是对着虚高读数打 EMERGENCY / latch 截断，再回落到老的估算驱动决定，防止永不回传计费的线路被无限挂起。false＝始终老行为。"
     desc_ja: "ファントム圧力ガード：このラウンドの計器がローカル推定値（請求サンプルなし — 中断されたターン、TTL 期限切れ）の場合、圧力バンドはインフレした読み取り値に基づいて EMERGENCY を発火させるのではなく、実際のサンプルを最大 compress.maxEstimateHoldRounds ラウンド（デフォルト 2）まで待機し、その後レガシーの推定駆動決定にフォールバックすることで、レポートしないアップストリームが永遠に飢餓状態にしないようにする。false = 常にレガシー。"
     site_en: "When the decision meter has no billing sample this round (aborted turn, short-TTL expiry), pressure-band nudges are deferred for at most compress.maxEstimateHoldRounds rounds (default 2) until either a usage-grade reading decides or the bound runs out and the estimate decides (legacy); billed readings keep byte-identical behavior while within the hold. Set false to restore immediate estimate-driven pressure injection."
     site_zh: "本轮无计费样本（回合中断、短 TTL 丢 usage）时，压力带 nudge 延后至多 compress.maxEstimateHoldRounds 轮（默认 2），等实际 usage 级读数决定；到期仍未等到则按老行为用估算判，永不回传计费的会话因此不会被无限挂起。设 false 恢复旧的立即估算驱动行为。"
@@ -96,8 +107,8 @@ entries:
     group: compress
     id: cw.mehr
     render: compress-row
-    desc_en: "Backstop for the phantom-pressure guard (#5865 ruling): how many CONSECUTIVE estimate-grade rounds the pressure band may wait before firing on the estimate anyway. Capped so an upstream that never reports usage (anonymous zero-baseline forks, silent backends — where the local estimate is the only pressure signal) still gets automatic compression. 0 = no waiting at all. Only consulted while requireUsageSampleForPressure is on."
-    desc_zh: "幻影压力守卫的兜底（#5865 裁定）：压力带最多连等多少轮估算读数就必须照估算动手。兜底保证从不回传计费的会话（匿名零基线 fork、静默后端——本地估算是它们唯一的压力信号）也能拿到自动压缩。0＝完全不等待。仅在 requireUsageSampleForPressure 开启时生效。"
+    desc_en: "Backstop for the phantom-pressure guard (#5865 ruling): how many CONSECUTIVE estimate-grade rounds the pressure band and the emergency-truncate watermark (#6882) may wait before acting on the estimate anyway. Capped so an upstream that never reports usage (anonymous zero-baseline forks, silent backends — where the local estimate is the only pressure signal) still gets automatic compression. 0 = no waiting at all. Only consulted while requireUsageSampleForPressure is on."
+    desc_zh: "幻影压力守卫的兜底（#5865 裁定）：压力带与紧急截断水位（#6882）最多连等多少轮估算读数就必须照估算动手。兜底保证从不回传计费的会话（匿名零基线 fork、静默后端——本地估算是它们唯一的压力信号）也能拿到自动压缩。0＝完全不等待。仅在 requireUsageSampleForPressure 开启时生效。"
     desc_ja: "ファントム圧力ガードのバックストップ (#5865 裁定)：圧力バンドが推定値に基づいて発火する前に、推定グレードのラウンドを何ラウンド連続で待機できるか。使用量をレポートしないアップストリーム（匿名ゼロベースラインフォーク、サイレントバックエンド — ローカル推定値が唯一の圧力シグナルとなる場所）でも、自動圧縮が実行されるように上限が設定されている。0 = 待機なし。requireUsageSampleForPressure がオンである間のみ参照される。"
     site_en: "Caps how many consecutive no-billing-sample rounds the pressure band may wait before deciding on the local estimate anyway (default 2), so a backend that never reports usage still gets automatic compression instead of being held forever; 0 waits not at all."
     site_zh: "限制压力带最多连等多少轮无计费样本的估算读数就必须照估算判（默认 2），保证从不回传计费的后端也能自动压缩、不会永远等待；设 0 表示不等待。"
@@ -116,15 +127,15 @@ entries:
     site_zh: "模型自决的压缩时机（默认关闭）：tier-1 提醒触发时，先通过会话缓存前缀上的短 side call 问模型现在压缩是否划算；严格 JSON 的 yes 注入带程序最终确定范围的指令，其余情况本轮不注入。"
   - key: compress.nudgeDecisionMaxTokens
     type: number
-    default: "200"
+    default: "1024"
     group: compress
     id: cw.ndmt
     render: compress-row
-    desc_en: "Output budget (tokens) of the model-decision side call used by nudgeModelDecided. Must be > 0."
-    desc_zh: "nudgeModelDecided 所用模型决策 side call 的输出预算（token）。必须 > 0。"
-    desc_ja: "nudgeModelDecided が使用するモデル決定サイドコールの出力予算（トークン数）。0 より大きい必要がある。"
-    site_en: "Output budget (tokens) of the model-decision side call (default 200). Must be > 0."
-    site_zh: "模型决策 side call 的输出预算（token，默认 200）。必须 > 0。"
+    desc_en: "Output budget (tokens) of the model-decision side call used by nudgeModelDecided. Must be > 0. #5030: default raised 200 → 1024 — hybrid-thinking models (glm-5.3) spend hidden reasoning inside the same output budget and answer with an empty content at 200."
+    desc_zh: "nudgeModelDecided 所用模型决策 side call 的输出预算（token）。必须 > 0。#5030：默认从 200 提升到 1024——混合思考模型（glm-5.3）的隐藏思考与可见回答共享同一输出预算，200 时会以空 content 收尾。"
+    desc_ja: "nudgeModelDecided が使用するモデル決定サイドコールの出力予算（トークン数）。0 より大きい必要がある。#5030: デフォルトを 200 → 1024 に引き上げ — 混合思考モデル（glm-5.3）は隠れ思考を同一の出力予算内で消費するため、200 では空の content で応答する。"
+    site_en: "Output budget (tokens) of the model-decision side call (default 1024, raised from 200 in #5030 — hybrid-thinking models answered empty at 200). Must be > 0."
+    site_zh: "模型决策 side call 的输出预算（token，默认 1024，#5030 由 200 提升——混合思考模型在 200 时会答空）。必须 > 0。"
   - key: compress.requireNudge
     type: boolean
     default: "off (unset)"
@@ -158,6 +169,28 @@ entries:
     desc_ja: "圧縮成功レシート内での「続けて折りたたむ」推奨 (#7318)：残り折りたたみ可能範囲リストと『Uncovered history remains』監査ノートを印刷するのは有効化時のみ；デフォルト OFF では両方とも出ない（コンテキスト最小停止シグナルには影響なし）。有効化時は、未カバー履歴ノットはナッジ注入サイクルごとに最大 1 回のみ発火し、新しい注入が再オープンする (#6522/#6526)。レシート毎の再推奨が明示的な停止要求を無視した無限折りたたみループを誘発したためデフォルト OFF。"
     site_en: "Off by default: the success receipt stops re-advising remaining foldable ranges and the uncovered-history note. Enable compress.postComPressTail to restore the recommendation (then at most once per nudge cycle)."
     site_zh: "默认关闭：成功回执不再推荐剩余可折叠范围、不再发未覆盖历史提示。开启 compress.postComPressTail 可恢复推荐（开启后每个 nudge 周期最多一次）。"
+  - key: compress.nudgeDecisionTimeoutMs
+    type: number
+    default: "15000"
+    group: compress
+    id: cw.ndtm
+    render: compress-row
+    desc_en: "Idle timeout (ms) of the model-decision side call. #5030: raise it for providers whose full-context side calls prefill >15 s even on a cache hit (measured 25–60 s at 200–450k tokens on z.ai); the previous 15 s hard wall turned every arm into a timeout. Must be > 0."
+    desc_zh: "模型决策 side call 的空闲超时（毫秒）。#5030：若提供商的全上下文 side call 即使缓存命中也需 15 秒以上 prefill（z.ai 在 200–450k token 实测 25–60 秒），请调大；原 15 秒硬墙会让每次触发都变成超时。必须 > 0。"
+    desc_ja: "モデル決定サイドコールのアイドルタイムアウト（ミリ秒）。#5030: キャッシュヒットでも全コンテキストのサイドコールの prefill が 15 秒を超えるプロバイダーでは引き上げること（z.ai で 200–450k トークン時に 25–60 秒を測定）；従来の 15 秒のハードウォールはすべての発動をタイムアウトに変えていた。0 より大きい必要がある。"
+    site_en: "Idle timeout (ms) of the model-decision side call (default 15000). Raise it when full-context decision calls routinely exceed 15 s on a cache hit (25–60 s measured at 200–450k tokens). Must be > 0."
+    site_zh: "模型决策 side call 的空闲超时（毫秒，默认 15000）。当全上下文决策调用在缓存命中下也经常超过 15 秒时调大（200–450k token 实测 25–60 秒）。必须 > 0。"
+  - key: compress.nudgeDecisionReasoning
+    type: "\"strip\" | \"follow\" | \"off\""
+    default: "\"strip\" (unset)"
+    group: compress
+    id: cw.ndr
+    render: compress-row
+    desc_en: "#5030: what the decision side call does with host-stamped reasoning knobs. \"strip\" (default): delete them (#3004 behavior). \"follow\": keep them — the side call obeys the thinking effort configured on the host for this model. \"off\": delete, then explicitly disable reasoning protocol-natively (reasoning_effort \"none\" etc.) so default-thinking models cannot burn the output budget on hidden reasoning."
+    desc_zh: "#5030：决策 side call 对宿主请求上思考开关字段的处理策略。\"strip\"（默认）：删除（#3004 行为）。\"follow\"：保留——side call 遵守宿主为该模型配置的思考强度。\"off\"：删除后按协议原生方式显式关闭思考（如 reasoning_effort \"none\"），避免默认思考模型把输出预算耗在隐藏思考上。"
+    desc_ja: "#5030: 決定サイドコールがホストにスタンプされた推論ノブをどう扱うか。\"strip\"（デフォルト）: 削除する（#3004 の挙動）。\"follow\": 保持する — サイドコールはこのモデル用にホストで設定された思考強度に従う。\"off\": 削除した上で、プロトコルネイティブに推論を明示的に無効化（reasoning_effort \"none\" など）し、デフォルト思考モデルが出力予算を隠れ思考に消費できないようにする。"
+    site_en: "Policy for host reasoning knobs on the decision side call: strip (default, #3004), follow (obey the host-configured effort), or off (protocol-native disable)."
+    site_zh: "决策 side call 对宿主思考字段的处理策略：strip（默认，#3004）、follow（遵守宿主配置的思考强度）或 off（按协议原生方式关闭）。"
   - key: compress.streamSummary
     type: boolean
     default: "false (unset)"
@@ -191,17 +224,17 @@ entries:
     desc_ja: "最新のトークンはフォールドからソフト保護される。"
     site_en: "Kernel default ≈5000: the most recent tokens stay soft-protected from folds."
     site_zh: "内核默认约 5000：最近的 token 软保护、免于折叠。"
-  - key: compress.minCompressRangeChars
-    type: "number (deprecated alias: minCompressRange)"
-    default: "kernel ≈5000"
+  - key: compress.minCompressRange
+    type: "number (deprecated alias: minCompressRangeChars)"
+    default: "kernel ≈1250"
     group: compress
     id: cw.mrc
     render: compress-row
-    desc_en: "Smallest foldable range, in characters; shorter ranges never fold."
-    desc_zh: "可折叠片段的最小字符数；更短的永不折叠。"
-    desc_ja: "フォールド可能な最小範囲（文字数）。これより短い範囲はフォールドされない。"
-    site_en: "Smallest foldable range, in characters (kernel default ≈5000) — shorter ranges never fold."
-    site_zh: "可折叠片段的最小字符数（内核默认约 5000），更短的永不折叠。"
+    desc_en: "Smallest foldable range, in tokens; shorter ranges never fold."
+    desc_zh: "可折叠片段的最小 token 数；更短的永不折叠。"
+    desc_ja: "フォールド可能な最小範囲（トークン数）。これより短い範囲はフォールドされない。"
+    site_en: "Smallest foldable range, in tokens (kernel default ≈1250) — shorter ranges never fold."
+    site_zh: "可折叠片段的最小 token 数（内核默认约 1250），更短的永不折叠。"
   - key: compress.maxSummaryLength
     type: number
     default: "kernel 20000"
@@ -237,16 +270,16 @@ entries:
     site_en: "\"off\" | \"warn\" | \"repair\" (default repair): reconcile folded state when the client rewinds or rewrites history between turns."
     site_zh: "\"off\" | \"warn\" | \"repair\"（默认 repair）：客户端在轮次之间回退或改写历史时校准已折叠状态。"
   - key: compress.promptPack
-    type: "string (builtin: \"default\", \"lean\")"
+    type: "string (builtin: \"default\", \"lean\"; shipped: \"chat\")"
     default: "builtin \"default\""
     group: compress
     id: cw.ppk
     render: compress-row
-    desc_en: "Compression prompt pack, resolved project pack → user pack → builtin; not gated by acknowledgePromptsRisk."
-    desc_zh: "压缩提示词包，按 项目包 → 用户包 → 内置 解析；不受 acknowledgePromptsRisk 门控。"
-    desc_ja: "圧縮プロンプトパック。解決順序はプロジェクトパック → ユーザーパック → ビルトイン。`acknowledgePromptsRisk` によるゲートはされない。"
-    site_en: "Compression prompt pack, resolved project pack → user pack → builtin. Builtins: \"default\" and \"lean\" (one-line tool descriptions). Not gated by acknowledgePromptsRisk."
-    site_zh: "压缩提示词包，按 项目包 → 用户包 → 内置 解析。内置：\"default\" 与 \"lean\"（单行工具描述）。不受 acknowledgePromptsRisk 门控。"
+    desc_en: "Compression prompt pack, resolved project pack → user pack → shipped pack → builtin; not gated by acknowledgePromptsRisk."
+    desc_zh: "压缩提示词包，按 项目包 → 用户包 → 随包附带（chat）→ 内置 解析；不受 acknowledgePromptsRisk 门控。"
+    site_en: "Compression prompt pack, resolved project pack → user pack → shipped pack → builtin. Builtins: \"default\" and \"lean\" (one-line tool descriptions); hosts may also ship a \"chat\" pack (#5319). Not gated by acknowledgePromptsRisk."
+    site_zh: "压缩提示词包，按 项目包 → 用户包 → 随包附带 → 内置 解析。内置：\"default\" 与 \"lean\"（单行工具描述）；宿主可另附 \"chat\" 包（#5319）。不受 acknowledgePromptsRisk 门控。"
+    desc_ja: "圧縮プロンプトパック。解決順序はプロジェクトパック → ユーザーパック → 同梱パック（chat）→ ビルトイン。`acknowledgePromptsRisk` によるゲートはされない。"
   - key: compress.tiers
     type: boolean
     default: "true"
@@ -258,6 +291,28 @@ entries:
     desc_ja: "T1→T3 の階層型蒸留により、フォールドコストを世代間で分散する。"
     site_en: "On by default: tiered T1→T3 distillation spreads folding cost across generations."
     site_zh: "默认开：T1→T3 分级蒸馏，把折叠成本摊到多代。"
+  - key: compress.tier2Trigger
+    type: number
+    default: "kernel 1000"
+    group: compress
+    id: cw.t2t
+    render: compress-row
+    desc_en: "Active tier-1 block count that triggers T2 distillation nudges (kernel tiers.tier2Trigger; integer >= 2). Default 1000 leaves T2 purely token-mass driven."
+    desc_zh: "触发 T2 蒸馏提醒的活跃 T1 块数量阈值（映射内核 tiers.tier2Trigger；>= 2 的整数）。默认 1000 表示仅按 token 体积触发。"
+    desc_ja: "T2 蒸留ナッジを発火させるアクティブ T1 ブロック数しきい値（カーネル tiers.tier2Trigger、2 以上の整数）。デフォルト 1000 はトークン量のみで発火。"
+    site_en: "Active T1 block count that triggers T2 distillation nudges (integer >= 2; kernel default 1000 keeps T2 token-mass driven)."
+    site_zh: "触发 T2 蒸馏提醒的活跃 T1 块数量阈值（>= 2 的整数；内核默认 1000 仅按 token 体积触发）。"
+  - key: compress.tier3Trigger
+    type: number
+    default: "kernel 2000"
+    group: compress
+    id: cw.t3t
+    render: compress-row
+    desc_en: "Active tier-2 block count that triggers T3 distillation nudges (kernel tiers.tier3Trigger; integer >= 2). Default 2000 leaves T3 purely token-mass driven."
+    desc_zh: "触发 T3 蒸馏提醒的活跃 T2 块数量阈值（映射内核 tiers.tier3Trigger；>= 2 的整数）。默认 2000 表示仅按 token 体积触发。"
+    desc_ja: "T3 蒸留ナッジを発火させるアクティブ T2 ブロック数しきい値（カーネル tiers.tier3Trigger、2 以上の整数）。デフォルト 2000 はトークン量のみで発火。"
+    site_en: "Active T2 block count that triggers T3 distillation nudges (integer >= 2; kernel default 2000 keeps T3 token-mass driven)."
+    site_zh: "触发 T3 蒸馏提醒的活跃 T2 块数量阈值（>= 2 的整数；内核默认 2000 仅按 token 体积触发）。"
   - key: compress.protectedUserPatterns
     type: "string[]"
     default: "none"
@@ -269,6 +324,13 @@ entries:
     desc_ja: "ユーザー本文のリテラル部分文字列：一致したプロンプトは最新のユーザーメッセージでなくてもフォールドされない。長寿命セッションでホストが現在のタスクを示す用途。"
     site_en: "Protect host-marked current-task prompts from folding (literal substrings)."
     site_zh: "保护 host 标记的当前任务 prompt 不被折叠（字面子串）。"
+  - key: compress.preserveFirstUser
+    type: boolean
+    default: "true"
+    group: compress
+    desc_en: "Pin the opening user message unconditionally as the prefix-cache head anchor; set false to allow dynamic pruning once covered while another uncovered user turn survives."
+    desc_zh: "默认无条件固定首条 user 消息作为前缀缓存头锚点；设为 false 时，只要后续仍有未覆盖 user 轮次，即可随折叠动态裁剪首条 user 消息。"
+    desc_ja: "最初の user メッセージをプレフィックスキャッシュ先頭アンカーとして無条件に固定する（デフォルト true）。false にすると、他の未カバー user ターンが残る限りフォールド済み先頭 user を動的にプルーニングできる。"
   - key: compress.protectedTools
     type: "string[]"
     default: "none"
@@ -293,15 +355,15 @@ entries:
     site_zh: "只保护累积快照类工具的「最新一次」实例（新结果覆盖旧结果的工具，如 todo 列表）。"
   - key: compress.neverPreserveRecentTools
     type: "string[] ([] valid)"
-    default: "[\"decompress\", \"search_context\", \"read\", \"bash\"] (kernel)"
+    default: "[\"decompress\", \"search_context\", \"read\", \"read_file\", \"bash\"] (kernel)"
     group: compress
     id: ct.nprt
     render: compress-row
     desc_en: "Excluded from the recent protection zone (immediately compressible); an empty array excludes nothing (maximum protection)."
     desc_zh: "从近期保护区排除（立即可压）；空数组合法＝不排除任何工具（最大保护）。"
     desc_ja: "最近保護ゾーンから除外（即時圧縮可能）。空の配列は何も除外しない（最大保護）。"
-    site_en: "Excluded from the recent protection zone (immediately compressible); default [\"decompress\", \"search_context\", \"read\", \"bash\"]. An empty array is valid — it excludes nothing (maximum protection)."
-    site_zh: "从近期保护区排除（立即可压）；默认 [\"decompress\", \"search_context\", \"read\", \"bash\"]。空数组合法＝不排除任何工具（最大保护）。"
+    site_en: "Excluded from the recent protection zone (immediately compressible); default [\"decompress\", \"search_context\", \"read\", \"read_file\", \"bash\"]. An empty array is valid — it excludes nothing (maximum protection)."
+    site_zh: "从近期保护区排除（立即可压）；默认 [\"decompress\", \"search_context\", \"read\", \"read_file\", \"bash\"]。空数组合法＝不排除任何工具（最大保护）。"
   - key: compress.preserveRecentTools
     type: "string[]"
     default: "n/a (subtraction form)"
@@ -336,17 +398,41 @@ entries:
     desc_ja: "圧縮メッセージレコードに不変の壁時計タイムスタンプを付与：ワイヤー上の ACP タグに `time=`、`compress` 受領証に `[start – end]` カバレッジスパン、サマリーに `Occurred` 行。デフォルトで ON：各メッセージに1つの不変な初回表示スタンプが決定論的にレンダリングされるため、再レンダリングされた履歴はバイト安定性を保つ（有効化時の再起動によるプレフィックス書き換えを超えるプロンプトキャッシュコストなし）。`false` に設定すると、#4313 以前のバイトを正確に再現する。"
     site_en: "Message timestamps (#4313): first-sight wall-clock stamps shown as time= on compression tags, coverage spans in receipts and Occurred lines in summaries; ON by default. Set `compress.messageTimestamps: false` or env BILI_MESSAGE_TIMESTAMPS=0 to keep every byte identical to pre-feature master. Env wins when defined (0 forces off, any other value forces on); resolved once per instance — changing the flag needs a restart, and the first restart with the flag on pays one frozen-prefix cache rewrite per active session."
     site_zh: "消息时间戳（#4313）：首次出现时铸不可变墙钟戳，展示为压缩标签的 time= 属性、回执覆盖跨度、摘要 Occurred 行；默认开启。设 `compress.messageTimestamps: false` 或 env BILI_MESSAGE_TIMESTAMPS=0 可让线上字节与特性前逐字节一致。env 有定义时优先（0 强制关，其他值强制开）；实例启动时一次性解析——改开关需重启，开关生效后的首个重启每个活跃会话付一次冻结前缀缓存重写。"
+  - key: compress.memoryToc
+    type: boolean
+    default: "true"
+    env: BILI_MEMORY_TOC
+    group: compress
+    id: ct.mtoc
+    render: compress-row
+    desc_en: "Inject a compact single-line index of active memory blocks into system context."
+    desc_zh: "向系统上下文中注入紧凑的活动内存块单行索引。"
+    desc_ja: "アクティブなメモリブロックの簡潔な単一行インデックスをシステムコンテキストに注入します。"
+    site_en: "Inject a compact single-line index of active compression blocks into system context (on by default)."
+    site_zh: "向系统上下文中注入紧凑的活动压缩块单行索引（默认开）。"
+  - key: compress.memoryTocWindow
+    type: number
+    default: "10"
+    env: BILI_MEMORY_TOC_WINDOW
+    group: compress
+    id: ct.mtocw
+    render: compress-row
+    desc_en: "Number of most-recent active blocks rendered in the memory index; older blocks collapse into an overflow notice."
+    desc_zh: "内存索引中渲染的最近活动块数量；更早的块折叠为一条溢出提示。"
+    desc_ja: "メモリインデックスに表示する直近のアクティブブロック数。古いブロックはオーバーフロー通知に折り畳まれます。"
+    site_en: "Number of most-recent active blocks rendered in the memory index (default 10). Older blocks collapse into an overflow notice naming the omitted range; search_context continues to reach them. Value <= 0 lists every active block."
+    site_zh: "内存索引中渲染的最近活动块数量（默认 10）。更早的块折叠为标明遗漏范围的溢出提示；search_context 仍可检索它们。值 <= 0 列出全部活动块。"
   - key: compress.rules
     type: boolean
     default: "false"
     group: compress
     id: ct.rules
     render: compress-row
-    desc_en: "Persistent model reminders delivered through an injected acp_rule tool, hard-protected from folds; pi/omp expose an /acp-rule command. Proxy-mode only — inert in plugin mode, where the host owns the tool surface."
-    desc_zh: "通过注入的 acp_rule 工具提供持久模型提醒——对折叠硬保护；pi/omp 提供 /acp-rule 命令。仅代理模式生效——插件模式下宿主自管工具面，此项无效。"
-    desc_ja: "注入された `acp_rule` ツールを通じて配信される永続モデルリマインダー。フォールドからハード保護される。`pi/omp` は `/acp-rule` コマンドを公開する。プロキシモード専用 — プラグインモードでは無効であり、ホストがツールサーフェスを所有する。"
-    site_en: "Off by default: persistent model reminders delivered through an injected acp_rule tool, hard-protected from folds. pi/omp expose an /acp-rule command. Proxy-mode only — inert in plugin mode."
-    site_zh: "默认关：通过注入的 acp_rule 工具提供持久模型提醒——对折叠硬保护。pi/omp 提供 /acp-rule 命令。仅代理模式生效——插件模式下无效。"
+    desc_en: "Persistent model reminders delivered through an injected acp_rule tool, hard-protected from folds; pi/omp/opencode expose an /acp-rule command. Proxy-mode only — inert in plugin mode, where the host owns the tool surface."
+    desc_zh: "通过注入的 acp_rule 工具提供持久模型提醒——对折叠硬保护；pi/omp/opencode 提供 /acp-rule 命令。仅代理模式生效——插件模式下宿主自管工具面，此项无效。"
+    desc_ja: "注入された `acp_rule` ツールを通じて配信される永続モデルリマインダー。フォールドからハード保護される。`pi/omp/opencode` は `/acp-rule` コマンドを公開する。プロキシモード専用 — プラグインモードでは無効であり、ホストがツールサーフェスを所有する。"
+    site_en: "Off by default: persistent model reminders delivered through an injected acp_rule tool, hard-protected from folds. pi/omp/opencode expose an /acp-rule command. Proxy-mode only — inert in plugin mode."
+    site_zh: "默认关：通过注入的 acp_rule 工具提供持久模型提醒——对折叠硬保护。pi/omp/opencode 提供 /acp-rule 命令。仅代理模式生效——插件模式下无效。"
   - key: compress.injectTool
     type: boolean
     default: "true"
@@ -371,6 +457,17 @@ entries:
     desc_ja: "ウィンドウが埋まるにつれて成長の通知を送信する（グローバルレベルのみ）。"
     site_en: "Send growth nudges as the window fills (on by default; global level only)."
     site_zh: "窗口填满过程中发送增长提醒（默认开；仅全局层级生效）。"
+  - key: compress.timeoutSeconds
+    type: "number | null"
+    default: "unset (advertised tool budget with a 60 s floor)"
+    group: compress
+    id: ct.cs
+    render: compress-row
+    desc_en: "Hard timeout for the agent-side compress tool call (#2524): positive = abort after N seconds; 0/null = disable the cap; unset = advertised tool budget with a 60 s floor (global level only)."
+    desc_zh: "compress 工具调用的客户端侧硬超时（#2524）：正数 = N 秒后中止；0/null = 关闭上限；未设置 = 沿用代理公布的工具预算（至少 60 秒）（仅全局层级生效）。"
+    desc_ja: "エージェント側の compress ツール呼び出しのハードタイムアウト（#2524）：正数 = N 秒後に中止；0/null = 上限を無効化；未設定 = プロキシが通知するツール予算（最低 60 秒）を使用。グローバル階層のみ有効。"
+    site_en: "Hard timeout for the agent-side compress tool call: positive = abort after N seconds; 0/null = disable the cap; unset = advertised tool budget with a 60 s floor. Global level only."
+    site_zh: "compress 工具调用的客户端侧硬超时：正数 = N 秒后中止；0/null = 关闭上限；未设置 = 沿用代理公布的工具预算（至少 60 秒）。仅全局层级生效。"
   - key: compress.reasoning
     type: "{ drop?, threshold?, tail? }"
     default: "drop true · threshold 2048 · tail false"
@@ -393,6 +490,17 @@ entries:
     desc_ja: "ツール結果を短い要約に即時蒸留するオプトイン機能；元データはコンテンツストアに保存される。デフォルトでは画像を含む結果のみが対象となる。"
     site_en: "<code>absorb</code> — opt-in instant distillation of tool results into short abstracts; originals go to the content store; by default only image-bearing results qualify (<span class='mech'>enabled, minToolTokens (default 1000), contextThresholdPct, excludeTools, mediaOnly (default true), toolName \"absorb\"</span>)."
     site_zh: "<code>absorb</code> —— 可选即时蒸馏：把工具结果蒸馏成短摘要，原文进内容库；默认仅图片类结果参与（<span class='mech'>enabled, minToolTokens(默认 1000), contextThresholdPct, excludeTools, mediaOnly(默认 true), toolName \"absorb\"</span>）。"
+  - key: compress.ccr
+    type: object
+    default: "enabled"
+    group: compress
+    id: co.ccr
+    render: obj-item
+    desc_en: "Content-cached retrieval (CCR): tool results above minToolTokens are stored in the session content store and replaced by a deterministic placeholder; the model retrieves the original with the retrieve tool. Lossless, prefix-cache safe, auditable."
+    desc_zh: "内容缓存取回（CCR）：超过 minToolTokens 的工具结果存入会话内容库，上下文中替换为确定性占位符；模型用 retrieve 工具取回原文。无损、前缀缓存安全、可审计。"
+    desc_ja: "コンテンツキャッシュ検索（CCR）：minToolTokens を超えるツール結果をセッションのコンテンツストアに保存し、決定論的なプレースホルダーに置き換える。モデルは retrieve ツールで原文を取得する。可逆・プレフィックスキャッシュ安全・監査可能。"
+    site_en: "<code>ccr</code> — content-cached retrieval: store tool results above minToolTokens and replace them with a deterministic placeholder the model can retrieve (enabled, toolName \"acp_retrieve\", minToolTokens, excludeTools, headChars, fullFormThresholdBytes, retrievalTtlMs)."
+    site_zh: "<code>ccr</code> —— 内容缓存取回：超过 minToolTokens 的工具结果入库并替换为可被模型取回的确定性占位符（enabled、toolName \"acp_retrieve\"、minToolTokens、excludeTools、headChars、fullFormThresholdBytes、retrievalTtlMs）。"
   - key: compress.degenerateRetry
     type: object
     default: "1 attempt (built-in nudge)"
@@ -415,17 +523,17 @@ entries:
     desc_ja: "圧縮ブロック管理用のブロックライフサイクルツール（acp_retire / acp_restore / acp_rewrite）のオプトイン；デフォルト無効により、#5765 以前のワイヤーとバイト単位で同一を維持する。"
     site_en: "<code>blockOps</code> — opt-in compressed-block lifecycle tools (acp_retire / acp_restore / acp_rewrite); off by default so the wire surface stays byte-identical to pre-#5765 (<span class='mech'>enabled</span>)."
     site_zh: "<code>blockOps</code> —— 可选的压缩块生命周期工具（acp_retire / acp_restore / acp_rewrite）；默认关闭，线上表面与 #5765 之前逐字节一致（<span class='mech'>enabled</span>）。"
-  - key: compress.ccr
+  - key: compress.anchorSidecar
     type: object
-    default: "enabled in proxy mode since v2"
+    default: "off"
     group: compress
-    id: co.ccr
+    id: co.anchorSidecar
     render: obj-item
-    desc_en: "Content cache & retrieve: large outputs stored losslessly beside the session, replaced by head excerpt + pointer fetched back via acp_retrieve; no cap or eviction."
-    desc_zh: "内容缓存与回取：大输出无损存到会话旁、替换为首段摘录+指针，模型用 acp_retrieve 取回原文；无上限、永不清除。"
-    desc_ja: "コンテンツキャッシュと取得：大きな出力はセッションの隣接にロスカレスで保存され、先頭抜粋とポインタに置き換えられ、acp_retrieve 経由で取得される；上限や退避は行われない。"
-    site_en: "<code>ccr</code> — content cache &amp; retrieve: large outputs are stored losslessly beside the session and replaced by a head excerpt plus pointer; the model fetches originals back via <code>acp_retrieve</code>. No cap or eviction; on by default in proxy mode since v2 (<span class='mech'>enabled, minToolTokens (~4000), excludeTools, toolName \"acp_retrieve\", maxHeadChars</span>)."
-    site_zh: "<code>ccr</code> —— 内容缓存与回取：大输出无损存到会话旁、替换为首段摘录+指针，模型用 <code>acp_retrieve</code> 取回原文；无上限、永不清除；自 v2 起代理模式默认开（<span class='mech'>enabled, minToolTokens(~4000), excludeTools, toolName \"acp_retrieve\", maxHeadChars</span>）。"
+    desc_en: "Opt-in deterministic anchor sidecar: mechanically appends a bounded verbatim index of file paths, error signatures, and durable IDs to folded summaries and carries them forward across T2/T3 distillation."
+    desc_zh: "可选的确定性锚点 Sidecar：折叠时机械提取并附带受控字面索引（文件路径、错误签名、持久 ID），并在 T2/T3 蒸馏与重折时自动沿袭。"
+    desc_ja: "オプトインの決定論的アンカーサイドカー：折りたたみ要約にファイルパス・エラー署名・永続 ID の有界な字面インデックスを機械的に付加し、T2/T3 蒸留でも引き継ぐ。"
+    site_en: "<code>anchorSidecar</code> — opt-in deterministic anchor sidecar: mechanically appends bounded file paths, error signatures, and durable IDs to folded summaries and preserves them across T2/T3 distillation (<span class='mech'>enabled, maxAnchors (16), maxSectionChars (1200)</span>)."
+    site_zh: "<code>anchorSidecar</code> —— 可选的确定性锚点 Sidecar：机械附带受控的文件路径、错误签名与持久 ID 索引，并在 T2/T3 蒸馏时沿袭（<span class='mech'>enabled, maxAnchors(16), maxSectionChars(1200)</span>）。"
   - key: compress.search
     type: object
     default: "off"
@@ -482,16 +590,16 @@ entries:
     site_en: "<code>outputSteering</code> — <span class='mech'>{ enabled? false, verbosityLevel? 2 (0–4), effortRouting? }</span>: appends a conciseness directive to the system-prompt tail; clamps mechanical continuation requests."
     site_zh: "<code>outputSteering</code> —— <span class='mech'>{ enabled? false, verbosityLevel? 2 (0–4), effortRouting? }</span>：向系统提示词尾部附加简洁度指令；只收紧机械延续请求。"
   - key: compress.priceProfile
-    type: "{ w?, r?, q? }"
+    type: "{ w?, r?, q?, inputPerMtok?, outputPerMtok?, cacheReadPerMtok?, cacheWritePerMtok? }"
     default: "unset (registry, kernel fallback {1, 0.1, 4})"
     group: compress
     id: co.pp
     render: obj-item
-    desc_en: "w/r/q ratios normalized to the input price (write/cache-read/output); report-only — never affects triggers or the wire."
-    desc_zh: "w/r/q 相对输入价的比率（写入/缓存读/输出）；仅供报告，不影响触发条件或线上行为。"
+    desc_en: "w/r/q ratios normalized to the input price (write/cache-read/output), or absolute $/Mtok unit prices (any *PerMtok present wins wholesale); report-only — never affects triggers or the wire."
+    desc_zh: "w/r/q 相对输入价的比率（写入/缓存读/输出），或绝对 $/Mtok 单价（任一 *PerMtok 存在即整体胜出）；仅供报告，不影响触发条件或线上行为。"
     desc_ja: "w/r/q 比率を入力価格（書き込み/キャッシュ読み取り/出力）に対して正規化する；レポート専用であり、トリガーやワイヤーには影響を与えない。"
-    site_en: "<code>priceProfile</code> — <span class='mech'>w / r / q</span> ratios normalized to the input price (write / cache-read / output); unset ⇒ models.dev $/Mtok registry rows, kernel fallback {1, 0.1, 4}. Report-only — never affects triggers or the wire."
-    site_zh: "<code>priceProfile</code> —— <span class='mech'>w / r / q</span> 相对输入价的比率（写入/缓存读/输出）；未设置 ⇒ 取 models.dev $/Mtok 注册表行，内核兜底 {1, 0.1, 4}。仅供报告，不影响触发条件或线上行为。"
+    site_en: "<code>priceProfile</code> — <span class='mech'>w / r / q</span> ratios normalized to the input price (write / cache-read / output), or absolute <span class='mech'>$ / Mtok</span> unit prices (any <span class='mech'>*PerMtok</span> field present wins wholesale); unset ⇒ models.dev $/Mtok registry rows, kernel fallback {1, 0.1, 4}. Report-only — never affects triggers or the wire."
+    site_zh: "<code>priceProfile</code> —— <span class='mech'>w / r / q</span> 相对输入价的比率（写入/缓存读/输出），或绝对 <span class='mech'>$ / Mtok</span> 单价（任一 <span class='mech'>*PerMtok</span> 字段存在即整体胜出）；未设置 ⇒ 取 models.dev $/Mtok 注册表行，内核兜底 {1, 0.1, 4}。仅供报告，不影响触发条件或线上行为。"
   - key: compress.externalSummary
     type: object
     default: "opt-in (disabled)"
@@ -577,41 +685,27 @@ entries:
     desc_en: "Enable the three block-lifecycle tools (injection + prompt + manifest). Off = no tools, no prompt section, zero per-request cost."
     desc_zh: "启用三个压缩块生命周期工具（注入 + prompt + manifest）。关闭 = 无工具、无 prompt 段、零每请求开销。"
     desc_ja: "3 つのブロックライフサイクルツール（インジェクション + プロンプト + マニフェスト）を有効にする。Off = ツールなし、プロンプトセクションなし、リクエストごとのコストゼロ。"
-  - key: compress.ccr.enabled
+  - key: compress.anchorSidecar.enabled
     type: boolean
-    default: "true (proxy mode)"
+    default: "false"
     group: compress
-    desc_en: "Enable the content-cache-and-retrieve block."
-    desc_zh: "启用内容缓存与回取块。"
-    desc_ja: "コンテンツキャッシュおよび取得ブロックを有効にする。"
-  - key: compress.ccr.minToolTokens
+    desc_en: "Enable deterministic anchor sidecar extraction on folded blocks. Off = byte-identical summaries."
+    desc_zh: "开启折叠块的确定性锚点 Sidecar 提取。关闭 = 摘要逐字节不变。"
+    desc_ja: "折りたたみブロックへの決定論的アンカーサイドカー抽出を有効にする。Off = バイト単位で同一の要約。"
+  - key: compress.anchorSidecar.maxAnchors
     type: number
-    default: "≈4000"
+    default: "16"
     group: compress
-    desc_en: "Minimum estimated token size of a tool result eligible for CCR storage."
-    desc_zh: "可进入 CCR 存储的工具结果的最小估算 token 大小。"
-    desc_ja: "CCR ストレージの対象となるツール結果の最小推定トークンサイズ。"
-  - key: compress.ccr.excludeTools
-    type: "string[]"
-    default: "[]"
-    group: compress
-    desc_en: "Tool names excluded from CCR storage."
-    desc_zh: "排除出 CCR 存储的工具名。"
-    desc_ja: "CCR ストレージから除外されるツール名。"
-  - key: compress.ccr.toolName
-    type: string
-    default: "\"acp_retrieve\""
-    group: compress
-    desc_en: "Registered name of the retrieval tool."
-    desc_zh: "回取工具的注册名。"
-    desc_ja: "取得ツールの登録名。"
-  - key: compress.ccr.maxHeadChars
+    desc_en: "Maximum number of deterministic anchors emitted per folded block (integer >= 1)."
+    desc_zh: "单个折叠块最多附带的确定性锚点数（>= 1 的整数）。"
+    desc_ja: "1 ブロックあたり出力する決定論的アンカーの最大数（1 以上の整数）。"
+  - key: compress.anchorSidecar.maxSectionChars
     type: number
-    default: "96"
+    default: "1200"
     group: compress
-    desc_en: "Maximum head-excerpt length left inline at the storage pointer."
-    desc_zh: "存储指针处内联首段摘录的最大长度。"
-    desc_ja: "ストレージポインタにインラインで残される最大ヘッド抜粋の長さ。"
+    desc_en: "Hard character cap for the appended ANCHORS section per folded block (integer >= 120)."
+    desc_zh: "单个折叠块附带 ANCHORS 段的字符硬上限（>= 120 的整数）。"
+    desc_ja: "1 ブロックあたり付加する ANCHORS セクションの最大文字数（120 以上の整数）。"
   - key: compress.prompts.compressPhilosophy
     type: string
     default: "unset (kernel text)"
@@ -731,6 +825,34 @@ entries:
     desc_en: "Output price ratio relative to the input price."
     desc_zh: "输出价相对输入价的比率。"
     desc_ja: "入力価格に対する出力価格比。"
+  - key: compress.priceProfile.inputPerMtok
+    type: number
+    default: "unset (registry)"
+    group: compress
+    desc_en: "Absolute input list price in $/Mtok; presence switches the profile to absolute mode (wins over w/r/q)."
+    desc_zh: "绝对输入列表价（$/Mtok）；存在即切换到绝对价模式（整体胜出 w/r/q）。"
+    desc_ja: "絶対入力定価（$/Mtok）。指定すると絶対価格モードに切り替わり、w/r/q より優先される。"
+  - key: compress.priceProfile.outputPerMtok
+    type: number
+    default: "unset (registry)"
+    group: compress
+    desc_en: "Absolute output list price in $/Mtok (absolute mode)."
+    desc_zh: "绝对输出列表价（$/Mtok，绝对价模式）。"
+    desc_ja: "絶対出力定価（$/Mtok、絶対価格モード）。"
+  - key: compress.priceProfile.cacheReadPerMtok
+    type: number
+    default: "unset (registry)"
+    group: compress
+    desc_en: "Absolute cache-read list price in $/Mtok (absolute mode)."
+    desc_zh: "绝对缓存读列表价（$/Mtok，绝对价模式）。"
+    desc_ja: "絶対キャッシュ読み取り定価（$/Mtok、絶対価格モード）。"
+  - key: compress.priceProfile.cacheWritePerMtok
+    type: number
+    default: "unset (registry)"
+    group: compress
+    desc_en: "Absolute cache-write list price in $/Mtok (absolute mode)."
+    desc_zh: "绝对缓存写列表价（$/Mtok，绝对价模式）。"
+    desc_ja: "絶対キャッシュ書き込み定価（$/Mtok、絶対価格モード）。"
   - key: compress.reasoning.drop
     type: boolean
     default: "true"
@@ -752,14 +874,14 @@ entries:
     desc_en: "(#7144 follow-up) Also drop reasoning from any CLOSED round in the protected tail, not only compress turns — a tool call whose result arrived with at least one message after it, or an assistant text turn that is no longer the last message. Those rounds leave the protected window at the next fold anyway, so dropping early reclaims the tokens now; the in-flight round is never touched. Strict-echo upstreams are unaffected: #762/#2169 blank-echo normalization runs after the drop."
     desc_zh: "（#7144 后续）保护尾内不止 compress 轮次、任意已关闭轮次的推理块也丢弃——工具调用结果已到且其后还有消息，或助手文本不再是最后一条。这些轮次下次折叠时反正会连推理一起离开窗口，提前丢即回收 token；进行中的轮次绝不触碰。严格推理上游不受影响：#762/#2169 空回显归一化跑在丢弃之后。"
     desc_ja: "(#7144 フォローアップ) 保護テール内では compress ラウンド以外に、任意のクローズ済みのラウンド（結果到着後メッセージがあるツール呼び出し、または最後のメッセージでなくなったアシスタントテキスト）の推論実行も破棄する。進行中のラウンドには一切触れない。厳格な推論アップストリームには影響なし：#762/#2169 の空白エコー正規化は破棄後に実行される。"
-  - key: compress.minCompressRange
+  - key: compress.minCompressRangeChars
     type: number
-    default: "same as minCompressRangeChars"
+    default: "same as minCompressRange"
     group: compress
     deprecated: true
-    desc_en: "Deprecated alias of minCompressRangeChars (accepted, mapped onto it)."
-    desc_zh: "minCompressRangeChars 的弃用别名（接受，映射到后者）。"
-    desc_ja: "minCompressRangeChars の非推奨エイリアス（受け入れられ、それにマッピングされる）。"
+    desc_en: "Deprecated alias of minCompressRange (accepted, mapped onto it; legacy char values are now read as tokens)."
+    desc_zh: "minCompressRange 的弃用别名（接受，映射到前者；旧按字符计的取值现按 token 解读）。"
+    desc_ja: "minCompressRange の非推奨エイリアス（受け入れてマッピングする。従来の文字数はトークン数として解釈される）。"
   - key: compress.cacheLedgerLinesMax
     type: "number (≥ 0)"
     default: "0"
@@ -796,3 +918,70 @@ entries:
     desc_ja: "クリーンな再送とみなす追記テールの最大メッセージ数。この範囲ならフォールド照合はバックボーンを前進させるだけで、クレーム梯子全体を走査しない。78k メッセージの定常ターンではその走査に 7.5 秒中 3.2 秒を要した。"
     site_en: "Largest appended tail still treated as a clean resend (default 512 messages)."
     site_zh: "仍按干净重发处理的最大追加尾部（默认 512 条消息）。"
+  - key: compress.nudgeAdaptive
+    type: boolean
+    default: "true"
+    group: compress
+    id: cw.nad
+    render: compress-row
+    desc_en: "Adaptive nudge cadence: scale the growth gate to the observed foldable mass instead of the flat default (#5937)."
+    desc_zh: "自适应提醒节奏：按观测到的可折叠质量缩放增长门槛，而不是固定默认值（#5937）。"
+    desc_ja: "適応型ナッジ間隔：固定デフォルトではなく、観測された折りたたみ可能量に成長ゲートを合わせる (#5937)。"
+    site_en: "Adaptive nudge cadence (default true): the growth gate tracks the observed foldable mass."
+    site_zh: "自适应提醒节奏（默认开）：增长门槛跟随观测到的可折叠质量。"
+  - key: compress.nudgeGrowthMin
+    type: number
+    default: "derived (nudgeGrowthTokens)"
+    group: compress
+    id: cw.ngn
+    render: compress-row
+    desc_en: "Lower clamp for the adaptive growth gate; unset = derived from nudgeGrowthTokens."
+    desc_zh: "自适应增长门槛的下限；未设置时由 nudgeGrowthTokens 派生。"
+    desc_ja: "適応型成長ゲートの下限。未設定の場合は nudgeGrowthTokens から導出される。"
+    site_en: "Lower clamp for the adaptive growth gate (default derived from nudgeGrowthTokens)."
+    site_zh: "自适应增长门槛的下限（默认由 nudgeGrowthTokens 派生）。"
+  - key: compress.nudgeGrowthMax
+    type: number
+    default: "derived (2 × nudgeGrowthTokens)"
+    group: compress
+    id: cw.ngx
+    render: compress-row
+    desc_en: "Upper clamp for the adaptive growth gate; unset = 2 × nudgeGrowthTokens."
+    desc_zh: "自适应增长门槛的上限；未设置时为 nudgeGrowthTokens 的 2 倍。"
+    desc_ja: "適応型成長ゲートの上限。未設定の場合は nudgeGrowthTokens の 2 倍。"
+    site_en: "Upper clamp for the adaptive growth gate (default 2 × nudgeGrowthTokens)."
+    site_zh: "自适应增长门槛的上限（默认 2 倍 nudgeGrowthTokens）。"
+  - key: compress.preserveRecentTurns
+    type: number
+    default: "0"
+    group: compress
+    id: cw.prt2
+    render: compress-row
+    desc_en: "Soft-protect the most recent N conversational turns (user + assistant pairs) from folds; 0 disables turn-based protection."
+    desc_zh: "按对话轮次（用户+助手成对）软保护最近 N 轮不被折叠；0 关闭按轮次保护。"
+    desc_ja: "直近 N 往復（ユーザー + アシスタントの組）を折りたたみからソフト保護する。0 で無効。"
+    site_en: "Soft-protect the most recent N turns from folds (default 0 = off)."
+    site_zh: "按轮次软保护最近 N 轮不被折叠（默认 0 关闭）。"
+  - key: compress.protectUserMessages
+    type: boolean
+    default: "false"
+    group: compress
+    id: cw.pum
+    render: compress-row
+    desc_en: "Never fold user-authored messages; the model keeps every instruction verbatim at the cost of a larger tail."
+    desc_zh: "永不折叠用户消息；模型保留全部指令原文，代价是尾部更大。"
+    desc_ja: "ユーザー作成のメッセージを折りたたまない。指示はすべて原文で残るが、テールが大きくなる。"
+    site_en: "Never fold user messages (default off)."
+    site_zh: "永不折叠用户消息（默认关）。"
+
+  - key: ccrRetrievalTtlMs
+    type: number
+    default: 600000
+    group: compress
+    id: ct.ccrTtl
+    render: compress-row
+    desc_en: "How long (ms) a retrieved CCR ref stays available before the full text expires; retrieval of an expired ref returns a notice instead of the body."
+    desc_zh: "CCR 取回引用的保留时长（毫秒）；过期后取回返回提示而非全文。"
+    desc_ja: "CCR 参照の保持時間（ミリ秒）。期限切れの参照は本文ではなく通知を返す。"
+    site_en: "Retrieved CCR refs stay available for this many milliseconds (default 600000); an expired ref returns a notice."
+    site_zh: "CCR 取回引用保留这么多毫秒（默认 600000）；过期后返回提示。"

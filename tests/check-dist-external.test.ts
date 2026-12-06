@@ -53,6 +53,20 @@ test("the sanctioned opaque path and incidental strings are invisible", () => {
     assert.equal(clean.length, 0);
 });
 
+test("the word 'import' inside a string literal is not an import (the #5636 false positive)", () => {
+    // The minified shape that tripped the build: an error message ending in
+    // the word import, then more code and another string literal on the SAME
+    // line. The side-effect pattern used to fuse the two quotes into a bogus
+    // ref — pinning both directions (#3617): no ref here, and a real
+    // side-effect import on the next line is still caught.
+    const text =
+        'if(!rec)throw new Error("representative file changed between scan and import");decodedBytes=parsed.bytes;const s="y";\n' +
+        'import"left-pad";';
+    const refs = findExternalRefs(text);
+    assert.equal(refs.length, 1);
+    assert.deepEqual({ spec: refs[0].spec, kind: refs[0].kind }, { spec: "left-pad", kind: "static" });
+});
+
 test("node builtins (with and without node: prefix) are clean", () => {
     const clean = findExternalRefs(
         'import{readFile}from"node:fs";import crypto from"crypto";const u=require("util");',
@@ -91,6 +105,25 @@ test("a STATIC form of an allowlisted dynamic-only entry still fails", async () 
         assert.match(violations[0].file, /index\.js$/);
         assert.equal(violations[0].refs.length, 1);
         assert.match(violations[0].refs[0], /allowed kinds: dynamic/);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("pi host imports are confined to the explicit in-process bundle", async () => {
+    const { mkdirSync, writeFileSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const path = await import("node:path");
+    const dir = path.join(tmpdir(), `bili-pi-ext-guard-${process.pid}-${Date.now()}`);
+    mkdirSync(path.join(dir, "agent"), { recursive: true });
+    mkdirSync(path.join(dir, "chunks"), { recursive: true });
+    try {
+        const hostImports = 'import{SessionManager}from"@earendil-works/pi-coding-agent";import{Box}from"@earendil-works/pi-tui";';
+        writeFileSync(path.join(dir, "agent", "pi-inprocess.js"), hostImports, "utf8");
+        assert.equal(checkDistExternal(dir).length, 0, "explicit host entry may resolve pi's packages");
+        writeFileSync(path.join(dir, "agent", "pi-native.js"), hostImports, "utf8");
+        writeFileSync(path.join(dir, "chunks", "shared.js"), hostImports, "utf8");
+        assert.equal(checkDistExternal(dir).length, 2, "default native entry and shared chunks must never depend on pi");
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }

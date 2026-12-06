@@ -120,6 +120,9 @@ test("applyForkAdoption carries the timestamp ledger into the adopted child (#56
             messageRefs: { byRaw: {} as Record<string, string>, byRef: {} as Record<string, string> },
         },
         blockContents: new Map(),
+        // Session metadata is a required field (persist assigns it on every load);
+        // applyForkAdoption writes the #5519 ladder-init flag into it.
+        metadata: {},
     } as unknown as Session;
     const plan = planForkAdoption(parent, new Set(["r1"]), { seedAllRefs: true, includeBlocks: false });
     applyForkAdoption(child, plan, parent);
@@ -146,6 +149,9 @@ test("applyForkAdoption without a parent ledger leaves the child stamp-free (hon
             messageRefs: { byRaw: {} as Record<string, string>, byRef: {} as Record<string, string> },
         },
         blockContents: new Map(),
+        // Session metadata is a required field (persist assigns it on every load);
+        // applyForkAdoption writes the #5519 ladder-init flag into it.
+        metadata: {},
     } as unknown as Session;
     const plan = planForkAdoption(parent, new Set(["p1", "r1"]), { seedAllRefs: true, includeBlocks: false });
     applyForkAdoption(child, plan, parent);
@@ -331,6 +337,9 @@ function weakFixtures() {
             messageRefs: { byRaw: {} as Record<string, string>, byRef: {} as Record<string, string> },
         },
         blockContents: new Map(),
+        // Session metadata is a required field (persist assigns it on every load);
+        // applyForkAdoption writes the #5519 ladder-init flag into it.
+        metadata: {},
     } as unknown as Session;
     return { parsed, msgs, parent, child };
 }
@@ -341,6 +350,10 @@ test("weak-adoption gate: equal-depth replays and truncated subviews start FRESH
     const prevStampEnv = process.env.BILI_MESSAGE_TIMESTAMPS;
     delete process.env.BILI_MESSAGE_TIMESTAMPS;
     _resetSessionsForTest();
+    // Defense in depth: drop any stale "old" chain a previous test left in the
+    // shared singleton tracker so this test's phase-1 chain is the only "old"
+    // the phase-2 hydration can see (the #5608 Windows-CI stale-tracker race).
+    prefixAffinity.forget("old");
     // Ten distinct messages: the miss diagnostics only judge chains at or above
     // MIN_RESUME_PREFIX (8) — the truncated subview below stays just above that
     // floor so it still produces a closest candidate.

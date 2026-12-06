@@ -54,7 +54,7 @@ import { fileURLToPath } from "node:url";
 import { logHostEvent } from "./host-log.js";
 import * as pfChannel from "./pf-channel.js";
 import { DSH_BUILD_CHECK, emitNewerClientBuildNote, isDshGoHost, walkUpNodeModuleVersion } from "./client-build-note.js";
-import { ensureProxyRunning, LAUNCHER_DEFAULT_HOST, requestInstanceShutdown } from "../launcher.js";
+import { ensureProxyRunning, LAUNCHER_DEFAULT_HOST, requestInstanceShutdown, SPAWN_BUDGET_MS } from "../launcher.js";
 import { isVersionNewer } from "../update.js";
 import { VERSION } from "../version.js";
 import { APIG_RESIGN_SCHEME, unresolvedRefusals } from "../apig-resign.js";
@@ -77,6 +77,7 @@ import { compactionCoverageText, declareDshCompactionActive, detectCompactionOve
 import { maskUrlForDiagnostics } from "../log-mask.js";
 import { mediaBytesOfWireBody } from "./media-bytes.js";
 import { conversationRecallStats, learnConversation, recallBoundaryOfMessages, recallConversation, recallHistoryFingerprints, recallLaneHasEntries, recallLaneKey } from "./conversation-recall.js";
+import { compactionConversationId, compactionGenerationIsolation, nativeAgent, nativeModel, nativeSummaryActive, requireNativeCompactionReady } from "./dsh-native-compaction.js";
 export { sideShapedBody } from "./fork-adopt.js";
 export { mediaBytesOfWireBody } from "./media-bytes.js";
 
@@ -120,8 +121,14 @@ type AgentLike = {
         // #2399: dsh fork children (commands.ts fork()) persist the parent
         // SessionId + isSeeded on the child's SessionHeader; isSeeded gates the
         // adoption (subagent children also carry parentSession but start from
-        // a fresh task context — no replay to adopt).
-        header?: { parentSession?: unknown; isSeeded?: unknown } | undefined;
+        // a fresh task context — no replay to adopt). Newer DSH builds expose
+        // an adoption-only forkSource coordinate instead of overloading
+        // parentSession for ordinary forks; use its sessionId when present.
+        header?: {
+            parentSession?: unknown;
+            forkSource?: { sessionId?: unknown; boundary?: unknown } | undefined;
+            isSeeded?: unknown;
+        } | undefined;
     } | undefined;
 };
 // #1677: DSH's command executor hands the invoking agent to the handler via the
@@ -222,6 +229,21 @@ export function planNativeDsh(env: NodeJS.ProcessEnv): { mode: "off" | "attach" 
 }
 
 const state: NativeInterceptState = { origin: undefined, ready: Promise.resolve(undefined) };
+
+// owner 2026-10-31: the embedded DSH page must NAME a bootstrap failure
+// instead of hiding behind the generic "run /acp first" hint. Recorded in
+// bootstrap()'s catch and published through the __BILI__ snapshot (index-inject
+// row + /bili/origin route); the client half renders an actionable message for
+// "no-engine" (this Node.js has no usable SQLite — builtin needs v22+, the
+// self-download is unavailable) and keeps the generic degraded hint otherwise.
+export type BootstrapFailure = { kind: "no-engine" | "launch-failed"; detail: string };
+let bootstrapFailure: BootstrapFailure | undefined;
+export function classifyBootstrapFailure(err: unknown): BootstrapFailure["kind"] {
+    return /no SQLite engine available/i.test(err instanceof Error ? err.message : String(err)) ? "no-engine" : "launch-failed";
+}
+export function _bootstrapFailureForTest(): BootstrapFailure | undefined { return bootstrapFailure; }
+export function _setBootstrapFailureForTest(value?: BootstrapFailure): void { bootstrapFailure = value; }
+
 
 // Tool readiness belongs to one activation, including Cordis restarts that
 // reuse their context. Proxy death only moves the live base read by execute
@@ -532,12 +554,15 @@ function modelInfoRetryCooldownMs(): number {
     const parsed = raw === undefined ? Number.NaN : Number(raw);
     return Number.isFinite(parsed) && parsed >= 0 ? parsed : MODEL_INFO_RETRY_COOLDOWN_MS;
 }
+// How long after a resolve starts a dispatch may wait on it before its first
+// fetch; a slow or hung resolver must never stall the stream beyond this.
+const MODEL_INFO_DISPATCH_WAIT_MS = 2_000;
 const modelInfo: {
     byKey: Map<string, ModelInfoEntry>;
-    refreshingKeys: Set<string>;
+    refreshingKeys: Map<string, Promise<void>>;
     retryAtByKey: Map<string, number>;
     services?: { llm?: PluginContext["llm"]; agentDefaultModel?: PluginContext["agentDefaultModel"] };
-} = { byKey: new Map(), refreshingKeys: new Set(), retryAtByKey: new Map() };
+} = { byKey: new Map(), refreshingKeys: new Map(), retryAtByKey: new Map() };
 
 function modelInfoKey(provider: string, model: string): string {
     return `${provider}\u0000${model}`;
@@ -562,8 +587,12 @@ function normalizeModelTarget(provider: unknown, model: unknown): { provider: st
 // #2381: the model THIS request routes to — the session's own live header
 // first (exact at fetch time, correct across per-session model switches), the
 // host's global default selection only as fallback. Any miss degrades to
-// pre-#2381 behavior; it never yields a wrong model.
+// pre-#2381 behavior; it never yields a wrong model. Inside an llm/stream
+// dispatch the model that dispatch itself streams to wins (auxiliary calls
+// may run on a different model than the session's).
 function sessionModelTargetOf(ctx: PluginContext): { provider: string; model: string } | undefined {
+    const scoped = dispatchScope.getStore()?.modelTarget;
+    if (scoped !== undefined) return scoped;
     try {
         const init = ctx.agents?.currentInitiator?.();
         const header = init?.session?.requestHeader?.();
@@ -621,7 +650,10 @@ export function bodyOverWindowDetail(
     return sharedBodyOverWindowDetail(body?.bytes, rawBodyStringOf(init), declaredWindow);
 }
 
-function refreshModelInfo(origin: string | undefined, target?: { provider: string; model: string }): void {
+// Returns a wait handle for the target's in-flight resolve (settles when it
+// lands, or MODEL_INFO_DISPATCH_WAIT_MS after it started), undefined when
+// there is nothing to wait for.
+function refreshModelInfo(origin: string | undefined, target?: { provider: string; model: string }): Promise<void> | undefined {
     const svc = modelInfo.services;
     if (svc === undefined) return;
     const sel = target ?? globalModelTarget(svc);
@@ -636,7 +668,7 @@ function refreshModelInfo(origin: string | undefined, target?: { provider: strin
     if (cached !== undefined && cached.contextWindow !== undefined) return;
     const retryAt = modelInfo.retryAtByKey.get(key);
     if (cached !== undefined && retryAt !== undefined && Date.now() < retryAt) return;
-    if (modelInfo.refreshingKeys.has(key)) return;
+    if (modelInfo.refreshingKeys.has(key)) return modelInfo.refreshingKeys.get(key);
     // The host registers llm as a service object, so resolveModelInfo needs its
     // receiver; called detached below, this threw
     // "Cannot read properties of undefined (reading 'resolveModelInfoFor')"
@@ -648,9 +680,8 @@ function refreshModelInfo(origin: string | undefined, target?: { provider: strin
         evictModelInfoEntries();
         return;
     }
-    modelInfo.refreshingKeys.add(key);
     modelInfo.retryAtByKey.set(key, Date.now() + modelInfoRetryCooldownMs());
-    void Promise.resolve()
+    const flight = Promise.resolve()
         .then(() => resolve(provider, model))
         .then((info) => {
             // Per-key commit (#2381): the entry belongs to its OWN key, so a
@@ -690,6 +721,9 @@ function refreshModelInfo(origin: string | undefined, target?: { provider: strin
                 }).catch(() => {});
             }
         });
+    const waitable = Promise.race([flight, new Promise<void>((done) => { setTimeout(done, MODEL_INFO_DISPATCH_WAIT_MS).unref?.(); })]);
+    modelInfo.refreshingKeys.set(key, waitable);
+    return waitable;
 }
 
 function errMessage(err: unknown): string {
@@ -715,6 +749,10 @@ async function bootstrap(): Promise<string | undefined> {
             { scriptPath: nativeProxyScriptPath() },
         );
         if (gen !== originGen) return handle.origin;
+        // Success outranks an older recorded failure — a respawn after the
+        // user fixed the environment must not keep advertising it once a
+        // later unbind drops the origin plane again.
+        bootstrapFailure = undefined;
         state.origin = handle.origin;
         register.base = handle.origin;
         // #983: do NOT write BILLION_CONTEXT_PROXY — dsh has no reader for it
@@ -726,6 +764,11 @@ async function bootstrap(): Promise<string | undefined> {
     } catch (err) {
         const msg = `proxy bootstrap failed — model traffic goes direct (uncompressed): ${errMessage(err)}`;
         persistClientEvent(msg);
+        // owner 2026-10-31: name the failure on the DSH page (no-engine gets
+        // its own actionable message; everything else rides the generic
+        // degraded hint with this detail in bili.log). Every recovery-timer
+        // respawn re-runs bootstrap(), so the newest failure always wins.
+        bootstrapFailure = { kind: classifyBootstrapFailure(err), detail: errMessage(err) };
         // #4811: a one-shot bootstrap failure must not become permanent. Plan-time
         // arming normally covers this, but this is where the failure IS KNOWN —
         // arm the recovery driver here so a base-less register always has a
@@ -859,6 +902,9 @@ async function spawnFallback(attachOrigin: string, note: string, gen: number): P
     markNativeHost(process.env, "dsh");
     const start = singleFlight(_spawnForTest ?? bootstrap);
     state.respawn = start;
+    // #5507: requests racing THIS in-flight launcher spawn hold under the
+    // launcher's own bring-up budget too (rationale at the plan-time arm).
+    state.spawnWaitMs = SPAWN_BUDGET_MS + 10_000;
     state.onGiveUp = fireGiveUp;
     const landed = start().then((origin) => {
         // #3616: superseded while spawning — report the landing, write nothing.
@@ -1182,6 +1228,8 @@ function maybeRetry(ctx: PluginContext): void {
             if (_spawnForTest === undefined && process.env.NODE_TEST_CONTEXT !== undefined) return;
             respawn = singleFlight(_spawnForTest ?? bootstrap);
             state.respawn = respawn;
+            // #5507: same in-flight-spawn hold as the other arm sites (#4516).
+            state.spawnWaitMs = SPAWN_BUDGET_MS + 10_000;
         }
         register.retryAt = Date.now() + retryIntervalMs();
         // #3616: same supersession rule as bootstrap()'s own guard — a
@@ -1267,6 +1315,7 @@ interface LlmDispatchScope {
     // #6880: the dispatch's declared purpose (dsh auxiliary calls; absent
     // for conversation turns).
     purpose?: string;
+    modelTarget?: { provider: string; model: string };
 }
 const dispatchScope = new AsyncLocalStorage<LlmDispatchScope>();
 
@@ -1475,14 +1524,14 @@ function sessionIdOf(ctx: PluginContext): string | undefined {
 }
 
 // #2399: dsh fork-child adoption. A dsh fork child (header.isSeeded === true
-// with a parentSession) replays its parent's event prefix; without adoption
-// the replay lands as a brand-new conversation and preflight refolds the whole
-// inherited history from scratch (#2383). The beforeSend hook below adopts the
-// parent's compression state via the plugin fork protocol BEFORE the child's
-// first stamped model request, so the very request that carries the replay
-// already rides the inherited folds. The bookkeeping (once per sid, transient
-// retry cap, single-flight) lives in the shared createForkAdopter coordinator
-// (src/agent/fork-adopt.ts).
+// with parentSession or the adoption-only forkSource coordinate) replays its
+// parent's event prefix; without adoption the replay lands as a brand-new
+// conversation and preflight refolds the whole inherited history from scratch
+// (#2383). The beforeSend hook below adopts the parent's compression state via
+// the plugin fork protocol BEFORE the child's first stamped model request, so
+// the very request that carries the replay already rides the inherited folds.
+// The bookkeeping (once per sid, transient retry cap, single-flight) lives in
+// the shared createForkAdopter coordinator (src/agent/fork-adopt.ts).
 const dshForkAdopter = createForkAdopter((line) => {
     persistClientEvent(`bili-native-dsh: ${line}`);
 });
@@ -1508,14 +1557,35 @@ export type ForkChildSkipReason =
     | "parent-is-self";
 
 export type ForkChildVerdict =
-    | { ok: true; sid: string; parent: string }
+    | { ok: true; sid: string; parent: string; forkSource?: { boundary: number | null } }
     | { ok: false; reason: ForkChildSkipReason; sid?: string; detail?: string };
+
+/** Resolve the conversation id used by the fork protocol without changing
+ *  DSH's ownership semantics. `forkSource.sessionId` is the adoption-only
+ *  coordinate emitted by newer DSH ordinary forks; legacy dsh builds and
+ *  other hosts continue to use parentSession. */
+function forkSourceOf(header: NonNullable<AgentLike["session"]>["header"]): { sessionId: string; boundary: number | null } | undefined {
+    const source = header?.forkSource;
+    if (source === null || typeof source !== "object" || typeof source.sessionId !== "string" || source.sessionId.length === 0) return undefined;
+    const boundary = source.boundary;
+    if (boundary === null) return { sessionId: source.sessionId, boundary: null };
+    if (typeof boundary === "number" && Number.isSafeInteger(boundary) && boundary >= 0 && !Object.is(boundary, -0)) return { sessionId: source.sessionId, boundary };
+    return undefined;
+}
+
+function forkParentSessionOf(header: NonNullable<AgentLike["session"]>["header"]): string | undefined {
+    const source = forkSourceOf(header);
+    if (source !== undefined) return source.sessionId;
+    const parent = header?.parentSession;
+    return typeof parent === "string" && parent.length > 0 ? parent : undefined;
+}
 
 /** A seeded fork child of the current initiator, or the named reason it is
  *  not (or cannot be determined). The fork gate is header.isSeeded === true
- *  (set only by dsh's fork seed path): subagent sessions carry parentSession
- *  WITHOUT isSeeded — they run fresh task contexts, never replay the parent
- *  history, and must NOT inherit ("not-seeded" is intentional and stays
+ *  (set only by dsh's fork seed path). Newer dsh ordinary forks identify the
+ *  adoption parent through forkSource; legacy hosts use parentSession. A
+ *  parentSession-only subagent without isSeeded still runs a fresh task
+ *  context and must not inherit ("not-seeded" is intentional and stays
  *  silent — it is the documented majority of all traffic). */
 export function forkChildVerdict(ctx: PluginContext): ForkChildVerdict {
     let init: AgentLike | undefined;
@@ -1551,11 +1621,12 @@ export function forkChildVerdict(ctx: PluginContext): ForkChildVerdict {
     const sid = typeof session.id === "string" && session.id.length > 0 ? session.id : undefined;
     if (sid === undefined) return { ok: false, reason: "sid-missing" };
     if (session.header === undefined) return { ok: false, reason: "header-missing", sid };
-    const parent = session.header.parentSession;
+    const parent = forkParentSessionOf(session.header);
     if (session.header.isSeeded !== true) return { ok: false, reason: "not-seeded", sid };
-    if (typeof parent !== "string" || parent.length === 0) return { ok: false, reason: "parent-missing", sid };
+    if (parent === undefined) return { ok: false, reason: "parent-missing", sid };
     if (parent === sid) return { ok: false, reason: "parent-is-self", sid };
-    return { ok: true, sid, parent };
+    const forkSource = forkSourceOf(session.header);
+    return { ok: true, sid, parent, ...(forkSource ? { forkSource: { boundary: forkSource.boundary } } : {}) };
 }
 
 const forkGateNoted = new Set<string>();
@@ -1573,7 +1644,7 @@ function noteForkVerdict(verdict: Extract<ForkChildVerdict, { ok: false }>): voi
             return; // intentional non-inheritance — see forkChildVerdict
         case "parent-missing":
             noteForkGateOnce(`lineage:${verdict.sid}`, "warn",
-                `bili-native-dsh: fork adoption for ${verdict.sid} skipped — the session header says isSeeded but carries no usable parentSession; the child starts without inherited compression state (#4215)`);
+                `bili-native-dsh: fork adoption for ${verdict.sid} skipped — the session header says isSeeded but carries no usable parentSession or forkSource; the child starts without inherited compression state (#4215)`);
             return;
         case "parent-is-self":
             noteForkGateOnce(`lineage:${verdict.sid}`, "warn",
@@ -1782,7 +1853,7 @@ async function maybeForkAdoptBeforeSend(ctx: PluginContext, init: RequestInit | 
     // system shifts the count — or on a multi-block anthropic turn, so the
     // track silently never engaged). undefined → byte track only, exactly as
     // before; the mismatch can never mis-fire (the gate is identity-strict).
-    await dshForkAdopter.maybeAdopt({ base, parent: child.parent, child: child.sid, body, msgIds: resolveEnvelopeMsgIds(body as Record<string, unknown>, dispatchScope.getStore()?.messages) });
+    await dshForkAdopter.maybeAdopt({ base, parent: child.parent, child: child.sid, body, allowOpaque: true, durableFork: true, msgIds: resolveEnvelopeMsgIds(body as Record<string, unknown>, dispatchScope.getStore()?.messages) });
 }
 
 // #1677: session id of the command's invoking agent (host-passed invocation); malformed
@@ -1862,10 +1933,23 @@ async function statusOutcome(ctx: PluginContext, invocation?: CommandInvocation)
             text: `${wireNote}billion-context@${version} — proxy connected via ${base}, compression armed. No model request seen yet; send one, then run /acp again.`,
         };
     }
+    // #7757: statusOutcome can land here during the ~1.4 s respawn window
+    // (old listener gone, replacement not yet listening). When tools were
+    // registered this is a transient outage with recovery already running —
+    // say so instead of the bare "not reachable" dead-end.
     return {
         kind: "error",
-        text: `bili: proxy not reachable at ${base} — is the bili proxy still running?`,
+        text: register.toolsReady
+            ? "bili: proxy temporarily unreachable — it was serving this session before and recovery is running in the background; compression resumes automatically when it answers."
+            : `bili: proxy not reachable at ${base} — is the bili proxy still running?`,
     };
+}
+
+/** #7757: a transport-level failure (proxy respawn window) must read as a
+ *  transient outage, not as undici's raw "fetch failed" text. */
+function isTransientProxyError(err: unknown): boolean {
+    const msg = err instanceof Error ? err.message : String(err);
+    return /fetch failed|ECONNREFUSED|ECONNRESET|EPIPE|socket hang up|timeout after \d+ms/i.test(msg);
 }
 
 /** One `/acp-cache` invocation (#1146): same report as the acp_cache tool.
@@ -1922,6 +2006,12 @@ async function cacheOutcome(ctx: PluginContext, invocation?: CommandInvocation):
         const msg = err instanceof Error ? err.message : String(err);
         if (msg.includes("no model request has arrived")) {
             return { kind: "success", text: "bili: no ACP session yet for this conversation (send a model request first, then run /acp-cache)" };
+        }
+        if (isTransientProxyError(err)) {
+            return {
+                kind: "error",
+                text: "bili: cache report temporarily unreachable — the proxy is being respawned and recovery is running in the background; retry in a second.",
+            };
         }
         return { kind: "error", text: `bili: cache report failed: ${msg}` };
     }
@@ -2128,6 +2218,13 @@ export async function apply(ctx: PluginContext): Promise<void> {
         if (label !== undefined) base.contextTabLabel = label;
         return base;
     };
+    // owner 2026-10-31: while no proxy is bound, publish WHY so the DSH page
+    // can show an actionable message (e.g. "upgrade Node.js to 22+") instead
+    // of the generic degraded hint. Once an origin exists the key stays absent.
+    const withBootstrapFailure = (originValue: string | undefined, base: Record<string, unknown>): Record<string, unknown> => {
+        if (originValue === undefined && bootstrapFailure !== undefined) base.bootstrapFailure = { ...bootstrapFailure };
+        return base;
+    };
     ctx.on?.("webserver/index-inject", (table: Array<{ kind: string; name?: string; value?: unknown }>) => {
         // #4846: DSH Desktop captures this table ONCE per app launch (one-shot
         // boot snapshot), so a row dropped here is gone for the whole session —
@@ -2139,7 +2236,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // readCtxTabFace() only needs contextTab/contextTabLabel. Mirrors the
         // /bili/origin route expression below so snapshot ≡ route at any instant.
         const origin = currentOrigin();
-        table.push({ kind: "global", name: "__BILI__", value: withCtxTabFace(origin !== undefined && adminRelayEnabled() ? { origin: null, relay: true } : { origin: origin ?? null }) });
+        table.push({ kind: "global", name: "__BILI__", value: withBootstrapFailure(origin, withCtxTabFace(origin !== undefined && adminRelayEnabled() ? { origin: null, relay: true } : { origin: origin ?? null })) });
     });
 
     // #2604: follow the host session name (dsh-session-title service). Every
@@ -2176,7 +2273,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
             // response URL itself; the loopback origin is useless (and leaky)
             // to a remote browser. #4237: same Context-tab face flags as the
             // snapshot row.
-            const body = JSON.stringify(withCtxTabFace(origin !== undefined && adminRelayEnabled() ? { origin: null, relay: true } : { origin: origin ?? null }));
+            const body = JSON.stringify(withBootstrapFailure(origin, withCtxTabFace(origin !== undefined && adminRelayEnabled() ? { origin: null, relay: true } : { origin: origin ?? null })));
             res.writeHead(200, { "content-type": "application/json" });
             res.end(body);
         },
@@ -2202,7 +2299,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
     if (typeof ctx.inject === "function" && typeof ctx.on === "function") {
         const onEvent = ctx.on.bind(ctx);
         ctx.inject(["llm"], () => {
-            onEvent("llm/stream", (options: { sessionId?: unknown; messages?: unknown; purpose?: unknown }, next: () => AsyncIterable<unknown>) => {
+            onEvent("llm/stream", (options: { sessionId?: unknown; messages?: unknown; purpose?: unknown; provider?: unknown; model?: unknown }, next: () => AsyncIterable<unknown>) => {
                 const sid = typeof options?.sessionId === "string" && options.sessionId.length > 0 ? options.sessionId : undefined;
                 if (sid === undefined) return next();
                 // #4491: capture the host message ids riding the same options
@@ -2212,7 +2309,12 @@ export async function apply(ctx: PluginContext): Promise<void> {
                 // (dsh sets it on every auxiliary call; conversation leaves it
                 // unset). Absent/odd values simply stay off the turn.
                 const purpose = typeof options?.purpose === "string" && options.purpose.length > 0 && options.purpose.length <= 64 && /^[\x21-\x7e]+$/.test(options.purpose) ? options.purpose : undefined;
-                const scope: LlmDispatchScope = { sid, msgIds: hostMsgIdsOf(options?.messages), messages: options?.messages, purpose };
+                // Size the dispatch against the model IT streams to (auxiliary
+                // calls may use another model than the session header names).
+                // GenerateOptions declares provider + model at the top level.
+                const modelTarget = normalizeModelTarget(options?.provider, options?.model)
+                    ?? sessionModelTargetOf(ctx) ?? globalModelTarget(modelInfo.services);
+                const scope: LlmDispatchScope = { sid, msgIds: hostMsgIdsOf(options?.messages), messages: options?.messages, purpose, modelTarget };
                 // #5403/#5418 v3: feed the per-slot id sequence into the
                 // watermark channel (the fetch chokepoint emits count +
                 // tail-ids; core = pf-channel.ts) — "?" slots ride id-less
@@ -2226,7 +2328,14 @@ export async function apply(ctx: PluginContext): Promise<void> {
                 // latter; each also clears inherited fetch-chain re-entry
                 // state so a new operation never looks like mid-descent
                 // re-entry (#5614).
-                return runLlmDispatch(scope, () => wrapScopedIterable(next(), scope));
+                // A model's first dispatch would otherwise fetch before its
+                // window resolved and go out without it; wait (bounded) first.
+                const pending = refreshModelInfo(register.base ?? state.origin, modelTarget);
+                const stream: () => AsyncIterable<unknown> = pending === undefined ? next : async function* () {
+                    await pending;
+                    yield* next();
+                };
+                return runLlmDispatch(scope, () => wrapScopedIterable(stream(), scope));
             });
         });
     }
@@ -2303,6 +2412,14 @@ export async function apply(ctx: PluginContext): Promise<void> {
         markNativeHost(process.env, "dsh");
         const start = singleFlight(bootstrap);
         state.respawn = start;
+        // #5507: a request may hold out for an IN-FLIGHT spawn under the
+        // launcher's own bring-up budget (+margin for health settle) instead of
+        // degrading at the generic 15s readiness cap — a slow cold start must not
+        // refuse or direct-send a turn the proxy would have served had it finished
+        // starting a few seconds later. Same seam pi carries since #4516 (its
+        // #4515 report); this lane previously held only the 15s cap while its
+        // spawn budget was 60s. The attach-mode spawn fallback arms the same hold.
+        state.spawnWaitMs = SPAWN_BUDGET_MS + 10_000;
         state.onGiveUp = fireGiveUp;
         state.ready = trackChain(start());
     }
@@ -2404,7 +2521,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
         attrReportedRefusals = 0;
         reportAttrHealth();
     };
-    const refuse = (url: string, attr: GateAttribution, body?: { bytes: number }): false => {
+    const refuse = (url: string, attr: GateAttribution, body?: { bytes?: number; window?: number | undefined }): false => {
         const key = gateKeyOf(url);
         const prev = gateRefusals.get(key);
         const count = (prev?.count ?? 0) + 1;
@@ -2422,10 +2539,17 @@ export async function apply(ctx: PluginContext): Promise<void> {
             // Size visibility (#5613): a KNOWN size here means the send fits
             // under the calibrated bar (bigger ones refused LOCALLY above);
             // an UNKNOWN one names the remaining blind spot — a streamed or
-            // unreadable body the over-window fuse could not price.
+            // unreadable body the over-window fuse could not price. The
+            // window token makes one line self-describing: body scale + the
+            // window it was judged against, no provider-log correlation
+            // needed; an unresolvable window degrades to "window unknown"
+            // (never a fabricated number).
+            const windowNote = body?.window !== undefined
+                ? `, window ${body.window.toLocaleString("en-US")}`
+                : ", window unknown";
             const sizeNote = body?.bytes !== undefined
-                ? ` (this body ${body.bytes.toLocaleString("en-US")} B)`
-                : " (body size unknown — streamed/unreadable; the over-window fuse could not run)";
+                ? ` (this body ${body.bytes.toLocaleString("en-US")} B${windowNote})`
+                : ` (body size unknown — streamed/unreadable; the over-window fuse could not run${windowNote})`;
             const line = `bili-native-dsh: model request sent DIRECT (uncompressed) — takeover gate refused ${key}: ${reason} — refusals so far: ${count}${suffix}${sizeNote}`;
             persistClientEvent(line);
         }
@@ -2495,7 +2619,9 @@ export async function apply(ctx: PluginContext): Promise<void> {
             noteAttrRefusal("threw", { message, endpoint: maskUrlForDiagnostics(gateKeyOf(url)) });
             return "refuse-oversized";
         }
-        return refuse(url, attributionOf(ctx), body);
+        // #5613: the refusal line carries the request's own scale (#5875) plus
+        // the resolved window so one line is self-describing.
+        return refuse(url, attributionOf(ctx), { bytes: body?.bytes, window: declared });
     };
 
     // #4068/#4079: `none` keeps #1117 direct semantics by design — an
@@ -2526,7 +2652,8 @@ export async function apply(ctx: PluginContext): Promise<void> {
             noteAttrRefusal(attr.state, { endpoint: maskUrlForDiagnostics(gateKeyOf(url)) });
             return "refuse-oversized-unattributed";
         }
-        return refuse(url, attr, body);
+        // #5613: same self-describing-line contract as the threw arm above.
+        return refuse(url, attr, { bytes: body?.bytes, window: declared });
     };
     state.takeoverGate = (url, body, init) => {
         // #1295: an operator-declared endpoint is explicitly "this URL IS my
@@ -3187,21 +3314,29 @@ export async function apply(ctx: PluginContext): Promise<void> {
         } catch {
             // older dsh builds without the service: diagnostic only
         }
-        // #5686: the latch check (pure structural typeof probes on the cordis
-        // host surface — cheap, side-effect-free) runs for EVERY profile
-        // shape now. The pre-#5686 code only called it inside the
-        // @deepseek-ai/dsh-web-app branch, so every other form — in
-        // particular the desktop app-in-bundle layout where NO @deepseek-ai/*
-        // package sits under the profile and the core ships inside the app —
-        // booted SILENTLY when the #3354 disable middleware could not latch:
-        // native auto-compaction armed with zero boot-time signal while bili's
-        // wire refusals were its only backstop.
+        // #5686 P0-2: the latch probe (pure structural typeof checks on the
+        // cordis host surface — cheap, side-effect-free) now runs for EVERY
+        // profile shape, including the shape whose bundle list cannot be
+        // introspected at all (bundles === undefined, older dsh builds).
+        // Pre-#5686 it ran ONLY inside the @deepseek-ai/dsh-web-app branch, so
+        // desktop app-in-bundle installs (#5684 clients=dsh desktop profiles)
+        // and unintrospectable builds booted SILENTLY when the #3354 disable
+        // middleware could not latch — native auto-compaction armed with zero
+        // boot-time signal. Host capability is stable within a process, so one
+        // probe per process suffices; latching webProfileWarned here (not only
+        // in the web branch) keeps that once-per-process semantics for all
+        // shapes.
         const isWeb = bundles !== undefined && bundles.includes("@deepseek-ai/dsh-web-app");
         const gap = detectCompactionOverlayGap(ctx);
         webProfileWarned = true;
         if (gap !== null) {
             // #3806/#5686: overlay failed to latch -> boot-time alarm on ANY profile shape.
-            persistClientEvent(`profile${isWeb ? " bundles include @deepseek-ai/dsh-web-app and" : bundles === undefined ? " shape could not be introspected (older dsh build) and" : " (non-web-app bundle list) and"} the load-time compaction-disable overlay (#3354) could not latch on this dsh build (${gap}) — dsh native auto-compaction is likely ARMED here. bili's wire-level refusal (#1729) refuses routed compaction calls but CANNOT stop dsh writing its checkpoint locally, so a landed checkpoint will destroy the compression substrate and surface later as a 'compression conflict' banner. Apply the #2474 full-snapshot override of preset-standard in your profile's cordis.patch.yml now (a partial snippet silently drops everything not restated; see docs/configuration.md)`);
+            const shape = isWeb
+                ? "profile bundles include @deepseek-ai/dsh-web-app and"
+                : bundles === undefined
+                    ? "the profile bundle list could not be introspected on this dsh build and"
+                    : "profile bundles do not include @deepseek-ai/dsh-web-app and";
+            persistClientEvent(`${shape} the load-time compaction-disable overlay (#3354) could not latch on this dsh build (${gap}) — dsh native auto-compaction is likely ARMED here${bundles === undefined ? "" : isWeb ? "" : " (silent arming blind spot for non-web profile shapes, #5684/#3806)"}. bili's wire-level refusal (#1729) refuses routed compaction calls but CANNOT stop dsh writing its checkpoint locally, so a landed checkpoint will destroy the compression substrate and surface later as a 'compression conflict' banner. Apply the #2474 full-snapshot override of preset-standard in your profile's cordis.patch.yml now (a partial snippet silently drops everything not restated; see docs/configuration.md)`);
         } else if (isWeb) {
             persistClientEvent("profile bundles include @deepseek-ai/dsh-web-app — its agent presets run their own compaction-basic in nested rows no patch layer can address by id (#1772/#2360); bili disables those preset rows at load time via a vendored overlay (deshark42/dsh-compaction-basic-disable, MIT, #3354; since #4147 the match is structural, covering custom presets too), so dsh native auto-compaction stays OFF in this profile (ACP compression unaffected). If you still see a dsh compaction checkpoint land on a newer/older dsh build — the overlay rides cordis' INTERNAL 'internal/config' hook and is version-sensitive — fall back to the #2474 full-snapshot override of preset-standard in your profile's cordis.patch.yml (a partial snippet silently drops everything not restated; see docs/configuration.md)." + gateCoverageSuffix());
         } else if (bundles !== undefined && !nonWebTraceLogged) {
@@ -3280,6 +3415,7 @@ export function _resetRegisterForTest(base: string | undefined, toolsReady = fal
     // survive a reset.
     state.respawn = undefined;
     state.onGiveUp = undefined;
+    state.spawnWaitMs = undefined;
     // #4125: a stale unavailability reason from an earlier scenario must not
     // leak into this scenario's give-up line.
     state.lastUnavailableReason = undefined;
@@ -3362,6 +3498,12 @@ export function _stateToolsReadyForTest(): Promise<unknown> | undefined {
  *  in native-intercept.test.ts; under NODE_TEST_CONTEXT it is not installed). */
 export function _stateRespawnForTest(): (() => Promise<string | undefined>) | undefined {
     return state.respawn;
+}
+
+/** Test hook (#5507): expose the in-flight-respawn hold budget armed by the
+ *  launcher-spawn transitions (undefined = generic readiness cap applies). */
+export function _spawnWaitMsForTest(): number | undefined {
+    return state.spawnWaitMs;
 }
 
 /** Test hook (#3380): expose the armed give-up seam so a suite can fire the
@@ -3489,3 +3631,51 @@ export function _setModelInfoForTest(entry?: { provider: string; model: string; 
     }
     modelInfo.byKey.set(modelInfoKey(entry.provider, entry.model), { provider: entry.provider, model: entry.model, contextWindow: entry.contextWindow });
 }
+
+
+// integration/final: restored from the merged branch that owned it.
+export const TITLE_MEMO_MAX = 512;
+
+
+// integration/final: restored from the merged branch that owned it.
+export function forgetSessionForkNotes(noted: Set<string>, sid: string): number {
+    if (sid.length === 0) return 0;
+    const gateSuffix = `:${sid}`;
+    let dropped = 0;
+    for (const key of [...noted]) {
+        if (key !== `lineage:${sid}` && !(key.startsWith("gate:") && key.endsWith(gateSuffix))) continue;
+        noted.delete(key);
+        dropped += 1;
+    }
+    return dropped;
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function forgetSessionTitles(memo: Map<string, string>, sid: string): number {
+    if (sid.length === 0) return 0;
+    let dropped = 0;
+    for (const key of [...memo.keys()]) {
+        const sep = key.lastIndexOf("\u0000");
+        if (sep < 0 || key.slice(sep + 1) !== sid) continue;
+        memo.delete(key);
+        dropped += 1;
+    }
+    return dropped;
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function rememberTitle(memo: Map<string, string>, key: string, name: string, max: number = TITLE_MEMO_MAX): void {
+    memo.delete(key);
+    memo.set(key, name);
+    while (memo.size > Math.max(1, max)) {
+        const oldest = memo.keys().next();
+        if (oldest.done === true) return;
+        memo.delete(oldest.value);
+    }
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export const _effectiveContextWindowForTest = effectiveContextWindow;

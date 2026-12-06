@@ -497,6 +497,8 @@ if SCENARIO == "discover-foreign-lane":
 elif SCENARIO == "discover-user-zone":
     install_sidecar(True)
     write_origin(inst_rec(True, lane=None, token=None))
+    # Asserts the registration shape; keep the #7491 owner heartbeat out of the watcher call log.
+    mod.OWNER_HEARTBEAT_INTERVAL_S = 3600.0
     mod.register(ctx)
 elif SCENARIO == "discover-lane-first":
     install_sidecar(True)
@@ -530,6 +532,9 @@ elif SCENARIO == "spawn-env":
 elif SCENARIO.startswith("discover-"):
     install_sidecar(SCENARIO == "discover-armed")
     write_origin(inst_rec(SCENARIO == "discover-armed"))
+    # These scenarios assert the registration shape; keep the #7491 owner heartbeat out of the
+    # watcher call log (a 5 s beat could land on a slow machine and change the shape).
+    mod.OWNER_HEARTBEAT_INTERVAL_S = 3600.0
     mod.register(ctx)
 elif SCENARIO.startswith("gate-"):
     flag = SCENARIO[len("gate-"):]
@@ -807,6 +812,9 @@ elif SCENARIO == "output-limits":
 elif SCENARIO.startswith("attach"):
     install_sidecar(False)
     os.environ["BILLION_CONTEXT_ATTACH"] = ORIGIN
+    # These scenarios assert the registration shape; keep the #7491 owner heartbeat out of the
+    # watcher call log (a 5 s beat could land on a slow machine and change the shape).
+    mod.OWNER_HEARTBEAT_INTERVAL_S = 3600.0
     # #6862: an operator-provided NO_PROXY present when apply_env runs must be merged in,
     # never replaced — BC_TEST_NO_PROXY simulates it (the preamble pops the real keys).
     operator_no_proxy = os.environ.get("BC_TEST_NO_PROXY", "").strip()
@@ -939,7 +947,7 @@ elif SCENARIO.startswith("mitm-"):
     os.makedirs(libdir, exist_ok=True)
     with open(os.path.join(libdir, "_bcminiyaml.py"), "w") as f:
         f.write(MINI_YAML_PARSER)
-    if kind in ("pyyaml", "parse", "top-level"):
+    if kind in ("pyyaml", "parse", "top-level", "model"):
         with open(os.path.join(libdir, "yaml.py"), "w") as f:
             f.write(YAML_STUB_SRC)
     if kind == "ruamel":
@@ -983,6 +991,45 @@ elif SCENARIO.startswith("mitm-"):
             "missing": mod._provider_base_url("missing"),
             "unnamed": mod._provider_base_url(None),
         }
+    elif kind == "model":
+        # #7063: Hermes 0.23+ shape — the active endpoint nested under model:, no providers map.
+        with open(os.path.join(os.environ["HERMES_HOME"], "config.yaml"), "w") as f:
+            f.write(
+                "model:\n"
+                "  provider: deepseek\n"
+                "  base_url: https://api.deepseek.com/v1\n"
+            )
+        out["model_domains"] = mod.mitm_domains_from_config()
+        out["model_pbu"] = {
+            "active": mod._provider_base_url("deepseek"),
+            "unnamed": mod._provider_base_url(None),
+            "other": mod._provider_base_url("other"),
+        }
+        # Mixed shape: providers map + model block — the model block's host is additive to the map's.
+        with open(os.path.join(os.environ["HERMES_HOME"], "config.yaml"), "w") as f:
+            f.write(
+                "providers:\n"
+                "  beta:\n"
+                "    base_url: https://beta.example.com/v1\n"
+                "model:\n"
+                "  provider: deepseek\n"
+                "  base_url: https://api.deepseek.com/v1\n"
+            )
+        out["mix_domains"] = mod.mitm_domains_from_config()
+        out["mix_pbu"] = {
+            "named": mod._provider_base_url("beta"),
+            "model": mod._provider_base_url("deepseek"),
+            "unnamed": mod._provider_base_url(None),
+        }
+        # A scalar "model: <name>" (a bare model name) is not a block — no host from it, no crash;
+        # the top-level base_url still answers.
+        with open(os.path.join(os.environ["HERMES_HOME"], "config.yaml"), "w") as f:
+            f.write(
+                "model: deepseek-flash\n"
+                "provider: deepseek\n"
+                "base_url: https://api.deepseek.com/v1\n"
+            )
+        out["scalar_domains"] = mod.mitm_domains_from_config()
     else:
         cfg_text = (
             "providers:\n"
@@ -1234,6 +1281,85 @@ elif SCENARIO == "ready-unload":
     out["env_routed"] = os.environ.get("HTTPS_PROXY") == ORIGIN
     ctx.run_unload()
     out["env_after_unload_no_proxy"] = os.environ.get("NO_PROXY")
+elif SCENARIO == "owner-heartbeat":
+    # #7491: an attached host must beat the proxy's /__bili/watcher with {pid, hb: true} — the
+    # opt-in that lets the proxy age a RECYCLED host pid out by heartbeat silence (kill-0 is an
+    # existence check, identity-blind under pid reuse, #3544; without it the proxy never exits
+    # when its host dies and the pid is recycled — runaway proxies, #7484).
+    install_sidecar(False)
+    os.environ["BILLION_CONTEXT_ATTACH"] = ORIGIN
+    mod.OWNER_HEARTBEAT_INTERVAL_S = 0.5
+    mod.register(ctx)
+    deadline = __import__("time").monotonic() + 15.0
+    while __import__("time").monotonic() < deadline:
+        if sum(1 for b in RECORDED["watcher"] if b.get("hb") is True) >= 2:
+            break
+        __import__("time").sleep(0.05)
+    out["heartbeat_thread_alive"] = bool(mod._state.get("heartbeat_thread") is not None
+                                         and mod._state["heartbeat_thread"].is_alive())
+    # 409 = the origin is a daemon proxy with no watchdog: the beat that learns it must be the
+    # LAST one (skip until the origin changes), not a hammering loop.
+    os.environ["BC_WATCHER_STATUS"] = "409"
+    __import__("time").sleep(1.0)
+    seen = len(RECORDED["watcher"])
+    __import__("time").sleep(1.5)
+    out["beats_stopped_on_409"] = len(RECORDED["watcher"]) == seen
+    ctx.run_unload()
+    beater = mod._state.get("heartbeat_thread")
+    deadline = __import__("time").monotonic() + 3.0
+    while beater is not None and beater.is_alive() and __import__("time").monotonic() < deadline:
+        __import__("time").sleep(0.02)
+    out["heartbeat_thread_after_unload"] = bool(beater is not None and beater.is_alive())
+    seen = len(RECORDED["watcher"])
+    __import__("time").sleep(1.5)
+    out["beats_stopped_after_unload"] = len(RECORDED["watcher"]) == seen
+elif SCENARIO == "non-http-base":
+    # #7531: the process:// directsdk provider hands the turn to a child CLI / loopback relay —
+    # the stamped x-bili-* headers can't reach bili on this route, and a strict provider (directsdk
+    # accepts only traceparent in extra_headers) raises before any request is sent. A non-HTTP
+    # base_url must skip stamping entirely; an http(s) base_url (and an undetermined one) still
+    # stamps the plugin headers (positive controls).
+    install_sidecar(False)
+    # Pin the hermetic mini YAML backend (same pattern as the mitm-* scenarios, #2838): the
+    # windows-latest runner's Python ships neither PyYAML nor ruamel, so the config.yaml
+    # provider leg must not depend on what the host happens to install.
+    libdir = os.path.join(BASE, "lib-mini")
+    os.makedirs(libdir, exist_ok=True)
+    with open(os.path.join(libdir, "_bcminiyaml.py"), "w") as f:
+        f.write(MINI_YAML_PARSER)
+    with open(os.path.join(libdir, "yaml.py"), "w") as f:
+        f.write(YAML_STUB_SRC)
+    sys.path.insert(0, libdir)
+    os.environ["BILLION_CONTEXT_ATTACH"] = ORIGIN
+    ca_dir = os.path.join(os.environ["XDG_DATA_HOME"], "billion-context", "ca")
+    os.makedirs(ca_dir, exist_ok=True)
+    with open(os.path.join(ca_dir, "root-ca.pem"), "w") as f:
+        f.write("dummy-ca\n")
+    with open(os.path.join(ca_dir, "combined-ca.pem"), "w") as f:
+        f.write("dummy-combined-ca\n")
+    mod.register(ctx)
+    mw = ctx.middlewares["llm_request"]
+    # context-carried base_url (the hook surface) — process:// must skip stamping
+    out["process_none"] = mw(request=mw_request("test-model"), session_id="sess-nh", model="test-model",
+                             base_url="process://claude-subscription-directsdk-experimental",
+                             api_mode="chat") is None
+    # the request itself can carry the base_url too
+    out["process_req_none"] = mw(request=dict(mw_request("test-model"), base_url="process://x"),
+                                 session_id="sess-nh", model="test-model", api_mode="chat") is None
+    # provider config path: config.yaml names a process:// provider resolved by the hook's provider
+    home = os.environ["HERMES_HOME"]
+    with open(os.path.join(home, "config.yaml"), "w") as f:
+        f.write("providers:\n  directsdk:\n    base_url: process://claude-subscription-directsdk-experimental\n")
+    out["process_provider_none"] = mw(request=mw_request("test-model"), session_id="sess-nh",
+                                      model="test-model", provider="directsdk", api_mode="chat") is None
+    # positive control: an http base_url still stamps the plugin headers
+    http = mw(request=mw_request("test-model"), session_id="sess-nh", model="test-model",
+              base_url="http://127.0.0.1:3425", api_mode="chat")
+    out["http_headers"] = http["request"]["extra_headers"] if isinstance(http, dict) else None
+    # positive control: no base_url at all (undetermined) keeps the historical stamp behavior
+    undetermined = mw(request=mw_request("test-model"), session_id="sess-nh", model="test-model",
+                      api_mode="chat")
+    out["undetermined_headers"] = undetermined["request"]["extra_headers"] if isinstance(undetermined, dict) else None
 else:
     raise SystemExit("unknown scenario: " + SCENARIO)
 
@@ -1285,6 +1411,10 @@ interface DriverOut {
     tool_calls: Array<Record<string, unknown>>;
     runtime_info: Array<Record<string, unknown>>;
     watcher_calls: Array<Record<string, unknown>>;
+    heartbeat_thread_alive?: boolean;
+    beats_stopped_on_409?: boolean;
+    heartbeat_thread_after_unload?: boolean;
+    beats_stopped_after_unload?: boolean;
     health_probes?: number;
     refused?: string[];
     instance_id?: string | null;
@@ -1312,6 +1442,9 @@ interface DriverOut {
     tl_pbu?: Record<string, string | null>;
     mix_domains?: string[];
     mix_pbu?: Record<string, string | null>;
+    model_domains?: string[];
+    model_pbu?: Record<string, string | null>;
+    scalar_domains?: string[];
     commands?: Record<string, string>;
     tools_after_reenable?: string[];
     state_after_reenable?: string;
@@ -1401,6 +1534,11 @@ interface DriverOut {
     rf_none?: unknown;
     sidecar_resolution?: Record<string, { script: string; node: string } | null | string>;
     plugin_dir_unchanged?: boolean;
+    process_none?: boolean;
+    process_req_none?: boolean;
+    process_provider_none?: boolean;
+    http_headers?: Record<string, string> | null;
+    undetermined_headers?: Record<string, string> | null;
 }
 
 function runDriver(scenario: string, extraEnv: Record<string, string> = {}): { out: DriverOut | null; err: string } {
@@ -1501,6 +1639,27 @@ describe("python plugin runtime (subprocess)", () => {
         assert.deepEqual(out!.watcher_calls, [{ pid: out!.pid }], "attached session registers its host pid as a watchdog owner");
     });
 
+    test("attach: beats the proxy with owner heartbeats (hb:true) — the recycled-pid opt-in (#7491)", () => {
+        if (!PY) {
+            console.warn("skip: no python3/python interpreter on this machine (hermes requires Python 3.11+)");
+            return;
+        }
+        const { out, err } = runDriver("owner-heartbeat");
+        assert.ok(out, err);
+        const calls = out!.watcher_calls;
+        assert.ok(calls.length >= 3, `expected the legacy registration plus ≥2 hb beats, got ${JSON.stringify(calls)}`);
+        assert.deepEqual(calls[0], { pid: out!.pid }, "the initial registration stays legacy (no hb)");
+        const hb = calls.filter((c) => c.hb === true);
+        assert.ok(hb.length >= 2, `expected ≥2 owner heartbeats, got ${hb.length}`);
+        for (const c of hb) {
+            assert.equal(c.pid, out!.pid, "each beat attests THIS host process's pid");
+        }
+        assert.equal(out!.heartbeat_thread_alive, true, "the beating thread runs while routed");
+        assert.equal(out!.beats_stopped_on_409, true, "a 409 origin (daemon proxy) stops the beats");
+        assert.equal(out!.heartbeat_thread_after_unload, false, "unload kills the beating thread");
+        assert.equal(out!.beats_stopped_after_unload, true, "no beats after unload");
+    });
+
     test("attach with an operator NO_PROXY: the operator's entries are merged in, never replaced (#6862)", () => {
         if (!PY) {
             console.warn("skip: no python3/python interpreter on this machine (hermes requires Python 3.11+)");
@@ -1534,6 +1693,26 @@ describe("python plugin runtime (subprocess)", () => {
         assert.equal(out!.defer_headers!["x-bili-plugin-compression"], "proxy", "proxy owns compression for this request");
         assert.equal(out!.partial_headers!["x-bili-plugin-compression"], "proxy", "a partial snapshot also runs proxy-side");
         assert.equal(out!.visible_headers!["x-bili-plugin-compression"], undefined, "a visible toolset keeps the pure plugin lane");
+    });
+
+    // #7531: a non-HTTP transport (the process:// directsdk provider) hands the turn to a child
+    // CLI / loopback relay — the stamped x-bili-* headers can't reach bili, and a strict provider
+    // (directsdk accepts only traceparent in extra_headers) raises before any request is sent.
+    // A non-HTTP base_url must skip stamping entirely; http(s) and undetermined base_urls keep
+    // the historical stamp behavior (positive controls).
+    test("non-http base_url: process:// skips the x-bili-* stamp, http(s)/undetermined still stamp (#7531)", () => {
+        if (!PY) {
+            console.warn("skip: no python3/python interpreter on this machine (hermes requires Python 3.11+)");
+            return;
+        }
+        const { out, err } = runDriver("non-http-base");
+        assert.ok(out, err);
+        assert.equal(out!.process_none, true, "context base_url process:// -> no stamp");
+        assert.equal(out!.process_req_none, true, "request base_url process:// -> no stamp");
+        assert.equal(out!.process_provider_none, true, "config.yaml provider process:// -> no stamp");
+        assert.equal(out!.http_headers!["x-bili-plugin"], "hermes", "http base_url still stamps");
+        assert.equal(out!.http_headers!["x-bili-plugin-conversation"], "sess-nh");
+        assert.equal(out!.undetermined_headers!["x-bili-plugin"], "hermes", "undetermined base_url keeps the historical stamp");
     });
 
     // #3261: the host knows the model's window (HERMES_HOME/context_length_cache.yaml) but the
@@ -2187,6 +2366,32 @@ describe("MITM-domain discovery (#2838)", () => {
             missing: null,
             unnamed: "https://alpha.example.com/v1",
         });
+        assert.deepEqual(out!.mitm_warnings, [], "happy path must not warn");
+    });
+
+    // #7063: the Hermes 0.23+ shape nests the active endpoint under model: — it must be discovered,
+    // and _provider_base_url must answer it for the model's provider / unnamed only (additive to a
+    // providers map; a scalar model: is not a block).
+    test("model: block: whitelisted AND scoped to the model's provider", () => {
+        if (!PY) {
+            console.warn("skip: no python3/python interpreter on this machine (hermes requires Python 3.11+)");
+            return;
+        }
+        const { out, err } = runDriver("mitm-model");
+        assert.ok(out, err);
+        assert.deepEqual(out!.model_domains, ["api.deepseek.com"]);
+        assert.deepEqual(out!.model_pbu, {
+            active: "https://api.deepseek.com/v1",
+            unnamed: "https://api.deepseek.com/v1",
+            other: null,
+        });
+        assert.deepEqual(out!.mix_domains, ["beta.example.com", "api.deepseek.com"]);
+        assert.deepEqual(out!.mix_pbu, {
+            named: "https://beta.example.com/v1",
+            model: "https://api.deepseek.com/v1",
+            unnamed: "https://api.deepseek.com/v1",
+        });
+        assert.deepEqual(out!.scalar_domains, ["api.deepseek.com"], "scalar model: contributes no host; top-level still answers");
         assert.deepEqual(out!.mitm_warnings, [], "happy path must not warn");
     });
 });

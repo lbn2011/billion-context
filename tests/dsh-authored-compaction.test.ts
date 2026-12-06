@@ -216,11 +216,13 @@ function conversation(): { role: string; content: string }[] {
     return out;
 }
 
-type Harness = { proxy: http.Server; upstream: http.Server; bodies: string[]; url: string; sessionOf: (label: string) => { meta: { label: string }; state: { blocks: { id: string; active: boolean }[] }; metadata: Record<string, unknown> } | undefined };
+type Harness = { proxy: http.Server; upstream: http.Server; bodies: string[]; upstreamHeaders: http.IncomingHttpHeaders[]; url: string; base: string; sessionOf: (label: string) => { id: string; meta: { label: string }; state: { blocks: { id: string; active: boolean }[] }; metadata: Record<string, unknown> } | undefined };
 
 async function withHarness(fn: (h: Harness) => Promise<void>, optsOverride: Partial<ProxyOptions> = {}): Promise<void> {
     const bodies: string[] = [];
+    const upstreamHeaders: http.IncomingHttpHeaders[] = [];
     const upstream = http.createServer((req, res) => {
+        upstreamHeaders.push(req.headers);
         const chunks: Buffer[] = [];
         req.on("data", (c: Buffer) => chunks.push(c));
         req.on("end", () => {
@@ -250,7 +252,7 @@ async function withHarness(fn: (h: Harness) => Promise<void>, optsOverride: Part
         upstream: "http://127.0.0.1",
         routes: { [`http://127.0.0.1:${upstreamPort}`]: { models: { "gpt-test": { context: 15_000 } } } },
         modelContextLimit: 15_000,
-        kernelConfig: defaultConfig(15_000),
+        kernelConfig: { ...defaultConfig(15_000), minFoldBenefitTokens: 0 },
         compress: { injectTool: true, injectNudge: true },
         promptCache: { routing: "auto" },
         sessionHeader: "x-acp-session",
@@ -274,7 +276,9 @@ async function withHarness(fn: (h: Harness) => Promise<void>, optsOverride: Part
         proxy,
         upstream,
         bodies,
+        upstreamHeaders,
         url: `http://127.0.0.1:${port}/bili/http://127.0.0.1:${upstreamPort}/v1/chat/completions`,
+        base: `http://127.0.0.1:${port}`,
         sessionOf: (label) => listSessions().find((x) => x.meta.label === label) as never,
     };
     try {
@@ -326,7 +330,7 @@ test("e2e: authored compaction answers locally — zero egress, tagged checkpoin
         assert.equal(h.bodies.length, before, "upstream never contacted (zero egress)");
         const s = h.sessionOf("s-auth")!;
         assert.equal(s.metadata["dshAuthoredCompactions"], 1, "authored counter");
-        assert.ok(typeof s.metadata["dshCompactionRefusedBytes"] === "number", "raw ledger high-water still marked");
+        assert.equal(s.metadata["dshCompactionRefusedBytes"], Buffer.byteLength(r.body), "#5289: floor follows the snapshot we sent, not the ~600K pre-answer envelope peak");
         assert.equal(s.metadata["dshCompactionRefusals"], undefined, "not counted as a refusal");
     });
 });
@@ -388,6 +392,22 @@ test("e2e: knob off → the #1729 refusal still stands (status quo pinned)", asy
     });
 });
 
+test("#7379: declared compaction WITH fold blocks is still guarded (knob off) — the #6880 intent preserved", async () => {
+    await withHarness(async (h) => {
+        await armBlock(h, "s-decl");
+        process.env.BILI_DSH_AUTHORED_COMPACTION = "0";
+        // The declared purpose is the signal, not the instruction text — the
+        // text here is a drifted variant that would not match the content
+        // marker. With fold blocks present, the #1729 guard still applies.
+        const r = await turn(h, "s-decl", [
+            { role: "user", content: "Please compress the prior conversation. [drifted]" },
+        ], { "x-bili-plugin": "dsh", "x-bili-plugin-purpose": "compaction" });
+        assert.equal(r.status, 422, r.body);
+        assert.equal(JSON.parse(r.body).error.code, "dsh_compaction_refused");
+        assert.equal(h.bodies.filter((b) => b.includes("drifted")).length, 0, "never forwarded");
+    });
+});
+
 test("e2e: no active blocks → authored mode falls through to refusal", async () => {
     await withHarness(async (h) => {
         process.env.BILI_DSH_AUTHORED_COMPACTION = "1";
@@ -444,6 +464,14 @@ test("e2e: landed checkpoint is recognized on replay — rebase + authored-lande
         assert.equal(r.status, 200, r.body);
         const s = h.sessionOf("s-land")!;
         assert.equal(s.metadata["dshAuthoredCheckpointLanded"], true, "authored landing recognized");
+        // #6817: the ledger detail must name bili's own authored checkpoint — not
+        // "dsh native compaction" — so the web UI / acp_status don't read an
+        // intended, intercepted landing as a foreign one that slipped past.
+        const events = s.metadata["conflictEvents"] as Array<{ kind: string; detail: string }> | undefined;
+        const landing = events?.find((e) => e.kind === "native-compaction");
+        assert.ok(landing, "a native-compaction ledger event was recorded");
+        assert.ok(landing!.detail.startsWith("bili authored checkpoint (intercepted, answered locally):"), `authored landing detail names the bili snapshot, got: ${landing!.detail}`);
+        assert.ok(!landing!.detail.includes("dsh native compaction"), "authored landing detail must not say 'dsh native compaction'");
     });
 });
 
@@ -510,7 +538,7 @@ test("e2e: responses wire — authored answer + landed checkpoint recognized on 
         upstream: "http://127.0.0.1",
         routes: { [`http://127.0.0.1:${upstreamPort}`]: { models: { "gpt-test": { context: 15_000 } } } },
         modelContextLimit: 15_000,
-        kernelConfig: defaultConfig(15_000),
+        kernelConfig: { ...defaultConfig(15_000), minFoldBenefitTokens: 0 },
         compress: { injectTool: true, injectNudge: true },
         promptCache: { routing: "auto" },
         sessionHeader: "x-acp-session",
@@ -579,4 +607,79 @@ test("e2e: responses wire — authored answer + landed checkpoint recognized on 
         delete process.env.BILI_DSH_AUTHORED_COMPACTION;
 
     }
+});
+
+test("e2e: identical compaction instructions count by declared origin, with unclassified legacy calls (#7744)", async () => {
+    await withHarness(async (h) => {
+        await armBlock(h, "s-counters");
+        process.env.BILI_DSH_AUTHORED_COMPACTION = "1";
+        const s = h.sessionOf("s-counters")!;
+        // Old versions persisted both heuristic buckets without a provenance marker.
+        s.metadata.dshCompactionCallsAuto = 2;
+        s.metadata.dshCompactionCallsManual = 3;
+        async function counts() {
+            const list = await (await fetch(`${h.base}/__bili/sessions`)).json() as { sessions: Record<string, unknown>[] };
+            const row = list.sessions.find(entry => entry.id === s.id)!;
+            return [row.dshCompactionCallsAuto, row.dshCompactionCallsManual, row.dshCompactionCallsUnknown];
+        }
+        assert.deepEqual(await counts(), [0, 0, 5]);
+        const origin = "x-bili-plugin-compaction-origin";
+        const declared = { "x-bili-plugin": "dsh", "x-bili-plugin-purpose": "compaction", "x-bili-plugin-conversation": "s-counters" };
+        const instruction = `${DSH_COMPACTION_INSTRUCTION_PREFIX} Condense.`;
+        const before = h.bodies.length;
+        async function checkpoint(headers: Record<string, string>, content = instruction) {
+            const reply = await turn(h, "s-counters", [{ role: "user", content }], headers);
+            assert.equal(reply.status, 200, reply.body);
+            assert.ok(reply.body.includes(SUMMARY), "served the existing block");
+        }
+        await checkpoint({ ...declared, [origin]: "auto" });
+        assert.deepEqual(await counts(), [1, 0, 5]);
+        await checkpoint({ ...declared, [origin]: "manual" });
+        assert.deepEqual(await counts(), [1, 1, 5]);
+        await checkpoint(declared); // published plugin, both signals present
+        await checkpoint(declared, "different summarizer instruction"); // purpose only
+        await checkpoint({ [origin]: "auto" }); // marker only, no plugin identity
+        await checkpoint({ ...declared, [origin]: "unexpected" });
+        await checkpoint({ "x-bili-plugin": "dsh", "x-bili-plugin-purpose": "compaction", [origin]: "manual" });
+        assert.deepEqual(await counts(), [1, 1, 10]);
+        assert.equal(h.bodies.length, before);
+    });
+});
+
+test("e2e: max-inbound high-water grows on ordinary turns with zero compaction calls (#7744)", async () => {
+    await withHarness(async (h) => {
+        await armBlock(h, "s-hwm");
+        // armBlock's turn is an ordinary request (no compaction call): the
+        // pre-fix sampler only ran inside the compaction branch, so a
+        // zero-call session (the stuck anthropic direct-lane case) stayed at
+        // 0/undefined forever — the 24 here is the regression pin for
+        // per-request sampling.
+        let s = h.sessionOf("s-hwm")!;
+        assert.equal(s.metadata["dshMaxInboundMsgs"], 24, "high-water sampled on an ordinary turn (no compaction call)");
+        assert.equal(s.metadata["dshCompactionCallsAuto"] ?? 0, 0, "no compaction call counted");
+        assert.equal(s.metadata["dshCompactionCallsManual"] ?? 0, 0, "no compaction call counted");
+        // A smaller ordinary envelope must NOT lower the high-water...
+        const before = h.upstreamHeaders.length;
+        const r1 = await turn(h, "s-hwm", [
+            { role: "user", content: "first ordinary message" },
+        ], { "x-bili-plugin": "dsh", "x-bili-plugin-compaction-origin": "auto" });
+        assert.equal(r1.status, 200, r1.body);
+        assert.ok(h.upstreamHeaders.length > before, "the ordinary request reached the upstream");
+        assert.equal(h.upstreamHeaders.at(-1)?.["x-bili-plugin-compaction-origin"], undefined, "private origin consumed before provider egress");
+        s = h.sessionOf("s-hwm")!;
+        assert.equal(s.metadata["dshMaxInboundMsgs"], 24, "high-water is a max, not a last value");
+        // ...and a larger one must raise it.
+        const r2 = await turn(h, "s-hwm", Array.from({ length: 25 }, (_, i) => ({ role: "user", content: `m${i}` })), { "x-bili-plugin": "dsh" });
+        assert.equal(r2.status, 200, r2.body);
+        s = h.sessionOf("s-hwm")!;
+        assert.equal(s.metadata["dshMaxInboundMsgs"], 25, "high-water tracks the largest envelope");
+        assert.equal(s.metadata["dshCompactionCallsAuto"] ?? 0, 0, "still no compaction call");
+        // The three signals are pollable on /__bili/sessions — a zero-call
+        // session is diagnosable without grepping the log.
+        const list = (await (await fetch(`${h.base}/__bili/sessions`)).json()) as { sessions?: { id: string; label?: string; dshMaxInboundMsgs?: number; dshCompactionCallsAuto?: number; dshCompactionCallsManual?: number }[] };
+        const entry = list.sessions?.find((x) => x.id === s.id || x.label === "s-hwm");
+        assert.ok(entry, "session listed on /__bili/sessions");
+        assert.equal(entry!.dshMaxInboundMsgs, 25, "high-water exposed on /__bili/sessions");
+        assert.equal(s.metadata["dshCompactionCallsUnknown"] ?? 0, 0);
+    });
 });

@@ -10,10 +10,15 @@ import fs from "node:fs";
 import path from "node:path";
 import { isPidAlive, listInstances, procMainScript } from "./instance.js";
 import { PLUGIN_AGENTS, UPDATE_CHANNEL, claudeDesktopPresent, detectOpencodeMajor, inspectLanePresence, inspectOpencodeClaudeAgent, isBiliClaudeBaseUrl, opencodeClaudeAgentBaseUrl, type PluginAgent } from "./plugin-install.js";
-import { findInstallDir, fetchRegistryVersion, hostManagedInstall, isGitWorkingTree, isVersionNewer, lastUpdateCheckTime, normalizeUpdateTag, staleInstallStatus } from "./update.js";
+import { findInstallDir, fetchRegistryVersion, fetchVersionDoc, hostManagedInstall, isGitWorkingTree, isVersionNewer, lastUpdateCheckTime, normalizeUpdateTag, staleInstallStatus } from "./update.js";
 import { describeAdvisory, evaluateAdvisories, type AdvisoryEvaluation } from "./advisory.js";
-import { claudeRoutingWarningFile } from "./paths.js";
-import { dshProfileDirs } from "./dsh-channel.js";
+import { claudeRoutingWarningFile, dumpsDir } from "./paths.js";
+import { rawDumpDir, sseDumpDir } from "./knobs.js";
+import { dumpRetentionState, fmtBytes, measureDumpDir, type DumpDirStat, type DumpRetentionState } from "./state-gc.js";
+import { inspectCodexIntegration, type CodexIntegrationReport } from "./codex-integration/status.js";
+import { detectCcSwitch, type CcSwitchDetection } from "./codex-integration/cc-switch.js";
+import { chatGptDesktopCapability, type ChatGptDesktopCapability } from "./codex-integration/chatgpt-capability.js";
+import { DSH_PACKAGE, dshProfileDirs } from "./dsh-channel.js";
 import { convergeDshLedger, dshProfileLedgerFindings, readDshLedgerState, type LedgerChangeDetail, type LedgerFinding } from "./dsh-ledger.js";
 
 type LaneVerdict = "ok" | "stale" | "frozen" | "broken" | "absent";
@@ -77,6 +82,12 @@ export interface DoctorReport {
     global: DoctorGlobalInfo;
     lanes: DoctorLane[];
     processes: DoctorProcess[];
+    /** #3851: debug dump dirs — current size + retention bounds. Always present
+     *  so data left behind by a since-disabled capture stays visible. */
+    dumps: { retention: DumpRetentionState; dirs: DumpDirStat[] };
+    codexIntegration: CodexIntegrationReport;
+    ccSwitch: CcSwitchDetection;
+    chatGptDesktop: ChatGptDesktopCapability;
     /** #3496: set only when `--fix` ran — what the repair pass changed per profile. */
     ledgerFixes?: DshLedgerFixRow[];
 }
@@ -210,7 +221,16 @@ export async function runDoctor(opts: DoctorOpts): Promise<DoctorReport> {
         };
     });
 
-    return { generatedAt: Date.now(), packageName: opts.packageName, global: g, lanes, processes };
+    // #3851: dump-dir visibility. Measure every dir the current config can write
+    // PLUS the default dirs, so leftover data from a since-disabled capture still
+    // shows up (the 51.9 GB case: capture stayed on, but the same applies in reverse).
+    const retention = dumpRetentionState();
+    const dumpCandidates = [dumpsDir(), rawDumpDir(), sseDumpDir()].filter((d): d is string => d !== undefined);
+    const dumpDirs = await Promise.all([...new Set(dumpCandidates)].map(measureDumpDir));
+
+    const codexIntegration = await inspectCodexIntegration();
+    const ccSwitch = detectCcSwitch();
+    return { generatedAt: Date.now(), packageName: opts.packageName, global: g, lanes, processes, dumps: { retention, dirs: dumpDirs }, codexIntegration, ccSwitch, chatGptDesktop: chatGptDesktopCapability };
 }
 
 /** #3496: the explicit repair pass behind `bili doctor --fix`. Converges every
@@ -218,21 +238,40 @@ export async function runDoctor(opts: DoctorOpts): Promise<DoctorReport> {
  *  skip-condition profiles (local pin, no dep, no copy) get ZERO writes. The
  *  desktop profile IS included here — detection excludes it by design (#3224
  *  option A: bili is its in-place writer), but explicit repair must reach the
- *  very profile where the #3160 incident happened. Pure local file ops; never
- *  throws (dsh never ran → []). */
-export function fixDshLedgers(env: NodeJS.ProcessEnv = process.env): DshLedgerFixRow[] {
+ *  very profile where the #3160 incident happened.
+ *
+ *  #7125: a pnpm store entry needs the target version's SRI hash, so this pass
+ *  does ONE lightweight registry-doc GET per distinct drifted pnpm profile
+ *  (cached per version). When the fetch fails, convergence fails soft with a
+ *  reason and ZERO writes — strictly better than writing an inconsistent
+ *  lockfile. Never throws (dsh never ran → []). */
+export async function fixDshLedgers(
+    env: NodeJS.ProcessEnv = process.env,
+    opts: { resolveProxy?: (url: string) => string | undefined; fetchVersionDoc?: typeof fetchVersionDoc } = {},
+): Promise<DshLedgerFixRow[]> {
     let dirs: string[];
     try {
         dirs = dshProfileDirs(env);
     } catch {
         return [];
     }
+    const fetchDoc = opts.fetchVersionDoc ?? fetchVersionDoc;
+    const docCache = new Map<string, { tarball?: string; integrity?: string; shasum?: string } | undefined>();
     const rows: DshLedgerFixRow[] = [];
     for (const dir of dirs) {
         const profile = path.basename(dir);
         const findingsBefore = dshProfileLedgerFindings(dir, { includeDesktop: true });
         if (findingsBefore.length === 0) continue;
-        const res = convergeDshLedger(dir, readDshLedgerState(dir).copyVersion!);
+        const state = readDshLedgerState(dir);
+        const targetVersion = state.copyVersion!;
+        let integrity: string | undefined;
+        if (state.lockKind === "pnpm" && (state.lockStoreBroken === true || state.lockVersion !== targetVersion)) {
+            if (!docCache.has(targetVersion)) {
+                docCache.set(targetVersion, await fetchDoc({ resolveProxy: opts.resolveProxy }, DSH_PACKAGE, targetVersion));
+            }
+            integrity = docCache.get(targetVersion)?.integrity;
+        }
+        const res = convergeDshLedger(dir, targetVersion, { integrity });
         rows.push({
             profile,
             findingsBefore,
@@ -256,16 +295,19 @@ function laneRowsFor(agent: PluginAgent, presence: ReturnType<typeof inspectLane
     if (agent === "dsh" && presence.profiles !== undefined) {
         return presence.profiles.map((p) => {
             const missing = p.bundleInstalled && p.copyVersion === undefined;
+            const noBundleDecl = p.bundleInstalled && p.bundleDeclared === false;
             const row: DoctorLane = {
                 ...base,
                 agent: `dsh:${p.name}`,
                 installed: true,
                 detail: p.spec !== undefined ? `dep spec: ${p.spec}${p.pinned ? " (local pin — dev lane, manual)" : ""}` : "(no dep spec)",
                 copyVersion: p.copyVersion,
-                verdict: laneVerdict({ installed: true, targetMissing: missing, frozen: p.pinned, copyVersion: p.copyVersion, registryVersion }),
+                verdict: laneVerdict({ installed: true, targetMissing: missing || noBundleDecl, frozen: p.pinned, copyVersion: p.copyVersion, registryVersion }),
             };
             if (row.verdict === "frozen") row.reason = "local-pin dep spec — no live update path; point it at a registry version or rebuild manually (AGENTS.md install-lane contract)";
-            else if (row.verdict === "broken") row.reason = "profile depends on billion-context but the bundle copy is missing — rerun 'bili plugin install dsh'";
+            else if (row.verdict === "broken") row.reason = noBundleDecl
+                ? "the billion-context copy dsh resolves declares no dsh.bundle in its package.json — dsh skips the bundle at boot (\"declares no dsh.bundle\"); reinstall a copy that declares it: 'dsh plugin --profile <name> add billion-context'"
+                : "profile depends on billion-context but the bundle copy is missing — rerun 'bili plugin install dsh'";
             const shadow = dshBundleShadowWarning({ packageName: ctx.packageName, globalInstallDir: ctx.global.installDir, globalDiskVersion: ctx.global.diskVersion, profileName: p.name, bundleInstalled: p.bundleInstalled, profileCopyVersion: p.copyVersion });
             if (shadow !== undefined) row.warnings = [...(row.warnings ?? []), shadow];
             return row;
@@ -285,6 +327,11 @@ function laneRowsFor(agent: PluginAgent, presence: ReturnType<typeof inspectLane
         verdict: laneVerdict({ installed: presence.installed, targetMissing: missingTargets.length > 0, frozen: false, copyVersion: presence.copyVersion, registryVersion }),
     };
     if (row.verdict === "broken") row.reason = missingTargets.map((t) => `target missing: ${t}`).join("; ");
+    if (presence.spawnWarnings !== undefined && presence.spawnWarnings.length > 0) {
+        // #6891: advisory spawn-command notes (e.g. zcode's bare-`node` entries)
+        // — the lane may still work, so they never touch the verdict.
+        row.warnings = [...(row.warnings ?? []), ...presence.spawnWarnings];
+    }
     if (agent === "opencode" && presence.installed && presence.form === "npm") {
         // #1234/#2199: the cache copy is bili-owned in place (self-updates via its
         // own proxy) — show the actual load path + disk version when resolvable so
@@ -369,6 +416,25 @@ export function renderDoctorReport(report: DoctorReport): string {
         for (const w of lane.warnings ?? []) lines.push(`  ${"".padEnd(12)} ${"".padEnd(34)} ⚠️ ${w}`);
     }
     lines.push("");
+    lines.push("codex model route");
+    lines.push(`  state         ${report.codexIntegration.state}`);
+    lines.push(`  route         ${report.codexIntegration.route}`);
+    lines.push(`  proxy         ${report.codexIntegration.proxyHealthy ? "healthy" : "not verified"}`);
+    lines.push(`  evidence      ${report.codexIntegration.observedCodexRequest ? "Codex request observed" : "no Codex model request observed"}`);
+    lines.push(`  detail        ${report.codexIntegration.detail}`);
+    lines.push("");
+    lines.push("CC Switch");
+    lines.push(`  detected      ${report.ccSwitch.discovered ? "yes" : "no"}`);
+    lines.push(`  mode          ${report.ccSwitch.mode}`);
+    lines.push(`  compatibility ${report.ccSwitch.compatibility}`);
+    lines.push(`  detail        ${report.ccSwitch.detail}`);
+    lines.push("");
+    lines.push("ChatGPT subscription / Desktop");
+    lines.push(`  state         ${report.chatGptDesktop.state}`);
+    lines.push(`  credentials   ${report.chatGptDesktop.credentials}`);
+    lines.push(`  official login ${report.chatGptDesktop.officialLoginChannels}`);
+    lines.push(`  Desktop MCP   ${report.chatGptDesktop.desktopMcp}`);
+    lines.push("");
     lines.push("processes");
     if (report.processes.length === 0) {
         lines.push("  none registered");
@@ -378,6 +444,20 @@ export function renderDoctorReport(report: DoctorReport): string {
             lines.push(`  pid ${String(p.pid).padEnd(7)} port ${String(p.port).padEnd(6)} ${p.origin}  ${state}`);
             if (p.runningFrom !== undefined) lines.push(`  ${"".padEnd(12)} runs from ${p.runningFrom}${p.staleCopy ? " (not the current install dir)" : ""}`);
         }
+    }
+    lines.push("");
+    lines.push("dump dirs");
+    const ret = report.dumps.retention;
+    const capParts = [
+        ret.maxTotalBytes != null ? `maxTotalBytes=${fmtBytes(ret.maxTotalBytes)}` : "",
+        ret.maxAgeDays != null ? `maxAgeDays=${Number.isInteger(ret.maxAgeDays) ? String(ret.maxAgeDays) : ret.maxAgeDays.toFixed(1)}` : "",
+    ].filter(Boolean).join(", ");
+    if (ret.channels.length === 0) lines.push(`  retention     off (no capture enabled)`);
+    else if (ret.unbounded) lines.push(`  retention     UNBOUNDED — capture on (${ret.channels.join("+")}) with no maxTotalBytes/maxAgeDays set: dirs grow forever until the disk fills (#3851)`);
+    else lines.push(`  retention     bounded — capture on (${ret.channels.join("+")}): ${capParts}`);
+    for (const d of report.dumps.dirs) {
+        const size = d.exists ? `${fmtBytes(d.bytes)} (${d.files.toLocaleString("en-US")} ${d.files === 1 ? "file" : "files"})` : "(absent)";
+        lines.push(`  ${path.basename(d.dir).padEnd(16)} ${size.padEnd(24)} ${d.dir}`);
     }
     const counts: Record<LaneVerdict, number> = { ok: 0, stale: 0, frozen: 0, broken: 0, absent: 0 };
     for (const l of report.lanes) counts[l.verdict]++;

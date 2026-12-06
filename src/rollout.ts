@@ -10,14 +10,21 @@
 //      enabled ⇔ bucket < percent × 100. Prefix-stable: raising the percent
 //      never drops an already-enabled install (monotonic rollout, 灰度只进
 //      不出). To re-randomize the cohort, change the salt.
-//   3. NESTING — a feature may declare `base`: it is evaluated only inside
-//      the base feature's enabled cohort (灰度 A 的用户里再灰度 B; C→D the
-//      same), so a nested percent is relative to the base population, not
-//      everyone. Base chains of any depth; cycles fail closed (off).
+//   3. NESTING — a feature may declare `base`: its BUCKET decision is made
+//      only inside the base feature's enabled cohort (灰度 A 的用户里再灰度 B;
+//      C→D the same), so a nested percent is relative to the base population,
+//      not everyone. Base chains of any depth; cycles fail closed (off).
+//      Nesting governs the BUCKET TIER ONLY — the force tiers (§4) return
+//      before the nesting check, so an explicitly env/config-forced child runs
+//      even while its base is off/rolled back. CURRENT pinned behavior
+//      (tests/rollout.test.ts "force tier bypasses nesting"), owner
+//      design-confirm pending (#5652 review F10) — do not "fix" it by accident.
 //   4. PRECEDENCE — env `BILI_ROLLOUT_<FEATURE>` ("0"/"false" = off, any
 //      other value = on) > config `rollout.features.<name>.enabled` >
 //      bucketing over percent (config `percent` override > registry default).
-//      A feature absent from the registry AND from the config block is OFF.
+//      The two force tiers short-circuit BEFORE the §3 nesting check (a forced
+//      feature resolves without consulting its `base`). A feature absent from
+//      the registry AND from the config block is OFF.
 //
 // A release that wants to canary a feature adds one entry to ROLLOUT_FEATURES
 // (percent 0–100, optional salt/base); GA = bump to 100, or move the default
@@ -40,7 +47,11 @@ export interface RolloutPlan {
     percent: number;
     /** Hash salt; defaults to the feature name. Changing it re-randomizes the cohort. */
     salt?: string;
-    /** Nested rollout: evaluate this feature only inside `base`'s enabled cohort. */
+    /** Nested rollout: evaluate this feature only inside `base`'s enabled
+     *  cohort — for BUCKET-tier decisions. An explicit env/config force
+     *  resolves BEFORE the nesting check, so a forced child runs even while
+     *  `base` is off (pinned by tests/rollout.test.ts; #5652 review F10 —
+     *  owner design-confirm pending, do not "fix" without ruling). */
     base?: string;
 }
 
@@ -53,7 +64,20 @@ export const ROLLOUT_FEATURES: Record<string, RolloutPlan> = {
     // byte-identical full-resend behavior. Operators force it on with
     // `rollout.features.pluginIncrementalTurns: true` (or a percent), or
     // `BILI_ROLLOUT_PLUGIN_INCREMENTAL_TURNS=1`.
+    // RETIRE (#8279 §8.2, deferred): C6 incremental-lane, 0% / no consumer —
+    // removal is scheduled for a follow-up PR (owner ruling 2026-12-05:
+    // retirement = delete, but defer so this PR does not entangle the live
+    // tail path). See docs/proposals/msgid-protocol-convergence.zh-CN.md §8.2.
     pluginIncrementalTurns: { percent: 0 },
+    // #6776 incremental lane: compact cache-mark retouch. When enabled, the
+    // client sends {index, hash, marks} instead of {index, message} for
+    // cache-control-only retouches, shrinking the patch to O(marks) instead
+    // of O(message size). The server compares the align-hash (content without
+    // cache_control) against the stored per-wire-message hash and maps the
+    // mark list to core ids via the wire span. Warm-cache only: cold
+    // canonical → 409 → client resyncs once. Nested under pluginIncrementalTurns.
+    // Default 0% — force on with `rollout.features.pluginIncrementalCompactRetouch: true`.
+    pluginIncrementalCompactRetouch: { percent: 0, base: "pluginIncrementalTurns" },
     // #5403/#5418 full-resend watermark fastpath: plugin-lane turns re-send
     // the ENTIRE history each turn; on a verified hit (count watermark
     // stamped by the previous response) the server stops re-parsing and
@@ -67,7 +91,34 @@ export const ROLLOUT_FEATURES: Record<string, RolloutPlan> = {
     // `rollout.features.pluginFullResendWatermark: true` (or a percent)
     // / `BILI_ROLLOUT_PLUGIN_FULL_RESEND_WATERMARK=1`; pinned in
     // tests/wm-fastpath-intro-notice.test.ts.
+    // RETIRE (#8279 §8.2, deferred): C3 watermark fastpath, 0% — removal is
+    // scheduled for a follow-up PR. It SHARES pf-channel.ts with the live
+    // tail form, so deleting it here would entangle the tail path; defer.
+    // See docs/proposals/msgid-protocol-convergence.zh-CN.md §8.2.
     pluginFullResendWatermark: { percent: 0 },
+    // #5643 fastpath v6: (sessionid,msgid) composite-identity-driven
+    // incremental lane. Replaces the count-watermark guesswork with a hard
+    // identity channel: every body element carries its host msgid listwise,
+    // hits are set-difference lookups against the pf_* ledger plane, and
+    // only NEW elements get parsed (any positions in the body). Identity
+    // faults REFUSE the request loudly (400, zero side effects) instead of
+    // degrading silently; five consecutive faults/misses park the lane for
+    // 60 minutes and traffic rides the baseline lanes. Requires the unified
+    // sidecar storage plane (pf_rows/pf_log/pf_ckpt); without it the lane
+    // soft-degrades per node (baseline behavior, no error). Default 0% —
+    // force on with `rollout.features.watermarkV6MsgId: true` or
+    // `BILI_ROLLOUT_WATERMARK_V6_MSG_ID=1`; bucketed growth stays nested
+    // inside the v5 watermark cohort.
+    watermarkV6MsgId: { percent: 0, base: "pluginFullResendWatermark" },
+    // #5664 station-3 fast emit: v6 identity lanes with a healthy render
+    // snapshot plane serve steady hit turns by splicing the cached outbound
+    // rows (frozen prefix verbatim + bounded window-pass over the last cores)
+    // instead of rescanning n rows; every red gate condition (pressure,
+    // caps mismatch, audit cadence, hydrate failure, byte-mismatch vs the
+    // stored suffix) falls back to this branch's baseline path byte-for-byte.
+    // Requires watermarkV6MsgId + the pf_render plane; nested cohort bucketing
+    // inside the v6 lane. Default 0%.
+    watermarkV6Render: { percent: 0, base: "watermarkV6MsgId" },
     // #4804 WS delta continuation: codex/opencode WebSocket clients that keep a
     // previous_response_id checkpoint stop reconstructing full history on every
     // turn — the session augments the delta with the server-committed previous
@@ -77,6 +128,9 @@ export const ROLLOUT_FEATURES: Record<string, RolloutPlan> = {
     // full replay (lossless). Requires storage.unified=full (reads); default
     // 0% — force on with `rollout.features.wsDeltaContinuation: true` or
     // `BILI_ROLLOUT_WS_DELTA_CONTINUATION=1`.
+    // RETIRE (#8279 §8.2, deferred): C7 WS delta continuation, 0% — removal is
+    // scheduled for a follow-up PR (entangled with the WS relay path). See
+    // docs/proposals/msgid-protocol-convergence.zh-CN.md §8.2.
     wsDeltaContinuation: { percent: 0 },
     // #2926 anthropic Threads reforge: when the mirrored thread history
     // crosses the window on a `continue`, swap it for a fresh `create`
@@ -106,6 +160,27 @@ export const ROLLOUT_FEATURES: Record<string, RolloutPlan> = {
     // endpoint it co-gates is inert until a client opts in (none calls it yet).
     // Roll back with `BILI_ROLLOUT_PLUGIN_LANE_SERVER_HISTORY=0`.
     pluginLaneServerHistory: { percent: 100 },
+    // #5571 M1 native identity observation: collect each model-API client's
+    // native identity surface (session/message ids as headers/body fields) and
+    // its re-baseline signals into session ext "nidv:obs" (sha1-8 digests
+    // only), behind one choke point in handle.ts. PURE OBSERVATION — zero
+    // forwarded-byte changes, zero decisions, fail-open, default OFF.
+    // Feeds M2 binding table / M3 re-baseline. Force on with
+    // `BILI_ROLLOUT_NATIVE_IDENTITY_OBSERVATION=1` or
+    // `rollout.features.nativeIdentityObservation: true`.
+    nativeIdentityObservation: { percent: 0 },
+    // #5403/#5418 v6 canonical-ledger unification (contract R4): client-side
+    // structural rewrites — the compaction/insertion shapes that survive the
+    // width + origin gates with a shape-valid tail-id list — take ONE
+    // conservative legacy pass and ride PASSTHROUGH-AS-NEW-MESSAGE from the
+    // next turn: the rewritten/summary elements carry fresh host ids that
+    // the incremental ledger appends (R2), no suppression logic, never a
+    // speculative rebuild (O3). Nested under pluginFullResendWatermark —
+    // dead weight outside the watermark cohort. Default ON (percent 100
+    // inside base) = passthrough; OFF = pre-v6 behavior for rewrite-shaped
+    // turns only. Force off with `rollout.features.watermarkCompactionPassthrough:
+    // false` or `BILI_ROLLOUT_WATERMARK_COMPACTION_PASSTHROUGH=0`.
+    watermarkCompactionPassthrough: { percent: 100, base: "pluginFullResendWatermark" },
     // #7064 §8 (owner rulings 2026-11-18): steady-state turns ride the
     // bounded tail (anchor + new cores) instead of re-sending the FULL msgid
     // list every turn (the opencode 16KiB header budget died past ~1000
@@ -122,10 +197,12 @@ export const ROLLOUT_FEATURES: Record<string, RolloutPlan> = {
     // Plugin envelope (discussions/7978): the single id protocol — the
     // client sends its canonical branch (core entries + stable ids) in the
     // body; the server aligns against the egress ledger and acks the tail.
-    // Gated under the egress plane (envelopeGateOn): plane off, the field is
-    // stripped and the legacy path runs. Default 0 — the e2e/gate tests
-    // force it per install.
-    pluginEnvelope: { percent: 0 },
+    // Gated under the egress plane: envelopeGateOn = egressPlaneGateOn() &&
+    // this feature. The egress plane STAYS opt-in (owner ruling 2026-12-05,
+    // #8279): eg-on off → the field is stripped and the legacy path runs
+    // byte-identically; eg-on on → the envelope is THE id protocol. GA:
+    // percent 100, so the gate reduces to eg-on (no second cohort to ramp).
+    pluginEnvelope: { percent: 100 },
     // #5403 family, delta arm: the client sends body.messages as the NEW
     // elements [stampT .. T-1] ONLY (the anchor stays in the ledger) plus
     // x-bili-pf-count = T and x-bili-pf-tail-ids (width L+1 = anchor + the
@@ -143,11 +220,14 @@ export const ROLLOUT_FEATURES: Record<string, RolloutPlan> = {
     // the full / incremental / tail / non-intersecting shapes; it is inert
     // until a shim actually claims delta (x-bili-pf-delta: 1). Roll back with
     // `BILI_ROLLOUT_PLUGIN_DELTA_RESEND=0`.
+    // RETIRE (#8279 §8.2, deferred): C4 delta arm, 100% but NO emitter (no
+    // shim sends x-bili-pf-delta) — dead code. Removal is scheduled for a
+    // follow-up PR. See docs/proposals/msgid-protocol-convergence.zh-CN.md §8.2.
     pluginDeltaResend: { percent: 100 },
     // #7398/#7439: the egress plane — ONE switch for the whole new path.
     // ON: every lane (OpenAI/Anthropic/Responses/Google) records its
     // outbound conversation view as sparse ops (I/D/U) into the
-    // egress_state/egress_flow dual tables (rows SELF-CONTAINED — message
+    // eg_state/eg_flow dual tables (rows SELF-CONTAINED — message
     // bytes ride the row, no content CAS, ruling 7439-1), serves the
     // outbound core portion back from the op log (byte-identical by
     // construction), and pinned plugin lanes take server authority — the
@@ -166,14 +246,30 @@ export const ROLLOUT_FEATURES: Record<string, RolloutPlan> = {
     // #5825 identity-channel harvest seam (registry in identity-harvest.ts):
     // loopback clients without an explicit body channel get stable session+
     // message identity aligned from their OWN local transcript/sqlite
-    // (claude-code / codebuddy / mcode adapters). The per-install env switch
-    // BILI_IDENTITY_HARVEST alone already enables it; this key exists for a
+    // (claude-code / codebuddy / mcode / goose / qwen adapters). The per-install
+    // env switch BILI_IDENTITY_HARVEST alone already enables it; this key is the
     // COHORT-WIDE ramp that never touches anyone's env. Decoupled from
     // pluginLaneServerHistory on purpose (owner ruling 2026-11-07): that flag
     // governs whether stamped ids get PINNED to rows, this one governs where
-    // the seam may even read local files — coupling them made opting one's
-    // own install in require bumping an unrelated rollout. Default 0%.
-    identityChannelHarvest: { percent: 0 },
+    // the seam may even read local files. GA (#8279, owner ruling 2026-12-05):
+    // percent 100 — the seam is loopback-only, source-matched, and
+    // whole-turn-degrade (validateMsgIds + id-continuity guard), so a miss only
+    // costs that turn's pinning, never cross-session leakage. This is what
+    // gives claude-code (and the other harvested agents) exact per-message ids.
+    identityChannelHarvest: { percent: 100 },
+    // Mode 2 — responses-lane WIRE-NATIVE identity (#8276, proposal
+    // msgid-protocol-convergence §6.2). codex (and any native responses client)
+    // mints a stable id on every wire element it sends (`input[].id` —
+    // `msg_`/`fco_`/`rs_`/`fc_`…), byte-stable across turns AND process resumes
+    // (probe-verified). The server lifts those ids straight off the wire — zero
+    // client change — instead of falling back to content-derived h_ ids (content
+    // change ⇒ identity change ⇒ every prefix cache invalidated). GA (#8279,
+    // owner ruling 2026-12-05): percent 100. All-or-nothing + strict validation
+    // (validateWireMsgIds) — any element without a usable id degrades the whole
+    // turn to h_, never a partial pin, never an upstream-id rewrite (#242/#1474).
+    // This is what gives codex exact per-message ids (mode 3 harvest reads local
+    // files and is NOT done for codex — owner ruling 2026-12-05).
+    responsesWireIds: { percent: 100 },
     // #7168/#7439 DSH client-extension intercept: DSH (deepseek-harness) rides
     // top-level `dsh_*` fields on every request — `dsh_session_log` (the 8 MiB
     // lossless session-log upload for the official DeepSeek API; the model never

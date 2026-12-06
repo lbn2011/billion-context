@@ -233,10 +233,12 @@ export async function handleConfigGet(res: ServerResponse): Promise<void> {
                 credentialStatus[ref] = state === "configured";
                 credentialDetail[ref] = state;
             }
-        } catch {
+        } catch (error) {
             // A manually edited invalid block can contain inline credentials.
             // Never echo that block through either structured or raw config GET.
-            config.compress = { ...rawCompress, externalSummary: { invalid: true } };
+            // #7100: carry the specific reason so the invalid sentinel is not a
+            // bare {invalid:true} — the reader can see WHY the block was dropped.
+            config.compress = { ...rawCompress, externalSummary: { invalid: true, reason: error instanceof Error ? error.message : String(error) } };
             hideInvalidSummary = true;
         }
     }
@@ -341,7 +343,16 @@ export async function handleConfigPut(
         if (next.compress !== undefined && next.compress !== null && parseCompressSettings(next.compress) === undefined) return sendError(res, 400, "invalid compress settings");
         // #4899: same loud validation for the billing block in whole-file saves.
         if (next.billing !== undefined && next.billing !== null && parseBillingSettings(next.billing) === undefined) return sendError(res, 400, 'invalid billing settings (expected { prices: { "<model>": { input, output?, cacheRead?, cacheWrite? } } }, prices in $/Mtok)');
-        if (next.cacheKeepalive !== undefined && next.cacheKeepalive !== null && parseCacheKeepaliveSettings(next.cacheKeepalive) === undefined) return sendError(res, 400, "invalid cacheKeepalive settings");
+        if (next.cacheKeepalive !== undefined && next.cacheKeepalive !== null) {
+            // #4200 follow-up: the strict parser THROWS on invalid values — catch it so a bad
+            // whole-file save gets the same clean 400 as every other field instead of an
+            // unhandled rejection that leaves the client's PUT with no response at all.
+            try {
+                if (parseCacheKeepaliveSettings(next.cacheKeepalive) === undefined) return sendError(res, 400, "invalid cacheKeepalive settings");
+            } catch (error) {
+                return sendError(res, 400, String(error));
+            }
+        }
         // The chain references named recipes — validate the expansion against
         // the providers table BEING SAVED (not the on-disk one), so a save
         // cannot strand the config on a dangling reference. Only enabled

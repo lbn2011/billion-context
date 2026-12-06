@@ -567,6 +567,7 @@ export interface EgressSourceMsg {
     role: string;
     contentType?: unknown;
     text?: unknown;
+    ts?: number;
     /** #7439 follow-up (C6): per-turn flow stamp (never recorded). */
     ledgerSeq?: number;
 }
@@ -607,7 +608,7 @@ export function buildEgressViewRows(
         delete (record as { ledgerSeq?: number }).ledgerSeq;
         // Path A (discussions/7836): the STORED msgid is the element id — the
         // client-facing identity, one per message — not the per-core #pN id.
-        // The kernel core KEEPS its #pN id (compression/CCR need per-core
+        // The kernel core KEEPS its #pN id (compression needs per-core
         // uniqueness); this coarsens the op-log msgid so storage aligns with
         // the protocol (the client resends element ids) and shares one msgid
         // across a message's parts. The shared msgid is safe because
@@ -628,6 +629,7 @@ export function buildEgressViewRows(
             type: m.id.startsWith("acp_summary") ? "acp_summary" : m.role === "tool" ? "tool" : "text",
             role: m.role,
             bytes: JSON.stringify(record),
+            ...(m.ts === undefined ? {} : { ts: m.ts }),
         });
     }
     return rows;
@@ -800,7 +802,7 @@ export function recordEgressTurn(args: {
     if (ops.length === 0) {
         stamped = prev;
     } else {
-        // #7577 D3: stamp the first-observed wall clock on each I row BEFORE the
+        // #7577 D3: default an undated I row to the first-observed wall clock BEFORE the
         // append — writeOps persists op.ts into the I row's payload. A msgid is
         // inserted exactly once (kernel ids are one-shot), so the I row IS the
         // message's birth: ts is fixed at first observation and spine rows inherit

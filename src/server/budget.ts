@@ -1,9 +1,9 @@
 import { defaultCountTokens, type CoreMessage, type NudgeDecision } from "acp-kernel";
-import { googleSystemText, type BiliMessage, type GoogleRequestBody } from "acp-kernel/wire";
+import { googleSystemText, openaiToCore, responsesToCore, type BiliMessage, type GoogleRequestBody, type OpenAIRequestBody, type ResponsesRequestBody } from "acp-kernel/wire";
 import { estimateCoreMessages } from "../preflight.js";
 import { SELF_HEAL_SUPPRESS_CAP_MS, reductionKeyOf } from "../session-self-heal.js";
 import type { Session } from "../session.js";
-import { applyEstimateCalibration } from "../util.js";
+import { applyEstimateCalibration, currentCalibrationFactor } from "../util.js";
 
 // #6752: the output-budget field plumbing moved here from side-request.ts —
 // it is generic wire plumbing (used by the clamp, the restore path, and the
@@ -55,15 +55,16 @@ export function writeOutputBudget(parsed: Record<string, unknown>, field: Output
 
 // #453 hard backstop: cap the forwarded output budget so input+output can never
 // exceed the window on request-rebuilding upstreams (vLLM rejects an oversized
-// total instead of clamping). Wired into the openai/responses/google prepare
-// lanes only — canonical Anthropic routes enforce their input limit
-// independently of max_tokens, so they get no clamp call site. #4205 boundary:
-// wrapper providers on the anthropic wire (completion billed against the same
-// window) DO reserve headroom at the band layer but keep no egress clamp here;
-// their residual over-requests ride the overflow self-heal (#4093) instead.
-// The proxy owns both sides of the sum, so capping output to (window - input -
-// margin) makes the overflow impossible even when the agent ignores the
-// compress nudge.
+// total instead of clamping). Wired into ALL FOUR prepare lanes — openai,
+// responses, google, and anthropic (#5880 added the anthropic site: wrapper
+// providers on that wire bill completion against the SAME stated window as
+// input — DeepSeek's 400 quotes "N in the messages, M in the completion"
+// against one wall — which is exactly the shape this clamp exists for; for
+// canonical Anthropic, whose input limit is enforced independently of
+// max_tokens, the requested budget already rides under the window and the
+// clamp is a no-op). The proxy owns both sides of the sum, so capping output
+// to (window - input - margin) makes the overflow impossible even when the
+// agent ignores the compress nudge.
 const OUTPUT_CLAMP_MARGIN_PCT = 0.05;
 const OUTPUT_CLAMP_MIN_MARGIN = 2048;
 // #5278: safety inflation applied to the planning estimate BEFORE sizing both
@@ -87,20 +88,6 @@ const OUTPUT_CLAMP_ESTIMATE_SAFETY = 1.12;
 const OUTPUT_CLAMP_FLOOR = 1024;
 // #3071/#2490: capability floor for the clamped budget — see clampOutputBudget.
 const OUTPUT_CLAMP_MIN_OUTPUT = 4096;
-// #3384: giant-request line for applying the refused-dsh-ledger planning floor
-// (#2490). A requested output budget at or above this fraction of the native
-// window can push a near-wall raw ledger past the window in ONE turn — the
-// #2490 shape (384K requested against a 1M window / ~900K ledger produced the
-// 7.5MB un-foldable turn). Below the line no single-turn output can overflow
-// the ledger, so applying the floor there only reserves output budget against
-// bytes bili never sends (its folds keep the wire small while the client's raw
-// ledger grows because compaction is refused) — the #3384 starvation: folded
-// wire at 8–11% of a 1M window, budget clamped 50670 -> 5909, every byte eaten
-// by thinking on an onlyReasoning model -> stopReason=length -> blank turns.
-// Aligned with the #896 default outputHeadroomMaxPct (0.25) and the #2096 note
-// below ("when max_tokens > 25% of the window the overflow boundary lies BELOW
-// the headroom target").
-const OUTPUT_LEDGER_FLOOR_GIANT_REQUEST_PCT = 0.25;
 // #453 mitigation: host-side escalation line. The kernel already force-injects
 // every turn once usage >= nudge.maxContextLimitPct (its pressure branch has no
 // cadence gate), so the only cadence-silent zone is BELOW that line. Force the
@@ -121,6 +108,20 @@ export function resolveEmergencyEscalationPct(maxContextLimitPct?: number): numb
         return Math.max(EMERGENCY_NUDGE_ESCALATION_PCT, maxContextLimitPct - (DEFAULT_MAX_CONTEXT_LIMIT_PCT - EMERGENCY_NUDGE_ESCALATION_PCT));
     }
     return EMERGENCY_NUDGE_ESCALATION_PCT;
+}
+
+// #5230: resolve the host-side escalation line off a resolved kernel config.
+// The value rides the ResolvedKernelConfig rail (host-only, never sent to the
+// kernel). An explicit positive compress.nudgeEscalationPct wins; an absent or
+// non-positive value falls back to the #7605 auto-track
+// (resolveEmergencyEscalationPct), which keeps the 0.70 default and tracks
+// maxContextLimitPct - 0.05 once an operator raises the over-limit line — so
+// behavior is byte-identical to pre-#5230 unless a level sets the field.
+export function resolveNudgeEscalationPct(config: unknown): number {
+    const c = config as { nudgeEscalationPct?: unknown; nudge?: { maxContextLimitPct?: number } } | null | undefined;
+    const v = c?.nudgeEscalationPct;
+    if (typeof v === "number" && Number.isFinite(v) && v > 0) return v;
+    return resolveEmergencyEscalationPct(c?.nudge?.maxContextLimitPct);
 }
 
 /** #2391: a budget view only; never forward this projection. OpenAI tool search
@@ -179,7 +180,11 @@ export function countSystemAndToolsTokens(systemText: string | undefined, tools:
  *  raw chars/4 est ~137K vs provider-billed ~81K) used to win the max() raw
  *  and starve the output clamp (32768 -> 3357 with ample actual headroom).
  *  The usage-grade baseline is already provider-measured and is NEVER scaled. */
-export function estimateInputTokens(processedMessages: CoreMessage[], systemText: string | undefined, tools: unknown, lastInputTokens: number, lastInputTokensSource?: string, kFactor?: number, kOrigin?: string, origin?: string, loadedToolTokens = 0, imageTokens = 0): number {
+export function estimateInputTokens(processedMessages: CoreMessage[], systemText: string | undefined, tools: unknown, lastInputTokens: number, lastInputTokensSource?: string, kFactor?: number, kOrigin?: string, origin?: string, loadedToolTokens = 0, imageTokens = 0, inputEstBaseTokens = 0): number {
+    // #5664: inputEstBaseTokens — additive frozen-prefix basis for the
+    // render-snapshot lane, where processedMessages holds only the bounded
+    // tail; priced inside the calibration like every other local-est term.
+    // #2558: price the image reserve onto the LOCAL-EST arm only.
     // #2558: price the image reserve onto the LOCAL-EST arm only. A usage-grade
     // baseline is the provider-reported input total, which already bills those
     // same images (#488) — adding the reserve to it double-counts every image and
@@ -188,7 +193,7 @@ export function estimateInputTokens(processedMessages: CoreMessage[], systemText
     // reserve). Applied after calibration so the text k̂ never deflates the
     // separately-learned image cost (#1843 L1). #2391's deferred-tool tokens ride
     // INSIDE the calibrated arm instead — they are JSON payload text.
-    const est = applyEstimateCalibration(estimateCoreMessages(processedMessages) + countSystemAndToolsTokens(systemText, tools) + loadedToolTokens, kFactor, kOrigin, origin) + imageTokens;
+    const est = applyEstimateCalibration(inputEstBaseTokens + estimateCoreMessages(processedMessages) + countSystemAndToolsTokens(systemText, tools) + loadedToolTokens, kFactor, kOrigin, origin) + imageTokens;
     const baseline = lastInputTokens > 0 && lastInputTokensSource === "usage" ? lastInputTokens : 0;
     return Math.max(baseline, est);
 }
@@ -288,23 +293,28 @@ function responsesSysDevItemText(item: Record<string, unknown>): string {
     return "";
 }
 
-/** #470: tokens the wire payload carries OUTSIDE the message array —
- * system/instructions text and tool definitions (including the proxy-injected
- * ACP tools). estimateCoreMessages only counts messages, so without this term
- * the preflight trigger fires ~10-20K late on agent clients with big tool
- * manifests: text alone "fits" while the real billed input already overflows
- * the window. Same term estimateInputTokens applies to the output clamp (#467). */
-export function estimateWireOverhead(protocol: "anthropic" | "openai" | "responses" | "google", body: string | Buffer | Record<string, unknown>): number {
-    let parsed: Record<string, unknown>;
-    if (typeof body === "object" && !Buffer.isBuffer(body)) {
-        parsed = body;
-    } else {
-        try {
-            parsed = JSON.parse(typeof body === "string" ? body : body.toString("utf8")) as Record<string, unknown>;
-        } catch {
-            return 0;
-        }
+/** Parse a wire body for overhead extraction; null when unparseable (callers
+ *  treat that as zero overhead — the legacy catch rule). */
+function parsedWireBody(body: string | Buffer | Record<string, unknown>): Record<string, unknown> | null {
+    if (typeof body === "object" && !Buffer.isBuffer(body)) return body;
+    try {
+        return JSON.parse(typeof body === "string" ? body : body.toString("utf8")) as Record<string, unknown>;
+    } catch {
+        return null;
     }
+}
+
+/** #5000: the exact text pieces a wire payload carries OUTSIDE the message
+ * array — system/instructions text and tool definitions (including the
+ * proxy-injected ACP tools, and responses' loaded-tool items). Single source
+ * of truth for BOTH calibers of this mass: estimateWireOverhead (tokens —
+ * trigger/clamp channel, #470) and estimateWireOverheadBytes (bytes — doom-
+ * gate floor, #5000). They extract here and differ only in how they count, so
+ * the two calibers can never drift apart. */
+export function wireOverheadTexts(
+    protocol: "anthropic" | "openai" | "responses" | "google",
+    parsed: Record<string, unknown>,
+): { sysText: string; toolsJson: string; loadedItemJsons: string[] } {
     const sysRaw = protocol === "responses"
         ? parsed.instructions
         : protocol === "google"
@@ -321,12 +331,21 @@ export function estimateWireOverhead(protocol: "anthropic" | "openai" | "respons
     // openai chat: the kernel hoists leading system/developer messages out of
     // the array into the rebuilt body's system field — but raw clients that
     // never went through a rebuild keep them in messages; count both shapes.
+    // #6291: project instead of walking — only the LEADING contiguous prefix
+    // leaves the core view; mid-history system messages are core messages
+    // already billed by estimateCoreMessages, so the old all-messages walk
+    // double-billed them. Projection failure → legacy walk (fail-closed).
     if (protocol === "openai" && Array.isArray(parsed.messages)) {
-        const hoisted = (parsed.messages as Array<Record<string, unknown>>)
-            .filter((m) => m.role === "system" || m.role === "developer")
-            .map((m) => (typeof m.content === "string" ? m.content : ""))
-            .join("\n");
-        sysText = sysText ? `${sysText}\n${hoisted}` : hoisted;
+        let hoisted = "";
+        try {
+            hoisted = openaiToCore(parsed as OpenAIRequestBody).systemText;
+        } catch {
+            hoisted = (parsed.messages as Array<Record<string, unknown>>)
+                .filter((m) => m && (m.role === "system" || m.role === "developer"))
+                .map((m) => (typeof m.content === "string" ? m.content : ""))
+                .join("\n");
+        }
+        if (hoisted) sysText = sysText ? `${sysText}\n${hoisted}` : hoisted;
     }
     // responses: codex sends its whole system prompt as role=developer items
     // inside input[] (top-level instructions stays empty). The kernel hoists
@@ -334,40 +353,110 @@ export function estimateWireOverhead(protocol: "anthropic" | "openai" | "respons
     // rebuild moves them back into input[] as a developer message while
     // stripping instructions — so the whole system prompt is invisible to
     // estimateCoreMessages AND to the instructions-only read above (#829).
-    // Count the developer/system items in input[] (mirrors the openai branch);
-    // content may be a plain string or an array of input_text/output_text parts.
-    if (protocol === "responses" && Array.isArray(parsed.input)) {
-        const hoisted = (parsed.input as Array<Record<string, unknown>>)
-            .filter((item) => item.role === "system" || item.role === "developer")
-            .map(responsesSysDevItemText)
-            .filter((t) => t.length > 0)
-            .join("\n");
-        if (hoisted) sysText = sysText ? `${sysText}\n${hoisted}` : hoisted;
+    // #6291: count exactly that hoisted set via the shared codec — mid-
+    // history sys/dev items are core messages (#4166), not overhead.
+    if (protocol === "responses") {
+        sysText = responsesOverheadSystemText(parsed);
     }
-    return defaultCountTokens(sysText)
-        + defaultCountTokens(JSON.stringify(protocol === "responses" ? modelVisibleTools(parsed.tools) : parsed.tools ?? []))
-        + (protocol === "responses" ? countLoadedToolTokens(parsed) : 0);
+    const toolsJson = JSON.stringify(protocol === "responses" ? modelVisibleTools(parsed.tools) : parsed.tools ?? []);
+    const loadedItemJsons: string[] = [];
+    if (protocol === "responses" && Array.isArray(parsed.input)) {
+        for (const item of parsed.input as Array<Record<string, unknown>>) {
+            if (["additional_tools", "tool_search_call", "tool_search_output", "mcp_list_tools"].includes(item?.type as string)) {
+                loadedItemJsons.push(JSON.stringify(item));
+            }
+        }
+    }
+    return { sysText, toolsJson, loadedItemJsons };
+}
+
+/** #470: tokens the wire payload carries OUTSIDE the message array —
+ * system/instructions text and tool definitions (including the proxy-injected
+ * ACP tools). estimateCoreMessages only counts messages, so without this term
+ * the preflight trigger fires ~10-20K late on agent clients with big tool
+ * manifests: text alone "fits" while the real billed input already overflows
+ * the window. Same term estimateInputTokens applies to the output clamp (#467). */
+export function estimateWireOverhead(protocol: "anthropic" | "openai" | "responses" | "google", body: string | Buffer | Record<string, unknown>): number {
+    const parsed = parsedWireBody(body);
+    if (parsed === null) return 0;
+    const { sysText, toolsJson, loadedItemJsons } = wireOverheadTexts(protocol, parsed);
+    return defaultCountTokens(sysText) + defaultCountTokens(toolsJson)
+        + loadedItemJsons.reduce((sum, j) => sum + defaultCountTokens(j), 0);
+}
+
+// #5000: byte twin of estimateWireOverhead for the doomed-gate floor
+// (#2490/#4079). The gates priced ONLY core message bytes while the trigger
+// priced messages PLUS this overhead — a payload whose multi-MB tool manifest
+// makes the billed total cross the window could still clear the floor on the
+// residual caliber. Bytes rather than tokens×density: the floor's invariant
+// (bytes ÷ densest observed density > window ⇒ no tokenizer fits it) holds
+// only for content that IS billed — everything extracted here renders into the
+// prompt on every provider (system text, tool schemas, loaded-tool items).
+// Media stays excluded (separate learned channel), and the JSON envelope is
+// deliberately NOT counted: transport syntax no tokenizer bills — counting it
+// would false-positive dense-but-fitting payloads (#3617 both-ways).
+export function estimateWireOverheadBytes(protocol: "anthropic" | "openai" | "responses" | "google", body: string | Buffer | Record<string, unknown>): number {
+    const parsed = parsedWireBody(body);
+    if (parsed === null) return 0;
+    const { sysText, toolsJson, loadedItemJsons } = wireOverheadTexts(protocol, parsed);
+    let bytes = Buffer.byteLength(sysText, "utf8") + Buffer.byteLength(toolsJson, "utf8");
+    for (const j of loadedItemJsons) bytes += Buffer.byteLength(j, "utf8");
+    return bytes;
+}
+
+/** #7621: the image-learning text side, in the SAME billing caliber as the usage
+ *  total it is subtracted from. settleImageLearning (cache-ledger.ts) computes the
+ *  observed image mass as billedTotal - textSide, so textSide must be the
+ *  provider-billed text — not the raw chars/4 local estimate. On a route with
+ *  active k̂ > 1 (CJK / code-heavy) the raw estimate underestimates the billed text
+ *  by (k-1)×, and that gap is mis-attributed to the images, inflating the learned
+ *  per-image cost (bounded only by the #4153 guards). Calibrate with the
+ *  origin-scoped k̂ (degrades to raw when the factor is absent or the route differs)
+ *  — the same mechanism as estimateInputTokens' local arm and the projectThinkingMass
+ *  calibration (#7608). `origin` is normalized internally by applyEstimateCalibration. */
+export function calibratedImageTextSide(
+    session: Session,
+    protocol: "anthropic" | "openai" | "responses" | "google",
+    msgs: CoreMessage[],
+    body: string | Buffer | Record<string, unknown>,
+    origin: string | undefined,
+): number {
+    const kFactor = currentCalibrationFactor(session.stats, session.metadata?.lastModel);
+    return applyEstimateCalibration(
+        estimateCoreMessages(msgs) + estimateWireOverhead(protocol, body),
+        kFactor,
+        session.stats.calibratedEstimateOrigin,
+        origin,
+    );
 }
 
 /** Output-budget cap so input+output <= window. Returns the clamped budget, or
  *  undefined when no reduction is needed (requested already fits, or the cap
  *  drops below OUTPUT_CLAMP_FLOOR — i.e. input alone nearly fills the window,
  *  which is preflight/self-heal territory, not output starvation).
- *  #2490 ledger regime: when the planning basis is the refused dsh raw ledger
- *  (dshLedgerFloorTokens), cap < 1024 means the HOST's own counter already
- *  sits at the window wall — bili's folds cannot shrink it (refused
- *  checkpoints never land), so no output budget recovers the session; a
- *  sub-floor clamp would only starve a terminal turn. That surrender is
- *  deliberate, not a gap (pinned in
- *  tests/issue2490-ledger-floor-doomed-probe.test.ts).
+ *  #5596: the planning basis is the MEASURED input of this request only. The
+ *  refused-dsh-replay ledger floor that #2490 used to feed it was dropped:
+ *  those bytes are refused and never forwarded, so they are not a future
+ *  input — planning against them pinned healthy lanes onto the 4096 capability
+ *  floor for the session's life (the #5596 field incident). Future requests
+ *  measure their own input; un-foldable overflow is owned by the per-request
+ *  defenses (preflight / egress fuse, #4079/#4185).
  *  #3071: where a clamp DOES fire (cap >= OUTPUT_CLAMP_FLOOR), the 5% margin drags
  *  cap into the low thousands near the window (observed 1479/2623), starving the
  *  reply to an empty finish=length turn even though raw headroom still fits a normal
  *  reply. Floor the reduction target at min(OUTPUT_CLAMP_MIN_OUTPUT, window - input)
  *  — always <= window - input, so input+output can never exceed the window
  *  (fail-closed preserved). The sub-floor surrender above (cap < OUTPUT_CLAMP_FLOOR)
- *  stays byte-identical. */
-export function clampOutputBudget(requested: number, inputEstimate: number, nativeWindow: number, knownOutputCeiling?: number): number | undefined {
+ *  stays byte-identical.
+ *  #5596: `skipSafetyInflation` — set when the planning basis is NOT a token
+ *  estimate of what will actually be sent but an over-counting high-water
+ *  proxy of host-side scale (the dsh ledger floor: bytes/4, which reads ~18%
+ *  above dsh's own tokenizer in the field). The #5278 safe pass inflates a
+ *  systematically LOW local estimator; on an already-over-counting proxy it
+ *  double-counts and, near the window, slams the clamp into the 4096
+ *  capability-floor plateau (the #5596 field lane: 4096 where the raw formula
+ *  gives ~28K). Absent → the #5278 two-pass behavior, byte-identical. */
+export function clampOutputBudget(requested: number, inputEstimate: number, nativeWindow: number, knownOutputCeiling?: number, skipSafetyInflation?: boolean): number | undefined {
     const ceilingBound = typeof knownOutputCeiling === "number" && Number.isFinite(knownOutputCeiling) ? knownOutputCeiling : Number.POSITIVE_INFINITY;
     const clampFor = (est: number): number | undefined => {
         const margin = Math.max(OUTPUT_CLAMP_MIN_MARGIN, Math.ceil(est * OUTPUT_CLAMP_MARGIN_PCT));
@@ -393,36 +482,44 @@ export function clampOutputBudget(requested: number, inputEstimate: number, nati
         if (clamped >= requested) return undefined;
         return clamped;
     };
+    // #5596: the planning basis is already an over-counting high-water proxy
+    // (the dsh ledger floor) — the #5278 safe pass would double-count it.
+    // See the function doc for the field numbers.
+    if (skipSafetyInflation) return clampFor(inputEstimate);
     // #5278: judge on the safety-inflated estimate so a systematically low estimator
     // cannot eat the margin (see OUTPUT_CLAMP_ESTIMATE_SAFETY).
     const safe = clampFor(Math.ceil(inputEstimate * OUTPUT_CLAMP_ESTIMATE_SAFETY));
     if (safe !== undefined) return safe;
     // The inflated estimate dropped the cap below the capability floor (input alone
     // nearly fills the window — preflight/self-heal territory) while the raw formula
-    // would still clamp (the #2490/#3071 pinned ledger shapes). Re-run on the raw
+    // would still clamp (the #3071 pinned near-wall shapes). Re-run on the raw
     // estimate so we never surrender a clamp the raw formula applies — those regimes
     // stay byte-identical. Every other safe-path no-op implies the same no-op on the
     // raw path: a looser estimate only raises every term.
     return clampFor(inputEstimate);
 }
 
-/** #2490: translate the refused dsh compaction replay size (recorded on the
- *  session by the guard in handle.ts) into a token floor for the clamp's
- *  planning basis. bytes/4 mirrors the default estimator's chars/4 caliber
- *  (the replay is JSON text riding the same wires). 0 when nothing was
- *  recorded — legacy behavior.
- *  STICKY BY DESIGN: the guard records a high-water mark and nothing decays
- *  or clears it while the session lives. While compaction stays refused the
- *  raw ledger only grows (refused checkpoints never land), so the max bounds
- *  every future re-send; decaying the floor would re-open the #2490 kill
- *  chain. Lifetime ends with the session (metadata eviction). Known
- *  conservative residue: if a checkpoint lands anyway (direct-bypass path;
- *  the #2028 opt-out was removed, #3666) and shrinks the ledger, the floor
- *  stays at its old high until eviction — fail-closed over-tightening,
- *  accepted.
- *  Note (#3384): recording stays sticky; what changed is APPLICATION — the
- *  clamp gates where this floor may drive planning (see clampOutgoingOutput),
- *  so a stale high-water mark can no longer starve a healthy session. */
+/** #2490: translate the recorded dsh raw-ledger scale (stamped on the session
+ *  by the guard in handle.ts) into a token floor for the clamp's planning
+ *  basis. bytes/4 mirrors the default estimator's chars/4 caliber (the replay
+ *  is JSON text riding the same wires). 0 when nothing was recorded — legacy
+ *  behavior.
+ *  Two stamp regimes (#5289): the REFUSAL path stamps a STICKY high-water over
+ *  the envelope bytes — while compaction stays refused the raw ledger never
+ *  shrinks (refused checkpoints never land), so the max bounds every future
+ *  re-send, and decaying it would re-open the #2490 kill chain. The AUTHORED
+ *  path (#3733) stamps the EXACT bytes of the folded snapshot just handed to
+ *  dsh — that answer genuinely shrinks dsh's store to the snapshot, so the
+ *  floor follows reality instead of ratcheting to the pre-answer peak (which
+ *  starved small-window sessions permanently: 128K window − 93K stale floor
+ *  ≈ 33K max output forever while the folded wire sat at ~49K). Lifetime ends
+ *  with the session (metadata eviction). Known conservative residue: a
+ *  checkpoint landing through a path invisible to bili (direct bypass; the
+ *  #2028 opt-out was removed, #3666) leaves the old high until eviction —
+ *  fail-closed over-tightening, accepted.
+ *  Note (#3384): APPLICATION is gated by the clamp (see clampOutgoingOutput) —
+ *  a stale high-water mark can no longer starve a healthy session outside the
+ *  giant-request / enforced-target regimes. */
 export function dshLedgerFloorTokens(metadata: Record<string, unknown> | undefined | null): number {
     const bytes = metadata?.["dshCompactionRefusedBytes"];
     if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) return 0;
@@ -441,7 +538,7 @@ export function dshLedgerFloorTokens(metadata: Record<string, unknown> | undefin
 // compress would atomically reject — the nudge-vs-compress/acp_status
 // contradiction of #2104, which fed a compress-loop (4 rejected/burned calls
 // in 9 steps). Gate the override on the SAME submit gate compress applies —
-// chars >= minCompressRange (#847, the postCompressTail/handleAcpStatus
+// tokens >= minCompressRange (#847, the postCompressTail/handleAcpStatus
 // filter, mirroring the kernel's own pendingByTier expression): the emergency
 // line may only advertise ranges that are executable. minCompressRange 0
 // (default) preserves the legacy any-non-empty-list semantics for direct
@@ -470,6 +567,12 @@ export function emergencyNudge(nudge: NudgeDecision | null | undefined, escalati
     // cycle) — this early-advertising arm must not re-arm against the same
     // bad reading. Hand-built decisions without the bit keep pre-fix semantics.
     if ((nudge.breakdown?.pressureDeferredNoSample ?? 0) === 1) return false;
+    // #6762 mirror: the kernel held the pressure band because the latest tool
+    // result FAILED — the model is about to act on a fresh failure, and a
+    // nudge would make it compress and lose the error context. This arm must
+    // not re-arm against the same round. Hand-built decisions without the bit
+    // keep pre-fix semantics.
+    if ((nudge.breakdown?.toolFailureHold ?? 0) === 1) return false;
     if (!nudge.compressibleRanges.some((r) => minCompressRange <= 0 || (r.chars ?? r.tokens * 4) >= minCompressRange)) return false;
     const b = nudge.breakdown;
     const minBenefit = b?.minPressureBenefit;
@@ -478,11 +581,11 @@ export function emergencyNudge(nudge: NudgeDecision | null | undefined, escalati
 
 export function emergencyNudgeForConfig(
     nudge: NudgeDecision | null | undefined,
-    loopConfig: { compress: { minCompressRange: number }; nudge: { maxContextLimitPct?: number } },
+    loopConfig: { compress: { minCompressRange: number }; nudge: { maxContextLimitPct?: number }; nudgeEscalationPct?: number },
 ): boolean {
     return emergencyNudge(
         nudge,
-        resolveEmergencyEscalationPct(loopConfig.nudge.maxContextLimitPct),
+        resolveNudgeEscalationPct(loopConfig),
         loopConfig.compress.minCompressRange,
     );
 }
@@ -509,18 +612,20 @@ export function emergencyNudgeForConfig(
  * call sites OR them in BEFORE the emergency arm, so normal cadence is
  * untouched. State lives in session.metadata.emergencyNudgeGate (survives
  * restarts with the snapshot, visible on /__bili/sessions like selfHeal).
- * The escalation line is config-aware (#7605): resolveEmergencyEscalationPct
- * keeps the default 0.70 and tracks maxContextLimitPct - 0.05 once an operator
- * raises the over-limit line above the 0.75 default. */
-export function emergencyNudgeArmed(
+  * The escalation line is config-aware: an explicit compress.nudgeEscalationPct
+  * (#5230) wins when set; otherwise resolveEmergencyEscalationPct (#7605) keeps
+  * the default 0.70 and tracks maxContextLimitPct - 0.05 once an operator raises
+  * the over-limit line above the 0.75 default. Call sites pass the resolved
+  * loop config; resolution goes through resolveNudgeEscalationPct. */
+ export function emergencyNudgeArmed(
     session: Session,
     nudge: NudgeDecision | null | undefined,
     minCompressRange: number,
     tokenCount: number,
     growthStep?: number,
-    maxContextLimitPct?: number,
+    loopConfig?: { nudge?: { maxContextLimitPct?: number }; nudgeEscalationPct?: number },
 ): boolean {
-    if (!emergencyNudge(nudge, resolveEmergencyEscalationPct(maxContextLimitPct), minCompressRange)) return false;
+    if (!emergencyNudge(nudge, resolveNudgeEscalationPct(loopConfig), minCompressRange)) return false;
     const now = Date.now();
     const key = reductionKeyOf(session);
     const raw = session.metadata["emergencyNudgeGate"];
@@ -557,19 +662,6 @@ export function clampOutgoingOutput(
      *  window the overflow boundary lies BELOW the headroom target, so capping
       *  against it would no-op exactly when post-compression turns need the
       *  guarantee most (#453). */ headroomWindow?: number;
-      /** #2490: floor for the PLANNING input when the host (dsh native compaction)
-      *  keeps a raw ledger bili's folded view cannot see. The guard's refusals
-      *  record the replayed envelope size on the session; that ledger will be
-      *  re-sent whole after this turn (and after every turn — the compaction
-      *  never lands), so a turn planned only against the folded input invites
-      *  output-sized overhang the next raw replay cannot survive. Raising the
-      *  planning basis only ever tightens the cap (fail-closed direction).
-      *  #3384: APPLIED ONLY WHEN GATED — the floor engages iff the folded view
-      *  already sits at the enforced headroom target OR the requested budget is
-      *  giant (>= OUTPUT_LEDGER_FLOOR_GIANT_REQUEST_PCT of the window); below
-      *  both lines it would reserve output budget against bytes never sent and
-      *  starve healthy sessions (see clampOutgoingOutput). */
-    ledgerFloorTokens?: number;
       /** #2122/#1933 F1: per-route estimator calibration — scales the local-est
         *  side of estimateInputTokens so the clamp judges the payload on the same
         *  provider-billed scale as preflight/nudge. Absent → legacy raw behavior. */ kFactor?: number; kOrigin?: string; origin?: string;
@@ -577,13 +669,17 @@ export function clampOutgoingOutput(
         *  same source chain as the #546 restore floor). Binds the clamp's cap so an
         *  outgoing max_tokens never exceeds it even when window headroom allows more
         *  — the hard upstream bound strict providers enforce with a 400. Absent →
-        *  byte-identical legacy window-only cap. */ knownOutputCeiling?: number },
+        *  byte-identical legacy window-only cap. */ knownOutputCeiling?: number;
+      /** #5664 render-snapshot lane: additive FROZEN-ROW basis for the local
+       *  est side when ctx.processedMessages holds only the bounded tail
+       *  (cumulative Σ estimateCoreMessages over the stored rows). Absent →
+       *  byte-identical legacy behavior. */ inputEstBaseTokens?: number },
     sessionId: string,
     log: (level: string, msg: string) => void,
     /** #3148: optional visibility hook — invoked with the exact clamp event when
      *  a cap is applied (callers record it on session.stats for acp_status).
      *  Never affects the wire decision. */
-    onClamped?: (info: { raw: number; capped: number; window: number; planningInput: number; ledgerFloor: number }) => void,
+    onClamped?: (info: { raw: number; capped: number; window: number; planningInput: number }) => void,
 ): void {
     const raw = readOutputBudget(rebuilt, field);
     if (typeof raw !== "number") return;
@@ -593,39 +689,52 @@ export function clampOutgoingOutput(
     // already bills them), so the clamp judges the payload on the same max(baseline, est +
     // reserve) caliber as preflight/metering instead of double-counting every image.
     const loadedToolTokens = field === "max_output_tokens" ? countLoadedToolTokens(rebuilt) : 0;
-    const inputEstimate = estimateInputTokens(ctx.processedMessages, ctx.systemText, ctx.tools, ctx.lastInputTokens, ctx.lastInputTokensSource, ctx.kFactor, ctx.kOrigin, ctx.origin, loadedToolTokens, ctx.imageTokens);
-    // #2490: judge headroom against the larger of the folded view and the refused
-    // raw ledger — see ctx.ledgerFloorTokens. Keeps the shape of estimateInputTokens'
-    // internal max() (usage baseline never scales DOWN), so all three calibers stay
-    // conservative in the same direction.
-    const ledgerFloor = typeof ctx.ledgerFloorTokens === "number" && Number.isFinite(ctx.ledgerFloorTokens) ? Math.max(0, Math.floor(ctx.ledgerFloorTokens)) : 0;
-    // #3384: the floor only applies where it can still defend something — two
-    // independent grounds, either suffices:
-    //   - viewAtEnforcedTarget: bili's OWN folded view has reached the
-    //     headroom-adjusted target nudge/preflight enforce — the session really
-    //     is at the wall, so planning against the worst-case ledger is right;
-    //   - giantRequestedBudget: the requested output alone can push a near-wall
-    //     ledger past the window in one turn (the #2490 shape).
-    // Otherwise the floor is pure over-reservation: the client's raw ledger only
-    // grows because bili refuses compaction, while the wire bili actually sends
-    // stays small via its folds — reserving output budget against bytes never
-    // sent starves the session's own replies (#3384: folded wire 8–11% of a 1M
-    // window, budget clamped to 5909, all eaten by thinking -> blank turns).
-    // Both pinned protection regimes survive: the #2490 incident request (384K
-    // >= 25% of 1M) takes giantRequestedBudget; near-wall sessions take
-    // viewAtEnforcedTarget.
-    const viewAtEnforcedTarget = typeof ctx.headroomWindow === "number" && Number.isFinite(ctx.headroomWindow) && ctx.headroomWindow > 0 && inputEstimate >= ctx.headroomWindow;
-    const giantRequestedBudget = ctx.nativeWindow > 0 && raw >= OUTPUT_LEDGER_FLOOR_GIANT_REQUEST_PCT * ctx.nativeWindow;
-    const planningInput = viewAtEnforcedTarget || giantRequestedBudget ? Math.max(inputEstimate, ledgerFloor) : inputEstimate;
-    const capped = clampOutputBudget(raw, planningInput, ctx.nativeWindow, ctx.knownOutputCeiling);
+    const inputEstimate = estimateInputTokens(ctx.processedMessages, ctx.systemText, ctx.tools, ctx.lastInputTokens, ctx.lastInputTokensSource, ctx.kFactor, ctx.kOrigin, ctx.origin, loadedToolTokens, ctx.imageTokens, typeof ctx.inputEstBaseTokens === "number" ? ctx.inputEstBaseTokens : 0);
+    // #5596: plan against the MEASURED input of THIS request only. The refused
+    // dsh compaction replay size (session.metadata.dshCompactionRefusedBytes,
+    // dshLedgerFloorTokens) used to raise this basis (#2490, gated since
+    // #3384) — but those bytes are refused and never forwarded, so they are
+    // not a future input; the sticky high-water pinned healthy lanes onto the
+    // 4096 capability floor for the session's life (the #5596 field incident).
+    // Future requests measure their own input; un-foldable overflow is owned
+    // by the per-request defenses (preflight / egress fuse, #4079/#4185).
+    const capped = clampOutputBudget(raw, inputEstimate, ctx.nativeWindow, ctx.knownOutputCeiling);
     if (capped !== undefined) {
         writeOutputBudget(rebuilt, field, capped);
         // #2096: in the band (headroom target, native window) the clamp can only
         // guarantee native-window fit — preflight/compression is what can pull
         // the input back under the enforced target. Say so instead of advertising
         // rescue right before the turn dies.
-        const overTarget = ctx.headroomWindow !== undefined && ctx.headroomWindow < ctx.nativeWindow && planningInput >= ctx.headroomWindow;
-        log("info", `[${sessionId}] output budget clamped ${raw} -> ${capped} (input~${inputEstimate}${ledgerFloor > inputEstimate ? `, planning floor ${ledgerFloor} from the refused dsh compaction replay (#2490)` : ""}, window=${ctx.nativeWindow}); prevents input+output overflow (#453)${overTarget ? `; input already exceeds the headroom-adjusted target ~${ctx.headroomWindow} that nudge/preflight enforce — only compression can recover it, this clamp guarantees native-window fit only (#2096)` : ""}`);
-        onClamped?.({ raw, capped, window: ctx.nativeWindow, planningInput, ledgerFloor });
+        const overTarget = ctx.headroomWindow !== undefined && ctx.headroomWindow < ctx.nativeWindow && inputEstimate >= ctx.headroomWindow;
+        log("info", `[${sessionId}] output budget clamped ${raw} -> ${capped} (input~${inputEstimate}, window=${ctx.nativeWindow}); prevents input+output overflow (#453)${overTarget ? `; input already exceeds the headroom-adjusted target ~${ctx.headroomWindow} that nudge/preflight enforce — only compression can recover it, this clamp guarantees native-window fit only (#2096)` : ""}`);
+        onClamped?.({ raw, capped, window: ctx.nativeWindow, planningInput: inputEstimate });
+    }
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+function responsesOverheadSystemText(parsed: Record<string, unknown>): string {
+    try {
+        return responsesToCore(parsed as ResponsesRequestBody).systemParts.join("\n");
+    } catch {
+        const parts: string[] = [];
+        const instructions = parsed.instructions;
+        if (typeof instructions === "string" && instructions.length > 0) parts.push(instructions);
+        else if (Array.isArray(instructions)) {
+            const joined = instructions
+                .map((part) => (typeof (part as { text?: unknown })?.text === "string" ? (part as { text: string }).text : ""))
+                .join("\n");
+            if (joined.length > 0) parts.push(joined);
+        }
+        if (Array.isArray(parsed.input)) {
+            for (const raw of parsed.input as Array<unknown>) {
+                if (!raw || typeof raw !== "object") continue;
+                const item = raw as Record<string, unknown>;
+                if (item.role !== "system" && item.role !== "developer") continue;
+                const text = responsesSysDevItemText(item);
+                if (text.length > 0) parts.push(text);
+            }
+        }
+        return parts.join("\n");
     }
 }

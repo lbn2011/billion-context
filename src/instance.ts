@@ -24,9 +24,11 @@ export interface ProxyInstanceFile {
     modelWindows: Record<string, number>;
     modelMaxOutputs?: Record<string, number>;
     launchToken?: string;
-    /** #1225: which client/lane the launcher that spawned this instance
-     *  belongs to (BILI_LAUNCHER_LANE). Absent for manual `bili start`
-     *  daemons and pre-#1225 instances — both stay shareable (wildcard). */
+    /** #1225: which client/lane this instance serves (BILI_LAUNCHER_LANE).
+     *  Set by the launcher for spawned proxies, or by `bili start --lane
+     *  <name>` / BILI_LAUNCHER_LANE for a user-declared manual daemon
+     *  (#4368). Absent for pre-#1225 instances and lane-less manual starts —
+     *  those stay wildcard-compatible. */
     lane?: string;
     /** #1225: sha256 of the entry script this instance is RUNNING. A missing
      *  fingerprint means pre-#1225 code — attaching new code to it would
@@ -345,20 +347,31 @@ export async function findPresentUnverifiedSameLaneTwin(
  *  compares it against the hash of the script it would spawn — so "same
  *  version" is never enough: two installs of 0.1.x with different dist
  *  contents (local rebuild, npm link, unpublished branch) must not be
- *  confused for one codebase. Unreadable file → undefined → never attach. */
-const scriptFingerprints = new Map<string, string>();
+ *  confused for one codebase. Unreadable file → undefined → never attach.
+ *  #5354: the cache follows the FILE, not the process — it is keyed on the
+ *  script's identity (dev/ino/size/mtime/ctime) and re-hashes when that
+ *  changes. The omp plugin lives inside the long-running agent host; a
+ *  path-only cache kept the first build's digest across an in-place update
+ *  (`npm i -g` renames the new dist over the old path), and #4125 then
+ *  stamped every respawned child with it — same code, different registered
+ *  fingerprints, no attach, a laddered lane port per respawn. */
+const scriptFingerprints = new Map<string, { identity: string; digest: string }>();
 export function entryScriptFingerprint(scriptPath?: string): string | undefined {
     if (!scriptPath) return undefined;
     const resolved = path.resolve(scriptPath);
-    const cached = scriptFingerprints.get(resolved);
-    if (cached !== undefined) return cached;
+    let identity: string;
     let digest: string;
     try {
+        const stat = fs.statSync(resolved);
+        identity = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+        const cached = scriptFingerprints.get(resolved);
+        if (cached?.identity === identity) return cached.digest;
         digest = createHash("sha256").update(fs.readFileSync(resolved)).digest("hex");
     } catch {
+        scriptFingerprints.delete(resolved);
         return undefined;
     }
-    scriptFingerprints.set(resolved, digest);
+    scriptFingerprints.set(resolved, { identity, digest });
     return digest;
 }
 
@@ -750,7 +763,24 @@ function liveOverlappingPeers(ownInstanceId: string, ownLane: string | undefined
     return readAllRegistryEntries().filter((e) => e.instanceId !== ownInstanceId && isPidAlive(e.pid) && lanesOverlap(ownLane, e.lane));
 }
 
+/** #8176: this process's own registry identity — set at the single
+ *  registration choke point (registerInstanceAndWarn) so storage opened by
+ *  this process can exclude ITS OWN marker when scanning the registry for
+ *  live foreign writers. A process that never registers (CLI maintenance
+ *  tools, the inline lane) has none: its pid is absent from the registry
+ *  anyway, so there is nothing to exclude. */
+let ownInstanceId: string | undefined;
+
+function setOwnInstanceId(id: string): void {
+    ownInstanceId = id;
+}
+
+export function getOwnInstanceId(): string | undefined {
+    return ownInstanceId;
+}
+
 export function registerInstanceAndWarn(entry: RegistryEntry, warn: (msg: string) => void, info?: (msg: string) => void): string[] {
+    setOwnInstanceId(entry.instanceId);
     const warned: string[] = [];
     for (const other of liveOverlappingPeers(entry.instanceId, entry.lane)) {
         const laneNote = entry.lane !== undefined && other.lane !== undefined ? ` on lane "${entry.lane}"` : "";
@@ -817,6 +847,14 @@ export function discoverLiveInstances(): ProxyInstanceFile[] {
     const out: ProxyInstanceFile[] = [];
     for (const e of readAllRegistryEntries()) {
         if (!isPidAlive(e.pid)) continue;
+        // #6881: a draining instance stamped portReleasedAt when its listener
+        // closed (#4982) — its pid still lives but the socket no longer does,
+        // so it must not surface as a live attach candidate (mirrors
+        // classifySameLanePeer's skip: a stale "I hold port N" marker would
+        // otherwise let discovery attach to a dead address). The fresh-conn
+        // health probe (#6881) is the robust catch for the single-origin-file
+        // path that never stamps this; this is the cheap registry-path guard.
+        if (e.portReleasedAt !== undefined) continue;
         out.push({
             origin: e.origin,
             instanceId: e.instanceId,

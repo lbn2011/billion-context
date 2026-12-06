@@ -23,7 +23,7 @@ function makeSession(): Session {
     return {
         id: `issue847-${randomUUID()}`,
         meta: {},
-        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 15000, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 15000, compressCreditTokens: 0, contextTokens: 0, rangeRestores: 0 },
         metadata: {},
         state: createInitialState(),
         createdAt: Date.now(),
@@ -46,7 +46,7 @@ function compressArgs(startId: string, endId: string) {
     return JSON.parse(JSON.stringify({ content: [{ startId, endId, summary: SUMMARY }] }));
 }
 
-test("#847: acp_status lists only ranges that pass the submit gate (chars >= minCompressRange)", () => {
+test("#847: acp_status lists only ranges that pass the submit gate (tokens >= minCompressRange)", () => {
     // Kernel coalescing (#1001 era, mergeRangesToThreshold) merges sub-gate
     // leftovers into the previous >= gate batch, so the only surviving
     // "viable but uncompressible" shape is a session whose ENTIRE compressible
@@ -61,8 +61,8 @@ test("#847: acp_status lists only ranges that pass the submit gate (chars >= min
         textMsg("raw_4", "assistant", "d".repeat(1100)),
     ];
     const subCtx = makeCtx(sub, defaultConfig(200000, { preserveRecentMessages: 0, preserveRecentTokens: 0 }));
-    assert.equal(subCtx.config.compress.minCompressRange, 5000, "fixture sanity: default gate is 5000 chars");
-    assert.equal(sub.map((m) => m.text?.length ?? 0).reduce((a, b) => a + b, 0), 4400, "fixture sanity: whole span is sub-gate");
+    assert.equal(subCtx.config.compress.minCompressRange, 1250, "fixture sanity: default gate is 1250 tokens");
+    assert.equal(sub.map((m) => m.text?.length ?? 0).reduce((a, b) => a + b, 0), 4400, "fixture sanity: whole span is 4400 chars = 1100 tokens < 1250-token gate");
     const subReport = handleAcpStatus({}, subCtx).text;
     assert.ok(!subReport.includes("Compressible ranges"), "all-sub-gate session must NOT advertise any range");
     // #4331 (behavior change): the run is never OFFERED (gate discipline above
@@ -94,16 +94,18 @@ test("#847: reversed refs surface an explicit note on gate failure instead of si
     const ctx = makeCtx(msgs);
     const out = applyRanges(parseCompressInput(compressArgs("m00002", "m00001")), ctx).text;
     assert.ok(out.startsWith("[Compression FAILED:"), `gate rejection expected (got: ${out.slice(0, 100)})`);
-    assert.match(out, /Total compressible content too small \(1600 chars/, "normalized span was evaluated (kernel swapped bounds)");
+    assert.match(out, /Total compressible content too small \(400 tokens/, "normalized span was evaluated (kernel swapped bounds)");
     assert.match(out, /reversed/, "explicit reversal note present");
 });
 
-test("#847: repeated identical failing spec escalates; success clears the streak", () => {
+test("#847: repeated identical failing spec escalates; armed breaker blocks the would-be-successful call (#7418)", () => {
     const msgs: CoreMessage[] = [
         textMsg("raw_1", "assistant", "a".repeat(800)),
         textMsg("raw_2", "assistant", "b".repeat(800)),
     ];
-    for (let i = 3; i <= 8; i++) msgs.push(textMsg(`raw_${i}`, "assistant", "x".repeat(5000)));
+    // #7333: 10000-char messages (2500 tok) so the foldable portion of
+    // m00003–m00008 (before the 5000-tok recent zone) reclaims ≥ 4096 tok.
+    for (let i = 3; i <= 8; i++) msgs.push(textMsg(`raw_${i}`, "assistant", "x".repeat(10000)));
     const ctx = makeCtx(msgs);
 
     const first = applyRanges(parseCompressInput(compressArgs("m00001", "m00002")), ctx).text;
@@ -122,13 +124,20 @@ test("#847: repeated identical failing spec escalates; success clears the streak
     // direction still counts as the same spec.
     assert.match(third, /COMPRESS CIRCUIT BREAKER: 3 consecutive/, "third consecutive failure upgrades to the loop breaker");
 
+    // #7418 Option A: once armed, EVERY model-initiated compress call is
+    // refused before execution — even a large range that would be a substantial
+    // success. The "success disarms while armed" recovery path is removed:
+    // under the #7418 trigger conditions no successful spec exists, so probing
+    // just extends the loop. The breaker disarms on 10 min without a failing
+    // call (bounded cycle, no deadlock).
     const success = applyRanges(parseCompressInput(compressArgs("m00003", "m00008")), ctx).text;
-    assert.ok(success.startsWith("[Compressed "), `large range compresses (got: ${success.slice(0, 100)})`);
-    assert.equal(ctx.session.metadata["compressFailKeys"], undefined, "streak cleared on success");
+    assert.match(success, /the compress circuit breaker is armed/, "large range is blocked while the breaker is armed (#7418)");
+    assert.match(success, /NOT because of your range selection/, "refusal states the reason is the streak, not range choice");
+    assert.equal((ctx.session.metadata["compressFailStreak"] as { n: number }).n, 3, "blocked call does not clear the streak");
 
     const after = applyRanges(parseCompressInput(compressArgs("m00001", "m00002")), ctx).text;
-    assert.ok(after.startsWith("[Compression FAILED:"), "small range still fails after the successful compress");
-    assert.ok(!after.includes("Repeat-failure guard"), "streak restarted after the clear");
+    assert.match(after, /the compress circuit breaker is armed/, "subsequent call still blocked while armed");
+    assert.equal((ctx.session.metadata["compressFailStreak"] as { n: number }).n, 3, "streak unchanged across blocked calls");
 });
 
 test("#847: preflight reports honest exhaustion when every listed range is sub-gate, without calling upstream", async () => {

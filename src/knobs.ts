@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 // #2030: canonical home for runtime knobs. Every knob resolves
 // env var > config file > default:
 //  - the ENV tier is byte-exact with the historical parsing (deployments and
@@ -104,6 +105,21 @@ export function upstreamFirstByteMs(): number {
     return Number.isInteger(v) && v > 0 ? v : upstreamTimeoutMs();
 }
 
+const WS_IDLE_TIMEOUT_MS_DEFAULT = 600_000; // owner-set on #6171: 10 minutes
+
+/** BILI_WS_IDLE_TIMEOUT_MS > network.wsIdleTimeoutMs > 10 minutes. Inter-event idle
+ *  budget for the Responses WebSocket leg (#6171): any upstream frame re-arms it, so
+ *  steady streaming never trips it — only a full stall does. The HTTP lane's
+ *  equivalent is the fetchWithTimeout watchdog; the WS leg owns its own socket and had
+ *  no server-side bound, so a stalled supplier hung the exchange until the client gave
+ *  up. Covers the handshake too (a wedged upgrade request fails fast instead of
+ *  waiting forever). On fire the exchange gets its single terminal state and the
+ *  connection drops for a fresh reconnect next turn. */
+export function wsIdleTimeoutMs(): number {
+    const v = tNum("BILI_WS_IDLE_TIMEOUT_MS", fileNetwork().wsIdleTimeoutMs);
+    return Number.isInteger(v) && v > 0 ? v : WS_IDLE_TIMEOUT_MS_DEFAULT;
+}
+
 /** BILI_CA_FILE > network.caFile > unset. Path to a PEM bundle of extra root CAs
  *  trusted by bili's OWN outbound upstream fetch — for security software doing
  *  HTTPS/encrypted-connection scanning (Kaspersky, enterprise DLP) or a corporate
@@ -144,17 +160,36 @@ const THROTTLE_429_MAX_CONSECUTIVE = 5;
 const THROTTLE_429_BASE_DELAY_MS = 2_000;
 const THROTTLE_429_MAX_DELAY_MS = 30_000;
 
-/** BILI_THROTTLE_429 > network.throttle429Enabled > false. The egress 429
- *  governor (#4204) is OFF by default (#6639/#5853): upstream 429s are
+/** The egress 429 governor's effective state AND which layer set it (#8006):
+ *  env BILI_THROTTLE_429 > file network.throttle429Enabled > default (off).
+ *  Single source of truth for both the boolean and its provenance, so the
+ *  /__bili/status field can never drift from the value the governor actually
+ *  uses. The governor is OFF by default (#6639/#5853): upstream 429s are
  *  forwarded to the client untouched — the host owns the retry decision —
  *  and bili only warns in the log. Opt in ("1"/"true" here, or
  *  network.throttle429Enabled: true) for accounts where host retry storms
- *  pin a shared concurrency-style provider limit (#4204). Read per request
- *  so the switch flips live. */
-export function throttle429Enabled(): boolean {
+ *  pin a shared concurrency-style provider limit (#4204). Read per call so
+ *  the switch flips live. */
+function throttle429Resolution(): { enabled: boolean; source: "env" | "file" | "default" } {
     const envRaw = process.env.BILI_THROTTLE_429;
-    if (envRaw !== undefined) return !(envRaw === "0" || envRaw === "false");
-    return fileNetwork().throttle429Enabled === true;
+    if (envRaw !== undefined) return { enabled: !(envRaw === "0" || envRaw === "false"), source: "env" };
+    const fileValue = fileNetwork().throttle429Enabled;
+    if (fileValue !== undefined) return { enabled: fileValue === true, source: "file" };
+    return { enabled: false, source: "default" };
+}
+
+/** BILI_THROTTLE_429 > network.throttle429Enabled > false. The egress 429
+ *  governor (#4204) is OFF by default (#6639/#5853). Read per request so the
+ *  switch flips live. */
+export function throttle429Enabled(): boolean {
+    return throttle429Resolution().enabled;
+}
+
+/** #8006: which layer set the egress 429 governor — "env" (BILI_THROTTLE_429),
+ *  "file" (network.throttle429Enabled), or "default" (neither; off). Mirrors
+ *  throttle429Enabled()'s precedence exactly (shared resolution, no drift). */
+export function throttle429Source(): "env" | "file" | "default" {
+    return throttle429Resolution().source;
 }
 
 /** BILI_THROTTLE_429_MAX_CONSECUTIVE > network.throttle429MaxConsecutive > 5.
@@ -292,6 +327,12 @@ export function mitmHandshakeTimeoutMs(): number {
 
 const DEFAULT_LIMITS_RECEIVE_BYTES = 5 * 1024 * 1024 * 1024;
 const DEFAULT_LIMITS_DECODED_BYTES = 10 * 1024 * 1024 * 1024;
+// #7277: shipped defaults, kept as named exports (tests pin against them).
+// Owner ruling 2026-11-24: raise the defaults to effectively-off — only bodies
+// above 1 GiB occupy a slot, and up to 64 of them at once (real DSH workloads
+// never reach the band; the knobs below still tighten it per deployment).
+export const DEFAULT_MAX_LARGE_DECODED_REQUESTS = 64;
+export const DEFAULT_LARGE_DECODED_ADMISSION_BYTES = 1024 * 1024 * 1024;
 const DEFAULT_LIMITS_OUTBOUND_BYTES = 5 * 1024 * 1024 * 1024;
 // #5794 → #7426: disabled by default (0 = no ingest cap, all lanes). The original
 // 32 MiB cost band was a proxy for "beyond every model window", but on the re-send
@@ -317,6 +358,26 @@ export function limitsReceiveBytes(): number {
     return Number.isFinite(v) && v > 0 ? Math.floor(v) : DEFAULT_LIMITS_RECEIVE_BYTES;
 }
 
+/** #7277: how many OVER-BAND decoded requests may be admitted at once (the 503
+ *  request_body_busy budget). BILI_MAX_LARGE_DECODED_REQUESTS >
+ *  network.maxLargeDecodedRequests > 64 (owner ruling 2026-11-24, effectively-off). 0 = refuse every over-band body (the
+ *  budget was hardcoded 2, so an operator facing a long in-flight upstream
+ *  stream had no way to widen it without a patch). */
+export function maxLargeDecodedRequests(): number {
+    const v = tInt("BILI_MAX_LARGE_DECODED_REQUESTS", loadConfigFile().network?.maxLargeDecodedRequests);
+    return Number.isFinite(v) && v >= 0 ? Math.floor(v) : DEFAULT_MAX_LARGE_DECODED_REQUESTS;
+}
+
+/** #7277: decoded bytes above which a request consumes one admission slot.
+ *  BILI_LARGE_DECODED_ADMISSION_BYTES > network.largeDecodedAdmissionBytes >
+ *  1 GiB (owner ruling 2026-11-24: only bodies above 1 GiB count as "large").
+ *  observe() still takes Math.min with limitsReceiveBytes(), so a
+ *  smaller operator receive cap stays binding. */
+export function largeDecodedAdmissionBytes(): number {
+    const v = tInt("BILI_LARGE_DECODED_ADMISSION_BYTES", loadConfigFile().network?.largeDecodedAdmissionBytes);
+    return Number.isFinite(v) && v > 0 ? Math.floor(v) : DEFAULT_LARGE_DECODED_ADMISSION_BYTES;
+}
+
 /** BILI_DECODED_BODY_BYTES > network.decodedBodyBytes > 10 GiB. Max DECODED bytes after
  *  content-encoding expansion (2x the receive default, mirroring the legacy decode cap). */
 export function limitsDecodedBytes(): number {
@@ -340,6 +401,22 @@ export function limitsOutboundBytes(): number {
 export function limitsIngestBytes(): number {
     const v = tInt("BILI_INGEST_BODY_BYTES", loadConfigFile().network?.ingestBodyBytes);
     return Number.isFinite(v) && v >= 0 ? Math.floor(v) : DEFAULT_INGEST_BODY_BYTES;
+}
+
+// #7277: the #5794 large-decode ADMISSION slot budget — how many decoded bodies
+// over the cost band may be in flight at once, and the band itself. Both were
+// hardcoded module consts in request-body-budget.ts; they now resolve like the
+// rest of the #3128 family (env > file > default) so an operator of a long
+// single-user gateway can raise the concurrency or the band without a code
+// change, and the 503 refusal reports the live values.
+/** Compatibility name from #7283; shares #7518's defaults and explicit-zero semantics. */
+export function limitsMaxLargeDecodedRequests(): number {
+    return maxLargeDecodedRequests();
+}
+
+/** Compatibility name from #7283; shares #7518's live admission-band getter. */
+export function limitsLargeDecodedAdmissionBytes(): number {
+    return largeDecodedAdmissionBytes();
 }
 
 // #5000 item 2: per-upstream hard cap on the messages[] array length — a wire
@@ -430,6 +507,31 @@ export function guardrailTextRunThreshold(): number {
     const n = tNumLoose("BILI_GUARDRAIL_TEXT_RUN_THRESHOLD", loadConfigFile().guardrails?.textRunThreshold);
     if (!Number.isFinite(n)) return DEFAULT_TEXT_RUN_THRESHOLD;
     return n > 0 ? Math.floor(n) : 0; // 0 or negative = lane off
+}
+
+// --- native-lane proxy respawn watchdog (#4006) — read in the per-session MCP
+// entry processes (zcode/claude/kimi), which are bili processes spawned by the
+// client host; both tiers resolve exactly as they do inside the proxy. ---
+
+const LANE_WATCHDOG_INTERVAL_DEFAULT_MS = 30_000;
+const LANE_WATCHDOG_INTERVAL_FLOOR_MS = 1_000;
+const LANE_WATCHDOG_FAILURE_LIMIT_DEFAULT = 3;
+
+/** BILI_WATCHDOG_INTERVAL_MS > watchdog.intervalMs > 30000. Health-probe tick of the
+ *  per-session lane watchdogs (#1821/#963); worst-case recovery window after an
+ *  externally killed lane proxy is interval × failureLimit (~90 s at defaults, #4006).
+ *  Floor 1000 ms guards against a seconds-vs-ms typo degenerating the probe into a hot
+ *  loop; below-floor values fall back to the default. */
+export function laneWatchdogIntervalMs(): number {
+    const v = tInt("BILI_WATCHDOG_INTERVAL_MS", loadConfigFile().watchdog?.intervalMs);
+    return Number.isFinite(v) && v >= LANE_WATCHDOG_INTERVAL_FLOOR_MS ? Math.floor(v) : LANE_WATCHDOG_INTERVAL_DEFAULT_MS;
+}
+
+/** BILI_WATCHDOG_FAILURE_LIMIT > watchdog.failureLimit > 3. Consecutive failed probes
+ *  before the lane watchdog respawns the proxy (#4006). */
+export function laneWatchdogFailureLimit(): number {
+    const v = tInt("BILI_WATCHDOG_FAILURE_LIMIT", loadConfigFile().watchdog?.failureLimit);
+    return Number.isFinite(v) && v >= 1 ? Math.floor(v) : LANE_WATCHDOG_FAILURE_LIMIT_DEFAULT;
 }
 
 /** BILI_PERSIST_ZSTD > persist.zstd > false (#1080 owner decision: plain JSON default). */
@@ -524,17 +626,6 @@ export function sessionResidentHardMaxBytes(): number {
     return Number.isFinite(v) && v >= 0 ? Math.floor(v) : sessionResidentMaxBytes();
 }
 
-/** BILI_SESSION_CONTENT_STORE_PIN (1/true): keep each session's CCR content
- *  store ({byRef}/{byHash} originals) RESIDENT in memory instead of folding
- *  it away after its save lands (#4788 phase 2, discussion #3916-E; the
- *  store re-materializes on first touch from the unified ccr mirror or the
- *  .content-store.json sidecar — payload-first write order, #2674). Unset,
- *  0/false or any other value = fold (the default). */
-export function contentStorePinned(env: NodeJS.ProcessEnv = process.env): boolean {
-    const raw = env.BILI_SESSION_CONTENT_STORE_PIN?.trim().toLowerCase();
-    return raw === "1" || raw === "true";
-}
-
 interface GcSettings {
     enabled: boolean;
     maxAgeMs: number;
@@ -560,6 +651,17 @@ export function gcSettings(): GcSettings {
         maxTokens: Number.isFinite(maxTokens) && maxTokens > 0 ? Math.floor(maxTokens) : 1_000_000,
         intervalMs: Number.isFinite(intervalMs) && intervalMs > 0 ? Math.floor(intervalMs) : 3_600_000,
     };
+}
+
+// --- abuse audit lane (#2504; both switches default OFF) ---
+
+/** BILI_AUDIT_OFFLINE_ENABLED > audit.offline.enabled > false. Switch A of
+ *  the #2504 audit lane: metrics-only offline re-review of persisted session
+ *  files (boot scan + loopback admin readout). No alerts, no model calls. */
+function auditOfflineEnabled(): boolean {
+    const envRaw = process.env.BILI_AUDIT_OFFLINE_ENABLED;
+    if (envRaw !== undefined) return envRaw === "1" || envRaw === "true";
+    return loadConfigFile().audit?.offline?.enabled === true;
 }
 
 // --- updater (was BILI_UPDATE_REGISTRY / BILI_UPDATE_CHECK_INTERVAL_MS env-only) ---
@@ -599,7 +701,7 @@ export function updateStaggerMinDelayMs(): number | undefined {
     return Number.isInteger(v) && v >= 0 ? Math.floor(v) : undefined;
 }
 
-/** BILI_UPDATE_STAGGER_MAX_MS > update.staggerMaxDelayMs > undefined (built-in 48 h).
+/** BILI_UPDATE_STAGGER_MAX_MS > update.staggerMaxDelayMs > undefined (built-in 7 days).
  *  0 is valid: together with min 0 it restores legacy immediate upgrades.
  *  Same string-duration support as the min knob above. */
 export function updateStaggerMaxDelayMs(): number | undefined {
@@ -607,7 +709,7 @@ export function updateStaggerMaxDelayMs(): number | undefined {
     return Number.isInteger(v) && v >= 0 ? Math.floor(v) : undefined;
 }
 
-// --- CCR / codex / misc host-adjacent knobs ---
+// --- codex / misc host-adjacent knobs ---
 
 /** BILI_PUBLIC_SNAPSHOT_CAP_BYTES > plugin.snapshotCapBytes > 100 MiB (#2017
  *  D-B). Caps the raw wire-history snapshot retained per plugin session for
@@ -627,6 +729,12 @@ export function publicSnapshotCapBytes(): number {
             return typeof f === "number" && Number.isFinite(f) ? f : NaN;
         })();
     return Number.isFinite(v) && v >= 0 ? v : 104_857_600;
+}
+
+/** Plugin tool endpoint only (#7380); not the routing witness ring. */
+export function pluginMaxToolCallIdLength(): number {
+    const v = loadConfigFile().plugin?.maxToolCallIdLength;
+    return typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : 4096;
 }
 
 /** BILI_CCR_RETRIEVAL_TTL_MS > ccrRetrievalTtlMs > 600000. */
@@ -651,13 +759,13 @@ export function codexCompactMode(): CodexCompactMode {
 }
 
 /** BILI_DSH_AUTHORED_COMPACTION — #3733 bili-authored dsh client compaction.
- *  Default OFF ("0"/unset): the #1729 guard keeps refusing dsh's native
- *  compaction summarize calls, exactly as before. "1": when the session
- *  holds active fold blocks, the guard site answers the call LOCALLY with
+ *  Default ON (the #3723/#3901 flip): when the session holds active fold
+ *  blocks, the guard site answers dsh's native compaction call LOCALLY with
  *  our folded snapshot (zero egress) instead of refusing — dsh records our
- *  checkpoint and its file shrinks (#3733/#3723). Read per-request so a
- *  running proxy flips without a restart. Env-only for the rollout window;
- *  the #2028-style file/web toggle follows once adopted. */
+ *  checkpoint and its file shrinks (#3733/#3723). "0"/false is the escape
+ *  hatch back to the #1729 refusal path. Read per-request so a running proxy
+ *  flips without a restart. Env-only for the rollout window; the #2028-style
+ *  file/web toggle follows once adopted. */
 export function dshAuthoredCompactionEnabled(): boolean {
     const envRaw = process.env.BILI_DSH_AUTHORED_COMPACTION;
     if (envRaw !== undefined) return envRaw.trim() !== "0";
@@ -684,15 +792,58 @@ export function dshContextTabEnabled(): boolean {
     return loadConfigFile().dsh?.contextTab !== false;
 }
 
+/** BILI_DSH_AUTOREVIEW_BLOCK > dsh.autoReviewBlock > true (#4634). Whether dsh
+ *  auto-review traffic is answered LOCALLY with an empty completion instead of
+ *  forwarded upstream (cost rationale in src/server/dsh-auto-review-block.ts:
+ *  every review re-sends a growing self-contained snapshot billed in full —
+ *  O(history) steady-state, whole-lane re-bill on a model switch). Default ON
+ *  per owner direction; "0"/"false" (env) or false (file, settable from the Web
+ *  config page) restores forwarding. Read per-request so a running proxy flips
+ *  without a restart. */
+export function dshAutoReviewBlockEnabled(): boolean {
+    const envRaw = process.env.BILI_DSH_AUTOREVIEW_BLOCK;
+    if (envRaw !== undefined) return !(envRaw.trim() === "0" || envRaw.trim().toLowerCase() === "false");
+    return loadConfigFile().dsh?.autoReviewBlock !== false;
+}
 /** dsh.contextTabLabel (#4237): custom label for that Context tab. File-only
  *  on purpose (#2030 env-var discipline: a display preference, not a secret /
  *  spawn channel / host posture) and settable from the Web config page. A
- *  trimmed non-empty string wins over the built-in localized label; anything
- *  else keeps it. */
+ *  trimmed non-empty string wins over the default display name
+ *  "billion-context"; anything else keeps it. */
 export function dshContextTabLabel(): string | undefined {
     const f = loadConfigFile().dsh?.contextTabLabel;
     const s = typeof f === "string" ? f.trim() : "";
     return s.length > 0 ? s : undefined;
+}
+
+/** dsh.settingsTab (#6436): whether the DSH settings page shows the bili
+ *  section (settings.section slot). Default ON = today's behavior; false
+ *  removes only that navigation entry — compression, the Context tab, the
+ *  plugin bundle config face and the Web UI keep working. File-only on
+ *  purpose (#2030 env-var discipline: a display preference, not a secret /
+ *  spawn channel / host posture). Resolved by the host half at page-load
+ *  time and shipped to the browser half via the __BILI__ snapshot /
+ *  /bili/origin route. */
+function dshSettingsTabEnabled(): boolean {
+    return loadConfigFile().dsh?.settingsTab !== false;
+}
+
+/** BILI_DSH_KEEP_COMMAND_COMPACT > dsh.keepCommandCompact > false (#4872).
+ *  When ON, the #3354 load-time overlay disables ONLY
+ *  @deepseek-ai/dsh-compaction-basic and leaves
+ *  @deepseek-ai/dsh-command-compact armed: the explicit /compact command
+ *  survives, so third-party plugins bridging through the DSH-official
+ *  ctx.commands.find(agent, "compact") path keep working while bili owns
+ *  compression. A /compact-triggered compaction call still passes the #1729
+ *  wire guard — answered locally by #3733 authored compaction when the
+ *  session holds active blocks, refused otherwise — so no checkpoint lands
+ *  outside bili's knowledge. Default OFF = today's both-packages rule.
+ *  Resolved once at bili-native activation; changing it takes effect on the
+ *  next host restart (plugin-mode convention). */
+export function dshKeepCommandCompactEnabled(): boolean {
+    const envRaw = process.env.BILI_DSH_KEEP_COMMAND_COMPACT;
+    if (envRaw !== undefined) return !(envRaw.trim() === "0" || envRaw.trim().toLowerCase() === "false");
+    return loadConfigFile().dsh?.keepCommandCompact === true;
 }
 
 type PluginBypassOverride = "auto" | "on" | "off";
@@ -802,6 +953,16 @@ export function rawDumpDir(): string {
     return path.join(stateDir(), "raw");
 }
 
+/** ACP_DUMP_SSE > top-level dumpSse > off (undefined). Directory for raw SSE
+ *  stream captures; part of the #3851 retention-audit surface. */
+export function sseDumpDir(): string | undefined {
+    const envRaw = process.env.ACP_DUMP_SSE;
+    if (envRaw && envRaw.length > 0) return envRaw;
+    const f = loadConfigFile().dumpSse;
+    if (typeof f === "string" && f.trim().length > 0) return f;
+    return undefined;
+}
+
 /** BILI_DUMP_4XX > diagnostics.dump4xx > false. */
 export function dump4xxEnabled(): boolean {
     const envRaw = process.env.BILI_DUMP_4XX;
@@ -896,10 +1057,26 @@ export function dumpGcMaxAgeMs(): number | null {
     return 3 * 86_400_000;
 }
 
-/** ACP_RENDER_NONE > diagnostics.renderNone > false (any non-empty env value enables). */
+/** #2483: request-scoped render override from the matched provider route
+ *  (`providers[<url>].renderNone`). Set by the request handler around the
+ *  prepare pipeline so every render-strategy reader (prepare-*, inject,
+ *  count_tokens, the compress-loop rebuild) agrees for that request. */
+const routeRender = new AsyncLocalStorage<{ renderNone: boolean }>();
+
+/** Run `fn` with the route's renderNone in scope; undefined = no route override. */
+function withRouteRenderNone<T>(value: boolean | undefined, fn: () => T): T {
+    return value === undefined ? fn() : routeRender.run({ renderNone: value }, fn);
+}
+
+/** ACP_RENDER_NONE > providers[<url>].renderNone > diagnostics.renderNone > false
+ *  (any non-empty env value enables). The route value wins over the global
+ *  file flag in either direction, so one lane can opt in (a stateful
+ *  claude-code relay such as magpie) or out while the rest keep the default. */
 export function renderNone(): boolean {
     const envRaw = process.env.ACP_RENDER_NONE;
     if (envRaw !== undefined) return envRaw.length > 0;
+    const route = routeRender.getStore();
+    if (route !== undefined) return route.renderNone;
     return fileDiag().renderNone === true;
 }
 
@@ -1037,6 +1214,35 @@ export function fileStorageMysqlDsn(): string | undefined {
 export function fileStorageWalJournalSizeLimit(): number | undefined {
     const v = loadConfigFile().storage?.walJournalSizeLimitBytes;
     return typeof v === "number" && Number.isInteger(v) && v > 0 ? v : undefined;
+}
+
+// --- egress checkpoint ring (#7912) ---
+
+/** BILI_STORAGE_EGRESS_CHECKPOINT_EVERY_OPS > storage.egress.checkpointEveryOps
+ *  > 100. The write-ring period: a checkpoint is taken every N flow ops
+ *  (I/D/U rows). Bounds the recovery replay window to <= N rows. */
+export function egressCheckpointEveryOps(): number {
+    const v = tInt("BILI_STORAGE_EGRESS_CHECKPOINT_EVERY_OPS", loadConfigFile().storage?.egress?.checkpointEveryOps);
+    return Number.isInteger(v) && v >= 1 ? v : 100;
+}
+
+/** BILI_STORAGE_EGRESS_CHECKPOINT_KEEP > storage.egress.checkpointKeep > 10.
+ *  The ring depth: the newest K checkpoints are kept; the oldest is evicted
+ *  on every write. The rollback window = keep x everyOps ops. */
+export function egressCheckpointKeep(): number {
+    const v = tInt("BILI_STORAGE_EGRESS_CHECKPOINT_KEEP", loadConfigFile().storage?.egress?.checkpointKeep);
+    return Number.isInteger(v) && v >= 1 ? v : 10;
+}
+
+/** BILI_STORAGE_EGRESS_CHECKPOINT_ON_FOLD > storage.egress.checkpointOnFold
+ *  > false. Second trigger: take a checkpoint at every fold (block I) in
+ *  addition to the periodic every-N-ops trigger. A fold reshapes the live
+ *  set (a D range), so pinning a floor right after it keeps the replay
+ *  window small across folds. */
+export function egressCheckpointOnFold(): boolean {
+    const envRaw = process.env.BILI_STORAGE_EGRESS_CHECKPOINT_ON_FOLD;
+    if (envRaw !== undefined) return envRaw === "1";
+    return loadConfigFile().storage?.egress?.checkpointOnFold === true;
 }
 
 
@@ -1188,3 +1394,9 @@ export function resolveStorageWalJournalSizeLimit(env: NodeJS.ProcessEnv = proce
     return WAL_JOURNAL_SIZE_LIMIT;
 }
 
+
+
+export function contentStorePinned(env: NodeJS.ProcessEnv = process.env): boolean {
+    const raw = env.BILI_SESSION_CONTENT_STORE_PIN?.trim().toLowerCase();
+    return raw === "1" || raw === "true";
+}

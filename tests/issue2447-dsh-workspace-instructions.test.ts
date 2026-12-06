@@ -27,7 +27,7 @@ import { dshWorkspaceInstructionsPath, durableMessageToolPaths } from "../src/du
 import { _resetPluginStateForTest } from "../src/plugin.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { getSession, peekSession, _resetSessionsForTest } from "../src/session.ts";
+import { getSession, peekSession, _resetSessionsForTest, effectiveConfig } from "../src/session.ts";
 
 process.env.NODE_ENV = "test";
 process.env.BILI_PERSIST = "0";
@@ -74,11 +74,11 @@ async function startRig(): Promise<Rig> {
         upstream: "http://127.0.0.1",
         routes: { [`http://127.0.0.1:${upstreamPort}`]: {} },
         modelContextLimit: 200_000,
-        kernelConfig: defaultConfig(200_000, {
+        kernelConfig: { ...defaultConfig(200_000, {
             preserveRecentMessages: 3,
             preserveRecentTokens: 0,
             compress: { minCompressRange: 500, maxSummaryLength: 20_000, minSummaryLength: 50 },
-        }),
+        }), minFoldBenefitTokens: 0 },
         compress: { injectTool: true, injectNudge: false },
         promptCache: { routing: "auto" },
         sessionHeader: "x-acp-session",
@@ -171,7 +171,7 @@ test("dshWorkspaceInstructionsPath: projects the baseline label to durable/agent
     const dshClassifier = durableMessageToolPaths["dsh"];
     assert.ok(dshClassifier, "dsh lane is registered");
     assert.equal(dshClassifier!(msg("text", "\x3csystem-reminder\x3e\n\x3cavailable_skills\x3e\n- name: x\n\x3c/available_skills\x3e\n\x3c/system-reminder\x3e")), "durable/skill-catalog", "lane entry still covers the #2419 catalog shape");
-    assert.deepEqual(Object.keys(durableMessageToolPaths), ["dsh"], "allowlist stays dsh-only (KDD #9 evidence-permitlist discipline)");
+    assert.deepEqual(Object.keys(durableMessageToolPaths).sort(), ["dsh", "opencode"], "allowlist stays evidence-backed (KDD #9) — no wholesale lanes");
 });
 
 /** Grow a dsh-lane conversation whose fold range POSITIONALLY covers the
@@ -292,13 +292,14 @@ test("session-level: the dsh lane stamps the guard onto the effective config", a
         const r2 = await fetch(url, { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_tokens: 64_000, messages: [{ role: "system", content: MAIN_SYSTEM }, { role: "user", content: INSTR_MSG }, { role: "assistant", content: "ok" }, { role: "user", content: "Second turn after the baseline." }] }) });
         assert.equal(r2.status, 200);
         await r2.text();
-        // The stamped effective config (read by /__bili/plugin/tool) carries the
-        // guard — proven indirectly: the baseline got a BLOCKED ref, i.e. it was
-        // recognized as protected AT ASSIGNMENT TIME on the first full-pipeline
-        // turn (turn 2 — turn 1 rides the #5656 side lane).
+        // Guard proven directly on the stamped config: effectiveConfig() re-resolves
+        // the dsh lane classifier and applies withDurableProtection. (#3999: the live
+        // carrier is numbered at birth, so the old BLOCKED-ref witness no longer holds.)
         const sFull = getSession("i2447-stamp");
-        const baselineBlocked = Object.entries(sFull.state.messageRefs.byRaw).some(([, ref]) => ref === "BLOCKED");
-        assert.ok(baselineBlocked, "the baseline message must carry a BLOCKED ref by the first full-pipeline turn (never advertised, never foldable)");
+        const eff = effectiveConfig(sFull, defaultConfig(200_000));
+        assert.ok(eff.protectedLatestTools?.includes("durable/*"), "dsh lane resolves the durable/* guard onto its effective config");
+        const refs = Object.values(sFull.state.messageRefs.byRaw);
+        assert.ok(refs.some((r) => /^m\d+$/.test(r)), "the live workspace-instructions carrier is numbered at birth (#3999)");
     } finally {
         await closeRig(rig);
     }

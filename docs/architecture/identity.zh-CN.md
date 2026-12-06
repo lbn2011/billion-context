@@ -19,7 +19,11 @@
 
 **会话身份。** 客户端 session id 逐字使用（优先原生稳定 id，#280——永不从会漂移的派生哈希构造身份）。匿名流量解析为 `pfa-*` 前缀亲和 id（simhash 链、首写者出处 #2879/#2265）。persona 分叉：`subagentNamespace(id, systemText)` 把宿主被证明的 persona 分叉到 `|sub:<fp>`——证据白名单（今天是 dsh，#1104/#2156）；某 id 下首个 system 锚定原始键，side 请求永不锚定。
 
-**消息身份。** 插件车道把逐元素宿主 msgid 装在 bili 信封里上行（`POST /__bili/plugin/turn` 的 `msgIds`）——入站即剥、永不出现在模型线上（#4491/#4834/#5842）。账本键是三元组 `(session_id, msg_id, content_hash)`：msgid 定身份，hash 是防错绑的安全带。legacy 全量重发会话跑顺序为中心的 reconcile 阶梯：位置认领带逐格指纹门，id/内容为辅助证据，每一档软失败，在同索引连续命中（MIN_RESYNC_RUN）处重新同步；只有所有通道都空了才升级「substrate destroyed」，否则就是 total-unfold 死循环（#2821）。
+**消息身份。** 插件车道把逐元素宿主 msgid 装在 bili 信封里上行（`POST /__bili/plugin/turn` 的 `msgIds`）——入站即剥、永不出现在模型线上（#4491/#4834/#5842）。账本键是三元组 `(session_id, msg_id, content_hash)`：msgid 定身份，hash 是防错绑的安全带。legacy 全量重发会话跑顺序为中心的 reconcile 阶梯：位置认领带逐格指纹门，id/内容为辅助证据，每一档软失败，在同索引连续命中（MIN_RESYNC_RUN）处重新同步；只有所有通道都空了才升级「substrate destroyed」，否则就是 total-unfold 死循环（#2821）。**对 egress-armed 的插件会话，op log 接管这条通道：**它的 I 行（`egress_flow.msgid` + `log_seq`，永不复用）就是规范消息身份，stage-0 无状态（水位取自 `MAX(op_seq)` / 最新 base 的 high water——无账本、无 resync，#7617），R3 故障 latch 落在 `sessions.r3_latched_at`（双载体读/清）——见 [egress-plane.md](../egress-plane.zh-CN.md)。
+
+**消息出处 sidecar。** `x-bili-msg-provenance` 用同一批宿主 id 键控原始 `source.kind` 声明。它不创建身份：只有精确的 `user` 仍有锚点资格，`null` 与未知 kind 都是可折叠的非锚点注入。解析出的条目既用于当前请求分类，也与已接受的 `pluginMessages` 快照同放，因此工具调用看到同一视图；fork 克隆父会话的实时条目。这些条目仅是瞬态数据，不持久化、不作为 `effectiveConfig` 字段保存，并在重启或淘汰后丢失，直到下一次被接受的请求重新建立。
+
+**DSH 种子会话继承。** 普通 fork、侧聊和继承上下文的子代理共用一道入口：`isSeeded` 加经过校验的继承来源（优先 `forkSource`，旧头使用 `parentSession`）。全新子代理仅有父会话关系不会触发继承。父快照在统一账本可用时明确宣告支持 durable fork，宿主才发送子会话实际消息的有序身份、完整不透明载荷和工具调用配对证明。代理将它们与父会话归档原文及父快照的逻辑顺序比较，只复制完整可证的压缩块闭包及原文，保留子会话插入的新消息。只允许省略边界内、明确分类的 assistant 思考消息；缺失或改变正文、工具内容不能使块合格。后续每轮请求及冷恢复继续核验，改变内容进入渲染前先移除受影响块及其消费者。DSH 事件边界与存储行序号属于不同坐标，父会话最新尾部或供应商前缀长度都不能替代子会话证据。线协议由 [plugin-protocol §8](../plugin-protocol.md#8-public-snapshot-and-fork-fork-protocol-2-v1-clients-still-accepted) 维护。
 
 **服务端渲染（D-lane，#3756）。** 对绑定了可读统一存储的会话，出站**前缀**由服务端正史行渲染——行 `seq` 就是消息身份，签名/hash 只做链回溯兜底；尾巴保持客户端逐字以稳住前缀缓存。观察（`reconcileFoldCoverage`）与渲染刻意分离。
 

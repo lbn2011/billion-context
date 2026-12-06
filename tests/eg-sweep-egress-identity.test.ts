@@ -64,14 +64,14 @@ function tablesOf(db: Db): string[] {
         .sort();
 }
 
-const EG_CORE_TABLES = ["egress_block_flow", "egress_block_state", "egress_flow", "egress_state", "egress_usage", "kv_store", "session_ext", "sessions"];
+const EG_CORE_TABLES = ["eg_block_checkpoint", "eg_block_flow", "eg_block_state", "eg_checkpoint", "eg_flow", "eg_state", "eg_usage", "kv_store", "session_ext", "sessions"];
 const LEGACY_TABLES = ["blocks", "checkpoints", "ccr_entries", "conversations", "content", "dead_refs", "l1_world", "message_media", "messages", "orphan_blocks", "refs", "state_fields"];
 
 // ---------------------------------------------------------------------------
-// A1: the table creation gate (fresh eg db = 8 tables; convergence back to 20)
+// A1: the table creation gate (fresh eg db = 10 tables; convergence back to 22)
 // ---------------------------------------------------------------------------
 
-test("A1: fresh egress-mode database creates exactly the 8 core+egress tables; a legacy open converges the 12 back in", () => {
+test("A1: fresh egress-mode database creates exactly the 10 core+egress tables; a legacy open converges the 12 back in", () => {
     const dir = mkdtempSync(join(testRoot, "a1-"));
     const { db } = openSqliteDatabase(join(dir, "index.db"));
     try {
@@ -82,19 +82,19 @@ test("A1: fresh egress-mode database creates exactly the 8 core+egress tables; a
         migrateSchema(db); // default: legacyTables = true
         const all = tablesOf(db);
         for (const t of [...EG_CORE_TABLES, ...LEGACY_TABLES]) assert.ok(all.includes(t), `converged db carries ${t}`);
-        assert.equal(all.length, EG_CORE_TABLES.length + LEGACY_TABLES.length, `exactly 20 tables after convergence (got ${all.length})`);
+        assert.equal(all.length, EG_CORE_TABLES.length + LEGACY_TABLES.length, `exactly 22 tables after convergence (got ${all.length})`);
     } finally {
         db.close();
         rmBestEffort(dir);
     }
 });
 
-test("A1b: a fresh LEGACY database is unchanged (all 20 tables, as before this change)", () => {
+test("A1b: a fresh LEGACY database is unchanged (all 22 tables, as before this change)", () => {
     const dir = mkdtempSync(join(testRoot, "a1b-"));
     const { db } = openSqliteDatabase(join(dir, "index.db"));
     try {
         migrateSchema(db);
-        assert.equal(tablesOf(db).length, 20, `legacy fresh db keeps all 20 tables (got ${tablesOf(db).join(", ")})`);
+        assert.equal(tablesOf(db).length, 22, `legacy fresh db keeps all 22 tables (got ${tablesOf(db).join(", ")})`);
     } finally {
         db.close();
         rmBestEffort(dir);
@@ -257,13 +257,13 @@ test("A4: the 256-char cap is eg-plane discipline — on with the flag, off with
         try {
             // no 256-char cap in legacy mode: pre-existing large values stay
             // writable (owner ruling 2026-11-26 — non-eg must not break);
-            // the historical 4 MB byte budget still applies.
+            // #7378: values over the 4 MB byte budget no longer throw — they
+            // route to the content CAS (the kv row holds a small ref).
             store.setKv("notices", "legacy-big", "x".repeat(KV_VALUE_MAX_CHARS + 1));
             assert.equal((store.getKv("notices", "legacy-big") as string).length, KV_VALUE_MAX_CHARS + 1);
-            assert.throws(
-                () => store.setKv("notices", "huge", "x".repeat(5 * 1024 * 1024)),
-                /4194304 bytes/,
-            );
+            const huge = "x".repeat(5 * 1024 * 1024);
+            store.setKv("notices", "huge", huge); // no throw — routes to the CAS
+            assert.equal(store.getKv("notices", "huge"), huge, "over-4MB value round-trips via the CAS");
         } finally {
             try { store.close(); } catch { /* already closed */ }
         }
@@ -452,7 +452,7 @@ function readOnlyDb(p: string): InstanceType<typeof DatabaseSync> {
 }
 
 for (const options of [{ debug: false, status: 200 }, { debug: false, status: 422 }, { debug: true, status: 200 }]) {
-    test(`egress_debug records HTTP ${options.status} and filtered response headers with debug=${options.debug}`, async () => {
+    test(`eg_debug records HTTP ${options.status} and filtered response headers with debug=${options.debug}`, async () => {
         const h = await harness("1", { ...options, log: true });
         let headerLogCount = 0;
         setLogCapture((_level, message) => {
@@ -463,7 +463,7 @@ for (const options of [{ debug: false, status: 200 }, { debug: false, status: 42
             assert.equal(headerLogCount, options.debug ? 1 : 0, "only verbose mode emits the response header log");
             const db = readOnlyDb(join(h.dir, "sessions", "index.db"));
             try {
-                const rows = db.prepare("SELECT status, resp_headers FROM egress_debug WHERE session_id = ?").all("evidence");
+                const rows = db.prepare("SELECT status, resp_headers FROM eg_debug WHERE session_id = ?").all("evidence");
                 assert.equal(rows.length, 1, "the response completes the original request row");
                 assert.equal(rows[0].status, options.status, JSON.stringify(rows[0]));
                 assert.ok(typeof rows[0].resp_headers === "string");
@@ -479,8 +479,8 @@ for (const options of [{ debug: false, status: 200 }, { debug: false, status: 42
     });
 }
 
-test("B1: fresh eg-mode database after a real pinned lane — the 8 core+egress tables + the evidence table, identity row first request, no big kv blobs", async () => {
-    // egress_debug (2026-11-30 owner ruling) is created ONLY under the
+test("B1: fresh eg-mode database after a real pinned lane — the 10 core+egress tables + the evidence table, identity row first request, no big kv blobs", async () => {
+    // eg_debug (2026-11-30 owner ruling) is created ONLY under the
     // egress-plane gate — pin the gate on BEFORE the harness creates the
     // fresh DB so the expected table set below is deterministic.
     const savedGate = process.env.BILI_ROLLOUT_EGRESS_PLANE;
@@ -497,7 +497,7 @@ test("B1: fresh eg-mode database after a real pinned lane — the 8 core+egress 
                 assert.equal(row[0].session_id, "p1");
                 assert.equal(JSON.parse(String(row[0].metadata_json)).egressAuthority, true, "first row already carries egressAuthority=true");
                 assert.equal(row[0].namespace, "dsh", "identity columns mirror the ingest mapping (pluginAgent → namespace)");
-                const flow = db.prepare("SELECT COUNT(*) AS n FROM egress_flow").get() as { n: number };
+                const flow = db.prepare("SELECT COUNT(*) AS n FROM eg_flow").get() as { n: number };
                 assert.ok(flow.n >= 3, "the op log holds the bootstrap rows (eg tables write first, as before)");
             } finally { db.close(); }
         }
@@ -508,7 +508,7 @@ test("B1: fresh eg-mode database after a real pinned lane — the 8 core+egress 
         try {
             const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[])
                 .map((r) => r.name).filter((n) => !n.startsWith("sqlite_")).sort();
-            assert.deepEqual(tables, [...EG_CORE_TABLES, "egress_debug"].sort(), `fresh eg db after real traffic has the 8 core+egress tables + egress_debug (got ${tables.join(", ")})`);
+            assert.deepEqual(tables, [...EG_CORE_TABLES, "eg_debug"].sort(), `fresh eg db after real traffic has the 10 core+egress tables + eg_debug (got ${tables.join(", ")})`);
             // kv: only small config rows; the three big blobs must not exist
             // (kv is the primary; the legacy file is the pre-hydration fallback
             // — assert both paths are dry in eg mode)
@@ -541,7 +541,7 @@ test("B1: fresh eg-mode database after a real pinned lane — the 8 core+egress 
                 assert.ok(allowed.has(k), `unexpected metadata key in the identity row: ${k}`);
             }
             // the egress tables carried the whole conversation
-            const flow = db.prepare("SELECT COUNT(*) AS n FROM egress_flow").get() as { n: number };
+            const flow = db.prepare("SELECT COUNT(*) AS n FROM eg_flow").get() as { n: number };
             assert.ok(flow.n >= 5, `egress flow holds the seeded cells (got ${flow.n})`);
             assert.ok(!existsSync(join(h.dir, "billion-context", "plugin-conversations.json")), "no legacy plugin-conversations file in eg mode");
             assert.ok(!existsSync(join(h.dir, "billion-context", "prefix-affinity.json")), "no legacy prefix-affinity file in eg mode (identified client, gated)");
@@ -601,11 +601,11 @@ test("C1 (KDD #25 gate): deleteSession on a 7-table instance — the identity ro
     try {
         store.ensureEgressIdentity(identityInput("c1-s1"));
         db.prepare(
-            `INSERT INTO egress_flow (session_id, op_seq, rid, row_type, msgid, payload, bytes, created_at)
+            `INSERT INTO eg_flow (session_id, op_seq, rid, row_type, msgid, payload, bytes, created_at)
              VALUES ('c1-s1', 1, 1, 'I', 'egress-system', '{"t":1}', '7', 1000)`,
         ).run();
         db.prepare(
-            `INSERT INTO egress_flow (session_id, op_seq, rid, row_type, msgid, payload, bytes, created_at)
+            `INSERT INTO eg_flow (session_id, op_seq, rid, row_type, msgid, payload, bytes, created_at)
              VALUES ('c1-s1', 2, 2, 'I', 'm1', '{"t":2}', '7', 1000)`,
         ).run();
         // Pre-gate this threw on the missing messages table and rolled the
@@ -614,7 +614,7 @@ test("C1 (KDD #25 gate): deleteSession on a 7-table instance — the identity ro
         const n = (t: string) => Number((db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get() as { n: number }).n);
         assert.equal(n("sessions"), 0, "the identity row dies");
         assert.equal(n("session_ext"), 0, "ext rows die");
-        assert.equal(n("egress_flow"), 0, "the op log dies");
+        assert.equal(n("eg_flow"), 0, "the op log dies");
     } finally {
         try { store.close(); } catch { /* already closed */ }
         rmBestEffort(dir);
@@ -628,7 +628,7 @@ test("C2 (KDD #25 gate): gc on a 7-table instance — the legacy CAS sweep is sk
     try {
         store.ensureEgressIdentity(identityInput("c2-s1"));
         db.prepare(
-            `INSERT INTO egress_flow (session_id, op_seq, rid, row_type, msgid, payload, bytes, created_at)
+            `INSERT INTO eg_flow (session_id, op_seq, rid, row_type, msgid, payload, bytes, created_at)
              VALUES ('c2-s1', 1, 1, 'I', 'm1', '{"t":2}', '7', 1000)`,
         ).run();
         // Pre-gate this threw on the missing content table (the zero-ref
@@ -657,7 +657,7 @@ test("C3 (KDD #25 gate): gcPlan on a 7-table instance — the zero-ref report is
     try {
         store.ensureEgressIdentity(identityInput("c3-s1"));
         db.prepare(
-            `INSERT INTO egress_flow (session_id, op_seq, rid, row_type, msgid, payload, bytes, created_at)
+            `INSERT INTO eg_flow (session_id, op_seq, rid, row_type, msgid, payload, bytes, created_at)
              VALUES ('c3-s1', 1, 1, 'I', 'm1', '{"t":2}', '7', 1000)`,
         ).run();
         const plan = store.gcPlan(30);

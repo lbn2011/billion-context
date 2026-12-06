@@ -4,7 +4,8 @@
 // respawns the lane proxy when it dies MID-SESSION: the model channel rides
 // claude's own HTTP client against the static baked base URL, and nothing else
 // re-arms it until the next SessionStart hook (which does not re-run mid-session).
-// Mirrors src/zcode/mcp-entry.ts (30 s tick × 3 failures). No exit handoff is
+// Mirrors src/zcode/mcp-entry.ts (30 s tick × 3 failures by default — #4006 knobs).
+// No exit handoff is
 // needed: the proxy watches the claude host pid (parent-gone anti-orphan) and
 // the next hook drops dead pins via pid liveness (launcher.ts attach filter).
 // Logs go through the shared bili.log tee because claude does not surface this
@@ -20,11 +21,9 @@ import { configureLogRetention } from "./log-retention.js";
 import { logRetentionPolicy } from "./knobs.js";
 import { defaultLogFile } from "./paths.js";
 import { LAUNCHER_DEFAULT_HOST, ensureProxyRunning, healthUrl } from "./launcher.js";
+import { laneWatchdogFailureLimit, laneWatchdogIntervalMs } from "./knobs.js";
 import { chooseWatchdogParentPid, planClaudeNativeBootstrap, resolveClaudeHostPid } from "./claude-native-bootstrap.js";
 import { repinClaudeManagedBaseUrl, readClaudeManagedBaseUrl } from "./plugin-install.js";
-
-const WATCHDOG_INTERVAL_MS = 30000;
-const WATCHDOG_FAILURE_LIMIT = 3;
 
 /** dist/claude-mcp-entry.js → the package bin dist/index.js — the same
  *  guard as claude-native-bootstrap's proxyScriptPath: ensureProxyRunning's
@@ -152,7 +151,7 @@ export interface MutableWatchdogState extends WatchdogState {
  *  hook) and follows it in our own BILI_MCP_PROXY pin so bili tools keep working. */
 export async function watchdogTick(state: MutableWatchdogState, plan: { port: number; strict: boolean }, deps: WatchdogDeps, log: (msg: string) => void): Promise<void> {
     const probeFn = deps.probe ?? probeProxyHealth;
-    const limit = deps.failureLimit ?? WATCHDOG_FAILURE_LIMIT;
+    const limit = deps.failureLimit ?? laneWatchdogFailureLimit();
     if (await probeFn(state.origin)) {
         state.failures = 0;
         return;
@@ -201,9 +200,20 @@ export function startWatchdog(state: MutableWatchdogState, plan: { port: number;
         void watchdogTick(state, plan, deps, log)
             .catch((err) => log(`watchdog error: ${err instanceof Error ? err.message : String(err)}`))
             .finally(() => { busy = false; });
-    }, deps.intervalMs ?? WATCHDOG_INTERVAL_MS);
+    }, deps.intervalMs ?? laneWatchdogIntervalMs());
     timer.unref?.();
     return timer;
+}
+
+/** #5128: origin precedence for a running claude session's ACP tools — the
+ *  managed block's last-repinned URL (exactly what this session's model traffic
+ *  dials) beats a stale install-time BILI_MCP_PROXY pin, which beats live
+ *  discovery. Exported pure for tests. */
+export function resolveClaudeMcpOrigin(managed: string | undefined, env: NodeJS.ProcessEnv = process.env): string {
+    if (managed !== undefined) return managed;
+    const pin = env.BILI_MCP_PROXY?.trim();
+    if (pin !== undefined && pin.length > 0) return pin;
+    return resolveProxyOrigin();
 }
 
 export async function main(opts: WatchdogDeps & { runStdio?: () => void } = {}): Promise<void> {
@@ -227,8 +237,14 @@ export async function main(opts: WatchdogDeps & { runStdio?: () => void } = {}):
         return;
     }
     // Track what THIS running claude dialed: the managed block's last-repinned
-    // URL wins (settings.json), then the installer pin / live discovery.
-    const state: MutableWatchdogState = { origin: readClaudeManagedBaseUrl() ?? resolveProxyOrigin(), failures: 0 };
+    // URL wins (settings.json), then the installer pin / live discovery (#5128).
+    const managedUrl = readClaudeManagedBaseUrl();
+    const state: MutableWatchdogState = { origin: resolveClaudeMcpOrigin(managedUrl), failures: 0 };
+    // Bridge the fresh origin into the stdio tool calls: resolveProxyOrigin reads
+    // BILI_MCP_PROXY first, so an old installer's baked pin would otherwise
+    // short-circuit the live origin the session actually rides (#5128). Only when
+    // the repinned URL won — otherwise leave discovery live.
+    if (managedUrl !== undefined) process.env.BILI_MCP_PROXY = managedUrl;
     startWatchdog(state, plan, log, opts);
     (opts.runStdio ?? runMcpStdio)();
 }

@@ -306,6 +306,24 @@ test("unknown /__bili/ path → 404 locally, not forwarded to upstream (#346)", 
         assert.equal(parsed.error?.version, VERSION, "the running version is reported in the 404 body");
         assert.equal(typeof parsed.error?.commit, "string");
         assert.equal(typeof parsed.error?.stale, "boolean");
+
+        // #7057: the dsh context tab probes management paths from the browser;
+        // a 404 without an access-control-allow-origin echo is unreadable to
+        // fetch() and surfaces as "Failed to fetch". The 404 must stay
+        // CORS-readable for a trusted origin (the origin gate already ran).
+        const withOrigin = await new Promise<{ status: number; acao?: string }>((resolve, reject) => {
+            const req = http.request(
+                { host: "127.0.0.1", port: actualPort, path: "/__bili/no-such-endpoint", headers: { host: `127.0.0.1:${actualPort}`, origin: "http://127.0.0.1:43129" } },
+                (r) => {
+                    r.resume();
+                    r.on("end", () => resolve({ status: r.statusCode ?? 0, acao: r.headers["access-control-allow-origin"] as string | undefined }));
+                },
+            );
+            req.once("error", reject);
+            req.end();
+        });
+        assert.equal(withOrigin.status, 404);
+        assert.equal(withOrigin.acao, "http://127.0.0.1:43129", "the unknown-path 404 must echo a trusted Origin so the browser can read it");
     } finally {
         process.env.BILI_CONFIG_FILE = prevConfig;
         proxy.closeAllConnections?.();

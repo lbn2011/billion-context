@@ -11,9 +11,11 @@
 // contents — changes), and the agent-loop runtime-context snapshot (#2481:
 // sandbox/approval policy state, self-declared "supersedes earlier
 // runtime-context snapshots" — resent only when the runtime context CHANGES,
-// not every turn) — plus a FOURTH carrier from the dsh PLUGIN ecosystem
+// not every turn) — plus TWO carriers from the dsh PLUGIN ecosystem
 // (#2446: dsh-skill-mcp-manager's \x3cmcp_catalog\x3e block, the first entry
-// whose emitter is not dsh core). ACP compression treats every history
+// whose emitter is not dsh core; #4495: dsh-mnemon's runtime memory snapshot
+// — the user profile + working reference, re-injected only when the rendered
+// text CHANGES). ACP compression treats every history
 // message as consumable, so one fold of any carrier silently kills its
 // guidance forever (the host will not resend what it believes is already
 // present). The structured source.kind these hosts stamp internally never
@@ -64,12 +66,35 @@
 // over from the real carrier: the echo gets pinned, the real carrier demotes
 // to foldable, one compression later the forged/partial copy is the only
 // survivor. The role gate is checked first in every classifier below.
+//
+// FIFTH durable carrier, the one exception to "user channel": dsh's in-history
+// system-prompt update rides the SYSTEM role (dshSystemPromptPath). It has no
+// text marker to match — a prompt is arbitrary prose — so its evidence is the
+// wire role itself, which neither a human (user channel) nor the model
+// (assistant channel) can produce. It is consulted before the marker
+// classifiers in the lane chain: a prompt that merely quotes a marker is
+// still the prompt, and must not take a real carrier's latest slot.
 
+import { SUMMARY_HEADER, hasUnrecoverableMediaPayload } from "acp-kernel";
 import type { Config, CoreMessage } from "acp-kernel";
+import { elementOfCore } from "./msgid-pin.js";
+
+/** Host-declared message provenance (`x-bili-msg-provenance`): host message id
+ *  → its raw source.kind. Null is the explicit no-source declaration. */
+type MessageProvenance = ReadonlyMap<string, string | null>;
+export type MessageProvenanceEntries = readonly (readonly [string, string | null])[];
+
+/** The request header carrying it. The wire body cannot: serialize.ts sends
+ *  only {role, content}, so the structured source.kind is dropped before the
+ *  proxy ever sees the request. Mirrored by name in src/agent/dsh-native.ts —
+ *  the host-side helper must not import server modules. */
+const MSG_PROVENANCE_HEADER = "x-bili-msg-provenance";
 
 /** Projects a plain-text message to a canonical `durable/<name>` virtual tool
- *  path (or undefined when the message is no durable carrier). */
-type DurableMessageClassifier = (msg: CoreMessage) => string | undefined;
+ *  path (or undefined when the message is no durable carrier). The optional
+ *  provenance map is the host-declared source channel; when present it
+ *  outranks the text-marker classifiers. */
+type DurableMessageClassifier = (msg: CoreMessage, provenance?: MessageProvenance) => string | undefined;
 
 /** The machine frame every dsh durable injection is wrapped in
  *  (\x3csystem-reminder\x3e … \x3c/system-reminder\x3e). Both producers that
@@ -112,6 +137,32 @@ export function dshSkillCatalogPath(msg: CoreMessage): string | undefined {
     return msg.role !== "assistant" && msg.contentType === "text" && typeof msg.text === "string"
         && opensSystemReminderFrame(msg.text) && msg.text.includes("\x3cavailable_skills\x3e")
         ? "durable/skill-catalog"
+        : undefined;
+}
+
+/** dsh skill-load identity (#7264): the skill BODY injected when the user
+ *  invokes a skill (e.g. /prompt-refiner) — a user-role text message carrying
+ *  the \x3cskill_content name="…"\x3e block with the skill's full programmatic
+ *  steps (source: dsh asar, dsh-tool-skill; reporter evidence 2026-11-19: 73
+ *  occurrences across 51 dumps, ALL in text blocks, 0 in tool_result). The
+ *  skill CATALOG (#2419, durable/skill-catalog) is protected, but the BODY was
+ *  not — one fold of a 7K-char skill body collapses it to a 1–1.3K summary,
+ *  dropping the programmatic input-classification rules and example strategies
+ *  the model needs to follow the skill. The host loads the body once per
+ *  invocation and does NOT resend it (unlike the catalog's fingerprint gate),
+ *  so one fold kills the skill's steps forever — the #2419 failure mode on the
+ *  body channel. Classified as durable/skill-load so the default
+ *  latest-per-identity policy pins the most recently loaded skill body while
+ *  superseded loads (previous invocations) fold normally — the model follows
+ *  the latest skill, and the always-pinned catalog still lists every skill for
+ *  re-invocation. The match is on the distinctive tag-prefix
+ *  \x3cskill_content name= (the name attribute value varies, so the full tag
+ *  cannot be a fixed string); a literal user echo is benign (a matching message
+ *  simply stays visible). #2766: assistant-role messages are never carriers
+ *  (see dshSkillCatalogPath). */
+export function dshSkillLoadPath(msg: CoreMessage): string | undefined {
+    return msg.role !== "assistant" && msg.contentType === "text" && typeof msg.text === "string" && msg.text.includes("\x3cskill_content name=")
+        ? "durable/skill-load"
         : undefined;
 }
 
@@ -245,6 +296,81 @@ export function dshRuntimeContextPath(msg: CoreMessage): string | undefined {
         : undefined;
 }
 
+/** dsh in-history system-prompt identity: on routes whose model reads a later
+ *  `system` message as the effective prompt (systemPromptUpdate "in-history" —
+ *  llm-deepseek's Messages route, and llm-pi-ai for catalog models declaring
+ *  supportsMidConvoSystemMessages; #6193 reports the chat-completions shape
+ *  from production), the dsh agent loop does not rewrite node 0 when the
+ *  rendered prompt changes: it APPENDS a complete system message after the
+ *  cached history (source: deepseek-harness MIT packages/core/agent-loop/src/
+ *  runtime-context.ts SystemPromptProjection.project; wire shape packages/llm/
+ *  llm-deepseek/src/serialize.ts — { role: "system", content: [{ type:
+ *  "text", text }] } after the user turn, only a LEADING system reaches the
+ *  top-level field). The newest instance IS the prompt in force and the host
+ *  sends nothing new until the text changes again, so one fold of it leaves
+ *  the model on the stale head prompt for the rest of that stretch; superseded
+ *  copies are dead weight and fold under the latest-per-identity default.
+ *  The evidence is the ROLE, not a marker: the wire role is stamped by the
+ *  host serializer, human input always rides the user channel and model
+ *  output the assistant channel, so neither can produce this shape (#2766
+ *  holds a fortiori) — and the head prompt never reaches the fold space as a
+ *  core, so a system-role core here is an in-history one. Three exclusions
+ *  keep the identity to the prompt alone. (1) Structured systems
+ *  (tool_addition / tool_removal deltas, directive-only messages) already
+ *  have the kernel's hard pin; hasUnrecoverableMediaPayload is REUSED so the
+ *  two rules are disjoint by construction, and a tool delta arriving after
+ *  the prompt cannot take its latest slot. (2) bili's own summary carrier is
+ *  rendered role system (KDD #7) and is never host state. (3) An empty node
+ *  supplies no prompt — decided on the host's bytes where the core carries
+ *  its wire sidecar (hostSentSystemText). dsh core has no other plain-text
+ *  system producer: its only developer-role emitter (agent-loop tool-registry
+ *  updates) carries tool blocks exclusively. A developer message WITH text
+ *  would share this identity where the serializer splits the text off the
+ *  tool blocks (llm-pi-ai on chat-completions and responses: its own plain
+ *  system / developer item); no such emitter is evidenced. */
+export function dshSystemPromptPath(msg: CoreMessage): string | undefined {
+    return msg.role === "system" && msg.contentType === "text" && typeof msg.text === "string" &&
+        !msg.text.startsWith(SUMMARY_HEADER) && !hasUnrecoverableMediaPayload(msg) && hostSentSystemText(msg, msg.text)
+        ? "durable/system-prompt"
+        : undefined;
+}
+
+/** Whether the host put any non-whitespace text in this system message,
+ *  read off the verbatim wire sidecar that the Messages, chat-completions
+ *  and responses codecs attach to an in-history system (rawAnthropicMessage,
+ *  rawOpenaiMessage, rawResponsesItem; the field names follow the kernel's
+ *  MediaSidecar) instead of off `text`. `text` is not the host's bytes in
+ *  two places. (1) The Messages codec gives an empty system message the
+ *  placeholder text "[system]" (kernel/src/wire/anthropic.ts
+ *  systemMessageText; the same value seeds the id), so `content: ""` and a
+ *  single empty text block read as non-empty: taken at face value such a
+ *  node holds this identity and, arriving after the prompt in force, its
+ *  latest slot, and the prompt is foldable again. (2) In a view rendered
+ *  with ref tags (processTurn renderTags) a numbered message's `text` starts
+ *  with its tag, so an empty node reads as non-empty there on all three
+ *  wires and skews the protection set of whatever classifies that view.
+ *  A core without a sidecar is judged on `text`, as before. The caller
+ *  asks hasUnrecoverableMediaPayload first, so a sidecar that reaches
+ *  this is plain text for the kernel and each of its blocks is one whose
+ *  text the codec read into `text`; it is read the same way here. On the
+ *  Messages and chat-completions wires a missing or null value is empty
+ *  and any other value is stringified (the codec did the same conversion
+ *  at decode, so it cannot throw here); on the responses wire the kernel
+ *  admits string text only. The blank node is therefore the only thing
+ *  this takes out of what `text` matched. A string is not copied: this
+ *  runs on every protection check. */
+function hostSentSystemText(msg: CoreMessage, text: string): boolean {
+    const sidecars = msg as { rawAnthropicMessage?: unknown; rawOpenaiMessage?: unknown; rawResponsesItem?: unknown };
+    const raw = sidecars.rawAnthropicMessage ?? sidecars.rawOpenaiMessage ?? sidecars.rawResponsesItem;
+    if (raw == null) return /\S/.test(text);
+    const content = (raw as { content?: unknown }).content;
+    if (typeof content === "string") return /\S/.test(content);
+    return Array.isArray(content) && content.some((part) => {
+        const partText = (part as { text?: unknown } | null)?.text;
+        return partText != null && /\S/.test(String(partText));
+    });
+}
+
 /** #2286 wire shape (AUTO_INJECTED_NOTIFICATION_PREFIXES in src/server.ts):
  *  the dsh agent loop injects one timestamp notice before each turn,
  *  "Time sampled while preparing turn N, step M: <ts> …". Kept local — this
@@ -253,7 +379,7 @@ const TIME_CONTEXT_MARKER = "Time sampled while preparing turn";
 
 /** dsh per-turn time-context carrier (#5142, superseding #5109's naming):
  *  the timestamp notice injected before each turn (marker above).
- *  Deliberately FOLDABLE by design — unlike the four durable carriers it
+ *  Deliberately FOLDABLE by design — unlike the five durable carriers it
  *  carries no state beyond its own turn and must NEVER be pinned, so its
  *  path lives in the oneshot/ namespace where no protection pattern matches
  *  it (kernel-foldable) while still riding dshDurableToolPath. Its problem is
@@ -338,6 +464,26 @@ export function dshMnemonPath(msg: CoreMessage): string | undefined {
     return msg.role !== "assistant" && msg.contentType === "text" && typeof msg.text === "string" &&
         (startsWithAsciiCI(msg.text.trimStart(), "[MNEMON] ") || startsWithAsciiCI(msg.text.trimStart(), "[MNEMON RUNTIME MEMORY"))
         ? "oneshot/mnemon"
+        : undefined;
+}
+
+/** dsh prime-memory recall injection (#8177, source evidence: dsh-prime-memory
+ *  dist/hooks/recall.js:531-547,576-577): recalled-memory injections ride
+ *  user-role messages prefixed \x3crelevant-memories\x3e (source.kind=
+ *  plugin:memory), PREPENDED before the real user message. One-shot per recall
+ *  event: a folded instance is never re-sent verbatim, so its retirement is
+ *  accounted via oneShotCarrierPaths. Prefix match (case-sensitive, trimmed)
+ *  on the leading \x3crelevant-memories\x3e tag — the XML-tag family convention
+ *  (case folding would grow the false-positive surface). Slot exclusion is the
+ *  point (#8177): when the real user message is already folded (covered), the
+ *  backward lastUserAnchor scan lands on the prepended recall block and quotes
+ *  an old topic the user never asked as the "Last-user anchor" — the model then
+ *  answers a phantom question. #2766: assistant-role messages are never
+ *  carriers. */
+export function dshMemoryRecallPath(msg: CoreMessage): string | undefined {
+    return msg.role !== "assistant" && msg.contentType === "text" && typeof msg.text === "string" &&
+        msg.text.trimStart().startsWith("\x3crelevant-memories\x3e")
+        ? "oneshot/memory-recall"
         : undefined;
 }
 
@@ -452,22 +598,88 @@ function startsWithAsciiCI(hay: string, needle: string): boolean {
     return true;
 }
 
+function decodeProvenanceComponent(raw: string): string | undefined {
+    try {
+        const decoded = decodeURIComponent(raw);
+        return encodeURIComponent(decoded) === raw ? decoded : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+/** Parse the canonical pair list (`<encodeURIComponent(id)>:<encoded kind>,…`;
+ *  an empty kind is the explicit no-source value). Any malformed encoding,
+ *  repeated id, repeated header line, over-budget value, or ambiguous entry
+ *  invalidates the WHOLE header. Undefined means the legacy marker fallback. */
+export function msgProvenanceFromHeader(raw: string | string[] | undefined): MessageProvenance | undefined {
+    if (Array.isArray(raw) && raw.length !== 1) return undefined;
+    const text = Array.isArray(raw) ? raw[0] : raw;
+    if (typeof text !== "string" || text.length === 0 || text.length > 4096 || !/^[\x21-\x7e]+$/.test(text)) return undefined;
+    const entries = text.split(",");
+    if (entries.length > 64) return undefined;
+    const map = new Map<string, string | null>();
+    for (const entry of entries) {
+        const parts = entry.split(":");
+        if (parts.length !== 2 || parts[0]!.length === 0) return undefined;
+        const id = decodeProvenanceComponent(parts[0]!);
+        if (id === undefined || id.length === 0 || id.length > 512 || id.startsWith("acp_summary_") || id.startsWith("x") || /[\s\p{C}]/u.test(id) || map.has(id)) return undefined;
+        const kind = parts[1]!.length === 0 ? null : decodeProvenanceComponent(parts[1]!);
+        if (kind === undefined) return undefined;
+        map.set(id, kind);
+    }
+    return map;
+}
+
+function injectedKindPath(kind: string): string {
+    return `injected/kind/${encodeURIComponent(kind)}`;
+}
+
+/** Explicit host provenance → the existing canonical carrier path. Only the
+ *  real user kind remains anchor-eligible. Known workspace/one-shot kinds
+ *  reuse their strict shape classifiers; a shape mismatch stays a foldable
+ *  injection rather than falling through to unrelated text markers. */
+export function dshProvenancePath(msg: CoreMessage, provenance?: MessageProvenance): string | undefined {
+    if (msg.role !== "user" || msg.contentType !== "text" || typeof msg.text !== "string" || provenance === undefined) return undefined;
+    const kind = provenance.get(elementOfCore(msg.id).element);
+    if (kind === undefined) return undefined;
+    if (kind === null) return "injected/no-source";
+    switch (kind) {
+        case "user": return undefined;
+        case "skill-catalog": return "durable/skill-catalog";
+        case "agent-instructions": return dshWorkspaceInstructionsPath(msg) ?? injectedKindPath(kind);
+        case "runtime-context": return "durable/runtime-context";
+        case "mcp-catalog": return "durable/mcp-catalog";
+        case "time-context": return "oneshot/time-context";
+        case "dsh-mnemon": return dshMnemonPath(msg) ?? injectedKindPath(kind);
+        case "agent/inbox/spliced": return dshSubagentSettledPath(msg) ?? dshAgentRelayPath(msg) ?? injectedKindPath(kind);
+        default: return injectedKindPath(kind);
+    }
+}
+
 /** dsh lane classifier: any of the twelve evidence-backed identities → its
  *  canonical path (four durable carriers + eight foldable one-shot injections).
  *  Every classified message loses Rule-3 last-user anchor eligibility (#5109/
  *  #5173); only `durable/*` paths are actually pinned by the default policy —
  *  the oneshot/ families ride here purely so an injection can never displace
- *  the newest human request from the protected zone. */
+ *  the newest human request from the protected zone. The system-prompt
+ *  identity is consulted FIRST: it is decided by role alone, the twelve
+ *  below by text markers evidenced on the user channel only, and prompt
+ *  prose that quotes one of those markers must neither lose its own pin nor
+ *  take a real carrier's latest slot. */
 function dshDurableToolPath(msg: CoreMessage): string | undefined {
     return (
+        dshSystemPromptPath(msg) ??
         dshSkillCatalogPath(msg) ??
+        dshSkillLoadPath(msg) ??
         dshWorkspaceInstructionsPath(msg) ??
         dshRuntimeContextPath(msg) ??
         dshMcpCatalogPath(msg) ??
+        dshMnemonMemoryPath(msg) ??
         dshTimeContextPath(msg) ??
         dshPastedImagePath(msg) ??
         dshToolJobNoticePath(msg) ??
         dshMnemonPath(msg) ??
+        dshMemoryRecallPath(msg) ??
         dshSubagentSettledPath(msg) ??
         dshAgentRelayPath(msg) ??
         dshImageHandlePath(msg) ??
@@ -475,12 +687,83 @@ function dshDurableToolPath(msg: CoreMessage): string | undefined {
     );
 }
 
+/** opencode plan-mode state identity (#5458): OpenCode v2 injects ONE-SHOT
+ *  state notices when the user switches between the plan and build agents —
+ *  exactly two templates, both \x3csystem-reminder\x3e-wrapped user-role
+ *  messages (source: extracted verbatim from the shipped OpenCode v2 CLI
+ *  bundle, the `opencode.plan` effect):
+ *    enter: "You are in Plan mode. Discuss the plan with the user directly
+ *            … Tell them they need to switch agents."
+ *    exit:  "You are NO LONGER in Plan mode. The previous Plan restrictions
+ *            no longer apply. Any Plan mode instructions from earlier in
+ *            this conversation are no longer active."
+ *  Each notice is emitted ONCE per switch and never re-emitted (one-shot
+ *  state semantics — unlike the per-turn UI-event reminders such as
+ *  "Note: the user opened the file …", which stay consumable), so one fold
+ *  of the LATEST notice silently reverts the session to the previous state
+ *  forever: #5458's incident kept the stale "in Plan mode" notice visible at
+ *  the head while the exit notice was folded, and the model obeyed plan-mode
+ *  restrictions for 20+ turns after switching to build. Both variants project
+ *  to the SAME identity on purpose — like the runtime-context populated/
+ *  cleared pair (#2481), every instance fully declares the current state of
+ *  the dimension, so under the default latest-per-identity policy exactly the
+ *  newest declaration stays pinned and superseded ones fold away: the visible
+ *  state converges to the current one instead of piling up contradictory
+ *  notices. Matching on the state sentences rather than the wrapper follows
+ *  the #2419 marker-over-wrapper rationale (a future wrapper change must not
+ *  silently disarm the classifier); the sentences are host-specific templates,
+ *  so a false positive only pins one tiny matching message. The exit sentence
+ *  is checked first: it is the more distinctive of the two, and the enter
+ *  marker is NOT a substring of it ("NO LONGER" sits between "are" and "in").
+ *  Enumerating the shipped build's whole \x3csystem-reminder\x3e template
+ *  family found no other one-shot state carrier, so this is the complete
+ *  class for this lane today. #2766: assistant-role messages are never
+ *  carriers (see dshSkillCatalogPath). */
+export function opencodePlanModePath(msg: CoreMessage): string | undefined {
+    return msg.role !== "assistant" && msg.contentType === "text" && typeof msg.text === "string" &&
+        (msg.text.includes("You are NO LONGER in Plan mode") || msg.text.includes("You are in Plan mode"))
+        ? "durable/plan-mode"
+        : undefined;
+}
+
+/** opencode lane classifier (#5458): the one-shot plan/build agent-switch
+ *  notices project to their durable identity. */
+function opencodeDurableToolPath(msg: CoreMessage): string | undefined {
+    return opencodePlanModePath(msg);
+}
+
 /** Lane → classifier registry. Only lanes with traffic evidence of the
  *  durable-user-message carrier belong here (KDD #9). Keyed by the value of
  *  the x-bili-plugin header / session.metadata.pluginAgent binding. */
 export const durableMessageToolPaths: Record<string, DurableMessageClassifier> = {
     dsh: dshDurableToolPath,
+    opencode: opencodeDurableToolPath,
 };
+
+/** #2555: injector-side self-declaration on the first line. This explicit
+ *  opt-in applies to every lane, independently of the host classifier registry.
+ *  kind is diagnostic only; attributed, self-closing and CRLF forms are valid.
+ *  Preserve #2766's role boundary so an assistant echo cannot become durable. */
+export function biliDurableMarkerGuard(msg: CoreMessage): boolean {
+    if (msg.role === "assistant" || msg.contentType !== "text" || typeof msg.text !== "string" || msg.text.length === 0) return false;
+    let firstLine = msg.text.split("\n", 1)[0] ?? "";
+    if (firstLine.endsWith("\r")) firstLine = firstLine.slice(0, -1);
+    if (!firstLine.startsWith("\x3cbili-durable")) return false;
+    const next = firstLine["\x3cbili-durable".length];
+    if (next !== "\x3e" && next !== "/" && next !== " " && next !== "\t") return false;
+    return firstLine.endsWith("\x3e");
+}
+
+/** Keep explicit lane-less declarations alongside existing user-pattern and
+ *  host protection. The function is attached after clone-safe config stamping. */
+export function withBiliDurableProtection(config: Config): Config {
+    const existing = config.isMessageProtected;
+    if (existing === biliDurableMarkerGuard) return config;
+    return {
+        ...config,
+        isMessageProtected: existing ? (msg) => existing(msg) || biliDurableMarkerGuard(msg) : biliDurableMarkerGuard,
+    };
+}
 
 /** True when a pattern list already classifies the durable identity space —
  *  i.e. the user has taken over the durable policy themselves (any pattern
@@ -500,13 +783,22 @@ function classifiesDurable(patterns: readonly string[] | undefined): boolean {
  *  protectedTools/protectedLatestTools, their policy wins verbatim
  *  (whole-identity takeover: one durable pattern anywhere takes over the
  *  whole durable policy — no per-carrier merging). */
-export function withDurableProtection(config: Config, classifier: DurableMessageClassifier): Config {
+export function withDurableProtection(
+    config: Config,
+    classifier: DurableMessageClassifier,
+    provenance?: MessageProvenance,
+): Config {
+    // Undeclared provenance attaches the classifier VERBATIM: the attached
+    // function's identity is the long-standing diagnostic contract, and the
+    // no-header path must stay byte-identical to the marker-only behavior.
+    const pathOf =
+        provenance === undefined ? classifier : (msg: CoreMessage) => classifier(msg, provenance);
     const classified =
         classifiesDurable(config.protectedTools) || classifiesDurable(config.protectedLatestTools);
     if (classified) {
-        return { ...config, messagePathOf: classifier };
+        return { ...config, messagePathOf: pathOf };
     }
-    return { ...config, protectedLatestTools: [...(config.protectedLatestTools ?? []), "durable/*"], messagePathOf: classifier };
+    return { ...config, protectedLatestTools: [...(config.protectedLatestTools ?? []), "durable/*"], messagePathOf: pathOf };
 }
 
 /** #5142: lane → ONE-SHOT carrier classifier for FOLD-DRIFT ACCOUNTING only
@@ -516,36 +808,51 @@ export function withDurableProtection(config: Config, classifier: DurableMessage
  *  durable instances under the latest-per-identity policy included (a folded
  *  old skill-catalog snapshot never comes back either). Their absence from
  *  later resends is expected host behavior, accounted out of drift, NEVER
- *  pinned. Same KDD #9 discipline: per-host entries with traffic evidence. */
+ *  pinned. Same KDD #9 discipline: per-host entries with traffic evidence.
+ *  durable/system-prompt is deliberately NOT listed: its superseded copies
+ *  were unclassified history before that identity existed, and their drift
+ *  accounting stays exactly as it was until retirement evidence is measured.
+ *  Consequence, also unchanged: this chain has no system-role step, so
+ *  system-role text containing a carrier marker is still accounted under
+ *  that marker's path here while the slot chain above calls it the prompt.
+ *  The two answer different questions (may this id vanish from a resend /
+ *  may this message fold) and agree on every user-channel carrier. */
 export const oneShotCarrierPaths: Record<string, DurableMessageClassifier> = {
     dsh: (msg) =>
         dshSkillCatalogPath(msg) ??
+        dshSkillLoadPath(msg) ??
         dshWorkspaceInstructionsPath(msg) ??
         dshRuntimeContextPath(msg) ??
         dshMcpCatalogPath(msg) ??
+        dshMnemonMemoryPath(msg) ??
         dshTimeContextPath(msg) ??
         dshPastedImagePath(msg) ??
         dshToolJobNoticePath(msg) ??
         dshMnemonPath(msg) ??
+        dshMemoryRecallPath(msg) ??
         dshSubagentSettledPath(msg) ??
         dshAgentRelayPath(msg) ??
         dshImageHandlePath(msg) ??
         dshImageOffloadPlaceholderPath(msg),
+    // #5458: OpenCode emits each plan-mode notice exactly once and never
+    // re-sends it — a folded SUPERSEDED instance (latest-per-identity
+    // demotion) leaves the resent history forever, exactly the retirement
+    // shape this accounting exists for (#5142). Without this entry the fix's
+    // own convergence fold would mint a permanent drift id on every later
+    // turn of the session.
+    opencode: opencodePlanModePath,
 };
 
 /** #5142: raw-content pre-filter markers for the stored-row backfill — the
- *  exact marker strings of the twelve dsh classifiers above (eighteen markers:
- *  the workspace-instructions family contributes four, the runtime-context
- *  family two — the pre-0.2.2-rc.3 "Current runtime context" literal and the
- *  0.2.2-rc.3 lead-in without its trailing colon, which both the
- *  first-snapshot and re-send intros share, #7085 — the mnemon family
- *  contributes two, the agent-relay family two, the image-offload family
- *  two), so a unified-store row can be screened with cheap substring checks
- *  BEFORE JSON.parse (rows may carry megabytes of base64 media). Lockstep
- *  with the classifiers is enforced in
- *  tests/issue5142-expected-rebase.test.ts. */
+ *  exact marker strings of the fifteen dsh classifiers above (twenty-one raw
+ *  markers, including workspace-instruction revisions, both runtime-context
+ *  lead-ins, the mnemon variants, and both image-offload variants). Screen
+ *  unified-store rows with cheap substring checks BEFORE JSON.parse (rows may
+ *  carry megabytes of base64 media). Lockstep with the classifiers is enforced
+ *  in tests/issue5142-expected-rebase.test.ts. */
 export const dshCarrierRawMarkers: readonly string[] = [
     "\x3cavailable_skills\x3e",
+    "\x3cskill_content name=",
     "Instructions from:",
     "Updated instructions from:",
     "Additional instructions from:",
@@ -558,9 +865,19 @@ export const dshCarrierRawMarkers: readonly string[] = [
     "background job",
     "[MNEMON] ",
     "[MNEMON RUNTIME MEMORY",
+    "\x3crelevant-memories\x3e",
+    "MNEMON RUNTIME MEMORY SNAPSHOT",
     "Background subagent ",
     " sent a message: ",
     "; request preview ",
     "image omitted to fit request image limits;",
     "image omitted because this model accepts text only;",
 ];
+
+
+// integration/final: restored from the merged branch that owned it.
+export function dshMnemonMemoryPath(msg: CoreMessage): string | undefined {
+    return msg.role !== "assistant" && msg.contentType === "text" && typeof msg.text === "string" && msg.text.includes("MNEMON RUNTIME MEMORY SNAPSHOT")
+        ? "durable/mnemon-memory"
+        : undefined;
+}

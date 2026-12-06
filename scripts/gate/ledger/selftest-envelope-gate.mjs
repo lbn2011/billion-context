@@ -208,9 +208,9 @@ const egDebugRows = (b) => {
   let db;
   try {
     db = new DatabaseSync(`file:${dbFile}?mode=ro`, { readOnly: true });
-    const has = db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='egress_debug'").get();
+    const has = db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='eg_debug'").get();
     if (!has.n) return { table: false, rows: [] };
-    return { table: true, rows: db.prepare("SELECT url, ids, inc_headers, status FROM egress_debug").all() };
+    return { table: true, rows: db.prepare("SELECT url, ids, inc_headers, status FROM eg_debug").all() };
   } catch (e) {
     return { error: String(e?.message ?? e) };
   } finally {

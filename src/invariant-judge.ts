@@ -10,8 +10,8 @@
 //     order, normalized-equal. Only legal diffs: (a) tail appends, (b) the
 //     named, count-bounded exemption list — chain checkpoint / acp_summary
 //     carriers (outbound-injected, or inbound-ECHOED by stateful hosts, which
-//     match their own twin by identity), policy reasoning drops,
-//     CCR-stored tool results (canonical placeholder substitutes
+//     match their own twin by identity), policy reasoning drops, crush
+//     envelopes, CCR-stored tool results (canonical placeholder substitutes
 //     the client's full text, #4186), emergency-truncation twins (kernel
 //     prefix+marker+suffix clip of the same message, #4186).
 //   I2 (fold): all divergence is confined to [earliest-fold-start, end); the
@@ -50,8 +50,9 @@
 // Pure: no I/O, no mutation. `judgeInboundOutbound` never throws on well-formed
 // input; the runtime wrapper records events only and never blocks traffic.
 
-import { parseStoredPlaceholder, type CompressionState, type CoreMessage } from "acp-kernel";
-import { openaiToCore, anthropicToCore, responsesToCore, googleToCore } from "acp-kernel/wire";
+import { createHash } from "node:crypto";
+import { type CompressionState, type CoreMessage } from "acp-kernel";
+import { openaiToCore, anthropicToCore, responsesToCore, googleToCore, type BiliMessage } from "acp-kernel/wire";
 import { log as loggerLog } from "./logger.js";
 import { invariantJudgeEnabled } from "./knobs.js";
 import { normalizeEchoArtifacts } from "./loop/tag-echo-filter.js";
@@ -101,25 +102,30 @@ export interface JudgeVerdict {
   total: number;
   violations: Violation[];
   /** Named-exemption volume consumed this request (#3842 count-bounded list). */
-  exempt?: { carrier: number; reasoning: number; ccr: number; truncate: number };
+  exempt?: { carrier: number; reasoning: number; crush: number; ccr: number; truncate: number };
   /** Entry cells excused as fold-covered by host state (#4401). */
   covered?: number;
   /** Egress lane the verdict came from — main first-send vs loop round-2+. */
   lane?: "main" | "loop";
   /** #4241: true when judged in render-lane tail-fidelity mode (outbound prefix was server-rendered). */
   renderLane?: boolean;
+  /** #7131: tail-identity observation (advisory, never a violation) — who the
+   *  last message on each side is, and whether the last user message survived
+   *  entry→exit. Lets a stale INBOUND body (host built the request without the
+   *  newest message) be spotted from one line instead of a full body dump. */
+  tail?: TailCheck;
 }
 
 interface JudgeOptions {
   // Carriers are few per request; a wider gap than this before the next stable
   // match reads as a rewrite, not an injection. Default 4.
   maxCarrierGap?: number;
-  // #3842 named exemptions are COUNT-BOUNDED: carrier/reasoning/ccr volume
+  // #3842 named exemptions are COUNT-BOUNDED: carrier/reasoning/truncate volume
   // beyond this per request is itself a violation signal (a defect dressing up
   // as exemptions), even when every stable message matched. Default 128 — with
   // host coverage state, legitimate riding-pair volume is bounded out of the
   // ledger by 2 x |coveredIds| (see the exemption ledger below), so only
-  // unbounded carrier/reasoning/ccr volume reaches this cap.
+  // unbounded carrier/reasoning/truncate volume reaches this cap.
   maxExempt?: number;
   // #4241: when set (a finite number >= 0), THIS turn's outbound prefix was
   // server-rendered (snapshot-render lane) — the raw inbound prefix is NOT a
@@ -190,13 +196,24 @@ function isCompressToolMsg(m: CoreMessage): boolean {
 }
 
 function isCompressReceipt(m: CoreMessage): boolean {
+  if (!isCompressToolMsg(m) || m.contentType !== "tool-result") return false;
   // normText (not raw text): with the "text-plus-tool-result" render strategy
   // the exit-side receipt text carries a leading <acp> tag line, so a raw
   // startsWith would miss the carrier and read every post-fold plugin-lane
   // request as unfolded (false-positive I1 storm — the exact failure #4401
   // built this judge to prevent). normText strips the render tag and trims;
   // its echo-artifact pass is a no-op for a clean receipt prefix.
-  return isCompressToolMsg(m) && m.contentType === "tool-result" && normText(m).startsWith(COMPRESS_RECEIPT_PREFIX);
+  const t = normText(m);
+  if (t.startsWith(COMPRESS_RECEIPT_PREFIX)) return true;
+  if (t.startsWith("{")) {
+    try {
+      const o = JSON.parse(t) as Record<string, unknown>;
+      return typeof o.text === "string" && o.text.startsWith(COMPRESS_RECEIPT_PREFIX);
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 function isCarrier(m: CoreMessage): boolean {
@@ -210,6 +227,7 @@ function isSummaryCarrier(m: CoreMessage): boolean {
   const t = m.text ?? "";
   return t.includes(SUMMARY_MARKER) || m.id.startsWith("acp_summary") || isCompressReceipt(m);
 }
+
 
 // #4186 G2: CCR-stored tool results ride outbound as canonical placeholders
 // while the inbound twin is still the client's full text. Recognized via the
@@ -243,6 +261,28 @@ function isTruncatedTwin(a: CoreMessage, b: CoreMessage): boolean {
   const post = strip(bt.slice(m.index + m[0].length));
   const na = strip(at);
   return pre.length > 0 && post.length > 0 && na.startsWith(pre) && na.endsWith(post);
+}
+
+// #5049 item 2: egress shed (#3701/#4124) archives outbound images to a
+// placeholder NOTE in the outbound copy only — the inbound twin stays the
+// image. Note shape is emitted by exactly one producer (src/egress-shed.ts
+// shedNote): `[image: <mime> <WxH> <mNNNNN> omitted for size limit]`, each
+// bit a space-free token — any of mime/WxH/ref may be absent (a malformed
+// media type + undecodable dims + missing ref yields zero bits, i.e. two
+// spaces), so the token run is optional. Anchored full-string match, not a
+// substring scan (#1456 discipline): user/model text merely CONTAINING the
+// phrase does not qualify.
+const SHED_NOTE_RE = /^\[image: (?:[^\s\[\]]+(?:\s[^\s\[\]]+)*)? omitted for size limit\]$/;
+
+// Directional structural proof that b is the sanctioned archive of a: b must
+// be EXACTLY a shed note and a must be an image core (all four wire codecs
+// mark image parts with imagePart=true). An exit-side note against a
+// non-image inbound twin, or any other rewrite of an image, stays flagged.
+function isShedArchivedTwin(a: CoreMessage, b: CoreMessage): boolean {
+  if (!SHED_NOTE_RE.test((b.text ?? "").trim())) return false;
+  // Codec output is BiliMessage (the imagePart sidecar rides it); the judge
+  // surface types arrays as CoreMessage, so narrow once here.
+  return (a as BiliMessage).imagePart === true;
 }
 
 function fp(m: CoreMessage): string {
@@ -430,8 +470,10 @@ function isSanctionedLineFormStubTwin(a: CoreMessage, b: CoreMessage): boolean {
 function stableEqual(a: CoreMessage, b: CoreMessage): boolean {
   if (a.role !== b.role || a.contentType !== b.contentType) return false;
   if (a.contentType === "tool-call" && a.toolName && b.toolName && a.toolName !== b.toolName) return false;
+  if (isCrushedToolResult(b)) return true;
   if (a.contentType === "tool-result" && isCcrStoredResult(b)) return true; // #4186 G2
   if (isTruncatedTwin(a, b)) return true; // #4186 G3
+  if (isShedArchivedTwin(a, b)) return true; // #5049 item 2
   if (a.contentType === "tool-call" && isCompressToolName(a.toolName) && isCompressToolName(b.toolName)) {
     if (isSanctionedCompressTwin(a, b)) return true; // #4401/#5866 array form
     if (isSanctionedLineFormStubTwin(a, b)) return true; // #8153 line-form retirement
@@ -524,6 +566,54 @@ function egressPairingViolations(entry: readonly CoreMessage[], exit: readonly C
     });
   }
   return out;
+}
+
+// #7131 — tail-identity observation. The judge's I1/I2 already prove outbound
+// fidelity to the inbound view, but a CLEAN verdict says nothing about whether
+// the INBOUND view itself carried the host's newest message — a host that
+// builds the request body from a stale history snapshot (message logged, not
+// wired) judges clean and the model answers the PREVIOUS turn. This makes the
+// tail readable per request: the last message on each side (role + 8-hex hash
+// of its normalized text) and whether the last user message survives. Advisory
+// only — never a violation, never blocks, zero extra parse (reuses the cores
+// the judge already holds).
+interface TailCheck {
+  /** Role of the last inbound (entry) message; "-" when entry is empty. */
+  inRole: string;
+  /** 8-hex sha256 of the last inbound message's normalized text; "-" when empty. */
+  inHash: string;
+  /** Role of the last outbound (exit) message; "-" when exit is empty. */
+  outRole: string;
+  /** 8-hex sha256 of the last outbound message's normalized text; "-" when empty. */
+  outHash: string;
+  /** Last inbound user message normalized-equal to the last outbound user
+   *  message (both sides must have one). */
+  lastUserMatch: boolean;
+}
+
+function tailHash(m: CoreMessage | undefined): string {
+  if (!m) return "-";
+  return createHash("sha256").update(normText(m), "utf8").digest("hex").slice(0, 8);
+}
+
+export function computeTailCheck(entry: readonly CoreMessage[], exit: readonly CoreMessage[]): TailCheck {
+  const inLast = entry.length > 0 ? entry[entry.length - 1] : undefined;
+  const outLast = exit.length > 0 ? exit[exit.length - 1] : undefined;
+  const lastUserOf = (msgs: readonly CoreMessage[]): CoreMessage | undefined => {
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      if (msgs[i].role === "user") return msgs[i];
+    }
+    return undefined;
+  };
+  const inUser = lastUserOf(entry);
+  const outUser = lastUserOf(exit);
+  return {
+    inRole: inLast?.role ?? "-",
+    inHash: tailHash(inLast),
+    outRole: outLast?.role ?? "-",
+    outHash: tailHash(outLast),
+    lastUserMatch: inUser !== undefined && outUser !== undefined && normText(inUser) === normText(outUser),
+  };
 }
 
 /**
@@ -724,8 +814,8 @@ export function judgeInboundOutbound(
   }
 
   // The named exemptions are COUNT-BOUNDED (#3842): the ledger is the whole
-  // outbound exempt volume (carriers + policy reasoning drops + ccr
-  // placeholders), independent of matching — a defect mass-producing exempt-
+  // outbound exempt volume (carriers + policy reasoning drops +
+  // truncation twins), independent of matching — a defect mass-producing exempt-
   // looking elements surfaces even when every stable message matched.
   const carrierExempt = exit.filter(isCarrier).length;
   // #4401 review follow-up: riding compress pairs are structurally bounded by
@@ -740,14 +830,15 @@ export function judgeInboundOutbound(
   const pairCeiling = coveredIds ? 2 * coveredIds.size : 0;
   const pairExcess = Math.max(0, pairVolume - pairCeiling);
   const reasoningExempt = exit.filter(isReasoning).length;
+  const crushExempt = exit.filter(isCrushedToolResult).length;
   const ccrExempt = exit.filter(isCcrStoredResult).length;
   const truncateExempt = exit.filter(isTruncationExit).length;
-  const exemptTotal = (carrierExempt - pairVolume) + pairExcess + reasoningExempt + ccrExempt + truncateExempt;
+  const exemptTotal = (carrierExempt - pairVolume) + pairExcess + reasoningExempt + crushExempt + ccrExempt + truncateExempt;
   if (exemptTotal > maxExempt) {
     violations.push({
       kind: "exemption-overflow",
       index: -1,
-      detail: `named-exemption volume ${exemptTotal} exceeds cap ${maxExempt} (carrier=${carrierExempt} pairExcess=${pairExcess} reasoning=${reasoningExempt} ccr=${ccrExempt} truncate=${truncateExempt})`,
+      detail: `named-exemption volume ${exemptTotal} exceeds cap ${maxExempt} (carrier=${carrierExempt} pairExcess=${pairExcess} reasoning=${reasoningExempt} crush=${crushExempt} ccr=${ccrExempt} truncate=${truncateExempt})`,
     });
   }
 
@@ -763,7 +854,7 @@ export function judgeInboundOutbound(
     total,
     ...(covered > 0 ? { covered } : {}),
     violations,
-    exempt: { carrier: carrierExempt, reasoning: reasoningExempt, ccr: ccrExempt, truncate: truncateExempt },
+    exempt: { carrier: carrierExempt, reasoning: reasoningExempt, crush: crushExempt, ccr: ccrExempt, truncate: truncateExempt },
     ...(renderLane ? { renderLane: true } : {}),
   };
 }
@@ -852,6 +943,19 @@ let armedOverride: boolean | null = null;
 let sink: Sink | null = null;
 let fault: Fault | null = null;
 
+const VIOLATION_DEDUPE_MAX = 2048;
+const violationSeen = new Map<string, number>();
+
+export function _resetViolationDedupeForTest(): void { violationSeen.clear(); }
+
+export function dedupeViolation(key: string): { log: boolean; count: number } {
+  const count = (violationSeen.get(key) ?? 0) + 1;
+  violationSeen.delete(key);
+  violationSeen.set(key, count);
+  if (violationSeen.size > VIOLATION_DEDUPE_MAX) violationSeen.delete(violationSeen.keys().next().value as string);
+  return { log: (count & (count - 1)) === 0, count };
+}
+
 function defaultSink(sessionId: string | undefined, lane: "main" | "loop"): Sink {
   return (v) => {
     const where = `[${sessionId ?? "unknown"}] [invariant-judge${v.lane ? `/${v.lane}` : ``}]`;
@@ -860,9 +964,9 @@ function defaultSink(sessionId: string | undefined, lane: "main" | "loop"): Sink
       // #4862: label by the invariant that actually fired — an I3 pairing
       // violation on a non-folded request must not read as "I1".
       const inv = head.kind === "unpaired-tool-call" || head.kind === "unpaired-tool-result" ? 3 : v.folded ? 2 : 1;
-      loggerLog("warn", `${where} I${inv} violation: ${head.kind} @${head.index} — ${head.detail} (${v.violations.length} finding(s), matched ${v.matched}/${v.total}${v.covered ? `, covered ${v.covered}` : ``}${v.exempt ? `, exempt carrier=${v.exempt.carrier} reasoning=${v.exempt.reasoning} ccr=${v.exempt.ccr} truncate=${v.exempt.truncate}` : ``})`);
+      loggerLog("warn", `${where} I${inv} violation: ${head.kind} @${head.index} — ${head.detail} (${v.violations.length} finding(s), matched ${v.matched}/${v.total}${v.covered ? `, covered ${v.covered}` : ``}${v.exempt ? `, exempt carrier=${v.exempt.carrier} reasoning=${v.exempt.reasoning} crush=${v.exempt.crush} ccr=${v.exempt.ccr} truncate=${v.exempt.truncate}` : ``})`);
     } else {
-      loggerLog("debug", `${where} clean ${v.folded ? "fold" : "growth"} verdict: matched ${v.matched}/${v.total}${v.covered ? `, covered ${v.covered}` : ``}${v.exempt ? `, exempt carrier=${v.exempt.carrier} reasoning=${v.exempt.reasoning} ccr=${v.exempt.ccr} truncate=${v.exempt.truncate}` : ``}`);
+      loggerLog("debug", `${where} clean ${v.folded ? "fold" : "growth"} verdict: matched ${v.matched}/${v.total}${v.covered ? `, covered ${v.covered}` : ``}${v.exempt ? `, exempt carrier=${v.exempt.carrier} reasoning=${v.exempt.reasoning} crush=${v.exempt.crush} ccr=${v.exempt.ccr} truncate=${v.exempt.truncate}` : ``}`);
     }
   };
 }
@@ -881,6 +985,21 @@ function armed(): boolean {
   return invariantJudgeEnabled();
 }
 
+/** Bodies outside this size range are skipped by the judge — a full
+ * advisory-side JSON.parse of a #3128-scale multi-GiB body is an OOM/event-loop
+ * stall vector, and the judge's own precedent (SEAM_BODY_CAP, 512 KiB) already
+ * treats oversized bodies as "partial forensics: silently skip". Skips log
+ * at debug (visible when converging a bug), never warn: a skipped diagnostic
+ * is not a defect. Const by design — no knob until an operator asks (#4003). */
+const JUDGE_BODY_CAP = 4 * 1024 * 1024;
+
+/** Byte length of a judge input body — 0 when absent; strings measured as
+ * UTF-8 bytes so strings and Buffers compare like-for-like against the cap. */
+function judgeBodyLen(body: string | Buffer | undefined): number {
+  if (!body) return 0;
+  return typeof body === "string" ? Buffer.byteLength(body) : body.length;
+}
+
 /** Returns the exit-core indexes the producer proved it owns in `input.body`
  *  (undefined when none were proven or the judge is disarmed) — the caller
  *  keeps them with the sent body so the next loop round's continuity verdict
@@ -888,6 +1007,11 @@ function armed(): boolean {
 export function maybeRunInvariantJudge(input: InvariantJudgeInput): ReadonlySet<number> | undefined {
   if (!armed()) return undefined;
   try {
+    const bodyLen = judgeBodyLen(input.body);
+    if (bodyLen === 0 || bodyLen > JUDGE_BODY_CAP) {
+      loggerLog("debug", `[invariant-judge] body ${bodyLen}B outside judge range (≤${JUDGE_BODY_CAP}B) — skipping (advisory layer, #4003 cap)`);
+      return;
+    }
     const entry = input.originalMessages ?? [];
     let parsed = input.parsed;
     if (parsed === undefined && input.separatorManifest !== undefined && input.protocol === "responses" && typeof input.body === "string") {
@@ -908,7 +1032,10 @@ export function maybeRunInvariantJudge(input: InvariantJudgeInput): ReadonlySet<
     // Every judged request reports its verdict (ok or not): consumers must be
     // able to see folded-but-clean traffic too, not just violations — that is
     // how the live I2 path proves a real fold stayed green (#3842).
-    (sink ?? defaultSink(input.sessionId, "main"))({ ...v, lane: "main" });
+    // #7131: the tail observation rides the same verdict — computed from the
+    // ACTUAL outbound cores (exitCores0, pre-fault) so a test fault never
+    // shadows what the wire really carried.
+    (sink ?? defaultSink(input.sessionId, "main"))({ ...v, lane: "main", tail: computeTailCheck(entry, exitCores0) });
     return separatorProvenance !== undefined && separatorProvenance.size > 0 ? separatorProvenance : undefined;
   } catch {
     // advisory layer: a judge failure must never disturb the request
@@ -945,6 +1072,13 @@ export function maybeJudgeContinuity(
   const hasSlots = Array.isArray(slots) && slots.length > 0 && Array.isArray(bodyArr);
   if (!armed() || (!prev && !hasSlots)) return undefined;
   try {
+    const prevLen = prev ? judgeBodyLen(prev) : 0;
+    const bodyLen = judgeBodyLen(body);
+    // A missing previous body still permits the newer provenance-only pass.
+    if ((prev && (prevLen === 0 || prevLen > JUDGE_BODY_CAP)) || bodyLen === 0 || bodyLen > JUDGE_BODY_CAP) {
+      loggerLog("debug", `[invariant-judge] continuity bodies ${prevLen}/${bodyLen}B outside judge range (≤${JUDGE_BODY_CAP}B) — skipping (advisory layer, #4003 cap)`);
+      return undefined;
+    }
     const exitCores0 = parseExitCores(body, protocol);
     if (!exitCores0) return undefined;
     const exitCores = fault ? fault([...exitCores0]) : exitCores0;

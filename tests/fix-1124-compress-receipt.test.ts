@@ -1,6 +1,6 @@
 // #1124 (piece 1 of the #1121 split; root-cause factor 3 of #1112): when the
-// WHOLE visible conversation holds fewer chars than compress.minCompressRange,
-// NO range combination can succeed — the kernel sums range chars against the
+// WHOLE visible conversation holds fewer tokens than compress.minCompressRange,
+// NO range combination can succeed — the kernel sums range tokens against the
 // single threshold. The failure receipt must say so conclusively instead of
 // steering the model back into compress retries and acp_status/search_context
 // inspection loops. Receipt tests only — re-applied standalone per the owner's
@@ -24,7 +24,7 @@ function makeCtx(): Ctx {
         session: {
             id: "fix-1124-receipt",
             meta: {},
-            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, rangeRestores: 0 },
             metadata: {},
             state: createInitialState(),
             createdAt: Date.now(),

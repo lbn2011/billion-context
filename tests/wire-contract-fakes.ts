@@ -45,6 +45,15 @@ export const WIRE_RULES: readonly WireRule[] = [
         provenance: "OpenAI openai-node v6.26.0 requires content_index in ResponseTextDeltaEvent/ResponseTextDoneEvent/ResponseContentPartAddedEvent/ResponseContentPartDoneEvent (https://github.com/openai/openai-node/blob/v6.26.0/src/resources/responses/responses.ts); ResponseStream indexes output.content[event.content_index] (https://github.com/openai/openai-node/blob/v6.26.0/src/lib/responses/ResponseStream.ts). Reproduced against that official SDK: bili's synthesized messages, legacy stream-error completions and filtered text tails omitted indices, so finalResponse() rejected with 'missing content at index undefined'. Gates exercise the actual SDK in proxy/plugin paths and the emitted error frames; the fake validates its outgoing SSE frames with the same constraint.",
     },
     {
+        id: "WC-022",
+        wire: "anthropic",
+        lane: "anthropic-threads",
+        summary:
+            "on the Anthropic Threads API a full-history `create` rejects with 400 'messages.N: role \"system\" must precede an \"assistant\" message or end the array' when any `system` message is NOT followed later by an `assistant` message and does not end the array — CC 2.1.299 sends a mid-conversation `system` each turn and model replies live server-side in the Thread, so bili's reforge rebuild must include the captured assistant replies between client turns (an assistant-blind mirror rebuilds `user system user system …`, which is exactly the rejected shape)",
+        provenance:
+            "bili #3744 production 400 (Claude Desktop embedded CC 2.1.299, subscription OAuth, bili v0.1.201, opt-in BILI_ROLLOUT_ANTHROPIC_THREADS_REFORGE=1): the reforged create 400'd with 'messages.2: role \"system\" must precede an \"assistant\" message or end the array'; the reporter's mirror dump showed user 184 / system 184 / assistant 182 with tail `usausausa…usausus`. Lane-scoped: enforcement lives in the lane's own fake upstream (tests/threads-lane.test.ts, which 400s violating creates using firstAnthropicThreadsPlacementViolation exported below, pinned both directions), not the shared anthropic VALIDATOR — the classic /v1/messages lane never builds these arrays.",
+    },
+    {
         id: "WC-017",
         wire: "responses",
         lane: "codex",
@@ -958,6 +967,26 @@ function vertexAnthropicReply(res: http.ServerResponse, parsed: Record<string, u
 export function vertexErrorEnvelope(streaming: boolean, message: string): { status: number; body: string } {
     const err = { error: { code: 400, message, status: "INVALID_ARGUMENT" } };
     return { status: 400, body: streaming ? JSON.stringify([err]) : JSON.stringify(err) };
+}
+
+/** WC-022, lane-scoped (anthropic-threads): index of the first placement violation — a `system`
+ *  message is only legal when some LATER message has role `assistant`, or it ends the array.
+ *  Returns -1 when the array satisfies the rule. Shared by the lane's fake upstream
+ *  (tests/threads-lane.test.ts) and the ledger gate below. */
+export function firstAnthropicThreadsPlacementViolation(messages: unknown[]): number {
+    for (let i = 0; i < messages.length; i++) {
+        if ((messages[i] as { role?: unknown } | null)?.role !== "system") continue;
+        const followedByAssistant = messages.slice(i + 1).some((m) => (m as { role?: unknown } | null)?.role === "assistant");
+        if (!followedByAssistant && i !== messages.length - 1) return i;
+    }
+    return -1;
+}
+
+/** WC-022: validate a threads `create` message array against the production placement rule. */
+export function validateAnthropicThreadsCreate(messages: unknown): string[] {
+    if (!Array.isArray(messages)) return [];
+    const at = firstAnthropicThreadsPlacementViolation(messages);
+    return at >= 0 ? [`WC-022 messages.${at}: role 'system' must precede an 'assistant' message or end the array`] : [];
 }
 
 const PATH_MATCHERS: Record<Wire, (url: string) => boolean> = {

@@ -41,7 +41,9 @@ const RELAY_WINDOW = 29_500; // the relay's hidden tolerance (tokens, chars/4)
 // body) moved this constant down from 12_000: at 12_000 the ~97%-of-window
 // payload crossed the preflight trigger and the 401 test saw a preflight-fold
 // stamp instead of a clean pass-through.
-const BIG = 11_800; // chars per tool_result (well over minOutputTokens 1000)
+// #3726 visual-summary rules consume additional prompt space; reserve it here
+// so the relay error still arms the shrink before preflight does.
+const BIG = 11_500; // chars per tool_result (well over minOutputTokens 1000)
 const STEPS = 9; // big tool steps (outside the protected recent zone)
 
 const RELAY_ERROR_BODY = JSON.stringify({

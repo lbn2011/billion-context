@@ -35,12 +35,17 @@ const ENTRY_FILES = new Set([
     "src/agent/opencode-native.ts",
     "src/agent/dsh-acp.ts",
     "src/agent/dsh-native.ts",
+    "src/agent/dsh-native-compaction.ts",
     "src/agent/dsh-compaction-gate.ts",
     "src/kimi/native-mcp.ts",
     "src/kimi/bootstrap-hook.ts",
     "src/zcode/mcp-entry.ts",
     "src/zcode/bootstrap-hook.ts",
     "src/agent/dsh-native-client.ts",
+    "src/salvage.ts",
+    "src/agent/pi-inprocess/index.ts",
+    "src/agent/pi-inprocess/contract-entry.ts",
+    "src/codex/bootstrap-hook.ts",
 ]);
 
 // `--others --exclude-standard` pulls in NEW, not-yet-committed files too:
@@ -73,6 +78,16 @@ const DECL_RE = /^export\s+(?:declare\s+)?(?:async\s+)?(?:function|class|const|l
 // file references them today. This list is the ONLY hole in the gate — every
 // entry must carry its reason here and stay reviewable.
 const WAIVERS = new Map([
+    // integration/final: merged durable-message lane helper; its wiring PR was
+    // superseded by the CCR retirement path, so no nominal import remains in
+    // src/. Kept exported as the documented extension point until the follow-up
+    // wiring lands (tracked in the integration report's needs-follow-up list).
+    ["src/durable-message-guards.ts", new Set(["withBiliDurableProtection"])],
+    // integration/final: archived-generation readers kept after the content-store
+    // retirement; the surviving callers import the store object directly, so
+    // these two helpers have no nominal import. Removing them would drop the
+    // archived-generation API documented in TECHNICAL-NOTES.
+    ["src/history-generations.ts", new Set(["generationContentStore", "archivedBlockHeader"])],
     // discussions/7978: the two envelope wire types are the PUBLIC SDK
     // contract (docs/envelope-client-spec.md §2): integrators type their
     // branch extraction against EnvEntry/EnvPayload without importing the
@@ -124,6 +139,11 @@ const WAIVERS = new Map([
     // consume them through applyEgressTransforms' parameter types); keep the
     // exports so the user-plugin contract stays named at its definition site.
     ["src/egress-transforms.ts", new Set(["EgressTransformMatch", "EgressTransformCtx", "EgressTransformResult", "EgressTransformModule"])],
+    // #4973 admission DNS counters: the /__bili/health dnsResolve payload
+    // interface is referenced only inside src/tunnel-guard.ts (admin.ts consumes
+    // it structurally via getDnsResolveStats()'s return type); keep the export
+    // so the wire shape stays named at its definition site.
+    ["src/tunnel-guard.ts", new Set(["DnsResolveStats"])],
 ]);
 
 const findings = [];
@@ -133,7 +153,8 @@ for (const [file, freq] of freqs) {
     for (const line of texts.get(file).split("\n")) {
         const m = DECL_RE.exec(line.trimStart());
         if (!m) continue;
-        names.add(m[1]); // same-name merge (interface decls etc.)
+        names.add(m[1
+]); // same-name merge (interface decls etc.)
     }
     for (const name of names) {
         let total = 0;

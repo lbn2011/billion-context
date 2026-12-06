@@ -511,6 +511,7 @@ const zh: Dict = {
     "open": "打开 Web UI",
     "hint": "查看压缩状态、会话与上下文窗口。",
     "degraded": "当前 dsh 进程未绑定 bili 代理（未经 bili dsh 启动，或代理尚未就绪）——先运行 /acp，或改用 bili dsh 启动。",
+    "degraded_node22": "本机的 Node.js 版本低于 22，压缩代理无法启动——bili 压缩需要 Node.js 22 或更高（使用其内置 SQLite 引擎）。请把 Node.js 升级到 v22+ 后重启 dsh；升级前会话照常工作，只是暂时没有上下文压缩。",
     "connecting": "正在连接 bili 代理…",
     "stale": "运行中的 bili 代理比已安装的配置文件旧：本页面已加载新版界面，但代理进程仍在提供旧版服务，暂时无法打开内嵌页面。若本应用已运行新版本，启动一个新会话即会自动换上新代理（也可手动结束旧代理进程立即生效）；若应用本身还是旧版本，请完全退出并重新启动 dsh。恢复前可点下方按钮直接打开 Web UI。",
     "remote_blocked": "本页面通过远程地址访问，而 bili 面板运行在服务器本机的回环地址（127.0.0.1）上——你的浏览器无法直连它（直连会指向你自己的电脑）。要远程打开面板：在服务器上编辑 ~/.config/billion-context/billion-context.json，向顶层对象加入下方字段并保存——本页会在数秒内自动生效（无需重启 dsh，刷新页面同样可以）；若你能直接访问该面板地址，也可点下方按钮在配置页开启。",
@@ -529,6 +530,7 @@ const zh: Dict = {
     "upstreams_down_one": "1 个上游不可用",
     "upstreams_down_many": "{n} 个上游不可用",
     "upstream_retry_hint": "约 {s}s 后重试",
+    "upstreams_dismiss": "关闭横幅（故障集合变化时重新出现）",
     "probe_error": "连接 bili 代理失败——最近一次探测报出的错误（可复制，便于反馈）：",
     "copy": "复制",
     "copied": "已复制",
@@ -540,6 +542,7 @@ const en: Dict = {
     "open": "Open Web UI",
     "hint": "Inspect compression status, sessions and context windows.",
     "degraded": "This dsh process is not bound to a bili proxy (not launched via bili dsh, or the proxy is not up yet) — run /acp first, or launch through bili dsh.",
+    "degraded_node22": "This machine's Node.js is older than 22, so the compression proxy cannot start — bili compression needs Node.js 22 or newer (it uses the built-in SQLite engine). Please upgrade Node.js to v22+ and restart dsh; until then your sessions keep working, just without context compression.",
     "connecting": "Connecting to the bili proxy…",
     "stale": "The running bili proxy is older than the installed profile: this page already runs the new face, but the proxy process still serves the old build, so the embedded page cannot be opened yet. If this app itself runs the new version, starting a new session swaps in the new proxy automatically (or kill the old proxy process manually for an immediate switch); if the app itself is still on the old version, fully quit and relaunch dsh. Until then, use the button below to open the Web UI directly.",
     "remote_blocked": "This page is reached through a remote address, but the bili panel runs on the server's own loopback address (127.0.0.1) — your browser cannot reach it directly (it would point at your own machine). To open the panel remotely: edit ~/.config/billion-context/billion-context.json on the server and add the field below to the top-level object — this page picks it up within seconds (no dsh restart needed; reloading works too); if you CAN reach that panel address directly, use the button below to enable it from the config page.",
@@ -558,10 +561,23 @@ const en: Dict = {
     "upstreams_down_one": "1 upstream unavailable",
     "upstreams_down_many": "{n} upstreams unavailable",
     "upstream_retry_hint": "~{s}s until retry",
+    "upstreams_dismiss": "Dismiss banner (reappears when the failing set changes)",
     "probe_error": "Failed to reach the bili proxy — last probe error (copyable for reporting):",
     "copy": "Copy",
     "copied": "Copied",
 };
+
+// owner 2026-10-31: WHY no proxy is bound — published by the host half on the
+// __BILI__ snapshot while origin-less. kind "no-engine" gets its own
+// actionable page text (upgrade Node.js to v22+); anything else keeps today's
+// generic degraded hint. Absent/garbage fields fail open (legacy hosts).
+function readBootstrapFailureKind(): string | undefined {
+    const g = globalThis as { __BILI__?: { bootstrapFailure?: unknown } };
+    const bf = g.__BILI__?.bootstrapFailure;
+    if (bf === null || typeof bf !== "object") return undefined;
+    const kind = (bf as { kind?: unknown }).kind;
+    return typeof kind === "string" && kind.length > 0 ? kind : undefined;
+}
 
 function readOrigin(): string | undefined {
     const g = globalThis as { __BILI__?: { origin?: unknown; relay?: unknown } };
@@ -886,7 +902,7 @@ export function apply(ctx: ClientContext): void {
                 : renderProbeError(t, error, copied, () => startCopy(error));
         let middle: unknown;
         if (origin === undefined) {
-            middle = hintP("degraded");
+            middle = hintP(readBootstrapFailureKind() === "no-engine" ? "degraded_node22" : "degraded");
         } else if (remoteBlocked) {
             middle = renderRemoteBlock(t, origin, errorBox(liveEmbedError));
         } else if (liveEmbed === "stale") {
@@ -1018,7 +1034,7 @@ export function apply(ctx: ClientContext): void {
                 : renderProbeError(t, error, copied, () => startCopy(error));
         let middle: unknown;
         if (origin === undefined) {
-            middle = createElement("p", { style: { margin: 0, opacity: 0.7, lineHeight: 1.6 } }, t("degraded"));
+            middle = createElement("p", { style: { margin: 0, opacity: 0.7, lineHeight: 1.6 } }, t(readBootstrapFailureKind() === "no-engine" ? "degraded_node22" : "degraded"));
         } else if (remoteBlocked && origin !== undefined) {
             // The jump button targets the panel's config page (#/config) in a
             // fresh tab. For a purely remote browser that address is still
@@ -1108,9 +1124,15 @@ export function apply(ctx: ClientContext): void {
     // Purely additive UI — no request path changes. Display identity is the
     // forwarded host:port (bili is a transparent pipe); provider/model reverse
     // lookup stays host-side.
+    // #5701: the ✕ dismisses until the FAILING SET changes (host+kind+code per
+    // row). Count ticks and retry-ETA churn of the same set do NOT re-show it,
+    // so an acknowledged ongoing outage stays quiet while any new or changed
+    // failure surfaces again. The chrome is deliberately low-saturation and the
+    // text keeps inheriting the host's own color tokens.
     const upstreamBanner = (): ((props?: Record<string, unknown>) => unknown) => () => {
         const [origin, setOrigin] = useState<string | undefined>(readOrigin());
         const [rows, setRows] = useState<UpstreamRow[]>([]);
+        const [dismissedSig, setDismissedSig] = useState<string | undefined>(undefined);
         useEffect(() => probeOrigin((o) => setOrigin(o)), []);
         useEffect(() => {
             if (origin === undefined) return;
@@ -1126,11 +1148,24 @@ export function apply(ctx: ClientContext): void {
             return () => { cancelled = true; clearInterval(timer); };
         }, [origin]);
         if (rows.length === 0) return null;
+        const sig = rows.map((r) => `${r.host}\u0000${r.kind}\u0000${r.code ?? ""}`).sort().join("\u0001");
+        if (dismissedSig === sig) return null;
         const header = rows.length === 1 ? t("upstreams_down_one") : t("upstreams_down_many").replace("{n}", String(rows.length));
         return createElement(
             "div",
-            { role: "status", style: { display: "flex", flexDirection: "column", gap: 4, maxWidth: 520, padding: "8px 12px", borderRadius: 8, border: "1px solid rgba(217,63,11,0.5)", background: "rgba(217,63,11,0.1)" } },
-            createElement("div", { style: { fontSize: 13, fontWeight: 600 } }, header),
+            // #5701: the overlay slot sits above host chrome; the banner body must stay
+            // click-through (pointerEvents none) or it blocks the controls underneath —
+            // only the ✕ button re-enables pointer events for itself.
+            // #5701 positioning: the shell.overlay layer is position:absolute;inset:0
+            // with no layout, so an in-flow child lands at the layer's (0,0) — top-left,
+            // over the sidebar logo / New-session. The banner positions itself fixed and
+            // top-center (mirroring the host Toast) so it clears the sidebar chrome
+            // without a host-side slot move.
+            { role: "status", style: { position: "fixed", top: 40, left: "50%", transform: "translateX(-50%)", display: "flex", flexDirection: "column", gap: 4, maxWidth: 520, padding: "10px 14px", borderRadius: 10, border: "1px solid rgba(217,63,11,0.35)", background: "rgba(217,63,11,0.08)", boxShadow: "0 2px 8px rgba(0,0,0,0.15)", pointerEvents: "none" } },
+            createElement("div", { style: { display: "flex", alignItems: "center", gap: 8 } },
+                createElement("div", { style: { flex: 1, fontSize: 13, fontWeight: 600 } }, header),
+                createElement("button", { type: "button", title: t("upstreams_dismiss"), "aria-label": t("upstreams_dismiss"), onClick: () => setDismissedSig(sig), style: { cursor: "pointer", border: "none", background: "transparent", color: "inherit", fontFamily: "inherit", fontSize: 14, lineHeight: 1, padding: 0, opacity: 0.6, pointerEvents: "auto" } }, "✕"),
+            ),
             ...rows.map((r) => {
                 const code = r.code !== undefined ? ` ${r.code}` : "";
                 // #6026: 0 means fail-fast already lifted (probe-eligible, and probes are

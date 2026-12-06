@@ -1,5 +1,4 @@
 import type { SqliteEngineName } from "./driver.ts";
-import type { MessageContentStore } from "acp-kernel";
 import type { Mysql2Module } from "./mysql.js";
 import { UnifiedStore } from "./store.ts";
 
@@ -23,6 +22,7 @@ import { UnifiedStore } from "./store.ts";
  * for mysql, mirroring how SqliteBackend.open consumes the index path.
  */
 
+import type { MessageContentStore } from "acp-kernel";
 export type {
     SessionRow,
     MessageRow,
@@ -82,10 +82,10 @@ export interface StorageBackend {
     getBlocks(sessionId: string, opts?: { limit: number; offset?: number }): Promise<(BlockRow & { summaryHash: string; oneHash: string | null })[]>;
     getDeadRefs(sessionId: string): Promise<{ ord: number; ref: string; refNum: number; recordedAt: number }[]>;
     getRefs(sessionId: string): Promise<RefRow[]>;
-    /** All reads, including CAS hydration, use one short read-only snapshot. */
-    readSnapshot<T>(read: (reader: StorageReadView) => Promise<T>): Promise<T>;
     getCcr(sessionId: string): Promise<MessageContentStore | null>;
     getCcrEntries(sessionId: string): Promise<CcrEntryRow[]>;
+    /** All reads, including CAS hydration, use one short read-only snapshot. */
+    readSnapshot<T>(read: (reader: StorageReadView) => Promise<T>): Promise<T>;
     /** #6785 step 7: the merged reaped-block journal (table rows ∪ legacy
      *  column). null = none. */
     getOrphanViews(sessionId: string): Promise<Record<string, { one: unknown; full: unknown }> | null>;
@@ -107,7 +107,7 @@ export interface StorageBackend {
     // --- archive / GC (#3463) ------------------------------------------------
     archiveSession(sessionId: string, opts: { archiveDir: string }): Promise<{ ok: boolean; exportPath?: string; reason?: string; contentRowsDeleted?: number }>;
     restoreArchived(sessionId: string, opts: { archiveDir: string }): Promise<{ ok: boolean; reason?: string }>;
-    gc(opts: { archiveAfterDays: number; archiveDir: string; now?: number; vacuum?: "full" | "incremental" }): Promise<{ archived: number; contentRowsDeleted: number }>;
+    gc(opts: { archiveAfterDays: number; archiveDir: string; now?: number; vacuum?: "full" | "incremental" }): Promise<{ archived: number; contentRowsDeleted: number; skipped: number }>;
 
     // --- refcount introspection (GC + doctor) --------------------------------
     contentRefCountOfBody(needle: string): Promise<number>;
@@ -265,7 +265,7 @@ export class SqliteBackend implements StorageBackend {
     restoreArchived(sessionId: string, opts: { archiveDir: string }): Promise<{ ok: boolean; reason?: string }> {
         return Promise.resolve(this.store.restoreArchived(sessionId, opts));
     }
-    gc(opts: { archiveAfterDays: number; archiveDir: string; now?: number; vacuum?: "full" | "incremental" }): Promise<{ archived: number; contentRowsDeleted: number }> {
+    gc(opts: { archiveAfterDays: number; archiveDir: string; now?: number; vacuum?: "full" | "incremental" }): Promise<{ archived: number; contentRowsDeleted: number; skipped: number }> {
         return Promise.resolve(this.store.gc(opts));
     }
     contentRefCountOfBody(needle: string): Promise<number> {

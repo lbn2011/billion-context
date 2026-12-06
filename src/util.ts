@@ -430,6 +430,12 @@ const CONTEXT_OVERFLOW_PATTERNS: RegExp[] = [
     // ("Range of input length should be [1, 1000000]"), with no token or length
     // subject phrase: unlisted here, the 400 is not an overflow and nothing arms.
     /range of input length should be \[/i,
+    // #7709: require an input subject and an exceed relation, so channel rate
+    // or concurrency ceilings alone do not arm token-space recovery.
+    /\b(?:input|prompt|request|total)\b[^。；;！!\n]{0,80}?\b(?:exceeds?|above)\b[^。；;！!\n]{0,16}\bchannel['’]?s?['’]?\s*max(?:imum)?\b[^。；;！!\n]{0,16}(?:limit|tokens?)/i,
+    // #6122: recognize the native gate's existing oversize refusal contract.
+    // Its prose pricing floor is not a learnable window; compaction stays dark.
+    /bili_gate_oversize_refusal/i,
 ];
 
 function toTokenNumber(s: string): number | undefined {
@@ -459,6 +465,9 @@ function parseOverflowWindow(text: string): number | undefined {
     // DashScope: "Range of input length should be [1, 1000000]" — the upper
     // bound is the input ceiling; the lower bound is not a window.
     m = text.match(/range of input length should be \[\s*\d[\d,]*\s*,\s*(\d[\d,]*)\s*\]/i);
+    if (m) return toTokenNumber(m[1]);
+    // #7709: the channel ceiling is distinct from the rejected input count.
+    m = text.match(/channel['’]?s?['’]?\s*max(?:imum)?\b[^。；;！!\n]{0,16}(?:limit|tokens?)\s*(?:of|is|:|：)?\s*\(?(\d[\d,]*)/i);
     if (m) return toTokenNumber(m[1]);
     m =
         text.match(/maximum context length is (\d[\d,]*)/i) ??
@@ -515,6 +524,11 @@ function parseOverflowCounts(text: string): { total?: number; messages?: number;
     for (const mm of text.matchAll(/(?:请求|输入)([^。；;！!\n]{0,12}?)(\d[\d,]*)\s*(?:个\s*)?tokens?\s*[，,]?\s*(?:超过|超出|超限)/gi)) {
         const n = toTokenNumber(mm[2]);
         if (n !== undefined && !/(?:支持|最大|上限|限制|允许)/.test(mm[1])) return { total: n, messages: n };
+    }
+    // #7709: only a count immediately before the exceed verb is input evidence.
+    for (const mm of text.matchAll(/(?:input|prompt|request|total)\s+(?:tokens?|length|count)\s*\(?(\d[\d,]*)\s*\)?\s*(?:个\s*)?(?:tokens?\s*)?[，,]?\s*exceeds/gi)) {
+        const n = toTokenNumber(mm[1]);
+        if (n !== undefined) return { total: n, messages: n };
     }
     return {};
 }
@@ -697,6 +711,48 @@ export function hardenOpenaiAssistantContent<T extends { role: string }>(message
     });
 }
 
+// #5595: a fork child whose parent held multimodal/thinking content cannot be
+// textually compared, so adoption degrades to a full raw-history rebuild whose
+// unrecovered tool-call cores serialize as empty `function.arguments` — a hard
+// provider 400 that compaction/preflight cannot rescue (it is a VALIDATION
+// failure, not a size failure), bricking the child forever. Enforce the
+// provider contract at the outbound boundary we own, mirroring
+// MALFORMED_PROXY_TOOL_ARGS_REPLAY (src/loop/core.ts, the model-produced case).
+// Wire fidelity holds: valid arguments pass byte-exact; only empty/non-object
+// JSON is swapped for a parseable placeholder.
+export function isValidToolCallArguments(value: unknown): boolean {
+    if (typeof value !== "string") return false;
+    try {
+        const parsed: unknown = JSON.parse(value);
+        return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed);
+    } catch {
+        return false;
+    }
+}
+
+export const EMPTY_TOOL_CALLS_ARGUMENTS_PLACEHOLDER = '{"_bili":"tool-call arguments were empty or unrecoverable on the wire; replaced with a valid placeholder so the request stays parseable — see the tool result for the original call"}';
+
+/** #5595 OpenAI chat wire: replace only invalid tool_calls[].function.arguments; returns the count. */
+export function hardenOpenaiToolCallArguments<T extends { role: string }>(messages: T[]): { messages: T[]; replaced: number } {
+    let replaced = 0;
+    const out = messages.map((m) => {
+        const tcs = (m as { tool_calls?: unknown }).tool_calls;
+        if (!Array.isArray(tcs)) return m;
+        let changed = false;
+        const next = tcs.map((tc) => {
+            const fn = (tc as { function?: { arguments?: unknown } }).function;
+            if (!fn || typeof fn !== "object") return tc;
+            if (isValidToolCallArguments(fn.arguments)) return tc;
+            changed = true;
+            replaced += 1;
+            return { ...tc, function: { ...fn, arguments: EMPTY_TOOL_CALLS_ARGUMENTS_PLACEHOLDER } };
+        });
+        if (!changed) return m;
+        return { ...m, tool_calls: next };
+    });
+    return { messages: out, replaced };
+}
+
 // #1876: rebuild the outbound Anthropic `system` by APPENDING bili's added
 // text (the compress prompt) instead of merging it into one block. The kernel's
 // buildSystem(flattenedText, original) collapses a client's N-block system into
@@ -845,3 +901,128 @@ function blockText(v: unknown): string | undefined {
     }
     return undefined;
 }
+
+/** #6832: a terminal content rejection surfaced by the provider (400 with a
+ *  content-blocked code) — preserved verbatim so the client sees the reason
+ *  and the request id instead of a generic overflow retry. */
+interface ContentRejection {
+    code?: string;
+    type?: string;
+    message: string;
+}
+
+export function parseContentRejection(status: number, bodyText: string, requestId?: string): ContentRejection | null {
+    if (status !== 400) return null;
+    try {
+        const body: unknown = JSON.parse(bodyText);
+        if (typeof body !== "object" || body === null || !("error" in body)) return null;
+        const error = body.error;
+        if (typeof error !== "object" || error === null) return null;
+        const code = "code" in error && typeof error.code === "string" ? error.code : undefined;
+        const type = "type" in error && typeof error.type === "string" ? error.type : undefined;
+        if (code !== "content-blocked" && type !== "agent_router_content_blocked") return null;
+        let message = "message" in error && typeof error.message === "string" ? error.message : bodyText;
+        const requestIds = [requestId];
+        for (const envelope of [body, error]) {
+            if ("request_id" in envelope && typeof envelope.request_id === "string") requestIds.push(envelope.request_id);
+        }
+        for (const id of requestIds) {
+            if (id && !message.includes(id)) message += `\nRequest ID: ${id}`;
+        }
+        return { code, type, message };
+    } catch {
+        return null;
+    }
+}
+
+
+export const CALIBRATION_CLAMP_MAX = 4;
+
+
+export const CALIBRATION_CLAMP_MIN = 0.25;
+
+
+export function calibrationOriginApplies(kOrigin: string | undefined, origin: string | undefined): boolean {
+    const a = normalizeUpstreamOrigin(origin);
+    const b = normalizeUpstreamOrigin(kOrigin);
+    return a !== undefined && b !== undefined && a === b;
+}
+
+
+export function effectiveCalibration(
+    stats: {
+        calibratedEstimate?: number;
+        calibratedEstimateOrigin?: string;
+        calibratedEstimateModel?: string;
+        overflowBias?: { ratio: number; origin: string; model?: string; mismatched?: boolean };
+    },
+    lastModel?: unknown,
+    origin?: string,
+): { k: number | undefined; origin: string | undefined } {
+    const ringK = currentCalibrationFactor(stats, lastModel);
+    if (ringK !== undefined && calibrationOriginApplies(stats.calibratedEstimateOrigin, origin)) {
+        return { k: ringK, origin: stats.calibratedEstimateOrigin };
+    }
+    const bias = stats.overflowBias;
+    // A band-clamped ratio means the stated count described ≥4× / ≤¼ of bili's
+    // own view of the payload — content bili does not hold (#3450's declared-
+    // 1M/stated-904k shape): steering folds off it would skip the burn-and-net
+    // that at least nets local savings out of the arm, so treat it as absent.
+    if (bias && bias.mismatched !== true && typeof bias.ratio === "number" && Number.isFinite(bias.ratio) && bias.ratio > 0
+        && calibrationOriginApplies(bias.origin, origin) && calibrationModelCompatible(bias.model, lastModel)) {
+        return { k: Math.min(CALIBRATION_CLAMP_MAX, Math.max(CALIBRATION_CLAMP_MIN, bias.ratio)), origin: bias.origin };
+    }
+    return { k: undefined, origin: undefined };
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+function calibrationModelCompatible(recorded: string | undefined, lastModel?: unknown): boolean {
+    if (recorded === undefined) return true;
+    if (typeof lastModel === "string" && lastModel !== "" && recorded !== lastModel) return false;
+    return true;
+}
+// integration/final: restored from the merged branch that owned it.
+export function classifyStructuredOverflow(fields: { code?: string; message?: string } | null): ContextOverflowInfo {
+    if (!fields) return { isOverflow: false, message: "" };
+    const message = [fields.code, fields.message].filter(Boolean).join(" ").slice(0, 300);
+    if (!message) return { isOverflow: false, message };
+    const isOverflow = CONTEXT_OVERFLOW_PATTERNS.some((p) => p.test(message));
+    if (!isOverflow) return { isOverflow: false, message };
+    const counts = parseOverflowCounts(message);
+    return {
+        isOverflow,
+        window: parseOverflowWindow(message),
+        ...(counts.total !== undefined ? { requestedTotal: counts.total } : {}),
+        ...(counts.messages !== undefined ? { requestedMessages: counts.messages } : {}),
+        ...(counts.completion !== undefined ? { requestedCompletion: counts.completion } : {}),
+        message,
+    };
+}
+// integration/final: restored from the merged branch that owned it.
+export function structuredErrorFields(ev: Record<string, unknown>): { code?: string; message?: string } | null {
+    const pick = (o: unknown): { code?: string; message?: string } | null => {
+        if (!o || typeof o !== "object") return null;
+        const r = o as Record<string, unknown>;
+        // Numeric codes (Gemini `"code": 400`) carry no vocabulary — the
+        // message alone decides; only STRING code/type join the match text.
+        const code = typeof r["code"] === "string" ? r["code"] : typeof r["type"] === "string" ? r["type"] : undefined;
+        const message = typeof r["message"] === "string" ? r["message"] : undefined;
+        return code !== undefined || message !== undefined ? { code, message } : null;
+    };
+    const nested = pick(ev["error"]);
+    if (nested) return nested;
+    const response = ev["response"];
+    if (response && typeof response === "object") {
+        const inside = pick((response as Record<string, unknown>)["error"]);
+        if (inside) return inside;
+    }
+    if (ev["type"] === "error") {
+        const code = typeof ev["code"] === "string" ? ev["code"] : undefined;
+        const message = typeof ev["message"] === "string" ? ev["message"] : undefined;
+        if (code !== undefined || message !== undefined) return { code, message };
+    }
+    return null;
+}
+// integration/final: restored from the merged branch that owned it.
+export const NON_JSON_TOOL_ARGS_PLACEHOLDER = '{"_bili":"outbound tool-call arguments were not valid JSON (poisoned by an earlier bili egress fault); replaced with this valid placeholder so strict-JSON upstreams accept the request"}';

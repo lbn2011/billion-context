@@ -1,20 +1,22 @@
 import type { CompressionCore, Config, CoreMessage } from "acp-kernel";
 import type { Session } from "./session.js";
 import { COMPRESS_TOOL_NAME, parseCompressInput } from "./compress-tool.js";
-import { applyRanges, runJsonRewrite, runJsonRewriteAsync, type JsonToolCall, type RewriteCtx } from "./stream.js";
+import { applyRanges, isFailedProxyToolResult, runJsonRewrite, runJsonRewriteAsync, type JsonToolCall, type RewriteCtx } from "./stream.js";
 import { applyConfiguredCompression } from "./external-summary-compress.js";
 import { effectiveAbsorbConfig } from "./absorb.js";
-import { containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, stripAcpTags } from "./loop/tag-echo-filter.js";
+import { containsBiliInternalText, containsDsmlCloseText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, stripAcpTags } from "./loop/tag-echo-filter.js";
+import { ProxyToolResult } from "./proxy-tool-result.js";
+import { stripAssistantProse } from "./loop/tag-echo-filter.js";
 
 export function rewriteOpenaiJsonResponse(body: unknown, ctx: RewriteCtx): unknown {
-    return runJsonRewrite(rewriteOpenaiJsonSteps(body, ctx), (call) => applyRanges(parseCompressInput(call.args, call.id), ctx).text);
+    return runJsonRewrite(rewriteOpenaiJsonSteps(body, ctx), (call) => applyRanges(parseCompressInput(call.args, call.id), ctx));
 }
 
 export async function rewriteOpenaiJsonResponseAsync(body: unknown, ctx: RewriteCtx, signal?: AbortSignal): Promise<unknown> {
-    return runJsonRewriteAsync(rewriteOpenaiJsonSteps(body, ctx), async (call) => (await applyConfiguredCompression(call.args, ctx, call.id, signal)).text);
+    return runJsonRewriteAsync(rewriteOpenaiJsonSteps(body, ctx), async (call) => await applyConfiguredCompression(call.args, ctx, call.id, signal));
 }
 
-function* rewriteOpenaiJsonSteps(body: unknown, ctx: RewriteCtx): Generator<JsonToolCall, unknown, string> {
+function* rewriteOpenaiJsonSteps(body: unknown, ctx: RewriteCtx): Generator<JsonToolCall, unknown, ProxyToolResult> {
     if (!body || typeof body !== "object") return body;
     const b = body as {
         choices?: Array<{ message?: Record<string, unknown>; finish_reason?: string }>;
@@ -32,7 +34,12 @@ function* rewriteOpenaiJsonSteps(body: unknown, ctx: RewriteCtx): Generator<Json
         for (const tc of toolCalls) {
             if (tc.function?.name === COMPRESS_TOOL_NAME) {
                 converted = true;
-                noteParts.push(yield { name: COMPRESS_TOOL_NAME, args: tc.function?.arguments ?? "", id: tc.id });
+                const result = yield { name: COMPRESS_TOOL_NAME, args: tc.function?.arguments ?? "", id: tc.id };
+                if (isFailedProxyToolResult(result)) {
+                    ctx.log(`[warn: proxy tool suppressed] non-stream openai proxy tool ${COMPRESS_TOOL_NAME} failed (outcome=${result.outcome}${result.reason ? ` reason=${result.reason}` : ""}): ${result.text.slice(0, 120).replace(/\n/g, " ")}`);
+                } else if (typeof result.text === "string" && result.text.trim().length > 0) {
+                    noteParts.push(result.text);
+                }
             } else {
                 sawReal = true;
                 keepToolCalls.push(tc);
@@ -55,15 +62,19 @@ function* rewriteOpenaiJsonSteps(body: unknown, ctx: RewriteCtx): Generator<Json
     // actually instructed the model about absorb — the shape check alone
     // cannot tell an emission from a user-quoted fragment.
     const absorbArmed = effectiveAbsorbConfig(ctx.session, ctx.config)?.enabled === true;
-    if (existingText && (containsRenderTagText(existingText) || containsMarkerLineText(existingText) || containsBiliInternalText(existingText) || (absorbArmed && containsToolCallEmissionText(existingText)))) {
+    if (existingText && (containsRenderTagText(existingText) || containsDsmlCloseText(existingText) || containsMarkerLineText(existingText) || containsBiliInternalText(existingText) || (absorbArmed && containsToolCallEmissionText(existingText)))) {
         ctx.log(`[tag-echo] stripped: non-stream openai output ACP echo (render tags/markers/internal artifacts): ${existingText.slice(0, 120).replace(/\n/g, " ")}`);
         const requestText = absorbArmed ? JSON.stringify(ctx.messages) : undefined;
-        existingText = stripAcpTags(existingText, absorbArmed, requestText);
+        existingText = stripAssistantProse(existingText, absorbArmed, requestText);
         msg.content = existingText;
     }
     if (!converted) return body;
     const note = noteParts.join("\n");
-    msg.content = existingText ? `${existingText}\n${note}` : note;
+    if (note) {
+        msg.content = existingText ? `${existingText}\n${note}` : note;
+    } else if (!existingText && keepToolCalls.length === 0) {
+        msg.content = "";
+    }
     if (keepToolCalls.length > 0) {
         msg.tool_calls = keepToolCalls;
     } else {

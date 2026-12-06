@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { CompressionBlock } from "acp-kernel";
+import { baseIdOf, summaryMessageId, syncBlocks, type CoreMessage, type CompressionBlock } from "acp-kernel";
+import type { ResponseInputItem, ResponsesProjection } from "acp-kernel/wire";
 import { evidenceInputBaseline, type Session } from "./session.js";
 import { codexCompactMode as knobCodexCompactMode } from "./knobs.js";
 
@@ -178,15 +179,6 @@ export function stripBiliCompactionItems<T>(input: T[]): T[] {
     return input.filter((item) => !isBiliCompactionItem(item));
 }
 
-// The summary text a forged blob carries (sentinel-prefixed plaintext).
-function extractBiliSummary(item: unknown): string | undefined {
-    const it = item as { encrypted_content?: unknown } | null;
-    if (!it || typeof it.encrypted_content !== "string") return undefined;
-    if (!it.encrypted_content.startsWith(CODEX_COMPACT_SENTINEL)) return undefined;
-    const text = it.encrypted_content.slice(CODEX_COMPACT_SENTINEL.length);
-    return text.length > 0 ? text : undefined;
-}
-
 // An echoed fc_bili_ compaction item is REPLACED (in place) by a plain user
 // message carrying the extracted summary — a history-borne handoff the kernel
 // can fold again and codex's retention keeps. Rare bounded duplication (a
@@ -198,28 +190,103 @@ function extractBiliSummary(item: unknown): string | undefined {
 // output-side stripper keys off this constant (single source of truth).
 export const CODEX_FORGED_HANDOFF_HEADER = "[bili] context summary after compaction:";
 
-export function replaceBiliCompactionItems<T>(input: T[]): { items: T[]; replaced: number; dropped: number } {
+const CODEX_COMPACT_BLOB_V2_PREFIX = `${CODEX_COMPACT_SENTINEL}v2:`;
+
+interface CodexForgePayload {
+    v: 2;
+    summaries: string[];
+    tail: ResponseInputItem[];
+}
+
+function forgeBlob(payload: CodexForgePayload): string {
+    return `${CODEX_COMPACT_BLOB_V2_PREFIX}${JSON.stringify(payload)}`;
+}
+
+function parseForgeV2Blob(blob: string): CodexForgePayload | undefined {
+    try {
+        const parsed = JSON.parse(blob.slice(CODEX_COMPACT_BLOB_V2_PREFIX.length)) as Partial<CodexForgePayload>;
+        if (parsed.v !== 2 || !Array.isArray(parsed.summaries) || !parsed.summaries.every((s) => typeof s === "string") || !Array.isArray(parsed.tail)) return undefined;
+        return { v: 2, summaries: parsed.summaries, tail: parsed.tail };
+    } catch {
+        return undefined;
+    }
+}
+
+interface BiliForgeHandoff {
+    summaryText: string;
+    tail: ResponseInputItem[];
+}
+
+// The full handoff an echoed fc_bili_ blob carries: the fold summaries plus
+// (#4035) the uncovered recent tail captured at forge time. Legacy plain-text
+// blobs expand to summaries only; marker items with no extractable blob yield
+// undefined (drop path).
+function extractBiliForge(item: unknown): BiliForgeHandoff | undefined {
+    const it = item as { encrypted_content?: unknown } | null;
+    if (!it || typeof it.encrypted_content !== "string") return undefined;
+    const blob = it.encrypted_content;
+    if (!blob.startsWith(CODEX_COMPACT_SENTINEL)) return undefined;
+    if (blob.startsWith(CODEX_COMPACT_BLOB_V2_PREFIX)) {
+        const payload = parseForgeV2Blob(blob);
+        if (!payload) return undefined;
+        return { summaryText: payload.summaries.join("\n\n"), tail: payload.tail };
+    }
+    const text = blob.slice(CODEX_COMPACT_SENTINEL.length);
+    return text.length > 0 ? { summaryText: text, tail: [] } : undefined;
+}
+
+// Key-order-insensitive fingerprint for the echo-time dedup below: the tail
+// items were serialized by bili at forge time, the retained copies were
+// (re)serialized by codex — same logical object, possibly different key
+// order, so a naive stringify comparison would miss the overlap.
+function stableFingerprint(value: unknown): string | undefined {
+    try {
+        const walk = (v: unknown): unknown =>
+            Array.isArray(v) ? v.map(walk)
+                : v !== null && typeof v === "object"
+                    ? Object.fromEntries(Object.entries(v as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([k, val]) => [k, walk(val)]))
+                    : v;
+        return JSON.stringify(walk(value));
+    } catch {
+        return undefined;
+    }
+}
+
+export function replaceBiliCompactionItems<T>(input: T[]): { items: T[]; replaced: number; dropped: number; tailItems: number } {
+    const present = new Set<string>();
+    for (const item of input) {
+        if (isBiliCompactionItem(item)) continue;
+        const fp = stableFingerprint(item);
+        if (fp !== undefined) present.add(fp);
+    }
     const items: T[] = [];
     let replaced = 0;
     let dropped = 0;
+    let tailItems = 0;
     for (const item of input) {
         if (!isBiliCompactionItem(item)) {
             items.push(item);
             continue;
         }
-        const summary = extractBiliSummary(item);
-        if (summary === undefined) {
+        const handoff = extractBiliForge(item);
+        if (handoff === undefined) {
             dropped++;
             continue;
         }
         items.push({
             type: "message",
             role: "user",
-            content: [{ type: "input_text", text: `${CODEX_FORGED_HANDOFF_HEADER}\n${summary}` }],
+            content: [{ type: "input_text", text: `${CODEX_FORGED_HANDOFF_HEADER}\n${handoff.summaryText}` }],
         } as T);
+        for (const t of handoff.tail) {
+            const fp = stableFingerprint(t);
+            if (fp !== undefined && present.has(fp)) continue;
+            items.push(t as T);
+            tailItems += 1;
+        }
         replaced++;
     }
-    return { items, replaced, dropped };
+    return { items, replaced, dropped, tailItems };
 }
 
 // Safety valve preconditions (#332): evaluable BEFORE the kernel transform so
@@ -230,12 +297,30 @@ export function replaceBiliCompactionItems<T>(input: T[]): { items: T[]; replace
 // line, not a model of codex's internal threshold.
 export const CODEX_COMPACT_HEALTH_RATIO = 0.9;
 
-export function codexCompactGatePre(session: Session, effectiveLimit: number): boolean {
+// #4036: `viewMessages` — when the caller passes the CURRENT request's core
+// view, block activity is judged under THAT view via a pure syncBlocks probe
+// instead of the stored active flags. The flags reflect the LAST synced view:
+// a preceding short/side request legitimately deactivates every block whose
+// carriers left its tiny view, and a compaction request arriving before any
+// full-history recovery turn would read that stale deactivation and forward
+// verbatim. The compact request itself carries the full history — its input
+// is the authoritative evidence of whether the folds are still in play.
+// syncBlocks deep-clones and never mutates its input, so the probe keeps the
+// non-intercept path state-free (#335). Absent view → legacy stored-flag
+// judgment.
+export function codexCompactGatePre(
+    session: Session,
+    effectiveLimit: number,
+    viewMessages?: CoreMessage[],
+): boolean {
     if (effectiveLimit <= 0) return false;
     // Evidence-grade baseline only (#3008/#1492/#1839). Status can substitute
     // a local estimate after a send without usage. That estimate can cross the
     // threshold in either direction while the last measured usage is unchanged.
     if (evidenceInputBaseline(session.stats) >= effectiveLimit * CODEX_COMPACT_HEALTH_RATIO) return false;
+    if (viewMessages !== undefined) {
+        return syncBlocks(viewMessages, session.state).state.blocks.some((b) => b.active);
+    }
     return session.state.blocks.some((b) => b.active);
 }
 
@@ -253,11 +338,18 @@ export function buildTriggerForgeBody(
     summaryText: string,
     usage: { inputTokens: number; outputTokens: number; totalTokens: number },
     stream: boolean,
+    // #4035: uncovered recent tail to hand off. Non-empty switches the blob to
+    // the v2 JSON envelope; empty keeps the legacy plain-sentinel byte shape
+    // stable across builds (no-tail sessions see no wire change).
+    tail?: readonly ResponseInputItem[],
 ): { body: string; contentType: string } {
+    const encryptedContent = Array.isArray(tail) && tail.length > 0
+        ? forgeBlob({ v: 2, summaries: summaryText.length > 0 ? [summaryText] : [], tail: [...tail] })
+        : `${CODEX_COMPACT_SENTINEL}${summaryText}`;
     const compactionItem = {
         type: "compaction",
         id: `${CODEX_COMPACT_ID_PREFIX}${randomUUID()}`,
-        encrypted_content: `${CODEX_COMPACT_SENTINEL}${summaryText}`,
+        encrypted_content: encryptedContent,
     };
     const usageJson = {
         input_tokens: usage.inputTokens,
@@ -349,4 +441,205 @@ export function mergeForgedSummaries(existing: string[] | undefined, blocks: rea
         if (!merged.includes(rendered)) merged.push(rendered);
     }
     return merged;
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function collectUncoveredTailItems(
+    projection: Pick<ResponsesProjection, "layout">,
+    blocks: readonly CompressionBlock[],
+    opts?: { excludePromptTemplate?: boolean },
+): ResponseInputItem[] {
+    const covered = new Set<string>();
+    for (const b of blocks) {
+        if (!b.active) continue;
+        for (const id of b.effectiveMessageIds) covered.add(baseIdOf(id));
+    }
+    const slots = Array.isArray(projection.layout) ? projection.layout : [];
+    // Prompt form: the LAST user message IS codex's SUMMARIZATION_PROMPT
+    // template (hasCompactionPrompt anchors on it) — it is the instruction,
+    // not conversation content, and must not ride into future turns.
+    let lastUserSlot = -1;
+    for (let i = 0; i < slots.length; i++) {
+        const original = slots[i].original as ResponseInputItem | null;
+        if (original && original.type === "message" && original.role === "user") lastUserSlot = i;
+    }
+    const tail: ResponseInputItem[] = [];
+    for (let i = 0; i < slots.length; i++) {
+        const slot = slots[i];
+        if (opts?.excludePromptTemplate && i === lastUserSlot) continue;
+        const ids = Array.isArray(slot.coreIds) && slot.coreIds.length > 0 ? slot.coreIds : slot.coreId !== undefined ? [slot.coreId] : [];
+        if (ids.length === 0) continue;
+        let anyCovered = false;
+        for (const id of ids) {
+            if (covered.has(baseIdOf(id))) {
+                anyCovered = true;
+                break;
+            }
+        }
+        if (anyCovered) continue;
+        tail.push(slot.original);
+    }
+    return tail;
+}
+
+export const FORGED_TAIL_HEADER = "[Recent work since the last fold (not yet summarized)]";
+// integration/final: restored from the merged branch that owned it.
+interface ForgedSummaryEntry {
+    text: string;
+    blockId?: string;
+}
+
+export function normalizeForgedEntries(raw: unknown): ForgedSummaryEntry[] {
+    if (!Array.isArray(raw)) return [];
+    const out: ForgedSummaryEntry[] = [];
+    const seen = new Set<string>();
+    for (const item of raw) {
+        let text: string | undefined;
+        let blockId: string | undefined;
+        if (typeof item === "string") {
+            text = item;
+        } else if (item !== null && typeof item === "object") {
+            const rec = item as { text?: unknown; blockId?: unknown };
+            if (typeof rec.text === "string") {
+                text = rec.text;
+                if (typeof rec.blockId === "string" && rec.blockId.length > 0) blockId = rec.blockId;
+            }
+        }
+        if (text === undefined || seen.has(text)) continue;
+        seen.add(text);
+        out.push(blockId !== undefined ? { text, blockId } : { text });
+    }
+    return out;
+}
+// integration/final: restored from the merged branch that owned it.
+export function pruneForgedEntries(entries: ForgedSummaryEntry[], blocks: readonly CompressionBlock[]): ForgedSummaryEntry[] {
+    if (entries.length === 0) return entries;
+    const byBlockId = new Map(blocks.map((b) => [b.blockId, b]));
+    const represented = new Set(entries.filter((e) => e.blockId !== undefined).map((e) => e.blockId as string));
+    // Only summary ids the ledger actually references need coverage lookups.
+    const consumers = new Map<string, CompressionBlock[]>();
+    for (const e of entries) {
+        if (e.blockId === undefined) continue;
+        const self = byBlockId.get(e.blockId);
+        if (!self || self.active) continue;
+        consumers.set(summaryMessageId(e.blockId), []);
+    }
+    if (consumers.size > 0) {
+        for (const b of blocks) {
+            for (const id of b.effectiveMessageIds ?? []) {
+                const list = consumers.get(baseIdOf(id));
+                if (list) list.push(b);
+            }
+        }
+    }
+    let changed = false;
+    const kept: ForgedSummaryEntry[] = [];
+    for (const e of entries) {
+        if (e.blockId === undefined) { kept.push(e); continue; }
+        const self = byBlockId.get(e.blockId);
+        if (!self || self.active) { kept.push(e); continue; }
+        const superseded = (consumers.get(summaryMessageId(e.blockId)) ?? []).some((c) => c.active || represented.has(c.blockId));
+        if (superseded) { changed = true; continue; }
+        kept.push(e);
+    }
+    return changed ? kept : entries;
+}
+// integration/final: restored from the merged branch that owned it.
+const CONVERSATION_ITEM_TYPES = new Set([
+    "function_call",
+    "function_call_output",
+    "custom_tool_call",
+    "custom_tool_call_output",
+    "computer_call",
+    "mcp_call",
+    "reasoning",
+]);
+
+export function carriesConversationTurns(input: unknown): boolean {
+    if (!Array.isArray(input)) return false;
+    for (const item of input) {
+        if (!item || typeof item !== "object") continue;
+        const it = item as { type?: unknown; role?: unknown };
+        // Type-less assistant roles count too (OpenAI easy-input shorthand):
+        // a false positive only wastes tokens, a false negative loses the
+        // handoff — the predicate errs toward injecting.
+        if ((it.type === "message" || it.type === undefined) && it.role === "assistant") return true;
+        if (typeof it.type === "string" && CONVERSATION_ITEM_TYPES.has(it.type)) return true;
+    }
+    return false;
+}
+// integration/final: restored from the merged branch that owned it.
+function contentPartText(content: unknown): string {
+    if (typeof content === "string") return content;
+    if (!Array.isArray(content)) return "";
+    const parts: string[] = [];
+    for (const p of content) {
+        const part = p as { type?: unknown; text?: unknown } | null;
+        if (!part || typeof part !== "object") continue;
+        if (typeof part.text === "string" && (part.type === "input_text" || part.type === "output_text" || part.type === "text" || part.type === undefined)) parts.push(part.text);
+        else if (part.type === "input_image" || part.type === "output_image") parts.push("[image]");
+    }
+    return parts.join("");
+}
+
+export function renderUncoveredTailText(tail: readonly ResponseInputItem[]): string {
+    const lines: string[] = [];
+    for (const item of tail) {
+        const it = item as { type?: unknown; role?: unknown; name?: unknown; call_id?: unknown; arguments?: unknown; output?: unknown; input?: unknown; summary?: unknown; content?: unknown };
+        switch (it.type) {
+            case "reasoning": {
+                const s = it.summary;
+                const text = Array.isArray(s)
+                    ? s.map((p) => (p as { text?: unknown } | null)?.text).filter((t): t is string => typeof t === "string").join("")
+                    : "";
+                if (text.trim().length > 0) lines.push(`[thinking]\n${text}`);
+                break;
+            }
+            case "message": {
+                const text = contentPartText(it.content ?? "");
+                if (text.trim().length > 0) lines.push(`[${it.role === "assistant" ? "assistant" : "user"}]\n${text}`);
+                break;
+            }
+            case "function_call":
+                lines.push(`[tool call ${String(it.call_id)}] ${String(it.name)}(${typeof it.arguments === "string" ? it.arguments : JSON.stringify(it.arguments ?? "")})`);
+                break;
+            case "function_call_output":
+                lines.push(`[tool result ${String(it.call_id)}]\n${contentPartText(it.output)}`);
+                break;
+            case "custom_tool_call":
+                lines.push(`[custom tool call ${String(it.call_id)}] ${JSON.stringify(it.input ?? "")}`);
+                break;
+            case "custom_tool_call_output":
+                lines.push(`[custom tool result ${String(it.call_id)}]\n${contentPartText(it.output)}`);
+                break;
+            default:
+                break;
+        }
+    }
+    return lines.filter((l) => l.trim().length > 0).join("\n\n");
+}
+// integration/final: restored from the merged branch that owned it.
+export const CODEX_NATIVE_CHECKPOINT_TYPE = "compaction";
+// integration/final: restored from the merged branch that owned it.
+export function findNativeCodexCheckpoint(input: unknown): string | null {
+    if (!Array.isArray(input)) return null;
+    for (let i = input.length - 1; i >= 0; i--) {
+        const fp = nativeCodexCheckpointFingerprint(input[i]);
+        if (fp !== null) return fp;
+    }
+    return null;
+}
+// integration/final: restored from the merged branch that owned it.
+function isNativeCodexCheckpointItem(item: unknown): boolean {
+    const it = item as { type?: unknown; encrypted_content?: unknown } | null;
+    if (!it || typeof it !== "object" || it.type !== CODEX_NATIVE_CHECKPOINT_TYPE) return false;
+    if (isBiliCompactionItem(it)) return false;
+    return typeof it.encrypted_content === "string" && it.encrypted_content.length > 0;
+}
+
+export function nativeCodexCheckpointFingerprint(item: unknown): string | null {
+    if (!isNativeCodexCheckpointItem(item)) return null;
+    const blob = (item as { encrypted_content: string }).encrypted_content;
+    return createHash("sha256").update(blob, "utf8").digest("hex");
 }

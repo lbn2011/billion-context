@@ -51,6 +51,28 @@ function msg(i: number, text = `hello ${i}`): CoreMessage {
     return { id: `h_msg${i}`, role: i % 2 === 0 ? "user" : "assistant", contentType: "text", text } as CoreMessage;
 }
 
+test("writer handoff re-verifies a same-length prefix with an edited interior message", () => {
+    const dir = tmpdir("bili-interior-handoff-");
+    const a = UnifiedShadow.maybeOpen(dir, { BILI_STORAGE_UNIFIED: "shadow" }, (r) => r as LegacySessionLike);
+    assert.ok(a);
+    const original = Array.from({ length: 10 }, (_, i) => msg(i));
+    try {
+        a.record(mkLegacy("interior-handoff", original), { lastMessages: original });
+    } finally { a.close(); }
+    const b = UnifiedShadow.maybeOpen(dir, { BILI_STORAGE_UNIFIED: "shadow" }, (r) => r as LegacySessionLike);
+    assert.ok(b);
+    const store = UnifiedStore.open(path.join(dir, "index.db"));
+    try {
+        const changed = original.map((m, i) => i === 4 ? msg(i, "edited interior; identical head and boundary") : m);
+        b.record(mkLegacy("interior-handoff", changed), { lastMessages: changed });
+        assert.equal(stats(b).deltaIngests, 0, "inherited matching head/boundary do not prove the interior");
+        assert.equal(stats(b).verifyDrift, 0, "first save must converge immediately, without a later sampled repair");
+        assert.deepEqual(view(store, "interior-handoff").lastMessages, changed);
+        b.record(mkLegacy("interior-handoff", [...changed, msg(10)]), { lastMessages: [...changed, msg(10)] });
+        assert.equal(stats(b).deltaIngests, 1, "an owned committed prefix resumes delta saves");
+    } finally { b.close(); store.close(); rmBestEffort(dir); }
+});
+
 function mkLegacy(id: string, lastMessages: LegacySessionLike["lastMessages"], pluginSnapshot?: LegacySessionLike["pluginSnapshot"]): LegacySessionLike {
     return {
         id,
@@ -592,7 +614,7 @@ test("watermark: sampled verification still catches drift through the delta path
     }
 });
 
-test("watermark: v4 database migrates to v12 additively; newer user_version no-ops", async () => {
+test("watermark: v4 database migrates to v14 additively; newer user_version no-ops", async () => {
     const dir = tmpdir("bili-wm-migrate-");
     try {
         const dbPath = path.join(dir, "index.db");
@@ -621,7 +643,7 @@ test("watermark: v4 database migrates to v12 additively; newer user_version no-o
         const store = UnifiedStore.open(dbPath);
         try {
             const ver = (store as unknown as { db: { prepare(q: string): { get(): unknown } } }).db.prepare("PRAGMA user_version").get() as { user_version: number };
-            assert.equal(ver.user_version, 12, "open() migrates v4 → v12");
+            assert.equal(ver.user_version, 14, "open() migrates v4 → v14");
             const row = store.getSessionRow("v4-sess");
             assert.ok(row, "legacy session row survives the migration");
             assert.equal(row!.lastIngestedSeq, null, "legacy rows read back with a NULL watermark (≡ full ingest)");
@@ -654,12 +676,12 @@ test("watermark: v4 database migrates to v12 additively; newer user_version no-o
         // probe version sits AT the current schema head so the no-op branch
         // still exercises after future bumps.
         const fwd = new DatabaseSync(dbPath);
-        fwd.exec("PRAGMA user_version = 11");
+        fwd.exec("PRAGMA user_version = 13");
         fwd.close();
         const older = UnifiedStore.open(dbPath);
         try {
             const ver2 = (older as unknown as { db: { prepare(q: string): { get(): unknown } } }).db.prepare("PRAGMA user_version").get() as { user_version: number };
-            assert.equal(ver2.user_version, 12, "newer user_version is left untouched");
+            assert.equal(ver2.user_version, 14, "newer user_version is left untouched");
             assert.ok(older.getSessionRow("v4-sess"), "rows stay readable");
         } finally {
             older.close();
@@ -747,4 +769,52 @@ test("watermark: completeLog sweep skips lane-owned sessions (#3248/#3285)", () 
     } finally {
         rmBestEffort(dir);
     }
+});
+
+// ---------------------------------------------------------------------------
+// #6878 — fork child tail-derivation: the tail pointer sequence must exclude
+// rows whose originals an active block already covers. A fork child replays
+// the parent's full raw history as its tail; without the filter the adopted
+// blocks' coverage is double-counted (block summaries + the same raw text
+// again), inflating the context estimate by orders of magnitude.
+
+test("#6878 fork child: tailSeqs excludes covered rows (full path)", () => {
+    const s = mkLegacy("fork-child", [msg(0), msg(1), msg(2), msg(3), msg(4)]);
+    s.metadata = { derivedFromSessionId: "parent-abc" };
+    s.state.blocks = [
+        { blockId: "b1", active: true, effectiveMessageIds: ["h_msg0", "h_msg1"], directBlockIds: [], compressedTokens: 100 },
+    ] as never[];
+    const plan = planIngest(s);
+    const tailIds = plan.tailSeqs!.map((idx) => plan.messages[idx]!.msgId);
+    assert.deepEqual(tailIds, ["h_msg2", "h_msg3", "h_msg4"], "covered rows (h_msg0, h_msg1) excluded from the tail pointer");
+    assert.equal(plan.messages.length, 5, "all rows stay in the LOG (interned) for block startSeq/endSeq + ref resolution");
+});
+
+test("#6878 normal session: tailSeqs keeps all rows (no derivedFromSessionId)", () => {
+    const s = mkLegacy("normal", [msg(0), msg(1), msg(2)]);
+    s.state.blocks = [
+        { blockId: "b1", active: true, effectiveMessageIds: ["h_msg0"], directBlockIds: [], compressedTokens: 50 },
+    ] as never[];
+    const plan = planIngest(s);
+    const tailIds = plan.tailSeqs!.map((idx) => plan.messages[idx]!.msgId);
+    assert.deepEqual(tailIds, ["h_msg0", "h_msg1", "h_msg2"], "normal session keeps the full raw tail (#2960 ⑤ pin)");
+});
+
+test("#6878 fork child: delta path also filters covered rows from the new tail", () => {
+    const s = mkLegacy("fork-delta", [msg(0), msg(1), msg(2), msg(3)]);
+    s.metadata = { derivedFromSessionId: "parent-xyz" };
+    s.state.blocks = [
+        { blockId: "b1", active: true, effectiveMessageIds: ["h_msg2"], directBlockIds: [], compressedTokens: 80 },
+    ] as never[];
+    const boundary = msg(1);
+    const hBoundary = createHash("sha256").update(JSON.stringify(boundary)).digest("hex");
+    const plan = planIngestDelta(s, 1, [0, 1], { msgId: boundary.id, contentHash: hBoundary }, true);
+    assert.ok(plan, "delta plan is not null");
+    const tailJson = JSON.parse(plan!.session.tailJson!) as { tailSeqs: number[] };
+    // Trusted prefix (seqs 0, 1) kept; new tail = [h_msg2 (covered, seq 2), h_msg3 (uncovered, seq 3)].
+    // The filter excludes seq 2 from the appended seqs, so tailSeqs = [0, 1, 3].
+    assert.deepEqual(tailJson.tailSeqs, [0, 1, 3], "covered new row excluded from the tail pointer");
+    assert.equal(plan!.messages.length, 2, "both new rows are interned (log keeps them)");
+    assert.equal(plan!.messages[0]!.msgId, "h_msg2", "covered row stays in the LOG");
+    assert.equal(plan!.messages[1]!.msgId, "h_msg3", "uncovered row stays in the LOG");
 });

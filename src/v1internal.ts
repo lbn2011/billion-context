@@ -16,7 +16,7 @@
 // int64 of the FNV-1a empty-string hash, "-3750763034362895579") — it must NOT
 // be used as conversation identity; extractConversationId does that instead.
 
-import { normalizeSseLineEndings, finalizeSseLineEndings } from "./sse-util.js";
+import { createSseFramer } from "./sse-util.js";
 
 const V1_MODEL_ENDPOINTS = ["streamGenerateContent", "generateContent", "countTokens"] as const;
 
@@ -87,17 +87,170 @@ export function extractConversationId(inner: Record<string, unknown>): string | 
     return m ? m[1] : null;
 }
 
+// Request types that denote the MAIN conversation loop (managed by the ACP
+// state machine). Everything else is a background utility call (checkpoint,
+// agent_monitoring, ...) and passes through verbatim. `custom_agent` is the
+// main loop when agy is started with `--agent <name>` (a custom agent from
+// .agents/agents/<name>.md): it must be managed exactly like `agent` (#8184),
+// not swept into the background-passthrough branch.
+const V1_MAIN_LOOP_REQUEST_TYPES = new Set(["agent", "custom_agent"]);
+
 // Background utility call → verbatim passthrough, never enters the ACP state
-// machine (#3129): requestType !== "agent", OR (no Conversation ID AND no tools
-// AND a flash-lite micro-model).
+// machine (#3129): requestType is not a main-loop type (agent/custom_agent),
+// OR (no Conversation ID AND no tools AND a flash-lite micro-model).
 export function isV1BackgroundSideRequest(meta: Record<string, unknown>, inner: Record<string, unknown>): boolean {
     const requestType = typeof meta.requestType === "string" ? meta.requestType : undefined;
-    if (requestType !== undefined && requestType !== "agent") return true;
+    if (requestType !== undefined && !V1_MAIN_LOOP_REQUEST_TYPES.has(requestType)) return true;
     if (extractConversationId(inner) !== null) return false;
     const tools = inner.tools;
     if (Array.isArray(tools) && tools.length > 0) return false;
     const model = typeof meta.model === "string" ? meta.model : "";
     return model.includes("flash-lite");
+}
+
+// #6457: a CloudCode/Antigravity `requestType=checkpoint` background side
+// request packs the FULL uncompressed local history into inner.contents.
+// Forwarding it verbatim past the upstream window is a guaranteed 400 ("input
+// token count exceeds the maximum number of tokens") that Antigravity treats as
+// fatal — it terminates the whole agent loop. Shrink the contents to fit a token
+// budget: keep the first user instruction (the anchor — the original task) plus
+// the most recent contiguous tail that fits, role-alternation-safe at the join
+// (two consecutive same-role entries are rejected by Gemini). A pathological
+// single giant anchor that alone exceeds the budget is returned alone with
+// fits=false so the caller blocks it (413) instead of forwarding a guaranteed 400.
+interface V1TruncateResult {
+    contents: Array<Record<string, unknown>>;
+    truncated: boolean;
+    fits: boolean;
+}
+
+function v1ContentTokens(entry: Record<string, unknown>): number {
+    const parts = entry.parts;
+    if (typeof parts === "string") return defaultCountTokens(parts);
+    if (!Array.isArray(parts)) return 0;
+    let tokens = 0;
+    for (const p of parts) {
+        if (typeof p === "string") tokens += defaultCountTokens(p);
+        else if (p && typeof p === "object") {
+            const t = (p as { text?: unknown }).text;
+            if (typeof t === "string") tokens += defaultCountTokens(t);
+        }
+    }
+    return tokens;
+}
+
+export function truncateV1ContentsForBudget(
+    contents: unknown,
+    budget: number,
+): V1TruncateResult {
+    if (!Array.isArray(contents) || contents.length === 0) {
+        const empty = Array.isArray(contents) ? (contents as Array<Record<string, unknown>>) : [];
+        return { contents: empty, truncated: false, fits: true };
+    }
+    const all = contents as Array<Record<string, unknown>>;
+    const total = all.reduce((s, c) => s + v1ContentTokens(c), 0);
+    if (total <= budget) return { contents: all, truncated: false, fits: true };
+    // First user instruction = the anchor (the original task to preserve).
+    let anchorIdx = -1;
+    for (let i = 0; i < all.length; i++) {
+        if ((all[i] as { role?: unknown }).role === "user") { anchorIdx = i; break; }
+    }
+    const anchor = anchorIdx >= 0 ? all[anchorIdx] : undefined;
+    const anchorTokens = anchor ? v1ContentTokens(anchor) : 0;
+    if (anchor && anchorTokens > budget) {
+        // Pathological: the anchor alone exceeds the budget — nothing to shrink.
+        return { contents: [anchor], truncated: true, fits: false };
+    }
+    const tailBudget = budget - anchorTokens;
+    // Most recent contiguous tail that fits: walk backwards from the end, stop
+    // at the first entry that would push the running total over the budget.
+    const tail: Array<Record<string, unknown>> = [];
+    let tailTokens = 0;
+    const start = anchorIdx >= 0 ? anchorIdx + 1 : 0;
+    for (let i = all.length - 1; i >= start; i--) {
+        const t = v1ContentTokens(all[i]);
+        if (tailTokens + t > tailBudget) break;
+        tail.unshift(all[i]);
+        tailTokens += t;
+    }
+    // Role-alternation-safe at the join: the tail's first entry must not share
+    // the anchor's role (Gemini rejects two consecutive same-role entries).
+    if (anchor) {
+        while (tail.length > 0 && (tail[0] as { role?: unknown }).role === anchor.role) tail.shift();
+    }
+    const result = anchor ? [anchor, ...tail] : tail;
+    const resultTokens = result.reduce((s, c) => s + v1ContentTokens(c), 0);
+    return { contents: result, truncated: true, fits: resultTokens <= budget };
+}
+
+// #6963: a MAX_TOKENS-cut turn is continued by resending the SAME input plus a
+// `continuationToken` — upstream binds the token to the exact bytes it saw on
+// the minting leg and 400s any deviation ("pass the exact same input and
+// conversation history as the initial request"). The token may ride the
+// envelope meta, the inner request root, or inner.generationConfig, in
+// camelCase or snake_case.
+type V1Continuation = { location: "meta" | "inner" | "generationConfig"; key: string; value: string };
+
+const CONTINUATION_TOKEN_KEYS = ["continuationToken", "continuation_token"] as const;
+
+function readContinuationToken(obj: Record<string, unknown>): { key: string; value: string } | undefined {
+    for (const key of CONTINUATION_TOKEN_KEYS) {
+        const v = obj[key];
+        if (typeof v === "string" && v.length > 0) return { key, value: v };
+    }
+    return undefined;
+}
+
+export function findV1Continuation(meta: Record<string, unknown>, inner: Record<string, unknown>): V1Continuation | undefined {
+    const atMeta = readContinuationToken(meta);
+    if (atMeta !== undefined) return { location: "meta", ...atMeta };
+    const atInner = readContinuationToken(inner);
+    if (atInner !== undefined) return { location: "inner", ...atInner };
+    const gc = inner.generationConfig;
+    if (gc && typeof gc === "object" && !Array.isArray(gc)) {
+        const atGc = readContinuationToken(gc as Record<string, unknown>);
+        if (atGc !== undefined) return { location: "generationConfig", ...atGc };
+    }
+    return undefined;
+}
+
+// Rebuild the continuation leg's inner from the cached minting-leg egress inner:
+// contents / systemInstruction / tools / sessionId / the rest of
+// generationConfig stay byte-identical to what upstream minted the token for;
+// only the client's fresh maxOutputTokens (accumulated across legs — upstream
+// tells the client to pass a HIGHER value) and the token itself are spliced
+// back. A token located in the envelope meta is not spliced here: the relay
+// re-wraps with the incoming leg's own meta, which already carries it.
+export function spliceV1ContinuationInner(
+    cachedInner: Record<string, unknown>,
+    incomingInner: Record<string, unknown>,
+    cont: V1Continuation,
+): Record<string, unknown> {
+    const out: Record<string, unknown> = { ...cachedInner };
+    const incomingGc = incomingInner.generationConfig;
+    const incomingGen = incomingGc && typeof incomingGc === "object" && !Array.isArray(incomingGc)
+        ? (incomingGc as Record<string, unknown>)
+        : {};
+    const cachedGc = out.generationConfig;
+    const hasCachedGen = cachedGc !== undefined && typeof cachedGc === "object" && !Array.isArray(cachedGc);
+    const mergedGen: Record<string, unknown> = hasCachedGen ? { ...(cachedGc as Record<string, unknown>) } : {};
+    // A stale token from a previous leg may sit at ANY location in the cached
+    // inner — strip every spelling at both spots before splicing the fresh one
+    // back, so the replayed inner carries exactly one token (or none, when it
+    // rides the envelope meta). A leftover token at another location is itself
+    // a deviation upstream would 400.
+    for (const key of CONTINUATION_TOKEN_KEYS) {
+        delete out[key];
+        delete mergedGen[key];
+    }
+    for (const key of ["maxOutputTokens", "max_output_tokens"] as const) {
+        const v = incomingGen[key];
+        if (typeof v === "number" && Number.isFinite(v) && v > 0) mergedGen[key] = v;
+    }
+    if (cont.location === "generationConfig") mergedGen[cont.key] = cont.value;
+    if (hasCachedGen || Object.keys(mergedGen).length > 0) out.generationConfig = mergedGen;
+    if (cont.location === "inner") out[cont.key] = cont.value;
+    return out;
 }
 
 // Inbound unwrap: pull the GenerateContentResponse out of `response`. No-op when
@@ -133,6 +286,12 @@ export function wrapV1ResponseJson(json: string): string {
     try {
         const obj = JSON.parse(json) as unknown;
         if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+            const o = obj as Record<string, unknown>;
+            // #6964: a top-level `error` frame is a gRPC-gateway stream error, NOT a
+            // GenerateContentResponse — wrapping it in `response` hides the error from
+            // the client (no top-level `error`, no `candidates`) and the whole turn dies
+            // silently as a blank message. Pass it through in its native top-level shape.
+            if ("error" in o && !("candidates" in o) && !("usageMetadata" in o)) return json;
             return JSON.stringify({ response: obj, traceId: "", metadata: {} });
         }
     } catch { /* not JSON */ }
@@ -173,37 +332,67 @@ export function wrapV1SseFrame(frame: string): string {
 // whole JSON body. Mode is decided by the first non-whitespace byte (`{` → one
 // JSON document, otherwise SSE framed by blank lines), mirroring the google
 // adapter's own heuristic. Pass-through when nothing is enveloped.
+//
+// #7800: the SSE path used to re-normalize the WHOLE accumulated buffer on
+// every chunk, so a CRLF-emitting upstream cost O(chunks × stream). Framing is
+// now incremental (createSseFramer: normalize only the new chunk plus a held
+// CR, join incomplete lines once) and the JSON path accumulates fragments for
+// one parse at EOF. Emitted bytes are unchanged: complete frames keep their
+// `\n\n` separator and a final unterminated frame is emitted once, verbatim.
 export function v1UnwrapStream(stream: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
     const decoder = new TextDecoder();
     const encoder = new TextEncoder();
-    let buf = "";
+    const framer = createSseFramer();
+    // Undecided prefix only; empty once the mode is known. The JSON body (if
+    // any) accumulates here for one parse at EOF.
+    let head = "";
+    let jsonBuf = "";
     let mode: "unknown" | "sse" | "json" = "unknown";
-    const flushSse = (controller: TransformStreamDefaultController<Uint8Array>) => {
-        let idx: number;
-        while ((idx = buf.indexOf("\n\n")) >= 0) {
-            const frame = buf.slice(0, idx);
-            buf = buf.slice(idx + 2);
-            controller.enqueue(encoder.encode(unwrapV1SseFrame(frame) + "\n\n"));
-        }
+
+    const decide = (emit: (frame: string) => void): void => {
+        const lead = head.replace(/^[\uFEFF\s]+/, "");
+        if (lead.length === 0) return;
+        mode = lead.startsWith("{") ? "json" : "sse";
+        if (mode === "json") jsonBuf = head;
+        else for (const frame of framer.push(head)) emit(frame);
+        head = "";
     };
+
     return stream.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
         transform(chunk, controller) {
-            buf += decoder.decode(chunk, { stream: true });
-            // #3331: CRLF-emitting upstreams would otherwise never produce a
-            // `\n\n` boundary and every frame would hang in the buffer.
-            buf = normalizeSseLineEndings(buf);
+            const emit = (frame: string): void => controller.enqueue(encoder.encode(unwrapV1SseFrame(frame) + "\n\n"));
+            const text = decoder.decode(chunk, { stream: true });
             if (mode === "unknown") {
-                const lead = buf.replace(/^[\uFEFF\s]+/, "");
-                if (lead.length > 0) mode = lead.startsWith("{") ? "json" : "sse";
+                head += text;
+                decide(emit);
+                return;
             }
-            if (mode === "sse") flushSse(controller);
+            if (mode === "json") {
+                jsonBuf += text;
+                return;
+            }
+            for (const frame of framer.push(text)) emit(frame);
         },
         flush(controller) {
-            buf += decoder.decode();
-            buf = finalizeSseLineEndings(buf);
-            if (buf.trim().length === 0) return;
-            if (mode === "json") controller.enqueue(encoder.encode(unwrapV1ResponseJson(buf.trim())));
-            else controller.enqueue(encoder.encode(unwrapV1SseFrame(buf)));
+            const emit = (frame: string): void => controller.enqueue(encoder.encode(unwrapV1SseFrame(frame) + "\n\n"));
+            const tail = decoder.decode();
+            if (mode === "unknown") {
+                head += tail;
+                decide(emit);
+            } else if (mode === "json") {
+                jsonBuf += tail;
+            } else if (tail.length > 0) {
+                for (const frame of framer.push(tail)) emit(frame);
+            }
+            if (mode === "unknown") return; // only whitespace/BOM arrived
+            if (mode === "json") {
+                const body = jsonBuf.trim();
+                if (body.length > 0) controller.enqueue(encoder.encode(unwrapV1ResponseJson(body)));
+                return;
+            }
+            // A final unterminated frame is emitted once, without the separator
+            // the completed frames above already carry.
+            for (const frame of framer.finish()) controller.enqueue(encoder.encode(unwrapV1SseFrame(frame)));
         },
     }));
 }

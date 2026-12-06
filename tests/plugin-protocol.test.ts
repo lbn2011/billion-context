@@ -12,6 +12,7 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { _resetPluginStateForTest, pluginReportedContextWindow, queuePluginRegister, takePendingPluginRegister } from "../src/plugin.ts";
 import { clientConversationHeader } from "../src/session-id.ts";
+import type { ResolvedKernelConfig } from "../src/compress-settings.ts";
 
 interface Harness {
     proxyPort: number;
@@ -84,6 +85,25 @@ function compressToolScript(summary = "plugin e2e compress summary with enough c
     ];
 }
 
+function decompressToolScript(blockId = "synthetic-missing-block"): string[] {
+    const decompressArgs = JSON.stringify({ blockId });
+    return [
+        anthropicSse("message_start", {
+            type: "message_start",
+            message: { id: "msg_plug_3", role: "assistant", usage: { input_tokens: 55 } },
+        }),
+        anthropicSse("content_block_start", {
+            type: "content_block_start",
+            index: 0,
+            content_block: { type: "tool_use", id: "toolu_d_1", name: "decompress", input: {} },
+        }),
+        anthropicSse("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: decompressArgs } }),
+        anthropicSse("content_block_stop", { type: "content_block_stop", index: 0 }),
+        anthropicSse("message_delta", { type: "message_delta", delta: { stop_reason: "tool_use", stop_sequence: null }, usage: { output_tokens: 12 } }),
+        anthropicSse("message_stop", { type: "message_stop" }),
+    ];
+}
+
 async function startHarness(
     scripts: string[][],
     kernelConfig?: Config,
@@ -131,7 +151,7 @@ async function startHarness(
         upstream: "http://127.0.0.1",
         routes: { [`http://127.0.0.1:${upstreamPort}`]: { models: { "claude-test": { context: 400_000 } } } },
         modelContextLimit: 400_000,
-        kernelConfig: kernelConfig ?? defaultConfig(400_000),
+        kernelConfig: kernelConfig ?? { ...defaultConfig(400_000), minFoldBenefitTokens: 0 },
         compress: { injectTool: true, injectNudge: true, ...compress },
         compat: { roles: {} },
         streamErrorShape: "protocol",
@@ -236,6 +256,7 @@ test("plugin manifest serves the exact wire tool schemas, headers and version", 
             tools: Record<string, Array<Record<string, unknown>>>;
             headers: { agent: string; conversation: string };
             toolEndpoint: string;
+            capabilities?: { hostIdChannel?: { bodyField?: unknown; maxUnits?: unknown } };
         };
         assert.equal(manifest.ok, true);
         assert.equal(manifest.protocolVersion, 1);
@@ -265,6 +286,11 @@ test("plugin manifest serves the exact wire tool schemas, headers and version", 
         assert.equal(manifest.headers.agent, "x-bili-plugin");
         assert.equal(manifest.headers.conversation, "x-bili-plugin-conversation");
         assert.equal(manifest.toolEndpoint, "/__bili/plugin/tool");
+        // #2938: the host-stable tool-unit id side channel is advertised so plugins
+        // capability-gate their stamping — proxies predating it forward unknown
+        // top-level fields verbatim, so an un-gated plugin would leak its id list.
+        assert.equal(manifest.capabilities?.hostIdChannel?.bodyField, "_bili_toolcall_ids");
+        assert.equal(manifest.capabilities?.hostIdChannel?.maxUnits, 10_000);
     } finally {
         await h.close();
     }
@@ -274,7 +300,7 @@ test("plugin manifest serves the exact wire tool schemas, headers and version", 
 // manifest advertises acp_rule again — enabling the feature must not
 // shrink the toolset dsh/pi/omp/MCP shims register.
 test("plugin manifest: acp_rule advertised when rules enabled in config", async () => {
-    const h = await startHarness([textScript()], { ...defaultConfig(400_000), rules: { enabled: true } });
+    const h = await startHarness([textScript()], { ...defaultConfig(400_000), minFoldBenefitTokens: 0, rules: { enabled: true } } as ResolvedKernelConfig);
     try {
         const resp = await fetch(`http://127.0.0.1:${h.proxyPort}/__bili/plugin/manifest`);
         assert.equal(resp.status, 200);
@@ -297,7 +323,7 @@ test("plugin manifest: acp_rule advertised when rules enabled in config", async 
 // manifest advertises all eight tools again — enabling the features must not
 // shrink the toolset dsh/pi/omp/MCP shims register.
 test("plugin manifest: absorb and acp_rule advertised when enabled in config", async () => {
-    const h = await startHarness([textScript()], { ...defaultConfig(400_000), absorb: { enabled: true, toolName: "absorb", minToolTokens: 4000, contextThresholdPct: 0, excludeTools: [] }, rules: { enabled: true } });
+    const h = await startHarness([textScript()], { ...defaultConfig(400_000), minFoldBenefitTokens: 0, absorb: { enabled: true, toolName: "absorb", minToolTokens: 4000, contextThresholdPct: 0, excludeTools: [] }, rules: { enabled: true } } as ResolvedKernelConfig);
     try {
         const resp = await fetch(`http://127.0.0.1:${h.proxyPort}/__bili/plugin/manifest`);
         assert.equal(resp.status, 200);
@@ -896,6 +922,27 @@ test("a successful compression summary containing FAILED still continues with ma
 
         assert.equal(h.captured.length, 2, `a success marker must not be classified by FAILED inside its summary; raw=${raw}`);
         assert.ok(raw.includes("plain answer"), `expected the continued answer, got: ${raw}`);
+    } finally {
+        await h.close();
+    }
+});
+
+test("a genuine decompress failure without the FAILED keyword is classified as failed", async () => {
+    const h = await startHarness([decompressToolScript("synthetic-missing-block")], undefined, { visibilityMarkers: false });
+    try {
+        const { raw } = await callPluginAnthropic(h, "plug-conv-decompress-notfound", sizedPluginHistory(), {
+            agent: "hermes",
+            tools: ["tool_search", "tool_describe", "tool_call"].map((name) => ({
+                name, description: `Hermes ${name}`, input_schema: { type: "object", properties: {} },
+            })),
+            compressionProxy: true,
+        });
+
+        // A not-found decompress returns outcome:"failure" with no "FAILED" on the first
+        // line. With the structured outcome it is classified as failed, so a failed-only
+        // round with visibility markers off ends the turn instead of re-requesting (the
+        // pre-fix first-line classifier saw no FAILED and re-requested a second time).
+        assert.equal(h.captured.length, 1, `a genuine decompress failure must be classified as failed and end the turn; raw=${raw}`);
     } finally {
         await h.close();
     }

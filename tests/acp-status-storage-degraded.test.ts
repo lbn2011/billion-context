@@ -22,7 +22,7 @@ import { rmrf } from "./tmp-rm.ts";
  *
  * The store is built for real (engines forced unavailable) so the recording
  * seams fire exactly as they do in production; _setStoreForTest then keeps
- * handleAcpStatus's ccrLoopConfig from rebuilding a healthy store mid-call
+ * handleAcpStatus from rebuilding a healthy store mid-call
  * and clobbering the degraded state (that clobber is also why the store is
  * constructed BEFORE handleAcpStatus here).
  */
@@ -66,7 +66,7 @@ test("#3385: acp_status STORAGE section surfaces the degrade reason so the model
         // can only see a failed open post-boot via the runtime breaker; this
         // facet pins the SURFACE by driving the same recording seam shadow.ts
         // calls before its rethrow. A real (healthy) store keeps
-        // ccrLoopConfig from rebuilding over the recorded state.
+        // from rebuilding over the recorded state.
         store = new SessionStore({ dir: process.env.BILI_SESSIONS_DIR, enabled: true });
         _setStoreForTest(store);
         recordSidecarOpenFailure("no SQLite engine available");
@@ -171,7 +171,7 @@ test("#4444: an unsupported Node surfaces the Node.js upgrade lever on the degra
         assert.ok(text.includes("⚠ degraded —"), `the degrade warning line is present (got: ${text.slice(-400)})`);
         assert.ok(text.includes("no self-downloaded SQLite engine supports this Node.js"), "the specific coverage detail surfaces");
         assert.ok(/Node\.js 21\.6\.1/.test(text), "the reason names the runtime the table could not serve");
-        assert.ok(/Node\.js >= 22\.5/.test(text), `#4444: the unsupported-node reason must carry the Node.js upgrade lever (got: ${text.slice(-400)})`);
+        assert.ok(/Node\.js 22 or newer/.test(text), `#4444: the unsupported-node reason must carry the Node.js upgrade lever (got: ${text.slice(-400)})`);
     } finally {
         if (origNodeDesc) Object.defineProperty(process.versions, "node", origNodeDesc);
         store?.closeQuietly();

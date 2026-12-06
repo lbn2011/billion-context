@@ -52,7 +52,8 @@ export function degenerateTurnWarning(o: TurnOutcome): string | null {
     }
     return (
         `[degenerate-turn] ${o.wire}: turn ended ${o.terminalReason} with zero visible text and zero tool calls (${bits.join("; ")}) ` +
-        `— the agent receives an empty turn and may stall until nudged (#673)`
+        `— the agent receives an empty turn and may stall until nudged (#673). ` +
+        `Pass-through is the default; enable degenerateRetry: true / BILI_DEGENERATE_RETRY=1 to auto-retry once with a continuation nudge`
     );
 }
 
@@ -68,8 +69,59 @@ export function degenerateTurnWarning(o: TurnOutcome): string | null {
 // different defect class — #1755/#2190 — and stay out of scope), case-
 // insensitive (#1731 case drift), trailing whitespace allowed.
 const DRAFT_CLOSE_TAIL = /\x3c\/(?:summary|analysis)\x3e\s*$/i;
+// #5175: the envelope form. When the model writes the WHOLE draft as prose the
+// close above is not at the end of the text — `</analysis>` is followed by the
+// `<summary>` BODY, tens of thousands of characters of it, so the `$` anchor can
+// never match and the turn slipped through as an ordinary answer. The envelope
+// signature is exactly the ordering the client's compaction contract describes
+// ("an <analysis> block followed by a <summary> block"): an analysis close
+// IMMEDIATELY followed by a summary open, whitespace between them. Corpus census
+// (8225 fields, 462 sessions): 25 fields carry it, 5 carry the full open…close
+// envelope, and only ONE — the already-handled tail form — ends with it. Nothing
+// else in the corpus produces that adjacency, so it cannot false-positive on
+// prose that merely mentions the words.
+const DRAFT_ENVELOPE = /\x3c\/analysis\x3e\s*\x3csummary\x3e/i;
+const SUMMARY_CLOSE = /\x3c\/summary\x3e/i;
 export function endsWithDraftClose(text: string): boolean {
     return text.length > 0 && DRAFT_CLOSE_TAIL.test(text);
+}
+/** #5175: the draft-envelope shape — a handoff/compression draft written as
+ *  prose in either of its two observable forms: the closing tag at the very end
+ *  (#2303), or the analysis→summary envelope (#5175). Both mean the model
+ *  narrated the action instead of issuing it, so both are non-converged.
+ *
+ *  The envelope counts only while the draft is UNFINISHED. A complete
+ *  `</analysis><summary>…</summary>` followed by substantive prose delivered
+ *  BOTH the draft and an answer — the turn converged, and re-issuing it appends
+ *  a duplicate answer on the real chat pipe (measured: pristine master keeps a
+ *  single answer, the unconditional envelope rule produced answer + retry
+ *  answer). The reported dumps are always open-ended — the model stops inside
+ *  the summary body (#5175) or right at the analysis close (#2303) — so recall
+ *  is unchanged: the only hits this gives up are complete drafts that kept
+ *  writing, which are exactly the false positives. */
+export function isDraftDump(text: string): boolean {
+    if (text.length === 0) return false;
+    if (DRAFT_CLOSE_TAIL.test(text)) return true;
+    const env = DRAFT_ENVELOPE.exec(text);
+    if (env === null) return false;
+    // Still inside the draft: the summary body is truncated mid-flight.
+    return !SUMMARY_CLOSE.test(text.slice(env.index + env[0].length));
+}
+
+// #4764: WHICH closing tag sits at the tail decides what the model already has.
+// A </summary> tail means the draft is COMPLETE — the full summary exists, just
+// written in the wrong channel; a </analysis> tail means the draft stopped
+// before the summary block ever started. The retry nudge must name that
+// difference (#2303's single generic nudge ignored both, and on OpenAI-lane
+// compression turns the model read "take your next concrete action" as
+// permission to do anything else — Edit/Bash instead of the compress call).
+type DraftTailKind = "complete" | "truncated";
+const DRAFT_CLOSE_COMPLETE_TAIL = /\x3c\/summary\x3e\s*$/i;
+export function draftTailKind(text: string): DraftTailKind | null {
+    if (text.length === 0) return null;
+    if (DRAFT_CLOSE_COMPLETE_TAIL.test(text)) return "complete";
+    if (DRAFT_CLOSE_TAIL.test(text)) return "truncated";
+    return null;
 }
 
 // #3905: the announcement-tail shape. Unlike #2303 there is no draft tag: the
@@ -125,6 +177,27 @@ const CLIENT_SUMMARY_INSTRUCTION =
     /(?:Wrap your summary in \x3csummary\x3e\x3c\/summary\x3e tags|\x3canalysis\x3e block followed by a \x3csummary\x3e block)/i;
 export function requestExpectsProseSummary(requestText: string | undefined): boolean {
     return typeof requestText === "string" && requestText.length > 0 && CLIENT_SUMMARY_INSTRUCTION.test(requestText);
+}
+
+// #4764: CLIENT_SUMMARY_INSTRUCTION is vendor-brittle — it was written from
+// Claude Code's two compaction wordings, so hosts whose compaction instruction
+// names the tags without either phrase get no suppression and their compliant
+// answer gets retried like a stalled draft (WorkBuddy/CodeBuddy kernel: same
+// draft shape, consumed fine by its own envelope). The tag SHAPE in the final
+// user message is the vendor-agnostic signal that a summary-shaped prose reply
+// is expected. PROXY LANE ONLY: the loop's coreMessages view carries no bili-
+// injected text (the I1 evidence in #4764 proves injections ride the outbound
+// body, not this view), so a tag there can only come from the client. The
+// plugin pipes test the WHOLE shipped body instead, which carries previously
+// injected nudges verbatim — the anthropic lane note contains literal
+// <analysis>/<summary> tags — so a shape match there would suppress the guard
+// forever; those call sites stay lexical-only on purpose. The [a-z_]* prefix
+// catches vendor-suffixed markers (the WorkBuddy kernel's own structural test
+// accepts <conversation_history_summary>, issue #4764 evidence); URLs and
+// hyphenated tags deliberately do not match (':'/'.'/'-' break the run).
+const PROSE_SUMMARY_TAG_SHAPE = /\x3c\/?[a-z_]*(?:summary|analysis)\b/i;
+export function requestExpectsProseSummaryShape(requestText: string | undefined): boolean {
+    return typeof requestText === "string" && requestText.length > 0 && PROSE_SUMMARY_TAG_SHAPE.test(requestText);
 }
 
 /** #2612 proxy-lane twin: the last user message's text, where a client

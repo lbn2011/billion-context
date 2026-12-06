@@ -11,8 +11,8 @@ entries:
     desc_en: "Transport timeouts, watchdogs and replay policy for upstream calls."
     desc_zh: "上游调用的传输超时、看门狗与重放策略。"
     desc_ja: "上流呼び出しのタイムアウト、ウォッチドッグ、リプレイポリシー。"
-    site_en: "<code>network</code> — transport timeouts, replays &amp; the 429 egress governor: <span class='mech'>upstreamTimeoutMs 720000 · upstreamFirstByteMs 720000 · requestWatchdogMs 2× · replayRetryMax 3 · replayRetryBaseMs 1500 · keepAliveTimeoutMs 5000 · clientErrorBackstopMs 30000 · exposureLogIntervalMs 3600000 · streamKeepAliveMs 15000 · preflightHoldMs 30000 · preflightDeadEndCooldownMs 300000 · proxyKeepAliveMaxMs 55000 · throttle429Enabled false · throttle429MaxConsecutive 5 · throttle429BaseDelayMs 2000 · throttle429MaxDelayMs 30000 · throttle429Scope credential</span>."
-    site_zh: "<code>network</code> —— 传输超时、重放与 429 出站治理：<span class='mech'>upstreamTimeoutMs 720000 · upstreamFirstByteMs 720000 · requestWatchdogMs 2× · replayRetryMax 3 · replayRetryBaseMs 1500 · keepAliveTimeoutMs 5000 · clientErrorBackstopMs 30000 · exposureLogIntervalMs 3600000 · streamKeepAliveMs 15000 · preflightHoldMs 30000 · preflightDeadEndCooldownMs 300000 · proxyKeepAliveMaxMs 55000 · throttle429Enabled false · throttle429MaxConsecutive 5 · throttle429BaseDelayMs 2000 · throttle429MaxDelayMs 30000 · throttle429Scope credential</span>。"
+    site_en: "<code>network</code> — transport timeouts, replays &amp; the 429 egress governor: <span class='mech'>upstreamTimeoutMs 720000 · upstreamFirstByteMs 720000 · requestWatchdogMs 2× · wsIdleTimeoutMs 600000 · replayRetryMax 3 · replayRetryBaseMs 1500 · keepAliveTimeoutMs 5000 · clientErrorBackstopMs 30000 · exposureLogIntervalMs 3600000 · streamKeepAliveMs 15000 · preflightHoldMs 30000 · preflightDeadEndCooldownMs 300000 · proxyKeepAliveMaxMs 55000 · throttle429Enabled false · throttle429MaxConsecutive 5 · throttle429BaseDelayMs 2000 · throttle429MaxDelayMs 30000 · throttle429Scope credential · firstContentTimeoutMs 720000 on-by-default (#3254, file-only) · contentGapTimeoutMs inherits/720000 (#3254, file-only)</span>."
+    site_zh: "<code>network</code> —— 传输超时、重放与 429 出站治理：<span class='mech'>upstreamTimeoutMs 720000 · upstreamFirstByteMs 720000 · requestWatchdogMs 2× · wsIdleTimeoutMs 600000 · replayRetryMax 3 · replayRetryBaseMs 1500 · keepAliveTimeoutMs 5000 · clientErrorBackstopMs 30000 · exposureLogIntervalMs 3600000 · streamKeepAliveMs 15000 · preflightHoldMs 30000 · preflightDeadEndCooldownMs 300000 · proxyKeepAliveMaxMs 55000 · throttle429Enabled false · throttle429MaxConsecutive 5 · throttle429BaseDelayMs 2000 · throttle429MaxDelayMs 30000 · throttle429Scope credential · firstContentTimeoutMs 720000 默认开启（#3254，仅文件）· contentGapTimeoutMs 继承/默认 720000（#3254，仅文件）</span>。"
   - key: network.upstreamTimeoutMs
     type: number
     default: "720000"
@@ -29,6 +29,14 @@ entries:
     desc_en: "Phase-1 budget: request sent → first response byte (undici resolves the fetch around the first body data). Unset follows the RESOLVED upstreamTimeoutMs — including deployments that raise BILI_UPSTREAM_TIMEOUT_MS above 12 min (#5917 review: a constant 720000 fallback would silently re-cap them) — so behavior is unchanged; tighter deployments opt in (#5904: a wedged upstream that accepts requests but never answered previously hung silently until the client aborted). After the first byte, chunk-gap silence stays governed by the full upstreamTimeoutMs (#1706/#1714 guarantee). When this value is set BELOW upstreamTimeoutMs, a first-byte timeout becomes its own failure class `upstream-headers-timeout` — zero response bytes were received, so bili replays it in-proxy under the existing retry budget (BILI_REPLAY_RETRY_MAX, default 3) instead of failing the whole request once; the mid-stream (body) idle timeout stays `upstream-timeout` and non-retried. Unset, behavior is byte-identical to before (#5807/#5831). The release gate sets 120000."
     desc_zh: "阶段一预算：请求发出 → 首个响应字节（undici 在首个 body 数据到达时才 resolve fetch）。未设时跟随解析后的 upstreamTimeoutMs——包括把 BILI_UPSTREAM_TIMEOUT_MS 提到 12 分钟以上的部署（#5917 评审：常量 720000 回落会悄悄把它们压回 12 分钟）——行为不变；需要更快约束首字节时延的部署可显式收紧（#5904：上游接收请求后永不应答的卡死，之前会静默拖到客户端中止）。首字节到达后，chunk 间隙静默仍由完整 upstreamTimeoutMs 管辖（#1706/#1714 保证）。当该值被收紧到低于 upstreamTimeoutMs 时，首字节超时成为独立失败类 `upstream-headers-timeout`——因为一个响应字节都未收到，bili 会在代理内按既有重试预算（BILI_REPLAY_RETRY_MAX，默认 3 次）重放，而不是让整步只失败一次；流中途（body）空闲超时仍是 `upstream-timeout` 且不重试。未设时行为与之前逐字节一致（#5807/#5831）。发布 gate 设 120000。"
     desc_ja: "フェーズ1の予算：リクエスト送信 → 最初のレスポンスバイト（undiciは最初のボディデータ付近でfetchを解決する）。未設定の場合、解決済みの上流タイムアウト（upstreamTimeoutMs）に従う — BILI_UPSTREAM_TIMEOUT_MS を12分以上に引き上げるデプロイメントを含む（#5917 レビュー：定数 720000 のフォールバックはそれらを静かに再制限してしまう）— したがって動作は変更されない；より厳格なデプロイメントはオプトインする（#5904：リクエストを受け入れるが以前は応答しなかったスタックした上流は、クライアントが中断するまで静かにハングしていた）。最初のバイト後、チャンク間の沈黙は引き続き完全な upstreamTimeoutMs によって管理される（#1706/#1714 の保証）。この値が upstreamTimeoutMs 未満に設定されると、最初のバイトのタイムアウトは独自の失敗クラス upstream-headers-timeout となる — レスポンスバイトがゼロであるため、bili はリクエスト全体を一度で失敗させるのではなく、既存のリトライ予算（BILI_REPLAY_RETRY_MAX、デフォルト 3）の下でプロキシ内でリプレイする；ストリーム中（ボディ）のアイドルタイムアウトは upstream-timeout のままであり、リトライされない。未設定の場合、動作は以前とバイト単位で同一である（#5807/#5831）。リリースゲートは 120000 を設定する。"
+  - key: network.wsIdleTimeoutMs
+    type: number
+    default: "600000"
+    env: BILI_WS_IDLE_TIMEOUT_MS
+    group: process
+    desc_en: "Inter-event idle budget for the Responses WebSocket leg (#6171): any upstream frame re-arms it, so steady streaming never trips it — only a full stall does. The handshake is covered too (a wedged upgrade fails fast instead of waiting forever). On fire the exchange gets its single terminal state, a correlatable `upstream failed … event=timeout reason=idle-timeout` log line under the same conn/session stamp, and the connection drops so the next turn reconnects fresh. Previously a fully stalled WS exchange hung until the client gave up — the HTTP lane's equivalent is BILI_UPSTREAM_TIMEOUT_MS."
+    desc_zh: "Responses WebSocket 车道的逐事件空闲预算（#6171）：任何上游帧都会重新上弦，所以稳定流式永不触发——只有完全卡死才会。握手阶段同样受管（升级卡死会快速失败而不是永远等待）。触发时该交换获得唯一终态、同一 conn/session 标识下可关联的 `upstream failed … event=timeout reason=idle-timeout` 日志行，并断开连接让下一轮重新连接。此前完全卡死的 WS 交换会一直挂到客户端放弃——HTTP 车道的对应物是 BILI_UPSTREAM_TIMEOUT_MS。"
+    desc_ja: "Responses WebSocket レグのイベント間アイドル予算（#6171）：上流フレームのたびに再アームされるため、安定したストリーミングでは決してトリガーされず、完全なスタック時のみ発火する。ハンドシェイクも対象（アップグレードがスタックしても永遠に待たず即失敗する）。発火時、その交換は単一の終端状態を取得し、同一 conn/session スタンプの下で相関可能な `upstream failed … event=timeout reason=idle-timeout` ログ行を出力し、接続を切断して次のターンで新たに再接続する。以前は完全にスタックした WS 交換はクライアントが諦めるまでハングしていた — HTTP レグの対応物は BILI_UPSTREAM_TIMEOUT_MS。"
   - key: network.requestWatchdogMs
     type: number
     default: "2× upstreamTimeoutMs"
@@ -85,14 +93,20 @@ entries:
     desc_en: "Restores the #2383 emergency digest regime (deterministic digest folds when the payload is >19.2x the window). Default OFF since PR #7549: an unconvergent extreme overflow now fails the request instead of replacing the history with model-visible digest blocks. Set true to bring the old behavior back."
     desc_zh: "恢复 #2383 紧急摘要 regime（超窗 19.2× 以上时用确定性摘要块折叠）。自 PR #7549 起默认关闭：无法收敛的极端超窗现在会拒绝请求，而不是用模型可见的摘要块替换历史。设为 true 恢复旧行为。"
     desc_ja: "#2383 の緊急ダイジェスト regime（ペイロードがウィンドウの19.2倍超えで決定的ダイジェスト折畳み）を復帰させる。PR #7549 以降デフォルト OFF：収束しない極端なオーバーフローは、履歴をモデル可視のダイジェストブロックに置き換える代わりにリクエストを失敗させる。true で旧動作を復帰。"
-  - key: network.preflightDeadEndCooldownMs
+  - key: network.firstContentTimeoutMs
     type: number
-    default: "300000"
-    env: BILI_PREFLIGHT_DEAD_END_COOLDOWN_MS
+    default: "720000 (on by default)"
     group: process
-    desc_en: "Cooldown after a dead-end preflight before retrying reconciliation for the same session."
-    desc_zh: "死胡同 preflight 后，对同一会话重试校准的冷却时长。"
-    desc_ja: "行き止まりのプリフライト後、同じセッションの調整を再試行するまでのクールダウン。"
+    desc_en: "Model-content deadline, phase 1 (#3254): max ms an upstream attempt may go with zero model content from response start before bili aborts the stalled stream and ends the turn with one clean in-band error (no internal refetch — the turn fails cleanly; clients with a retry ladder back off and retry, clients without one simply stop). On by default at 720000ms so every deployment is bounded out of the box; set a value to tighten/override, or 0 to disable (opt-out override of the built-in). Also settable per route / per model under providers; cascade model > route > global, explicit 0 wins at its level. Once a route has ≥8 healthy attempts the resolved value becomes a ceiling and the effective deadline tightens to clamp(3 × p95 of the route's recent healthy first-content durations, 120s, that resolved ceiling); stalled/killed attempts are never sampled. File-only by design."
+    desc_zh: "模型内容期限，阶段一（#3254）：上游一次尝试从响应开始到首个模型内容之间的最长毫秒数；超时则 bili 中止卡死流并以一条干净的带内错误结束回合（不做内部盲重取——回合干净失败：有重试梯的客户端退避后重试，没有的则直接停止）。默认以 720000ms 开启，让每个部署开箱即用即有界；设值可收紧/覆盖，或设 0 关闭（对内置值的显式豁免）。providers 内也可按线路/按模型设置；级联 model > route > global，显式 0 在所在层生效。线路积累 ≥8 次健康尝试后，解析值转为上限，有效期限收紧为 clamp(该线路近期健康首内容耗时的 3 × p95, 120s, 该解析上限)；卡死或被中止的尝试从不采样。按设计仅配置文件可设。"
+    desc_ja: "モデルコンテンツ期限のフェーズ 1 (#3254)：応答開始から最初のモデルコンテンツが届くまでに上流の各試行が許容される最大ミリ秒数。期限を超えると bili は停滞ストリームを中止し、内部で再取得せず、帯域内エラー 1 件でターンを終了する。720000 ms で既定有効；値を設定すると短縮または上書きでき、0 は組み込み値を明示的に無効化する。providers 内でルート単位/モデル単位にも設定でき、model > route > global の順に解決し、その階層の明示的な 0 が優先される。ルートに健全な試行が 8 回以上蓄積すると、解決値を上限として有効期限を clamp (最近の健全な初回コンテンツ時間の 3 × p95、120 秒、解決済み上限) に調整する。停滞または中止された試行はサンプルに含めない。設計上、設定ファイルのみで指定する。"
+  - key: network.contentGapTimeoutMs
+    type: number
+    default: "inherits firstContentTimeoutMs (720000 default)"
+    group: process
+    desc_en: "Model-content deadline, phase 2 (#3254): max ms between consecutive model-content events after the first arrived; re-armed on every content event (pings/comments never count). Absent inherits the resolved firstContentTimeoutMs; explicit 0 disables the gap phase only. Same three-level cascade, same route-adaptive ceiling (per-phase samples) and file-only rationale as firstContentTimeoutMs."
+    desc_zh: "模型内容期限，阶段二（#3254）：首个内容到达之后，相邻两个模型内容事件之间的最长毫秒数；每个内容事件重新计时（ping/注释不算内容）。缺省继承解析后的 firstContentTimeoutMs；显式 0 仅禁用阶段二。三级级联、线路自适应上限（按阶段各自采样）与仅文件可设的理由同 firstContentTimeoutMs。"
+    desc_ja: "モデルコンテンツ期限のフェーズ 2 (#3254)：最初のコンテンツ到着後、連続するモデルコンテンツイベント間に許容される最大ミリ秒数。コンテンツイベントごとにタイマーを再設定し、ping/コメントは数えない。未指定なら解決済みの firstContentTimeoutMs を継承し、明示的な 0 はフェーズ 2 のみを無効化する。3 段階の解決、ルート適応上限（フェーズごとにサンプル）、ファイル設定のみという理由は firstContentTimeoutMs と同じ。"
   - key: network.replayRetryMax
     type: number
     default: "3 (1 disables replays)"
@@ -186,9 +200,25 @@ entries:
     default: "5368709120"
     env: BILI_RECEIVE_BODY_BYTES
     group: process
-    desc_en: "Max inbound wire bytes read into memory per request before a 413 at the receive stage. Raised from a hardcoded 100 MiB to 5 GiB (#3128 owner decision) so multi-gigabyte single requests are accepted instead of the socket being reset. Also the threshold above which a decoded request consumes one of two shared large-decode admission slots. WebSocket lanes keep the fixed 100 MiB surface."
-    desc_zh: "单请求读入内存的入站 wire 字节上限，超限在 receive 阶段返回 413。由硬编码 100 MiB 提升到 5 GiB（#3128 owner 决定），使多 GB 单请求被接受而非断连。同时也是解码请求占用两个共享大解码准入槽位的阈值。WebSocket lane 保持固定 100 MiB 表面。"
-    desc_ja: "受信ステージで 413 を返す前に、リクエストごとにメモリに読み込む最大ワイヤーバイト数。ハードコードされた 100 MiB から 5 GiB に引き上げられ (#3128 オーナー決定)、マルチギガバイトの単一リクエストがソケットリセットされることなく受け入れられるようになった。また、デコードされたリクエストが共有される 2 つの大型デコードアドミッションスロットの 1 つを消費する閾値でもある。WebSocket レーンは固定の 100 MiB のサーフェスを維持する。"
+    desc_en: "Max inbound wire bytes read into memory per request before a 413 at the receive stage. Raised from a hardcoded 100 MiB to 5 GiB (#3128 owner decision) so multi-gigabyte single requests are accepted instead of the socket being reset. Also the threshold above which a decoded request consumes one shared large-decode admission slot (effective band = min of this and network.largeDecodedAdmissionBytes). WebSocket lanes keep the fixed 100 MiB surface."
+    desc_zh: "单请求读入内存的入站 wire 字节上限，超限在 receive 阶段返回 413。由硬编码 100 MiB 提升到 5 GiB（#3128 owner 决定），使多 GB 单请求被接受而非断连。同时也是解码请求占用共享大解码准入槽位的阈值（实际带 = 本值与 network.largeDecodedAdmissionBytes 取小）。WebSocket lane 保持固定 100 MiB 表面。"
+    desc_ja: "受信ステージで 413 を返す前に、リクエストごとにメモリに読み込む最大ワイヤーバイト数。ハードコードされた 100 MiB から 5 GiB に引き上げられ (#3128 オーナー決定)、マルチギガバイトの単一リクエストがソケットリセットされることなく受け入れられるようになった。また、デコードされたリクエストが共有大型デコードアドミッションスロット (有効帯 = 本値と network.largeDecodedAdmissionBytes の较小値) を 1 つ消費する閾値でもある。WebSocket レーンは固定の 100 MiB のサーフェスを維持する。"
+  - key: network.maxLargeDecodedRequests
+    type: number
+    default: "64"
+    env: BILI_MAX_LARGE_DECODED_REQUESTS
+    group: process
+    desc_en: "How many OVER-BAND decoded requests may be admitted at once — the 503 request_body_busy budget (#5794 banding, #7277 configurability). A decoded body over min(network.receiveBodyBytes, network.largeDecodedAdmissionBytes) consumes one slot until it finishes; the next gets 503 retry-after. Default 64 (owner ruling 2026-11-24: effectively-off — only bodies above the 1 GiB band count); 0 refuses every over-band body. Widen when long in-flight upstream streams (multi-minute 6M-token sessions) hold all slots and later large requests 503 with no way to recover (the #7277 third-request-503 symptom)."
+    desc_zh: "同时最多允许多少个超带解码请求——即 503 request_body_busy 的预算（#5794 分带，#7277 可配置）。解码体超过 min(network.receiveBodyBytes, network.largeDecodedAdmissionBytes) 就占一个槽位直到该请求结束，之后的请求拿到 503 retry-after。默认 64（2026-11-24 owner 拍板：实际放开——只有超过 1GiB 带的 body 才计数）；0 = 拒绝一切超带体。当超长流式上游请求（几分钟的 6M-token 会话）占满全部槽位、后续大请求 503 且无从恢复时（#7277 第三条大请求必 503 的症状），调大它。"
+    desc_ja: "同時にアドミッション可能なバンド超過デコードリクエストの上限——503 request_body_busy の予算 (#5794 の帯分け、#7277 の設定可能化)。min(network.receiveBodyBytes, network.largeDecodedAdmissionBytes) を超えるデコードボディは要求が完了するまで 1 つのスロットを消費し、その後のリクエストは 503 retry-after を受ける。デフォルト 64 (2026-11-24 オーナー裁定: 実質オフ——1 GiB を超えるボディのみカウント); 0 = すべてのバンド超過ボディを拒否。長時間実行中のストリーミング応答 (数分級の 6M トークンセッション) が全スロットを占有し、後続の大リクエストが回復不能に 503 する (#7277 の 3 本目的大リクエストが必ず 503 の症状) 場合は引き上げる。"
+  - key: network.largeDecodedAdmissionBytes
+    type: number
+    default: "1073741824"
+    env: BILI_LARGE_DECODED_ADMISSION_BYTES
+    group: process
+    desc_en: "Decoded bytes above which a request consumes one large-decode admission slot (#5794; was hardcoded 32 MiB, now configurable via #7277; default raised to 1 GiB by owner ruling 2026-11-24 so effectively only >1 GiB bodies count). A body this size costs seconds of single-threaded ingest+parse, which is what the slot budget protects. Also bounded by network.receiveBodyBytes — the smaller wins (an operator-set smaller receive cap stays strictly stricter)."
+    desc_zh: "解码字节数超过该值即占用一个大解码准入槽位（#5794；原硬编码 32 MiB，#7277 起可配置；默认值经 2026-11-24 owner 拍板提到 1GiB，实际效果是只有 >1GiB 的 body 才计数）。这个量级的体要花数秒的单线程摄入口+解析时间，正是槽位预算要保护的对象。同时受 network.receiveBodyBytes 约束——两者取小（运维调小的接收上限保持更严格）。"
+    desc_ja: "デコードバイト数がこの値を超えると 1 つの大型デコードアドミッションスロットを消費する (#5794; 従来は 32 MiB ハードコード、#7277 で設定可能に; デフォルトは 2026-11-24 のオーナー裁定で 1 GiB に引き上げ、実質 1 GiB を超えるボディのみカウント)。このサイズのボディはシングルスレッドの取り込み+パースに数秒かかり、スロット予算が守る対象はまさにそこ。network.receiveBodyBytes とも交互に効く——小さい方が勝つ (オペレータが受信上限を小さく設定すれば、そちらが厳しく効いたまま)。"
   - key: network.decodedBodyBytes
     type: number
     default: "10737418240"
@@ -213,6 +243,22 @@ entries:
     desc_en: "Cost band (decoded bytes) for the JSON.parse + normalization sweep AFTER decode (#5794 item 2). A TEXT-DOMINATED body above it is refused with an actionable 413 (stage ingest) before the sweep, because any parseable text body over 32 MiB is already ~8M tokens — beyond every real model window — and burning seconds of event-loop time to parse it (the 51.2 MiB / 29,619-message incident: 5.5–7.2 s per round, 54.6% of local CPU, 747 s FATAL) cannot end in success. Image-bearing bodies are exempt on every lane: base64 pixels are excluded from the token meter by design (images billed separately, never doomed on raw bytes — #496/#1800/#857), so over-band image mass stays governed by the admission slots and the receive cap (an over-large image frame now draws the upstream's own byte verdict — e.g. close 1009 — which the proxy surfaces with a real-size diagnostic, #3909 / #3701; the Responses lane is exempt outright regardless). Distinct from the admission SLOTS (network.receiveBodyBytes threshold): the slots cap CONCURRENCY of large decodes, this cap bounds a single body. **Disabled by default since #7426** (default 0, all lanes): on the re-send lanes (opencode / dsh) the host re-sends the whole raw ledger every turn and bili folds it, so raw inbound bytes are not a proxy for the folded context — set a byte count to re-arm the band."
     desc_zh: "解码之后进入 JSON.parse+归一化清扫的成本带（解码后字节，#5794 第 2 项）。超限的**文本为主**的体在清扫之前以可操作的 413（stage ingest）拒收：任何可解析的 32 MiB+ 文本体都 ≥ ~8M token、超过一切真实模型窗口，为它烧掉数秒事件循环时间没有意义（51.2 MiB / 29,619 条消息现场：每轮 5.5–7.2s、占本机 CPU 54.6%、747s FATAL）。带图片的体在所有车道豁免：base64 像素按设计不进 token 计量（图片单独计费、绝不在原始字节上判死——#496/#1800/#857），超带的图片体量仍由准入槽位与收件上限治理（过大的图片帧现在直接面对上游自身的字节判定——如 close 1009——代理按真实尺寸报告诊断，#3909 / #3701；Responses 车道无论如何整体豁免）。与大解码准入槽位（network.receiveBodyBytes 阈值）不同：槽位限的是大解码的并发数，本上限限的是单个体的成本。**#7426 起默认关闭**（默认 0，所有车道）：重发车道（opencode / dsh）每轮重发整段原始台账、bili 折叠它，原始入站字节数并非折叠后上下文的代理——设成具体字节数可重新启用该带。"
     desc_ja: "デコード後 (#5794 item 2) の JSON.parse + 正規化スイープのためのコストバンド (デコードバイト数)。これを超過するテキスト主体のボディは、スイープ前に実行可能な 413 (ステージ ingest) で拒否される。なぜなら、32 MiB を超えるパース可能なテキストボディはすでに約 800 万トークンであり、すべての実際のモデルウィンドウを超えており、それをパースするためにイベントループの時間を数秒消費する (51.2 MiB / 29,619 メッセージのインシデント: 1 ラウンドあたり 5.5–7.2 秒、ローカル CPU の 54.6%、FATAL 747 秒) ことは成功に終わらないためである。画像を含むボディはすべてのレーンで免除される: base64 ピクセルは設計上トークンメーターから除外される (画像は別途請求され、生バイト数では決して失格にならない — #496/#1800/#857) ため、バンド超過の画像量は、アドミッションスロットと受信上限によって管理される (過大画像フレームは上流自身のバイト判定 — close 1009 等 — にそのまま向かい、プロキシは実サイズで診断を報告; #3909 / #3701; Responses レーンは完全に免除)。アドミッション SLOTS (network.receiveBodyBytes 閾値) とは異なる: スロットは大型デコードの並行性を制限するが、この上限は単一のボディを制限する。#7426 以降デフォルト無効 (デフォルト 0, 全レーン): 再送信レーン (opencode / dsh) は毎ターン生台帳全体を再送信し bili が折りたたむため、受信の生バイト数は折りたたみ後コンテキストの代理にならない — バイト数を設定すると再有効化できる。"
+  - key: network.maxLargeDecodedRequests
+    type: number
+    default: "2"
+    env: BILI_MAX_LARGE_DECODED_REQUESTS
+    group: process
+    desc_en: "How many decoded bodies over largeDecodedAdmissionBytes may be admitted at once — the #5794 large-decode slot budget (the next such request gets a retryable 503, stage decode, retry-after: 1). Was a hardcoded 2 (#7277): a long single-user gateway whose compression task + its own retry hold both slots sees every further large request 503 until the process restarts. Raise it to allow more concurrent large decodes (each holds a multi-MiB decoded body in memory until it finishes); the refusal log and 503 body report the live count/limit and how long the oldest in-flight large request has been running."
+    desc_zh: "同一时刻最多允许多少条解码后超过 largeDecodedAdmissionBytes 的请求准入——即 #5794 的大解码槽位预算（再来的这类请求会得到可重试的 503，stage decode，retry-after: 1）。原先硬编码为 2（#7277）：长上下文单用户网关里，一次压缩任务 + 它自己的重试占满两个槽位后，后续所有大请求都会 503 直到重启进程。调高可允许更多大解码并发（每条在结束前都会在内存里持有多 MiB 解码体）；拒绝日志与 503 体会报告当前在途条数/上限，以及最早那条在途大请求已跑了多久。"
+    desc_ja: "largeDecodedAdmissionBytes を超えるデコード済みボディを同時に何本までアドミッションできるか — #5794 の大型デコードスロット予算 (次のようなリクエストは再試行可能な 503 を受け取る、ステージ decode、retry-after: 1)。以前はハードコードの 2 だった (#7277): 長い単一ユーザーのゲートウェイで、コンパクションタスク + その自身のリトライが 2 つのスロットを占有すると、プロセス再起動まで以降のすべての大型リクエストが 503 になる。引き上げるとより多くの並行大型デコードを許可できる (各々が完了まで数 MiB のデコード済みボディをメモリに保持); 拒否ログと 503 ボディは現在のアクティブ数/上限、および最も古いアクティブ大型リクエストがどれだけ走っているかを報告する。"
+  - key: network.largeDecodedAdmissionBytes
+    type: number
+    default: "33554432"
+    env: BILI_LARGE_DECODED_ADMISSION_BYTES
+    group: process
+    desc_en: "The decoded-byte band above which a request consumes one of the maxLargeDecodedRequests admission slots (#5794 cost band — a body this size costs seconds of single-threaded ingest+parse per round). Keyed min() with receiveBodyBytes at the call site, so a smaller operator receive cap stays binding (strictly stricter, never looser). Was a hardcoded 32 MiB (#7277)."
+    desc_zh: "请求超过该解码字节带就会占用 maxLargeDecodedRequests 准入槽位之一（#5794 成本带——这么大的体每轮要花数秒单线程 ingest+parse）。在调用点与 receiveBodyBytes 取 min()，所以更小的运营方收件上限仍然生效（只会更严、不会更松）。原先硬编码为 32 MiB（#7277）。"
+    desc_ja: "このデコードバイト帯を超過すると、リクエストは maxLargeDecodedRequests のアドミッションスロットの 1 つを消費する (#5794 コストバンド — こんなサイズのボディは 1 ラウンドごとに数秒の単一スレッド ingest+parse を消費する)。呼び出し側で receiveBodyBytes と min() でキーされるため、より小さいオペレータの受信上限が引き続き効く (常により厳しく、決して緩くならない)。以前はハードコードの 32 MiB だった (#7277)。"
   - key: network.maxMessages
     type: number
     default: "0"
@@ -420,9 +466,9 @@ entries:
     default: "4294967296 (4 GiB)"
     env: BILI_SESSION_RESIDENT_MAX_BYTES
     group: process
-    desc_en: "Soft target for estimated resident session bytes (#2803); active/in-flight state stays pinned. Default raised from 512 MiB in #5779."
-    desc_zh: "常驻会话字节的软目标（#2803）；活动/在途状态保持钉住。默认值在 #5779 中从 512 MiB 上调。"
-    desc_ja: "推定レジデントセッションバイト数のソフト目標（#2803）。アクティブ/実行中の状態はピン留めされます。デフォルトは #5779 で 512 MiB から引き上げられました。"
+    desc_en: "Soft target for estimated resident session bytes (#2803); active/in-flight state stays pinned. Default raised from 512 MiB in #5779. If several large sessions stay open at once, size it above their combined weight (e.g. seven ~136 MiB sessions want ≥1 GiB): a saturated pool evicts idle sessions and every touch of one pays a synchronous cold load that can block the event loop for seconds (#4893); the permanent compress-refusal log names the value to raise it above."
+    desc_zh: "常驻会话字节的软目标（#2803）；活动/在途状态保持钉住。默认值在 #5779 中从 512 MiB 上调。若同时保持多个大会话打开，请按它们的合计权重上调（例如七个 ~136 MiB 会话需要 ≥1 GiB）：池子饱和时空闲会话被逐出，每次触碰都要付一次同步冷加载，可阻塞事件循环数秒（#4893）；压缩永久拒绝的日志会给出应上调到的具体值。"
+    desc_ja: "推定レジデントセッションバイト数のソフト目標（#2803）。アクティブ/実行中の状態はピン留めされます。デフォルトは #5779 で 512 MiB から引き上げられました。複数の大容量セッションを同時に開いたままにする場合は、それらの合計重さより大きく設定してください (例: 約 136 MiB のセッション 7 件なら 1 GiB 以上が必要)。プールが飽和するとアイドルセッションが退避され、そのどれかに触れるたびに数秒間イベントループをブロックしうる同期コールドロードが発生します (#4893)。コンプレッションの恒久拒否ログには、超えて設定すべき値が記載されます。"
   - key: sessions.hardMaxBytes
     type: number
     default: "= sessions.residentMaxBytes (0 disables)"
@@ -463,6 +509,33 @@ entries:
     desc_en: "GC sweep interval in milliseconds (#1082)."
     desc_zh: "GC 清扫间隔（毫秒，#1082）。"
     desc_ja: "GC スウィープの間隔（ミリ秒、#1082）。"
+  - key: watchdog
+    type: object
+    default: "{} (all defaults)"
+    group: process
+    id: tt.watchdog
+    site_group: proc
+    desc_en: "Native-lane proxy respawn watchdog cadence (per-session zcode/claude/kimi MCP entries, #4006)."
+    desc_zh: "原生车道 proxy 重生看门狗节拍（每会话的 zcode/claude/kimi MCP entry，#4006）。"
+    desc_ja: "ネイティブレーンの proxy 再生 watchdog の間隔（セッションごとの zcode/claude/kimi MCP エントリ、#4006）。"
+    site_en: "<code>watchdog</code> — native-lane proxy respawn watchdog cadence: <span class='mech'>intervalMs 30000 (floor 1000) · failureLimit 3</span>."
+    site_zh: "<code>watchdog</code> —— 原生车道 proxy 重生看门狗节拍：<span class='mech'>intervalMs 30000（下限 1000）· failureLimit 3</span>。"
+  - key: watchdog.intervalMs
+    type: number
+    default: "30000 (floor 1000)"
+    env: BILI_WATCHDOG_INTERVAL_MS
+    group: process
+    desc_en: "Health-probe tick of the lane watchdogs; worst-case recovery window after an externally killed lane proxy = interval x failureLimit (~90 s at defaults - the 64 s measured in #4006). Values below 1000 fall back to the default (seconds-vs-ms typo guard)."
+    desc_zh: "车道看门狗的健康探针节拍；车道 proxy 被外部杀死后的最坏恢复窗口 = interval × failureLimit（默认约 90 秒——#4006 实测 64 秒）。低于 1000 的值回退默认值（秒/毫秒笔误防护）。"
+    desc_ja: "レーン watchdog のヘルスプローブ間隔；外部から kill されたレーン proxy の最悪復旧ウィンドウ = interval × failureLimit（デフォルトで約 90 秒——#4006 で実測 64 秒）。1000 未満の値はデフォルトにフォールバック（秒/ミリ秒の誤入力ガード）。"
+  - key: watchdog.failureLimit
+    type: number
+    default: "3"
+    env: BILI_WATCHDOG_FAILURE_LIMIT
+    group: process
+    desc_en: "Consecutive failed probes before the lane watchdog respawns the proxy."
+    desc_zh: "车道看门狗重生 proxy 前允许的连续失败探针次数。"
+    desc_ja: "レーン watchdog が proxy を再生するまでの連続プローブ失敗回数。"
   - key: storage
     type: object
     default: "{} (all defaults)"
@@ -511,9 +584,9 @@ entries:
     default: "unset (off for the pure-sqlite selection — absent/unified=sqlite — and on for explicit full)"
     env: BILI_STORAGE_JSON_WRITER
     group: process
-    desc_en: "Phase 3 envelope switch (#2960) — default flipped this release: UNSET now defaults to OFF for the pure-sqlite selection (storage.unified absent or \"sqlite\") — the SQLite index is the only persistent copy (reads are already unified-first; boot enumerates the index union, so index-only sessions load normally). Explicit full keeps the historical #3818 dual-write default (envelopes stay written unless this key says otherwise). An explicit on/off at either tier always wins in effective-full mode: under shadow/legacy (or with encryption active) a requested off is ignored with a one-time warning because the JSON file remains the sole source of truth. Env tier 0/false/off = off and 1/true/on = on wins over the strict file spellings (\"off\"/\"on\"). Fail-safe: if the sidecar disables itself mid-run, envelope writes resume on the next save. To restore dual-write: set storage.jsonWriter=on (or BILI_STORAGE_JSON_WRITER=1) — index-only sessions keep loading via the boot union, and replicas/restore re-materialize portable JSON envelopes. Downgrading the binary (or losing the SQLite engine) makes index-only sessions invisible to v0.1.196 and older until a >=v0.1.197 binary runs again - the data stays intact in index.db, it is just not read by the older code. The per-session CCR content-store sidecar stops being written as well - in full mode the index's ccr mirror is consulted first on every read, so the mirror is the durable copy. A jsonWriter=off lane must be the SOLE writer of its sessions directory: an off lane reads unified-first and never falls back to the file, so any peer instance running legacy/shadow against the same directory diverges silently (its JSON copy stops receiving updates, and the off lane never sees the peer's writes)."
-    desc_zh: "Phase 3 信封开关（#2960）—— 本次发布翻转缺省：UNSET（未设置）现在对纯 SQLite 选择（storage.unified 未设置或 \"sqlite\"）缺省为 OFF —— SQLite 索引成为唯一持久副本（读路径本就 unified-first；boot 枚举索引并集，纯索引会话可正常加载）。显式 full 保留 #3818 的历史双写缺省（除非本键另说，信封照写）。有效 full 模式下任一层的显式 on/off 总是生效：shadow/legacy（或加密激活）下请求的 off 会被忽略并警告一次，因为 JSON 文件仍是唯一事实源。环境变量层 0/false/off = off、1/true/on = on，优先于严格拼写的文件层（\"off\"/\"on\"）。失败安全：若边车运行中自禁用，下次保存即恢复信封写入。恢复双写：设 storage.jsonWriter=on（或 BILI_STORAGE_JSON_WRITER=1）—— 纯索引会话经 boot 并集继续可加载，replicas/restore 可重新物化可移植的 JSON 信封。降级二进制（或丢失 SQLite 引擎）会让纯索引会话在 v0.1.196 及更早版本上不可见，直到重新运行 >=v0.1.197 —— 数据在 index.db 中完好无损，只是旧代码不读它。每会话的 CCR content-store 边车也不再写 —— full 模式下读取时先查索引里的 ccr 镜像，镜像才是持久副本。jsonWriter=off 的 lane 必须是其会话目录的唯一写者：off lane 读路径 unified-first、永不回退到文件，因此同一目录上跑 legacy/shadow 的对等实例会静默分叉（它的 JSON 副本收不到更新，off lane 也看不到对等实例的写入）。"
-    desc_ja: "フェーズ 3 エンベロープスイッチ (#2960) — 今回のリリースでデフォルト反転: 未設定 (UNSET) はピュア SQLite 選択 (storage.unified 未設定または \"sqlite\") ではデフォルト OFF — SQLite インデックスが唯一の永続コピーとなる (読み取りはすでに統合優先; 起動時にインデックスの和集合を列挙するため、インデックスのみのセッションは正常にロードされる)。明示的な full は #3818 由来のダブルライトデフォルトを維持 (このキーが指定しない限りエンベロープは書き込まれ続ける)。有効な full モードではいずれの階層でも明示的な on/off が常に優先: shadow/legacy (または暗号化が有効な場合) で要求された off は、JSON ファイルが唯一の真実のソースであるため 1 回限りの警告付きで無視される。環境変数階層 0/false/off = off、1/true/on = on が厳密なファイル表記 (\"off\"/\"on\") より優先される。フェイルセーフ: サイドカーが実行中に自身を無効化した場合、次のセーブでエンベロープ書き込みが再開される。ダブルライトの復元: storage.jsonWriter=on (または BILI_STORAGE_JSON_WRITER=1) — インデックスのみのセッションは起動和集合経由で引き続きロードされ、レプリカ/リストアはポータブルな JSON エンベロープを再物質化する。バイナリのダウングレード (または SQLite エンジンの喪失) は、>=v0.1.197 バイナリが再び実行されるまで、インデックスのみのセッションを v0.1.196 以前のバージョンから不可視にする - データは index.db に無傷のまま残るが、古いコードによって読み取られないだけである。セッションごとの CCR コンテンツストアサイドカーも書き込みが停止する - full モードでは、すべての読み取りで最初にインデックスの ccr ミラーが参照されるため、ミラーが永続コピーとなる。jsonWriter=off レーンは、そのセッションディレクトリの唯一のライターでなければならない: off レーンは統合優先で読み取り、決してファイルにフォールバックしないため、同じディレクトリに対して legacy/shadow で実行されるピアインスタンスは静かに分岐する (その JSON コピーは更新を受け取らなくなり、off レーンはピアの書き込みを決して見ない)。"
+    desc_en: "Phase 3 envelope switch (#2960) — default flipped this release: UNSET now defaults to OFF for the pure-sqlite selection (storage.unified absent or \"sqlite\") — the SQLite index is the only persistent copy (reads are already unified-first; boot enumerates the index union, so index-only sessions load normally). Explicit full keeps the historical #3818 dual-write default (envelopes stay written unless this key says otherwise). An explicit on/off at either tier always wins in effective-full mode: under shadow/legacy (or with encryption active) a requested off is ignored with a one-time warning because the JSON file remains the sole source of truth. Env tier 0/false/off = off and 1/true/on = on wins over the strict file spellings (\"off\"/\"on\"). Fail-safe: if the sidecar disables itself mid-run, envelope writes resume on the next save. To restore dual-write: set storage.jsonWriter=on (or BILI_STORAGE_JSON_WRITER=1) — index-only sessions keep loading via the boot union, and replicas/restore re-materialize portable JSON envelopes. Downgrading the binary (or losing the SQLite engine) makes index-only sessions invisible to v0.1.196 and older until a >=v0.1.197 binary runs again - the data stays intact in index.db, it is just not read by the older code. A jsonWriter=off lane must be the SOLE writer of its sessions directory: an off lane reads unified-first and never falls back to the file, so any peer instance running legacy/shadow against the same directory diverges silently (its JSON copy stops receiving updates, and the off lane never sees the peer's writes)."
+    desc_zh: "Phase 3 信封开关（#2960）—— 本次发布翻转缺省：UNSET（未设置）现在对纯 SQLite 选择（storage.unified 未设置或 \"sqlite\"）缺省为 OFF —— SQLite 索引成为唯一持久副本（读路径本就 unified-first；boot 枚举索引并集，纯索引会话可正常加载）。显式 full 保留 #3818 的历史双写缺省（除非本键另说，信封照写）。有效 full 模式下任一层的显式 on/off 总是生效：shadow/legacy（或加密激活）下请求的 off 会被忽略并警告一次，因为 JSON 文件仍是唯一事实源。环境变量层 0/false/off = off、1/true/on = on，优先于严格拼写的文件层（\"off\"/\"on\"）。失败安全：若边车运行中自禁用，下次保存即恢复信封写入。恢复双写：设 storage.jsonWriter=on（或 BILI_STORAGE_JSON_WRITER=1）—— 纯索引会话经 boot 并集继续可加载，replicas/restore 可重新物化可移植的 JSON 信封。降级二进制（或丢失 SQLite 引擎）会让纯索引会话在 v0.1.196 及更早版本上不可见，直到重新运行 >=v0.1.197 —— 数据在 index.db 中完好无损，只是旧代码不读它。jsonWriter=off 的 lane 必须是其会话目录的唯一写者：off lane 读路径 unified-first、永不回退到文件，因此同一目录上跑 legacy/shadow 的对等实例会静默分叉（它的 JSON 副本收不到更新，off lane 也看不到对等实例的写入）。"
+    desc_ja: "フェーズ 3 エンベロープスイッチ (#2960) — 今回のリリースでデフォルト反転: 未設定 (UNSET) はピュア SQLite 選択 (storage.unified 未設定または \"sqlite\") ではデフォルト OFF — SQLite インデックスが唯一の永続コピーとなる (読み取りはすでに統合優先; 起動時にインデックスの和集合を列挙するため、インデックスのみのセッションは正常にロードされる)。明示的な full は #3818 由来のダブルライトデフォルトを維持 (このキーが指定しない限りエンベロープは書き込まれ続ける)。有効な full モードではいずれの階層でも明示的な on/off が常に優先: shadow/legacy (または暗号化が有効な場合) で要求された off は、JSON ファイルが唯一の真実のソースであるため 1 回限りの警告付きで無視される。環境変数階層 0/false/off = off、1/true/on = on が厳密なファイル表記 (\"off\"/\"on\") より優先される。フェイルセーフ: サイドカーが実行中に自身を無効化した場合、次のセーブでエンベロープ書き込みが再開される。ダブルライトの復元: storage.jsonWriter=on (または BILI_STORAGE_JSON_WRITER=1) — インデックスのみのセッションは起動和集合経由で引き続きロードされ、レプリカ/リストアはポータブルな JSON エンベロープを再物質化する。バイナリのダウングレード (または SQLite エンジンの喪失) は、>=v0.1.197 バイナリが再び実行されるまで、インデックスのみのセッションを v0.1.196 以前のバージョンから不可視にする - データは index.db に無傷のまま残るが、古いコードによって読み取られないだけである。jsonWriter=off レーンは、そのセッションディレクトリの唯一のライターでなければならない: off レーンは統合優先で読み取り、決してファイルにフォールバックしないため、同じディレクトリに対して legacy/shadow で実行されるピアインスタンスは静かに分岐する (その JSON コピーは更新を受け取らなくなり、off レーンはピアの書き込みを決して見ない)。"
   - key: storage.walJournalSizeLimitBytes
     type: number
     default: "0"
@@ -530,3 +603,36 @@ entries:
     desc_en: "GC age sweep window in days (#3463, #3901): sessions idle longer than this are archived - one JSON line appended to a single archive log (archive/archive.jsonl under the sessions directory — no per-session file spray), a tombstone row keeps the label and identity, content/media refs are released, and restore is one POST away. 0 disables the age sweep; POST /__bili/storage/gc always runs and takes ?vacuum=full to shrink an existing index.db (since #8215 new index.db files are created with auto_vacuum=0; --vacuum full reclaims space and converts legacy INCREMENTAL-layout files to 0 in the same rewrite). The same operations have a CLI layer (#3928): bili storage gc [--days N] [--vacuum full|incremental] [--dry-run], plus bili sessions ls/rm/archive/restore <id> (README 'Storage maintenance CLI' section). Env wins over the file tier."
     desc_zh: "GC 年龄清扫窗口（天，#3463/#3901）：闲置超过该时长的会话被归档 —— 以单行 JSON 追加到单一归档日志（会话目录下的 archive/archive.jsonl——不撒每会话小文件），墓碑行保留标签与身份，释放内容/媒体引用，一条 POST 即可恢复。0 关闭年龄清扫；POST /__bili/storage/gc 始终可用并支持 ?vacuum=full 收缩存量 index.db（#8215 起新建 index.db 默认 auto_vacuum=0；--vacuum full 收缩空间并在同一次重写里把旧 INCREMENTAL 布局文件转成 0）。同一套操作另有 CLI 层（#3928）：bili storage gc [--days N] [--vacuum full|incremental] [--dry-run]，以及 bili sessions ls/rm/archive/restore <id>（README「存储维护 CLI」一节）。环境变量优先于配置文件层。"
     desc_ja: "日単位の GC 年齢スイープウィンドウ (#3463, #3901): これより長くアイドル状態のセッションはアーカイブされる - 単一のアーカイブログ (セッションディレクトリ配下の archive/archive.jsonl — セッションごとのファイルスプレーなし) に 1 行の JSON が追記され、トombストーン行がラベルとアイデンティティを保持し、コンテンツ/メディア参照が解放され、リストアは 1 つの POST のみで可能。0 は年齢スイープを無効にする; POST /__bili/storage/gc は常に実行され、既存の index.db を縮小するには ?vacuum=full を取る (#8215 以降、新規の index.db は auto_vacuum=0 で作成される; --vacuum full は領域を回収し、旧 INCREMENTAL レイアウトのファイルも同じ書き込みで 0 に変換する)。同じ操作に CLI レイヤーがある (#3928): bili storage gc [--days N] [--vacuum full|incremental] [--dry-run]、および bili sessions ls/rm/archive/restore <id> (README の 'Storage maintenance CLI' セクション)。環境変数がファイル階層より優先される。"
+  - key: storage.egress.checkpointEveryOps
+    type: integer
+    default: "100"
+    env: BILI_STORAGE_EGRESS_CHECKPOINT_EVERY_OPS
+    group: process
+    desc_en: "Egress checkpoint ring write interval (#7912): a checkpoint (dual ring — message live-set + block live-set, ids only) is written every N egress ops. The ring keeps the last K checkpoints (storage.egress.checkpointKeep) and auto-evicts the oldest on write. Recovery uses the latest surviving checkpoint as the floor and replays ONLY the flow rows after the boundary (≤N ops) — the prefix before the floor is never replayed or judged. 1 = a checkpoint after every op (maximum safety, maximum write overhead); larger values reduce write overhead but increase the replay window. Env wins over the file tier."
+    desc_zh: "egress checkpoint 环写间隔（#7912）：每 N 次 egress op 写一次 checkpoint（双环——消息 live-set + 块 live-set，只存 id）。环保留最近 K 个 checkpoint（storage.egress.checkpointKeep），写新 checkpoint 时自动淘汰最旧。恢复用最新存活 checkpoint 作地板，只重放边界之后的 flow 行（≤N ops）——地板之前的前缀永不重放/永不被判。1 = 每次 op 后都写（最大安全、最大写开销）；值越大写开销越小但重放窗口越大。环境变量优先于配置文件层。"
+    desc_ja: "egress チェックポイントリングの書き込み間隔 (#7912): N 個の egress オプごとにチェックポイント (デュアルリング — メッセージライブセット + ブロックライブセット、ID のみ) を書き込む。リングは最後の K 個のチェックポイントを保持し (storage.egress.checkpointKeep)、書き込み時に最古を自動破棄する。リカバリは最新の生存チェックポイントをフロアとして使用し、境界以降のフロー行のみをリプレイする (≤N オプ) — フロアより前のプレフィックスは決してリプレイされず判定されない。1 = 各オプ後にチェックポイント (最大安全、最大書き込みオーバーヘッド); 大きな値は書き込みオーバーヘッドを減らすが高リプレイウィンドウになる。環境変数がファイル階層より優先される。"
+  - key: storage.egress.checkpointKeep
+    type: integer
+    default: "10"
+    env: BILI_STORAGE_EGRESS_CHECKPOINT_KEEP
+    group: process
+    desc_en: "Egress checkpoint ring retention (#7912): the number of checkpoints to keep per session. When a new checkpoint is written, the oldest checkpoints beyond this count are evicted (both rings, same transaction). The rollback window is keep × everyOps ops (default 10 × 100 = 1000 ops). Larger values widen the rollback window but increase storage (keep × everyOps × avg rows per ring, KB per session). Env wins over the file tier."
+    desc_zh: "egress checkpoint 环保留数（#7912）：每会话保留的 checkpoint 数量。写新 checkpoint 时，超出该数量的最旧 checkpoint 被淘汰（双环、同事务）。回滚窗口 = keep × everyOps ops（默认 10 × 100 = 1000 ops）。值越大回滚窗口越宽但存储越大（keep × everyOps × 平均每环行数，KB/会话）。环境变量优先于配置文件层。"
+    desc_ja: "egress チェックポイントリングの保持数 (#7912): セッションごとに保持するチェックポイントの数。新しいチェックポイントを書き込むとき、この数を越える最古のチェックポイントが破棄される (デュアルリング、同一トランザクション)。ロールバックウィンドウ = keep × everyOps オプ (デフォルト 10 × 100 = 1000 オプ)。大きな値はロールバックウィンドウを広げるがストレージが増える (keep × everyOps × リングあたり平均行数、KB/セッション)。環境変数がファイル階層より優先される。"
+  - key: storage.egress.checkpointOnFold
+    type: boolean
+    default: "false"
+    env: BILI_STORAGE_EGRESS_CHECKPOINT_ON_FOLD
+    group: process
+    desc_en: "Egress checkpoint on fold (#7912): when true, a fold event triggers an additional checkpoint (beyond the periodic everyOps trigger). Default false — the periodic trigger is sufficient for most workloads; enable for workloads with frequent folds where the replay window between folds matters. Env BILI_STORAGE_EGRESS_CHECKPOINT_ON_FOLD=1 enables; the file tier uses the boolean value. Env wins over the file tier."
+    desc_zh: "egress fold 时写 checkpoint（#7912）：true 时，fold 事件触发额外 checkpoint（在周期性 everyOps 触发之外）。默认 false——周期性触发对大多数工作负载足够；频繁 fold 且 fold 间重放窗口重要的工作负载可开启。env BILI_STORAGE_EGRESS_CHECKPOINT_ON_FOLD=1 开启；文件层用布尔值。环境变量优先于配置文件层。"
+    desc_ja: "egress フォールド時チェックポイント (#7912): true のとき、フォールドイベントが追加のチェックポイントを引き起こす (周期的 everyOps トリガーに加えて)。デフォルト false — 周期的トリガーはほとんどのワークロードに十分; フォールドが頻繁でフォールド間のリプレイウィンドウが重要なワークロードでは有効化。環境変数 BILI_STORAGE_EGRESS_CHECKPOINT_ON_FOLD=1 で有効化; ファイル階層はブール値を使用。環境変数がファイル階層より優先される。"
+  - key: plugin.maxToolCallIdLength
+    type: number
+    default: "4096"
+    kind: file-only
+    audience: user
+    group: process
+    desc_en: "Maximum toolCallId length accepted by the plugin (default: 4096)."
+    desc_zh: "插件接受的toolCallId 最大长度，默认4096"
+    desc_ja: "プラグインが受け付ける toolCallId の最大長（既定値: 4096）。"

@@ -90,7 +90,7 @@ type FakeProxy = {
     close(): Promise<void>;
 };
 
-async function startFakeProxy(opts: { failRegister?: number; statusOk?: boolean; decompressFailure?: boolean } = {}): Promise<FakeProxy> {
+async function startFakeProxy(opts: { failRegister?: number; statusOk?: boolean; decompressFailure?: boolean; statusPhase?: "pre-first-request" } = {}): Promise<FakeProxy> {
     const toolCalls: FakeProxy["toolCalls"] = [];
     const registers: FakeProxy["registers"] = [];
     const runtimeInfos: FakeProxy["runtimeInfos"] = [];
@@ -153,9 +153,17 @@ async function startFakeProxy(opts: { failRegister?: number; statusOk?: boolean;
             if (opts.statusOk === false) {
                 res.writeHead(404, { "content-type": "application/json" });
                 res.end(JSON.stringify({ ok: false, error: "unknown plugin conversation" }));
-            } else {
+            } else if (opts.statusPhase === "pre-first-request") {
+                // Realistic no-session 200: the proxy knows the id from
+                // runtime-info but has never tracked a session for it (the
+                // #7060 bypass shape). sessionId: null is the carriage
+                // discriminator — a 200 alone is NOT carriage evidence.
                 res.writeHead(200, { "content-type": "application/json" });
-                res.end(JSON.stringify({ ok: true, contextTokens: 1234 }));
+                res.end(JSON.stringify({ ok: true, phase: "pre-first-request", sessionId: null, contextTokens: 0 }));
+            } else {
+                // Realistic full-session 200: a live tracked session (sessionId set).
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(JSON.stringify({ ok: true, sessionId: "sess-carried", contextTokens: 1234 }));
             }
             return;
         }
@@ -428,6 +436,41 @@ test("#535/#519: no proxy at factory time → cancel inert until a proxy appears
     }
 });
 
+test("pi-claude-code routed to this proxy counts as opted in for compaction ownership", async () => {
+    // pi-claude-code's models carry baseUrl `process://claude-code`; its turn relay
+    // reaches bili only when PI_CLAUDE_CODE_UPSTREAM_URL names a /bili/ lane on
+    // this proxy. That routing is the opt-in; carriage evidence still decides.
+    const ccCtx = (sid: string) => ({
+        sessionManager: { getSessionId: () => sid },
+        model: { contextWindow: 1000000, baseUrl: "process://claude-code", provider: "claude-code" },
+        cwd: "/tmp",
+    });
+    const knownProxy = await startFakeProxy({ statusOk: true });
+    const unknownProxy = await startFakeProxy({ statusOk: false });
+    try {
+        const run = async (proxy: { origin: string }, env: Record<string, string | undefined>, ctx: ReturnType<typeof ccCtx>) => {
+            let got: unknown;
+            await withEnv({ BILLION_CONTEXT_PROXY: proxy.origin, BILI_NON_HTTP_PROVIDERS: undefined, ...env }, async () => {
+                const pi = makeFakePi();
+                createBiliPlugin("pi")(pi as never);
+                got = await pi.events.get("session_before_compact")!({ reason: "threshold" }, ctx);
+            });
+            return got;
+        };
+        const lane = (origin: string) => `${origin}/bili/https://api.anthropic.com`;
+        assert.deepEqual(await run(knownProxy, { PI_CLAUDE_CODE_UPSTREAM_URL: lane(knownProxy.origin) }, ccCtx("sess-cc")), { cancel: true }, "relay routed here + proxy carries it → bili owns compaction");
+        assert.equal(await run(knownProxy, {}, ccCtx("sess-cc")), undefined, "no upstream override → still vetoed");
+        assert.equal(await run(knownProxy, { PI_CLAUDE_CODE_UPSTREAM_URL: lane(unknownProxy.origin) }, ccCtx("sess-cc")), undefined, "routed to ANOTHER proxy → vetoed");
+        assert.equal(await run(knownProxy, { PI_CLAUDE_CODE_UPSTREAM_URL: "https://api.anthropic.com" }, ccCtx("sess-cc")), undefined, "override that is not a /bili/ lane → vetoed");
+        assert.equal(await run(unknownProxy, { PI_CLAUDE_CODE_UPSTREAM_URL: lane(unknownProxy.origin) }, ccCtx("sess-cc")), undefined, "routed here but proxy never saw the conversation → native compaction proceeds");
+        const otherCtx = { ...ccCtx("sess-other"), model: { contextWindow: 1000000, baseUrl: "claude-bridge", provider: "claude-bridge" } };
+        assert.equal(await run(knownProxy, { PI_CLAUDE_CODE_UPSTREAM_URL: lane(knownProxy.origin) }, otherCtx), undefined, "another non-http provider is not opted in by this override");
+    } finally {
+        await knownProxy.close();
+        await unknownProxy.close();
+    }
+});
+
 test("#1382: compaction cancel requires evidence the proxy carries this conversation", async () => {
     // Native mode sets BILLION_CONTEXT_PROXY for the whole process, but a
     // provider like pi-claude-bridge runs its own child process against
@@ -553,20 +596,29 @@ test("#1382: compaction cancel requires evidence the proxy carries this conversa
     await runOmpCase(true, true, "omp: proxy confirms carriage → announced auto compaction cancelled");
     await runOmpCase(false, false, "omp: proxy never saw the conversation → announced auto compaction proceeds");
 
-    // (H) omp identity fast path: a successful identity register is local
-    // evidence — the cancel holds even though the proxy reports unknown.
-    const identityProxy = await startFakeProxy({ statusOk: false });
+    // (H) omp identity register is NOT carriage evidence (#7060): the proxy
+    // is UP and knows the id (identity registered + runtime-info reported)
+    // but has NEVER tracked a session for it — the status endpoint answers
+    // 200 pre-first-request with sessionId: null. That 200 is NOT carriage
+    // evidence, so the plugin must NOT claim ownership: native compaction
+    // proceeds. (The 404 "proxy never saw the conversation" shape is covered
+    // by runOmpCase(false, false) above.)
+    const identityProxy = await startFakeProxy({ statusPhase: "pre-first-request" });
     try {
         await withEnv({ BILLION_CONTEXT_PROXY: identityProxy.origin }, async () => {
             const omp = makeFakePi();
             createBiliPlugin("omp")(omp as never);
             // #1403: pck stamping (the identity signal) only fires for
             // destinations bili actually processes — route through /bili/.
-            const ctx = { ...httpCtx("sess-omp-id"), model: { contextWindow: 1000000, baseUrl: `${identityProxy.origin}/bili/https://api.example.com/v1` } };
+            // model.id present so reportOmpRuntimeInfo fires (it is gated on a
+            // non-empty model id) — that is the precondition for the proxy to
+            // answer 200 pre-first-request, the real #7060 bypass shape.
+            const ctx = { ...httpCtx("sess-omp-id"), model: { id: "test-model", contextWindow: 1000000, baseUrl: `${identityProxy.origin}/bili/https://api.example.com/v1` } };
             const payload = await omp.events.get("before_provider_request")!({ payload: { messages: [{ role: "user", content: "hi" }] } }, ctx);
             assert.equal((payload as { prompt_cache_key?: string })?.prompt_cache_key, "sess-omp-id", "identity registration completed with the request");
+            assert.ok(identityProxy.runtimeInfos.some((r) => r.conversationId === "sess-omp-id"), "runtime-info was reported under the session id");
             omp.events.get("auto_compaction_start")!({}, undefined);
-            assert.deepEqual(await omp.events.get("session_before_compact")!({}, ctx), { cancel: true }, "identity-registered session is carried by construction");
+            assert.deepEqual(await omp.events.get("session_before_compact")!({}, ctx), undefined, "identity-registered + runtime-info session is NOT carried — 200 pre-first-request (sessionId null) → native compaction proceeds");
         });
     } finally {
         await identityProxy.close();
@@ -1025,6 +1077,230 @@ test("#2708: a same-id session_start after a drop re-asserts during registration
     }
 });
 
+// #6080: model a host whose registry no longer reads our instance's tool map (pi's
+// runner/instance generation drift): every registerTool lands and is immediately
+// invisible to getAllTools. `stuckRef.stuck` lets a test flip the host back to health.
+function makeDroppingRegister(pi: FakePi, stuckRef: { stuck: boolean }): void {
+    const original = pi.registerTool.bind(pi);
+    pi.registerTool = (tool: RecordedTool) => {
+        original(tool);
+        if (stuckRef.stuck) pi.tools.length = 0;
+    };
+}
+
+test("#6080: an ineffective re-registration backs off instead of churning every turn", async () => {
+    const proxy = await startFakeProxy();
+    const stateHome = fs.mkdtempSync(path.join(os.tmpdir(), "bc-plugin-agent-log-"));
+    try {
+        const pi = makeFakePi();
+        // Long backoff so the window cannot expire inside this test.
+        createBiliPlugin("pi", { retryIntervalMs: 10, reassertBackoffMs: 60_000 })(pi as never);
+        await pi.events.get("session_start")!({}, fakeCtx(proxy));
+        await waitForTools(pi, 2);
+        const before = pi.registerCalls;
+        makeDroppingRegister(pi, { stuck: true });
+        // The host rebuilt its registry while our instance map was unreadable —
+        // the ACP tools vanished from the executable list.
+        pi.tools.length = 0;
+
+        const termLines: string[] = [];
+        const origWarn = console.warn;
+        console.warn = (...args: unknown[]) => { termLines.push(args.map(String).join(" ")); };
+        try {
+            await withEnv({ XDG_STATE_HOME: stateHome }, async () => {
+                // Turn 1: detected → one re-registration burst → still absent → backoff.
+                await pi.events.get("before_agent_start")!({}, fakeCtx(proxy));
+                assert.equal(pi.registerCalls, before + 2, "turn 1: exactly one re-registration burst");
+                // Turn 2: BOTH per-turn hooks fire (real pi fires both) — the backoff
+                // must suppress every further burst, not just one hook's.
+                await pi.events.get("before_agent_start")!({}, fakeCtx(proxy));
+                await pi.events.get("before_provider_headers")!({ headers: {} }, fakeCtx(proxy));
+                assert.equal(pi.registerCalls, before + 2, "turn 2: no further churn while in backoff");
+                // Turn 3: still quiet.
+                await pi.events.get("before_provider_headers")!({ headers: {} }, fakeCtx(proxy));
+                assert.equal(pi.registerCalls, before + 2, "turn 3: still quiet");
+            });
+        } finally {
+            console.warn = origWarn;
+        }
+
+        const logText = fs.readFileSync(path.join(stateHome, "billion-context", "bili.log"), "utf8");
+        const dropLines = logText.split("\n").filter((l) => l.includes("dropped from the host registry"));
+        assert.equal(dropLines.length, 1, `the drop warn fires once for the episode, got ${dropLines.length}`);
+        const backoffLines = logText.split("\n").filter((l) => l.includes("re-registration did not take effect"));
+        assert.equal(backoffLines.length, 1, `the ineffective-attempt diagnostic fires once, got ${backoffLines.length}`);
+        assert.ok(backoffLines[0].includes("backing off"), "the diagnostic names the backoff");
+        assert.equal(termLines.filter((w) => w.includes("re-registration did not take effect")).length, 0, "#2831: diagnostics stay out of the terminal surface");
+    } finally {
+        await proxy.close();
+        fs.rmSync(stateHome, { recursive: true, force: true });
+    }
+});
+
+test("#6080: after the backoff window expires, exactly one more attempt is made", async () => {
+    const proxy = await startFakeProxy();
+    const stateHome = fs.mkdtempSync(path.join(os.tmpdir(), "bc-plugin-agent-log-"));
+    try {
+        const pi = makeFakePi();
+        createBiliPlugin("pi", { retryIntervalMs: 10, reassertBackoffMs: 40 })(pi as never);
+        await pi.events.get("session_start")!({}, fakeCtx(proxy));
+        await waitForTools(pi, 2);
+        const before = pi.registerCalls;
+        makeDroppingRegister(pi, { stuck: true });
+        pi.tools.length = 0; // host rebuilt its registry while our map was unreadable
+
+        // Drive the clock explicitly so the 40ms backoff window is deterministic —
+        // a loaded runner can drift a real sleep(80) past (or short of) the window.
+        const origNow = Date.now.bind(Date);
+        let fakeNow = 1_000_000;
+        Date.now = () => fakeNow;
+        try {
+            await withEnv({ XDG_STATE_HOME: stateHome }, async () => {
+                await pi.events.get("before_provider_headers")!({ headers: {} }, fakeCtx(proxy));
+                assert.equal(pi.registerCalls, before + 2, "attempt 1 fired");
+                // Inside the window: suppressed (clock frozen → still within 40ms).
+                await pi.events.get("before_provider_headers")!({ headers: {} }, fakeCtx(proxy));
+                assert.equal(pi.registerCalls, before + 2, "suppressed inside the backoff window");
+                // Advance past the backoff window: exactly ONE more attempt.
+                fakeNow += 80;
+                await pi.events.get("before_provider_headers")!({ headers: {} }, fakeCtx(proxy));
+                assert.equal(pi.registerCalls, before + 4, "exactly one more attempt after expiry");
+                // Inside the new window: suppressed (clock frozen again).
+                await pi.events.get("before_provider_headers")!({ headers: {} }, fakeCtx(proxy));
+                assert.equal(pi.registerCalls, before + 4, "suppressed again after the second failed attempt");
+            });
+        } finally {
+            Date.now = origNow;
+        }
+
+        const logText = fs.readFileSync(path.join(stateHome, "billion-context", "bili.log"), "utf8");
+        const backoffLines = logText.split("\n").filter((l) => l.includes("re-registration did not take effect"));
+        assert.equal(backoffLines.length, 2, "one diagnostic per failed attempt");
+    } finally {
+        await proxy.close();
+        fs.rmSync(stateHome, { recursive: true, force: true });
+    }
+});
+
+test("#6080: a host that starts accepting registrations converges and goes quiet", async () => {
+    const proxy = await startFakeProxy();
+    const stateHome = fs.mkdtempSync(path.join(os.tmpdir(), "bc-plugin-agent-log-"));
+    try {
+        const pi = makeFakePi();
+        createBiliPlugin("pi", { retryIntervalMs: 10, reassertBackoffMs: 40 })(pi as never);
+        await pi.events.get("session_start")!({}, fakeCtx(proxy));
+        await waitForTools(pi, 2);
+        const before = pi.registerCalls;
+        const stuckRef = { stuck: true };
+        makeDroppingRegister(pi, stuckRef);
+        pi.tools.length = 0; // host rebuilt its registry while our map was unreadable
+
+        // Drive the clock explicitly so the 40ms backoff window is deterministic.
+        const origNow = Date.now.bind(Date);
+        let fakeNow = 1_000_000;
+        Date.now = () => fakeNow;
+        try {
+            await withEnv({ XDG_STATE_HOME: stateHome }, async () => {
+                // Episode start: burst fails, backoff engaged.
+                await pi.events.get("before_provider_headers")!({ headers: {} }, fakeCtx(proxy));
+                assert.equal(pi.registerCalls, before + 2, "first attempt fired");
+                // The host heals (e.g. pi finishes its reload and our instance map is read
+                // again). Advance past the short window…
+                stuckRef.stuck = false;
+                fakeNow += 80;
+                await pi.events.get("before_provider_headers")!({ headers: {} }, fakeCtx(proxy));
+                assert.equal(pi.tools.length, 2, "the re-registration now sticks");
+                assert.equal(pi.registerCalls, before + 4, "converged with one extra attempt");
+                // …and the session is quiet from then on.
+                await pi.events.get("before_provider_headers")!({ headers: {} }, fakeCtx(proxy));
+                assert.equal(pi.registerCalls, before + 4, "no churn after convergence");
+                // A LATER transient drop (a new episode) must still heal immediately —
+                // the earlier backoff episode must not suppress it.
+                pi.tools.length = 0;
+                await pi.events.get("before_provider_headers")!({ headers: {} }, fakeCtx(proxy));
+                assert.equal(pi.tools.length, 2, "a later drop heals on the very next turn");
+                assert.equal(pi.registerCalls, before + 6, "immediate heal — no stale backoff suppression");
+            });
+        } finally {
+            Date.now = origNow;
+        }
+
+        const logText = fs.readFileSync(path.join(stateHome, "billion-context", "bili.log"), "utf8");
+        const backoffLines = logText.split("\n").filter((l) => l.includes("re-registration did not take effect"));
+        assert.equal(backoffLines.length, 1, "only the truly ineffective attempt was diagnosed");
+    } finally {
+        await proxy.close();
+        fs.rmSync(stateHome, { recursive: true, force: true });
+    }
+});
+
+test("#6080: a tree navigation clears the reassert backoff so a new episode heals immediately", async () => {
+    const proxy = await startFakeProxy();
+    const stateHome = fs.mkdtempSync(path.join(os.tmpdir(), "bc-plugin-agent-log-"));
+    try {
+        const pi = makeFakePi();
+        createBiliPlugin("pi", { retryIntervalMs: 10, reassertBackoffMs: 60_000 })(pi as never);
+        await pi.events.get("session_start")!({}, fakeCtx(proxy));
+        await waitForTools(pi, 2);
+        const before = pi.registerCalls;
+        makeDroppingRegister(pi, { stuck: true });
+        pi.tools.length = 0; // host rebuilt its registry while our map was unreadable
+
+        await withEnv({ XDG_STATE_HOME: stateHome }, async () => {
+            // Episode start: ineffective re-registration → backoff engaged.
+            await pi.events.get("before_provider_headers")!({ headers: {} }, fakeCtx(proxy));
+            assert.equal(pi.registerCalls, before + 2, "first attempt fired, backoff engaged");
+            // A /tree rewind rebuilds the host's view — an instance map that was
+            // dead may be live again, so the backoff must clear and a new episode
+            // heals immediately instead of waiting out the window.
+            await pi.events.get("session_tree")!({ type: "session_tree", newLeafId: null, oldLeafId: "leaf-1" }, undefined);
+            await pi.events.get("before_provider_headers")!({ headers: {} }, fakeCtx(proxy));
+            assert.equal(pi.registerCalls, before + 4, "the tree navigation cleared the backoff — a new attempt fires immediately");
+        });
+    } finally {
+        await proxy.close();
+        fs.rmSync(stateHome, { recursive: true, force: true });
+    }
+});
+
+test("#6080: a fresh registration for a new sid clears the reassert backoff", async () => {
+    const proxy = await startFakeProxy();
+    const stateHome = fs.mkdtempSync(path.join(os.tmpdir(), "bc-plugin-agent-log-"));
+    const origNow = Date.now;
+    let fakeNow = 1_000_000;
+    Date.now = () => fakeNow;
+    try {
+        const pi = makeFakePi();
+        createBiliPlugin("pi", { retryIntervalMs: 10, reassertBackoffMs: 40 })(pi as never);
+        await pi.events.get("session_start")!({}, fakeCtx(proxy));
+        await waitForTools(pi, 2);
+        const before = pi.registerCalls;
+        const stuckRef = { stuck: true };
+        makeDroppingRegister(pi, stuckRef);
+        pi.tools.length = 0;
+
+        await withEnv({ XDG_STATE_HOME: stateHome }, async () => {
+            // Episode start on the first sid: ineffective re-registration → backoff engaged.
+            await pi.events.get("before_provider_headers")!({ headers: {} }, fakeCtx(proxy));
+            assert.equal(pi.registerCalls, before + 2, "first attempt fired, backoff engaged");
+            // The host heals and a new session registers — the fresh registration
+            // clears the backoff, so a later drop on the new sid heals immediately
+            // instead of waiting out the window.
+            stuckRef.stuck = false;
+            await pi.events.get("before_agent_start")!({ prompt: "hi" }, fakeCtx(proxy, "sess-B"));
+            assert.equal(pi.registerCalls, before + 4, "fresh registration for the new sid (registry healthy — no reassert)");
+            stuckRef.stuck = true;
+            pi.tools.length = 0;
+            await pi.events.get("before_provider_headers")!({ headers: {} }, fakeCtx(proxy, "sess-B"));
+            assert.equal(pi.registerCalls, before + 6, "backoff cleared by the fresh registration — a new attempt fires immediately");
+        });
+    } finally {
+        Date.now = origNow;
+        await proxy.close();
+        fs.rmSync(stateHome, { recursive: true, force: true });
+    }
+});
+
 test("#3542: a /tree rewind that resets the active loadout self-heals on session_tree", async () => {
     const proxy = await startFakeProxy();
     const stateHome = fs.mkdtempSync(path.join(os.tmpdir(), "bc-plugin-agent-log-"));
@@ -1122,6 +1398,164 @@ test("#3542: a throwing loadout query degrades to a no-op", async () => {
         pi.getActiveTools = () => { throw new Error("ctx is stale"); };
         await pi.events.get("session_tree")!({ type: "session_tree", newLeafId: null, oldLeafId: "leaf-1" }, undefined);
         assert.equal(pi.setActiveCalls.length, 0, "never sets blindly after a failed query");
+    } finally {
+        await proxy.close();
+    }
+});
+
+test("#4988: a deliberately-off bili tool is not resurrected by tree recovery", async () => {
+    const proxy = await startFakeProxy();
+    try {
+        const pi = makeFakePi();
+        biliPlugin(pi as never);
+        await pi.events.get("session_start")!({}, fakeCtx(proxy));
+        await waitForTools(pi, 2);
+        // compress was declared + active, then deliberately turned off (an
+        // external loadout manager like pi-loadout, or a manual toggle);
+        // acp_status stays active.
+        pi.activeTools.splice(0, pi.activeTools.length, "bash", "read", "acp_status");
+        // navigateTree fires session_before_tree while the loadout is still the
+        // pre-navigation one — that is the observation point.
+        await pi.events.get("session_before_tree")!({ type: "session_before_tree", preparation: {} }, undefined);
+        // The rewind resets the loadout to what survives: acp_status drops out;
+        // compress was already off.
+        pi.activeTools.splice(0, pi.activeTools.length, "bash", "read");
+        await pi.events.get("session_tree")!({ type: "session_tree", newLeafId: null, oldLeafId: "leaf-1" }, undefined);
+        assert.deepEqual([...pi.activeTools].sort(), ["acp_status", "bash", "read"], "only the previously-active tool is recovered");
+        assert.ok(!pi.activeTools.includes("compress"), "the deliberate off survives the navigation");
+        assert.equal(pi.setActiveCalls.length, 1, "exactly one setter call");
+        assert.deepEqual(pi.setActiveCalls[0], ["bash", "read", "acp_status"], "host-held names kept, only the lost one appended");
+    } finally {
+        await proxy.close();
+    }
+});
+
+test("#4988: the deliberate off survives in both handler orders", async () => {
+    const proxy = await startFakeProxy();
+    try {
+        const pi = makeFakePi();
+        biliPlugin(pi as never);
+        await pi.events.get("session_start")!({}, fakeCtx(proxy));
+        await waitForTools(pi, 2);
+        // compress deliberately off, acp_status active — observed pre-nav.
+        pi.activeTools.splice(0, pi.activeTools.length, "bash", "read", "acp_status");
+        await pi.events.get("session_before_tree")!({ type: "session_before_tree", preparation: {} }, undefined);
+
+        // Order A: pi-loadout's session_tree handler runs first and restores its
+        // selection over the raw transcript reset — bili's handler sees the
+        // selection already standing.
+        pi.activeTools.splice(0, pi.activeTools.length, "bash", "read", "acp_status");
+        await pi.events.get("session_tree")!({ type: "session_tree", newLeafId: null, oldLeafId: "leaf-1" }, undefined);
+        assert.equal(pi.setActiveCalls.length, 0, "order A: nothing to fix — no setter call");
+
+        // Order B: bili's handler runs first against the raw reset...
+        pi.activeTools.splice(0, pi.activeTools.length, "bash", "read");
+        await pi.events.get("session_tree")!({ type: "session_tree", newLeafId: null, oldLeafId: "leaf-1" }, undefined);
+        assert.deepEqual([...pi.activeTools].sort(), ["acp_status", "bash", "read"], "order B: only the previously-active tool comes back");
+        // ...then pi-loadout reapplies its selection last.
+        pi.activeTools.splice(0, pi.activeTools.length, "bash", "read", "acp_status");
+        assert.ok(!pi.activeTools.includes("compress"), "order B: the deliberate off still survives");
+        assert.equal(pi.setActiveCalls.length, 1, "exactly one setter call across both orders");
+    } finally {
+        await proxy.close();
+    }
+});
+
+test("#4988: tools that were active before the navigation are still fully recovered", async () => {
+    const proxy = await startFakeProxy();
+    try {
+        const pi = makeFakePi();
+        biliPlugin(pi as never);
+        await pi.events.get("session_start")!({}, fakeCtx(proxy));
+        await waitForTools(pi, 2);
+        pi.activeTools.splice(0, pi.activeTools.length, "bash", "read", "compress", "acp_status");
+        await pi.events.get("session_before_tree")!({ type: "session_before_tree", preparation: {} }, undefined);
+        // The rewind drops BOTH bili tools from the loadout (the #3542 shape).
+        pi.activeTools.splice(0, pi.activeTools.length, "bash", "read");
+        await pi.events.get("session_tree")!({ type: "session_tree", newLeafId: null, oldLeafId: "leaf-1" }, undefined);
+        assert.deepEqual([...pi.activeTools].sort(), ["acp_status", "bash", "compress", "read"], "both previously-active tools are back");
+        assert.equal(pi.setActiveCalls.length, 1, "exactly one setter call");
+        assert.deepEqual(pi.setActiveCalls[0], ["bash", "read", "compress", "acp_status"], "additive-only, registered order");
+    } finally {
+        await proxy.close();
+    }
+});
+
+test("#4988: a navigation before the manifest lands is a no-op; recovery works once registered", async () => {
+    const proxy = await startFakeProxy();
+    try {
+        const pi = makeFakePi();
+        biliPlugin(pi as never);
+        await pi.events.get("session_start")!({}, fakeCtx(proxy));
+        // Navigate while the manifest fetch is still in flight: nothing is
+        // registered yet — neither the sample nor the re-assert may guess.
+        await pi.events.get("session_before_tree")!({ type: "session_before_tree", preparation: {} }, undefined);
+        pi.activeTools.splice(0, pi.activeTools.length, "bash", "read");
+        await pi.events.get("session_tree")!({ type: "session_tree", newLeafId: null, oldLeafId: "leaf-1" }, undefined);
+        assert.equal(pi.setActiveCalls.length, 0, "no blind set before registration");
+        await waitForTools(pi, 2);
+        // Once registered and declared active, a later rewind recovers normally.
+        pi.activeTools.splice(0, pi.activeTools.length, "bash", "read", "compress", "acp_status");
+        await pi.events.get("session_before_tree")!({ type: "session_before_tree", preparation: {} }, undefined);
+        pi.activeTools.splice(0, pi.activeTools.length, "bash", "read");
+        await pi.events.get("session_tree")!({ type: "session_tree", newLeafId: null, oldLeafId: "leaf-1" }, undefined);
+        assert.deepEqual([...pi.activeTools].sort(), ["acp_status", "bash", "compress", "read"], "recovery works after late registration");
+    } finally {
+        await proxy.close();
+    }
+});
+
+// #4988 boundary: when the SOURCE and TARGET branches carry DIFFERENT tool
+// selections, bili's local view cannot tell "the rewind dropped my tool" from
+// "an external manager deliberately keeps it off on THIS branch" — both look
+// like "observed active pre-nav, absent post-nav". The outcome then depends on
+// handler order; these two rows pin the current behavior of each order so a
+// future protocol change (or its absence) is visible as a test change.
+test("#4988: differing branch selections, bili LAST — the pre-nav observation wins (known residual)", async () => {
+    const proxy = await startFakeProxy();
+    try {
+        const pi = makeFakePi();
+        biliPlugin(pi as never);
+        await pi.events.get("session_start")!({}, fakeCtx(proxy));
+        await waitForTools(pi, 2);
+        // Source branch: both bili tools active — that is the pre-nav observation.
+        pi.activeTools.splice(0, pi.activeTools.length, "bash", "read", "compress", "acp_status");
+        await pi.events.get("session_before_tree")!({ type: "session_before_tree", preparation: {} }, undefined);
+        // Rewind to the target branch resets the loadout; the target branch's
+        // selection keeps acp_status on but compress deliberately OFF.
+        pi.activeTools.splice(0, pi.activeTools.length, "bash", "read");
+        pi.activeTools.splice(0, pi.activeTools.length, "bash", "read", "acp_status");
+        // Bili's handler runs AFTER the external manager's: from its vantage
+        // point compress was active pre-nav and is gone — indistinguishable
+        // from a rewind drop, so it comes back. Pinned, not blessed.
+        await pi.events.get("session_tree")!({ type: "session_tree", newLeafId: null, oldLeafId: "leaf-1" }, undefined);
+        assert.deepEqual([...pi.activeTools].sort(), ["acp_status", "bash", "compress", "read"], "pre-nav (source) observation outranks the target's deliberate off when bili runs last");
+        assert.equal(pi.setActiveCalls.length, 1, "exactly one setter call");
+    } finally {
+        await proxy.close();
+    }
+});
+
+test("#4988: differing branch selections, bili FIRST — the target selection wins", async () => {
+    const proxy = await startFakeProxy();
+    try {
+        const pi = makeFakePi();
+        biliPlugin(pi as never);
+        await pi.events.get("session_start")!({}, fakeCtx(proxy));
+        await waitForTools(pi, 2);
+        pi.activeTools.splice(0, pi.activeTools.length, "bash", "read", "compress", "acp_status");
+        await pi.events.get("session_before_tree")!({ type: "session_before_tree", preparation: {} }, undefined);
+        // Raw transcript reset drops both bili tools...
+        pi.activeTools.splice(0, pi.activeTools.length, "bash", "read");
+        // ...and bili's handler runs FIRST, recovering everything it observed.
+        await pi.events.get("session_tree")!({ type: "session_tree", newLeafId: null, oldLeafId: "leaf-1" }, undefined);
+        assert.deepEqual([...pi.activeTools].sort(), ["acp_status", "bash", "compress", "read"], "bili recovers its observed tools over the raw reset");
+        // The external manager applies the TARGET branch's selection last:
+        // compress stays off there. Its write is additive-host-compatible, so
+        // it simply stands as the final state — no further bili interference.
+        pi.activeTools.splice(0, pi.activeTools.length, "bash", "read", "acp_status");
+        assert.ok(!pi.activeTools.includes("compress"), "the target branch's deliberate off survives when bili ran first");
+        assert.equal(pi.setActiveCalls.length, 1, "exactly one setter call — bili's own");
     } finally {
         await proxy.close();
     }
@@ -2725,14 +3159,16 @@ test("omp before_provider_request stamps prompt_cache_key only for chat-completi
     // native prompt_cache_key already present → not overridden
     {
         const pi = mk();
-        const out = await handler(pi, { messages: [{ role: "user", content: "hi" }], prompt_cache_key: "native-pck" });
-        assert.equal(out, undefined, "native pck is not overridden");
+        const out = await handler(pi, { messages: [{ role: "user", content: "hi" }], prompt_cache_key: "native-pck" }) as Record<string, unknown>;
+        assert.equal(out.prompt_cache_key, "native-pck");
+        assert.equal(out.biliOmpSessionId, sid);
     }
-    // responses payload (input array) → untouched
+    // Responses can inherit a parent cache key even though the hook owns a child.
     {
         const pi = mk();
-        const out = await handler(pi, { input: [{ role: "user", content: "hi" }] });
-        assert.equal(out, undefined, "responses payload (input) untouched");
+        const input = [{ role: "user", content: "hi" }];
+        const out = await handler(pi, { input, prompt_cache_key: "parent-uuid" });
+        assert.deepEqual(out, { input, prompt_cache_key: "parent-uuid", biliOmpSessionId: sid });
     }
     // anthropic wire shape (messages + max_tokens) → stamped too when the
     // destination is proxy-visible: the plugin cannot tell the wires apart by

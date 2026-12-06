@@ -3,14 +3,14 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
 import { defaultConfig, createInitialState, defaultCountTokens } from "acp-kernel";
-import { startServer, isSideRequest, isStructuredOutputCall, outputBudgetField, restoreOutputBudget, sideRequestGuard, resolveKnownOutputCeiling, _resetNoOutputCeilingWarningsForTest, _resetDshMidBandWarningsForTest, OUTPUT_RESTORE_ABSOLUTE_FLOOR } from "../src/server.ts";
+import { startServer, isSideRequest, isStructuredOutputCall, outputBudgetField, restoreOutputBudget, sideRequestGuard, resolveKnownOutputCeiling, _resetNoOutputCeilingWarningsForTest, _resetDshMidBandWarningsForTest as _resetMidBandWarningsForTest, OUTPUT_RESTORE_ABSOLUTE_FLOOR, measuredBreakdownClause, measuredTopKeysClause } from "../src/server.ts";
 import { resolveSideLane, SIDE_REQUEST_MAX_TOKENS } from "../src/server/side-request.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { recordPluginRuntimeInfo, _resetPluginStateForTest } from "../src/plugin.ts";
-import { estimateRawBodyTokens, estimateRawBodyBreakdown } from "../src/preflight.ts";
+import { estimateRawBodyTokens, estimateRawBodyBreakdown, estimateRawBodyTopKeys, PROMPT_BODY_KEYS } from "../src/preflight.ts";
 import { inspectContextOverflow } from "../src/util.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
@@ -40,6 +40,37 @@ test("isSideRequest: tiny output budget across protocol field names", () => {
     assert.equal(isSideRequest({ max_tokens: 100, tools: [{ name: "compress" }] }), false, "#546: tool-carrying request is a MAIN turn even with a starved budget");
     assert.equal(isSideRequest({ max_tokens: 100, tools: [] }), true, "empty tools array does not rescue a tiny budget");
     assert.equal(isSideRequest({ max_output_tokens: 16, tools: [{ type: "function", function: { name: "f" } }] }), false, "#546: responses wire, starved budget + tools → main");
+});
+
+test("isSideRequest: a no-tools body that resends model-round-trip history is a MAIN turn (#7882)", () => {
+    // Pi's clamp (pi-ai simple-options) decays max_output_tokens as the raw
+    // transcript nears the window (7602 -> ... -> 16 in one session). A long
+    // no-tools main turn that resends its full history then lands in the <=200
+    // "title call" band and was refused by the side guard instead of being
+    // compressed. The replay veto keeps it on the main lane: model-round-trip
+    // evidence (assistant/tool/model roles, or function_call /
+    // function_call_output / reasoning / item_reference / custom_tool_call /
+    // custom_tool_call_output items) is a main turn regardless of the declared
+    // output budget — a one-shot side call never carries such evidence.
+    // responses wire: assistant message + function_call/function_call_output items
+    assert.equal(isSideRequest({ max_output_tokens: 16, input: [{ type: "message", role: "assistant", content: [] }, { type: "function_call", name: "f", arguments: "{}" }, { type: "function_call_output", call_id: "c1", output: "ok" }] }), false, "responses: assistant + tool round-trip → main even at budget 16");
+    // responses wire: a single function_call_output item is enough evidence
+    assert.equal(isSideRequest({ max_output_tokens: 100, input: [{ type: "function_call_output", call_id: "c1", output: "ok" }] }), false, "responses: a function_call_output item alone is main-round-trip evidence");
+    // openai wire: assistant + tool roles
+    assert.equal(isSideRequest({ max_tokens: 50, messages: [{ role: "assistant", content: "hi" }, { role: "tool", tool_call_id: "c1", content: "ok" }] }), false, "openai: assistant + tool roles → main");
+    // anthropic wire: assistant role
+    assert.equal(isSideRequest({ max_tokens: 100, messages: [{ role: "assistant", content: [{ type: "text", text: "hi" }] }] }), false, "anthropic: assistant role → main");
+    // google wire: model role
+    assert.equal(isSideRequest({ generationConfig: { maxOutputTokens: 100 }, contents: [{ role: "model", parts: [{ text: "hi" }] }] }), false, "google: model role → main");
+    // A one-shot (no history) with a tiny budget is STILL a side request
+    assert.equal(isSideRequest({ max_tokens: 100, messages: [{ role: "user", content: "title this" }] }), true, "one-shot user-only body stays a side request");
+    assert.equal(isSideRequest({ max_tokens: 200, input: [{ type: "message", role: "user", content: [] }] }), true, "responses: user-only one-shot stays a side request");
+    // A tool-carrying body is already main (the non-empty-tools rung) — the
+    // veto is a no-op there, but the history must not flip it back to side.
+    assert.equal(isSideRequest({ max_tokens: 100, tools: [{ name: "f" }], messages: [{ role: "assistant", content: "hi" }] }), false, "tools + history → main (unchanged)");
+    // Explicit host intent still outranks the veto: a declared side agent with
+    // history is still a side request (the host knows better than the shape).
+    assert.equal(isSideRequest({ max_tokens: 100, input: [{ type: "message", role: "assistant", content: [] }] }, "title"), true, "declared side agent outranks the replay veto");
 });
 
 test("isSideRequest: a toolless structured-output request is a side request", () => {
@@ -159,6 +190,30 @@ test("restoreOutputBudget: high-water learning + starved-budget restore (#546)",
     const responsesStarved = { max_output_tokens: 1, tools: [{ type: "function" }] } as { max_output_tokens: number };
     restoreOutputBudget(responsesStarved, s2, noopLog);
     assert.equal(responsesStarved.max_output_tokens, 49152, "responses field restored on the same field");
+});
+
+test("restoreOutputBudget: a no-tools body that resends history is a MAIN turn and gets restored (#7882)", () => {
+    // Pi's clamp decays max_output_tokens as the raw transcript nears the window.
+    // A long no-tools main turn that resends its full history then lands in the
+    // <=200 "title call" band. Before #7882 the no-tools gate in
+    // restoreOutputBudget returned early, so the budget was never restored and
+    // the turn forwarded with a tiny budget (the model could not produce useful
+    // output). Now the no-tools gate also lets through history-resend main
+    // turns, so the budget is restored like any other starved main turn.
+    const s = metaSession("hw7882");
+    // Healthy request → learns the high-water.
+    restoreOutputBudget({ max_tokens: 32768 }, s, noopLog);
+    assert.equal(s.metadata.outputBudgetHighWater, 32768);
+    // No-tools main turn with history (assistant + tool round-trip) + starved
+    // budget → restored to the high-water.
+    const noToolsHistory = { max_tokens: 16, messages: [{ role: "assistant", content: "hi" }, { role: "tool", tool_call_id: "c1", content: "ok" }] } as { max_tokens: number };
+    restoreOutputBudget(noToolsHistory, s, noopLog);
+    assert.equal(noToolsHistory.max_tokens, 32768, "no-tools history-resend main turn restored to high-water");
+    // A no-tools one-shot (NO history) with a starved budget is still a side
+    // request → NOT restored (the side gate is unchanged).
+    const noToolsOneShot = { max_tokens: 100, messages: [{ role: "user", content: "title this" }] } as { max_tokens: number };
+    restoreOutputBudget(noToolsOneShot, s, noopLog);
+    assert.equal(noToolsOneShot.max_tokens, 100, "no-tools one-shot side request NOT restored");
 });
 
 test("restoreOutputBudget: configured-output-limit floor for poisoned or missing high-water (#1665)", () => {
@@ -390,7 +445,7 @@ test("restoreOutputBudget: #3071 leaves the ceiling-known behavior unchanged (re
 });
 
 test("restoreOutputBudget: dsh-lane mid-band collapse is rescued when a ceiling is known (#3438)", () => {
-    _resetDshMidBandWarningsForTest();
+    _resetMidBandWarningsForTest();
     const lines: string[] = [];
     const log = (_lvl: string, msg: string): void => { lines.push(msg); };
     const tools = [{ type: "function", function: { name: "bash" } }];
@@ -413,7 +468,7 @@ test("restoreOutputBudget: dsh-lane mid-band collapse is rescued when a ceiling 
         assert.equal(s.metadata.outputBudgetHighWater, CEIL, "a collapsed value must NOT re-seed the high-water");
     }
     assert.ok(lines.some((l) => l.includes("output budget restored 2260 -> 393216")), "the restore is logged");
-    assert.ok(lines.some((l) => l.includes("#3438: dsh-lane mid-band collapse")), "the mid-band origin names itself in the log");
+    assert.ok(lines.some((l) => l.includes("#3438/#6955: plugin-lane mid-band collapse")), "the mid-band origin names itself in the log");
     // A mid-band value far above the starve gate is the same signature.
     const deep = { max_output_tokens: 25_484, tools, model: M };
     restoreOutputBudget(deep, s, log, CEIL, true);
@@ -436,6 +491,44 @@ test("restoreOutputBudget: dsh-lane mid-band collapse is rescued when a ceiling 
     assert.equal(starved.max_output_tokens, CEIL, "the <=200 entry point still rescues on the dsh lane");
 });
 
+test("restoreOutputBudget: pi-plugin-lane mid-band collapse is rescued when a ceiling is known (#6955)", () => {
+    _resetMidBandWarningsForTest();
+    const lines: string[] = [];
+    const log = (_lvl: string, msg: string): void => { lines.push(msg); };
+    const tools = [{ type: "function", function: { name: "bash" } }];
+    const M = "claude-opus-5-5";
+    const CEIL = 128_000;
+    // Incident replay (v0.1.215, pi plugin lane, anthropic wire): the session ran
+    // healthy at the model's declared maxTokens (128000), then pi-ai's
+    // clampMaxTokensToContext decayed the budget THROUGH the mid-band as the raw
+    // history approached the 1M window. Before #6955 every >200 value passed
+    // verbatim; the three observed collapses (441/435/271) all slipped past the
+    // <=200 starve gate, ending in thinking-only finish=max_tokens turns.
+    const s = metaSession("pi-incident");
+    const healthy = { max_tokens: CEIL, tools, model: M };
+    restoreOutputBudget(healthy, s, noopLog, CEIL, true);
+    assert.equal(healthy.max_tokens, CEIL, "at-ceiling value passes untouched");
+    assert.equal(s.metadata.outputBudgetHighWater, CEIL, "the healthy value seeds the high-water");
+    for (const v of [441, 435, 271]) {
+        const body = { max_tokens: v, tools, model: M };
+        restoreOutputBudget(body, s, log, CEIL, true);
+        assert.equal(body.max_tokens, CEIL, `${v} restored to the known ceiling (#6955)`);
+        assert.equal(s.metadata.outputBudgetHighWater, CEIL, "a collapsed value must NOT re-seed the high-water");
+    }
+    assert.ok(lines.some((l) => l.includes("output budget restored 441 -> 128000")), "the restore is logged");
+    assert.ok(lines.some((l) => l.includes("#3438/#6955: mid-band collapse")), "the mid-band origin names itself in the log");
+    // A side request (no tools) on the same lane is NEVER touched — restoring it
+    // would break its side status — and it must not seed the high-water either.
+    const side = { max_tokens: 1024, model: M };
+    restoreOutputBudget(side, s, log, CEIL, true);
+    assert.equal(side.max_tokens, 1024, "tool-less mid-band passes verbatim");
+    assert.equal(s.metadata.outputBudgetHighWater, CEIL, "the side request did not poison the high-water");
+    // Below the starve gate the pre-existing rescue entry point still applies.
+    const starved = { max_tokens: 150, tools, model: M };
+    restoreOutputBudget(starved, s, log, CEIL, true);
+    assert.equal(starved.max_tokens, CEIL, "the <=200 entry point still rescues on the pi lane");
+});
+
 test("restoreOutputBudget: non-dsh lanes keep trusting a below-ceiling budget (#3438 scope guard)", () => {
     const tools = [{ name: "t" }];
     const s = metaSession("non-dsh");
@@ -453,7 +546,7 @@ test("restoreOutputBudget: non-dsh lanes keep trusting a below-ceiling budget (#
 });
 
 test("restoreOutputBudget: dsh-lane mid-band WITHOUT a ceiling forwards verbatim and warns once per session+model (#3438)", () => {
-    _resetDshMidBandWarningsForTest();
+    _resetMidBandWarningsForTest();
     const warns: string[] = [];
     const log = (lvl: string, msg: string): void => { if (lvl === "warn") warns.push(msg); };
     const tools = [{ name: "t" }];
@@ -495,11 +588,11 @@ test("restoreOutputBudget: the <=200 starve log keeps its original wording, the 
     assert.ok(lines.some((l) => l.includes("#546: client shrank it from its raw-history estimate")), "the starve wording is byte-identical to before");
     const mid = { max_tokens: 872, tools, model: "m/x" };
     restoreOutputBudget(mid, s, log, 32_768, true);
-    assert.ok(lines.some((l) => l.includes("#3438: dsh-lane mid-band collapse")), "the mid-band restore names itself");
+    assert.ok(lines.some((l) => l.includes("#3438/#6955: plugin-lane mid-band collapse")), "the mid-band restore names itself");
 });
 
 test("restoreOutputBudget: a KNOWN ceiling with value >= ceiling is healthy — no spurious 'NO known output ceiling' warn (#4501)", () => {
-    _resetDshMidBandWarningsForTest();
+    _resetMidBandWarningsForTest();
     const warns: string[] = [];
     const log = (lvl: string, msg: string): void => { if (lvl === "warn") warns.push(msg); };
     const tools = [{ name: "t" }];
@@ -606,7 +699,7 @@ test("estimateRawBodyBreakdown: splits the same total on the top-level field (#5
     assert.ok(b.tools >= toolsMass, "tools[] mass lands in the tools bucket");
     assert.ok(b.messages >= defaultCountTokens("m".repeat(1_000)), "message text lands in the messages bucket");
     assert.ok(b.system >= defaultCountTokens("s".repeat(1_000)), "system text lands in the system bucket");
-    assert.equal(b.total, b.messages + b.tools + b.system + b.other, "buckets are exhaustive");
+    assert.equal(b.total, b.messages + b.tools + b.system + b.input + b.other, "buckets are exhaustive");
     // the #5000 shape: a body whose mass rides tools[] — the doom message must
     // be able to name THAT dimension, not "trim the oversized content".
     assert.ok(b.tools > b.messages + b.system + b.other, "tools-dominant body reports tools-dominant");
@@ -616,6 +709,92 @@ test("estimateRawBodyBreakdown: splits the same total on the top-level field (#5
     // non-object bodies bucket into other (or nothing) without throwing.
     assert.equal(estimateRawBodyBreakdown(null).total, 0, "null body");
     assert.equal(estimateRawBodyBreakdown("plain string").total, defaultCountTokens("plain string"), "bare string counts as other");
+});
+
+test("estimateRawBodyBreakdown.otherTop: names the specific top-level field carrying the 'other' mass (#6957)", () => {
+    // The #6957 shape: a body whose mass rides a top-level field OTHER than
+    // messages/tools/system (the dsh→official-DeepSeek wire put ~1.6M tokens in
+    // an unknown top-level field). otherTop must name THAT field so the doom
+    // message is actionable.
+    const body = {
+        messages: [{ role: "user", content: "m".repeat(1_000) }],
+        tools: [{ type: "function", function: { name: "t", description: "d".repeat(1_000) } }],
+        system: "s".repeat(1_000),
+        // two "other" fields: the big one must sort first.
+        reasoning_history: "r".repeat(20_000),
+        metadata: "x".repeat(2_000),
+    };
+    const b = estimateRawBodyBreakdown(body);
+    assert.ok(b.other > 0, "the two extra top-level fields land in the other bucket");
+    assert.equal(b.otherTop.length, 2, "both 'other' top-level fields are named");
+    assert.equal(b.otherTop[0].field, "reasoning_history", "the bigger field sorts first");
+    assert.equal(b.otherTop[1].field, "metadata", "the smaller field follows");
+    assert.ok(b.otherTop[0].tokens > b.otherTop[1].tokens, "sorted desc by tokens");
+    // otherTop tokens sum to the other bucket (exhaustive within 'other').
+    assert.equal(b.otherTop.reduce((s, e) => s + e.tokens, 0), b.other, "otherTop is exhaustive over the other bucket");
+    // messages/tools/system fields never leak into otherTop.
+    assert.ok(!b.otherTop.some((e) => e.field === "messages" || e.field === "tools" || e.field === "system"), "named buckets stay out of otherTop");
+    // a body with no 'other' mass has an empty otherTop.
+    const noOther = estimateRawBodyBreakdown({ messages: [{ role: "user", content: "m" }], system: "s" });
+    assert.equal(noOther.otherTop.length, 0, "no other mass ⇒ empty otherTop");
+    // a null body has an empty otherTop (no top-level object to name).
+    assert.equal(estimateRawBodyBreakdown(null).otherTop.length, 0, "null body ⇒ empty otherTop");
+});
+
+test("measuredBreakdownClause: names the oversized 'other' field in the doom message (#6957)", () => {
+    // #6957: the doom message must say WHICH top-level field carries the "other"
+    // mass, so "trim the oversized dimension" is actionable.
+    const b = estimateRawBodyBreakdown({
+        messages: [{ role: "user", content: "m".repeat(1_000) }],
+        system: "s".repeat(1_000),
+        reasoning_history: "r".repeat(20_000),
+    });
+    const clause = measuredBreakdownClause(b);
+    assert.ok(clause.includes("other ~"), "the other bucket is still reported");
+    assert.ok(clause.includes("reasoning_history"), "the oversized top-level field is named");
+    // a body with no "other" mass gets no "(other: …)" suffix.
+    const noOther = estimateRawBodyBreakdown({ messages: [{ role: "user", content: "m" }], system: "s" });
+    assert.ok(!measuredBreakdownClause(noOther).includes("(other:"), "no other mass ⇒ no field suffix");
+});
+
+test("estimateRawBodyTopKeys: names the offending top-level field when the fuse fires (#7273)", () => {
+    // The #7273 shape: a body whose mass rides a top-level field the
+    // contextView NEVER counts (not messages/tools/system) — the four-bucket
+    // clause reports it as "other", a black box. The top-key view must NAME
+    // that field so the operator can localize it without a body dump.
+    const secretMass = "x".repeat(200_000);
+    const body = {
+        system: "s".repeat(1_000),
+        tools: [{ type: "function", function: { name: "t", description: "d".repeat(4_000) } }],
+        messages: [{ role: "user", content: "m".repeat(2_000) }],
+        dshInjectedState: { blob: secretMass },
+    };
+    const keys = estimateRawBodyTopKeys(body, 0); // full per-key map
+    // sum of every key's tokens equals the plain meter exactly (same walk,
+    // same CJK meter, same NON_TEXT_BODY_KEYS exclusions).
+    assert.equal(keys.reduce((s, k) => s + k.tokens, 0), estimateRawBodyTokens(body), "sum of all key tokens equals the plain meter");
+    // the offending field is named and dominates.
+    const byKey = Object.fromEntries(keys.map((k) => [k.key, k]));
+    assert.ok(byKey.dshInjectedState, "the offending top-level key is present");
+    assert.ok(byKey.dshInjectedState.tokens >= defaultCountTokens(secretMass), "the offending key carries its own mass");
+    assert.ok(byKey.dshInjectedState.tokens > byKey.messages.tokens + byKey.system.tokens + byKey.tools.tokens, "the offending key dominates the body");
+    // default top-N (8) caps the list but still includes the dominant key.
+    const top8 = estimateRawBodyTopKeys(body);
+    assert.match(measuredTopKeysClause(top8), /dshInjectedState ~[\d,]+tok\/~[\d,]+B/, "#7273 forwarding diagnostics name the dominant field with tokens and bytes");
+    assert.ok(top8.length <= 8, "top-N caps the list");
+    assert.equal(top8[0].key, "dshInjectedState", "the dominant key is first (sorted tokens desc)");
+    // bytes track UTF-8 size.
+    assert.ok(byKey.dshInjectedState.bytes >= Buffer.byteLength(secretMass, "utf8"), "bytes track UTF-8 size");
+    // image payloads stay excluded from the top-key view too (#5932).
+    const imgKeys = estimateRawBodyTopKeys({ image_url: `data:image/png;base64,${"A".repeat(50_000)}` }, 0);
+    assert.equal(imgKeys.reduce((s, k) => s + k.tokens, 0), 0, "image_url stays excluded");
+    // non-object bodies: a single <root> key, no throw.
+    const rootKeys = estimateRawBodyTopKeys("plain string", 0);
+    assert.equal(rootKeys.length, 1, "bare string is one <root> key");
+    assert.equal(rootKeys[0].key, "<root>");
+    assert.equal(rootKeys[0].tokens, defaultCountTokens("plain string"));
+    const nullKeys = estimateRawBodyTopKeys(null, 0);
+    assert.equal(nullKeys.length, 0, "null body has no top-level keys (consistent with breakdown total 0)");
 });
 
 test("inspectContextOverflow: exceed_context_size_error pattern + (A / B > W) window parse (#554)", () => {
@@ -632,22 +811,32 @@ test("inspectContextOverflow: exceed_context_size_error pattern + (A / B > W) wi
     assert.equal(openai.window, 131_072);
 });
 
+// #7537: the sideRequestGuard call in src/server/handle.ts was removed —
+// side requests now bypass preflight by design and the upstream's real size
+// error is the authoritative verdict. The guard function itself remains
+// (exported for other call sites and for these unit tests).
 test("sideRequestGuard: raw-body fit against declared ∩ armed window minus output headroom (#554)", () => {
     const txt = "z".repeat(8000);
     const body = { model: MODEL, max_tokens: 100, stream: true, messages: [{ role: "user", content: txt }] };
-    const est = estimateRawBodyTokens(body);
+    // #7013: the guard prices the wire-format's prompt mass (PROMPT_BODY_KEYS) —
+    // model/max_tokens/stream are non-prompt config scalars, so the reference is
+    // the prompt mass, not the whole-body total.
+    const est = estimateRawBodyBreakdown(body, PROMPT_BODY_KEYS.anthropic).prompt;
     assert.ok(est > 0);
     assert.equal(sideRequestGuard(body, "anthropic", 0, undefined, undefined, 1).blocked, false, "unknown window → forward as before");
     assert.equal(sideRequestGuard(body, "anthropic", est + 1, undefined, undefined, 1).blocked, false, "fits");
     assert.equal(sideRequestGuard(body, "anthropic", Math.floor(est / 1.15), undefined, undefined, 1).blocked, true, "boundary: estimate == limit x 1.15 blocks");
-    assert.equal(sideRequestGuard(body, "anthropic", Math.floor(est / 1.10), undefined, undefined, 1).blocked, false, "within the 15% estimator tolerance → forward");
+    // #3900 reserves output headroom on every wire (anthropic included), so the
+    // declared window must also carry the max_tokens reservation for the payload
+    // to forward — same shape as the OpenAI case below.
+    assert.equal(sideRequestGuard(body, "anthropic", Math.floor(est / 1.10) + 100, undefined, undefined, 1).blocked, false, "within the 15% estimator tolerance (after the #3900 reservation) → forward");
     assert.equal(sideRequestGuard(body, "anthropic", 1_000_000, undefined, undefined, 1, Math.floor(est / 1.15)).blocked, true, "armed smaller (beyond tolerance) → blocks");
     assert.equal(sideRequestGuard(body, "anthropic", est + 1, undefined, undefined, 1, 1_000_000).blocked, false, "armed larger than declared is ignored");
     // OpenAI wire: the output budget counts against the window → headroom
     // reserved. #4205: the reservation policy is passed from the call site —
     // these rows pin the reserving direction explicitly.
     const oa = { model: MODEL, max_completion_tokens: 2_000, stream: true, messages: [{ role: "user", content: txt }] };
-    const oaEst = estimateRawBodyTokens(oa);
+    const oaEst = estimateRawBodyBreakdown(oa, PROMPT_BODY_KEYS.openai).prompt;
     const oaLimit = Math.floor(oaEst / 1.15);
     const g = sideRequestGuard(oa, "openai", oaLimit + 2_000, undefined, undefined, 1, 0, undefined, true);
     assert.equal(g.limit, oaLimit, "limit reduced by max_completion_tokens");
@@ -666,16 +855,56 @@ test("sideRequestGuard: raw-body fit against declared ∩ armed window minus out
         { type: "text", text: "z".repeat(4000) },
         { type: "image", source: { type: "base64", media_type: "image/png", data: "A".repeat(8000) } },
     ] }] };
-    const imgEst = estimateRawBodyTokens(imgBody) + Math.ceil(8000 / 4);
+    const imgEst = estimateRawBodyBreakdown(imgBody, PROMPT_BODY_KEYS.anthropic).prompt + Math.ceil(8000 / 4);
     assert.equal(sideRequestGuard(imgBody, "anthropic", Math.floor(imgEst / 1.15), undefined, undefined, 1).blocked, true, "image cost included at boundary");
     // CJK estimator bias: defaultCountTokens counts CJK per-char (~1.6x real),
     // so a CJK-heavy payload estimated at ~110% of the window must forward —
     // the upstream's real overflow 400 arms the evidence that blocks re-sends.
     const cjkBody = { model: MODEL, max_tokens: 100, stream: true, messages: [{ role: "user", content: "汉".repeat(4000) }] };
-    const cjkEst = estimateRawBodyTokens(cjkBody);
+    const cjkEst = estimateRawBodyBreakdown(cjkBody, PROMPT_BODY_KEYS.anthropic).prompt;
     assert.ok(cjkEst >= 4000, "CJK counted per-char");
     assert.equal(sideRequestGuard(cjkBody, "anthropic", Math.floor(cjkEst / 1.10), undefined, undefined, 1).blocked, false, "CJK over-estimation absorbed by tolerance");
     assert.equal(sideRequestGuard(cjkBody, "anthropic", Math.floor(cjkEst / 1.20), undefined, undefined, 1).blocked, true, "genuinely oversized CJK still blocks");
+});
+
+test("sideRequestGuard: a dual-shape body's foreign field does not false-block (#6828)", () => {
+    // The #554 guard meters the raw body before forwarding a side request.
+    // On a dual-shape body the protocol-blind walk counted the foreign
+    // conversation field too, so the compress call — the very request that
+    // would shrink the session — false-blocked at the same phantom total.
+    const cjk = "测".repeat(400_000);
+    const body = {
+        messages: [{ role: "user", content: cjk }],
+        input: [{ type: "message", role: "user", content: cjk }],
+    };
+    const limit = 600_000;
+    const guard = sideRequestGuard(body, "openai", limit);
+    assert.ok(guard.estimate < limit * 1.15, `native field alone is under the guard bar (${guard.estimate} < ${Math.round(limit * 1.15)})`);
+    assert.equal(guard.blocked, false, "the dual-shape body's foreign field must not false-block the side request");
+});
+
+test("sideRequestGuard: the honest ceiling fields (window, maxOut) name the model window and output reservation separately (#7882)", () => {
+    // Before #7882 the refusal message printed the headroom-adjusted limit as
+    // "the effective context window", so 271984 (= 272000 - 16) read as if the
+    // model window were 271,984. Now the guard returns `window` (the pre-
+    // headroom ceiling) and `maxOut` (the output reservation) so the refusal
+    // can name them separately.
+    const txt = "z".repeat(8000);
+    const body = { model: MODEL, max_tokens: 100, stream: true, messages: [{ role: "user", content: txt }] };
+    // Non-reserving route: window == model window, maxOut == 0, limit == window.
+    const g1 = sideRequestGuard(body, "anthropic", 272_000, undefined, undefined, 1, 0, undefined, false);
+    assert.equal(g1.window, 272_000, "window is the model window (non-reserving)");
+    assert.equal(g1.maxOut, 100, "maxOut is the declared output budget");
+    assert.equal(g1.limit, 272_000, "limit == window when not reserving");
+    // Reserving route: window stays the model window, limit = window - maxOut.
+    const g2 = sideRequestGuard(body, "anthropic", 272_000, undefined, undefined, 1, 0, undefined, true);
+    assert.equal(g2.window, 272_000, "window stays the model window (reserving)");
+    assert.equal(g2.maxOut, 100, "maxOut is the declared output budget");
+    assert.equal(g2.limit, 272_000 - 100, "limit = window - maxOut (reserving)");
+    // Armed limit lower than the model window: window = armed limit.
+    const g3 = sideRequestGuard(body, "anthropic", 272_000, undefined, undefined, 1, 100_000, undefined, false);
+    assert.equal(g3.window, 100_000, "window = armed limit when armed < model window");
+    assert.equal(g3.limit, 100_000, "limit == window when not reserving");
 });
 
 function okSse(inputTokens: number): string {
@@ -693,6 +922,17 @@ function mainConversation(n: number): Array<{ role: string; content: string }> {
     const msgs: Array<{ role: string; content: string }> = [];
     for (let i = 0; i < n; i++) {
         msgs.push({ role: i % 2 === 0 ? "user" : "assistant", content: `Main message ${i} ${"z".repeat(500)}` });
+    }
+    return msgs;
+}
+
+/** A large one-shot body (user-only, no history) — a genuine side request shape
+ *  that the #7882 replay veto must NOT demote to main. Used by the side-guard
+ *  e2e tests so they keep testing the side lane after the replay veto landed. */
+function sideOnlyConversation(n: number): Array<{ role: string; content: string }> {
+    const msgs: Array<{ role: string; content: string }> = [];
+    for (let i = 0; i < n; i++) {
+        msgs.push({ role: "user", content: `Side message ${i} ${"z".repeat(500)}` });
     }
     return msgs;
 }
@@ -719,7 +959,7 @@ interface Rig {
 // sonnet-4-5 → 200k) unless the operator explicitly tunes
 // compress.modelContextLimit, which outranks everything (#344). The rig exposes
 // both so tests can pin the exact window the guard sees.
-async function startRig(opts?: { modelContextLimit?: number; compressModelContextLimit?: number; store?: SessionStore; routeModels?: Record<string, { context?: number; output?: number }> }): Promise<Rig> {
+async function startRig(opts?: { modelContextLimit?: number; compressModelContextLimit?: number; store?: SessionStore; routeModels?: Record<string, { context?: number; output?: number }>; mainScript?: string }): Promise<Rig> {
     const modelContextLimit = opts?.modelContextLimit ?? 200_000;
     const rig: Rig = { proxyPort: 0, upstreamPort: 0, proxy: null as unknown as http.Server, upstream: null as unknown as http.Server, sideScript: null, lastBody: null, upstreamHits: 0, sideErrorStatus: null, sideErrorBody: null };
     const upstream = http.createServer((req, res) => {
@@ -741,7 +981,7 @@ async function startRig(opts?: { modelContextLimit?: number; compressModelContex
                 return;
             }
             res.writeHead(200, { "content-type": "text/event-stream" });
-            res.end(isSide && rig.sideScript ? rig.sideScript : okSse(isSide ? SIDE_INPUT_TOKENS : MAIN_INPUT_TOKENS));
+            res.end(isSide ? (rig.sideScript || okSse(SIDE_INPUT_TOKENS)) : (opts?.mainScript ?? okSse(MAIN_INPUT_TOKENS)));
         });
     });
     upstream.listen(0, "127.0.0.1");
@@ -761,7 +1001,7 @@ async function startRig(opts?: { modelContextLimit?: number; compressModelContex
         routes: { [`http://127.0.0.1:${upstreamPort}`]: opts?.routeModels ? { models: opts.routeModels } : {} },
         modelContextLimit,
         kernelConfig: defaultConfig(modelContextLimit),
-        compress: { injectTool: true, injectNudge: true, ...(opts?.compressModelContextLimit !== undefined ? { modelContextLimit: opts.compressModelContextLimit } : {}) },
+        compress: { injectTool: true, injectNudge: true, outputHeadroomMaxPct: opts?.outputHeadroomMaxPct, ...(opts?.compressModelContextLimit !== undefined ? { modelContextLimit: opts.compressModelContextLimit } : {}) },
         promptCache: { routing: "auto" },
         sessionHeader: "x-acp-session",
         log: false,
@@ -808,14 +1048,18 @@ test("e2e: opencode v2 title-gen is classified by intent, not token budget (#169
 
         // Repro (pre-fix behavior): WITHOUT x-bili-plugin-agent the budget heuristic
         // sees no max_tokens → defaults to 8192 → NOT a side request → treated as a
-        // main turn, so the compress philosophy prompt + render tags get injected.
+        // main turn, so its standing system slot gets filled. #4998 made the compress
+        // surface observational per request: this exact title-gen shape declares no bili
+        // tools, so the slot now carries the small tags-only prompt instead of the full
+        // standing compress prompt (the reported ~11KiB injection) — silencing a tool
+        // the one-shot title model cannot call.
         const rControl = await fetch(url, { method: "POST", headers: baseHeaders, body: JSON.stringify(titleBody) });
         assert.equal(rControl.status, 200);
         await rControl.text();
         const controlFwd = rig.lastBody as { messages?: unknown } | null;
         assert.ok(controlFwd, "control: upstream received the request");
         assert.notDeepEqual(controlFwd?.messages, titleBody.messages, "control: without the agent header the title request is misclassified as a main turn and its messages are rewritten");
-        assert.ok(JSON.stringify(controlFwd ?? {}).length > JSON.stringify(titleBody).length + 1000, "control: the compress philosophy prompt inflated the forwarded payload (the reported ~11KiB injection)");
+        assert.ok(!JSON.stringify(controlFwd ?? {}).includes("Compression Philosophy"), "control: the toolless round carries no standing compress prompt — reachability is observed per request (#4998)");
 
         // Fix: WITH x-bili-plugin-agent=title the request is a side request by
         // intent and is forwarded VERBATIM — its messages arrive byte-identical,
@@ -1129,6 +1373,80 @@ test("e2e: dsh-lane mid-band budget is restored to the declared output ceiling o
     }
 });
 
+test("e2e: Pi main budgets 441/435/271 are restored without widening other lanes (#6955)", async () => {
+    const CEIL = 128_000;
+    const rig = await startRig({ modelContextLimit: 1_000_000, compressModelContextLimit: 1_000_000, routeModels: { [MODEL]: { output: CEIL } } });
+    try {
+        const url = `http://127.0.0.1:${rig.proxyPort}/bili/http://127.0.0.1:${rig.upstreamPort}/v1/messages`;
+        const headers = {
+            "content-type": "application/json", "x-acp-session": SESSION,
+            "x-bili-plugin": "pi", "x-bili-plugin-conversation": SESSION,
+            "x-bili-plugin-purpose": "conversation",
+        };
+        const tools = [{ name: "bash", description: "run a command", input_schema: { type: "object", properties: {} } }];
+        for (const value of [CEIL, 441, 435, 271]) {
+            const response = await fetch(url, { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_tokens: value, stream: true, tools, messages: mainConversation(8) }) });
+            assert.equal(response.status, 200);
+            assert.match(await response.text(), /"text":"ok"/);
+            assert.equal(rig.lastBody?.max_tokens, CEIL, `${value} leaves the real Pi lane at the known ceiling`);
+            assert.equal(getSession(SESSION).metadata.outputBudgetHighWater, CEIL, "collapse never re-seeds the healthy high-water");
+        }
+        const auxiliary = await fetch(url, { method: "POST", headers: { ...headers, "x-bili-plugin-purpose": "title-gen" }, body: JSON.stringify({ model: MODEL, max_tokens: 441, stream: true, tools, messages: mainConversation(8) }) });
+        assert.equal(auxiliary.status, 200);
+        await auxiliary.text();
+        assert.equal(rig.lastBody?.max_tokens, 441, "explicit Pi auxiliary intent outranks tool shape and rescue");
+        assert.equal(getSession(SESSION).metadata.outputBudgetHighWater, CEIL, "auxiliary cannot poison the main high-water");
+
+        const plain = await fetch(url, { method: "POST", headers: { "content-type": "application/json", "x-acp-session": SESSION + "-plain" }, body: JSON.stringify({ model: MODEL, max_tokens: 441, stream: true, tools, messages: mainConversation(8) }) });
+        assert.equal(plain.status, 200);
+        await plain.text();
+        assert.equal(rig.lastBody?.max_tokens, 441, "plain client small-budget intent is preserved on the same declared route");
+
+        const unknown = await fetch(url, { method: "POST", headers: { ...headers, "x-acp-session": SESSION + "-unknown", "x-bili-plugin-conversation": SESSION + "-unknown" }, body: JSON.stringify({ model: "bili-unknown-6955", max_tokens: 441, stream: true, tools, messages: mainConversation(8) }) });
+        assert.equal(unknown.status, 200);
+        await unknown.text();
+        assert.equal(rig.lastBody?.max_tokens, 441, "Pi without a known output ceiling cannot infer collapse");
+    } finally {
+        await closeRig(rig);
+    }
+});
+
+test("e2e: Pi OpenAI collapse is rescued then clamped to real window headroom (#6955)", async () => {
+    const WINDOW = 131_072;
+    const model = "qwen3.8-flash-next-iq3_s";
+    const mainScript =
+        `data: ${JSON.stringify({ id: "chatcmpl-6955", object: "chat.completion.chunk", model, choices: [{ index: 0, delta: { role: "assistant", content: "6955 visible answer" }, finish_reason: null }] })}\n\n` +
+        `data: ${JSON.stringify({ id: "chatcmpl-6955", object: "chat.completion.chunk", model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 64_779, completion_tokens: 3, total_tokens: 64_782 } })}\n\n` +
+        "data: [DONE]\n\n";
+    const rig = await startRig({ modelContextLimit: WINDOW, compressModelContextLimit: WINDOW, routeModels: { [model]: { context: WINDOW, output: WINDOW } }, mainScript });
+    try {
+        const url = `http://127.0.0.1:${rig.proxyPort}/bili/http://127.0.0.1:${rig.upstreamPort}/v1/chat/completions`;
+        const headers = {
+            "content-type": "application/json", "x-acp-session": SESSION,
+            "x-bili-plugin": "pi", "x-bili-plugin-conversation": SESSION,
+            "x-bili-plugin-purpose": "conversation", "x-bili-plugin-model": model,
+            "x-bili-plugin-context": String(WINDOW), "x-bili-plugin-max-output": String(WINDOW),
+        };
+        const tools = [{ type: "function", function: { name: "bash", description: "run a command", parameters: { type: "object", properties: {} } } }];
+        const messages = mainConversation(8).map((message) => ({ ...message, content: message.content + "界".repeat(8000) }));
+        for (const field of ["max_tokens", "max_completion_tokens"] as const) {
+            for (const value of [386, 376]) {
+                const response = await fetch(url, { method: "POST", headers, body: JSON.stringify({ model, [field]: value, stream: true, tools, messages }) });
+                assert.equal(response.status, 200);
+                assert.match(await response.text(), /6955 visible answer/, "a visible OpenAI reply survives the real pipeline");
+                const outbound = rig.lastBody;
+                assert.ok(outbound);
+                const budget = outbound[field];
+                assert.ok(typeof budget === "number" && budget >= 1024, `${field}=${value} is no longer a thinking-only-sized budget`);
+                assert.ok(budget < WINDOW, "the full-window declared ceiling is still clamped downstream");
+                assert.ok(estimateRawBodyTokens(outbound) + budget <= WINDOW, "outbound estimated input plus output fits the declared window");
+            }
+        }
+    } finally {
+        await closeRig(rig);
+    }
+});
+
 test("e2e: oversized side request is blocked locally (413), never reaches the upstream (#554)", async () => {
     const rig = await startRig({ modelContextLimit: 4_000, compressModelContextLimit: 4_000 });
     try {
@@ -1136,7 +1454,8 @@ test("e2e: oversized side request is blocked locally (413), never reaches the up
         const headers: Record<string, string> = { "content-type": "application/json", "x-acp-session": SESSION };
 
         // ~40 × ~130 tokens ≈ 5k+ > 4_000 window → guaranteed upstream 400 if forwarded.
-        const r = await fetch(url, { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_tokens: 100, stream: true, messages: mainConversation(40) }) });
+        // #7882: user-only (no history) so the replay veto keeps it on the side lane.
+        const r = await fetch(url, { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_tokens: 100, stream: true, messages: sideOnlyConversation(40) }) });
         assert.equal(r.status, 413);
         const j = (await r.json()) as { error: { type: string; code: string; retryable: boolean; message: string } };
         assert.equal(j.error.type, "server_error");
@@ -1166,6 +1485,111 @@ test("e2e: oversized side request is blocked locally (413), never reaches the up
     }
 });
 
+test("e2e: Codex Guardian side guard uses matched model evidence in place of the anonymous default", async (t) => {
+    const model = "codex-auto-review";
+    const home = mkdtempSync(join(tmpdir(), "bili-guardian-window-"));
+    const previousHome = process.env.CODEX_HOME;
+    process.env.CODEX_HOME = home;
+    t.after(() => {
+        if (previousHome === undefined) delete process.env.CODEX_HOME;
+        else process.env.CODEX_HOME = previousHome;
+        rmrf(home);
+    });
+
+    const body = {
+        model,
+        input: mainConversation(1850),
+        tools: [],
+        text: { format: { type: "json_object" } },
+    };
+    const estimate = estimateRawBodyTokens(body);
+    assert.ok(estimate > 230_000 && estimate < 258_400, `incident-shaped estimate: ${estimate}`);
+    const oversized = { ...body, input: mainConversation(2600) };
+    assert.ok(estimateRawBodyTokens(oversized) > 272_000 * 1.15);
+    const headers = { "content-type": "application/json", "x-acp-session": SESSION, "user-agent": "codex_cli_rs/0.169.0" };
+    const post = (rig: Rig, request: typeof body, requestHeaders = headers) => fetch(
+        `http://127.0.0.1:${rig.proxyPort}/bili/http://127.0.0.1:${rig.upstreamPort}/v1/responses`,
+        { method: "POST", headers: requestHeaders, body: JSON.stringify(request) },
+    );
+
+    const assertBlocked = async (response: Response, limit: number) => {
+        assert.equal(response.status, 413);
+        const { error } = await response.json() as { error: { code: string; message: string } };
+        assert.equal(error.code, "side_request_payload_too_large");
+        assert.match(error.message, new RegExp(`effective context window ${limit}\\b`));
+    };
+
+    const assertGuard = async (window: number, request = body) => {
+        const rig = await startRig();
+        try {
+            const parent = getSession(SESSION);
+            parent.stats.lastInputTokens = 78_000;
+            parent.stats.requests = 10;
+            const mainBefore = JSON.stringify([parent.state, parent.stats, parent.lastMessages]);
+
+            const response = await post(rig, request);
+            assert.equal(response.status, 200, await response.text());
+            assert.equal(rig.upstreamHits, 1);
+            assert.deepEqual(rig.lastBody, request, "Guardian history and response format forwarded unchanged");
+
+            await assertBlocked(await post(rig, oversized), window);
+            assert.equal(rig.upstreamHits, 1, "oversized review never reaches the upstream");
+            assert.equal(JSON.stringify([parent.state, parent.stats, parent.lastMessages]), mainBefore);
+        } finally {
+            await closeRig(rig);
+        }
+    };
+
+    await t.test("matched bundled model", () => assertGuard(272_000));
+    writeFileSync(join(home, "models_cache.json"), JSON.stringify({ models: [{ slug: model, context_window: 272_000 }] }));
+    const withOutputBudget = { ...body, max_output_tokens: 50_000 };
+    await t.test("matched live model already reserves output", () => assertGuard(258_400, withOutputBudget));
+
+    await t.test("a lower overflow arm still reserves output", async () => {
+        const rig = await startRig();
+        try {
+            getSession(SESSION).stats.overflowArmTokens = 210_000;
+            await assertBlocked(await post(rig, withOutputBudget), 160_000);
+            assert.equal(rig.upstreamHits, 0);
+        } finally {
+            await closeRig(rig);
+        }
+    });
+
+    await t.test("anonymous model and foreign client keep the default", async () => {
+        const rig = await startRig();
+        try {
+            await assertBlocked(await post(rig, { ...body, model: "unknown-review-fixture" }), 200_000);
+            await assertBlocked(await post(rig, body, { ...headers, "user-agent": "other-client" }), 200_000);
+            assert.equal(rig.upstreamHits, 0);
+        } finally {
+            await closeRig(rig);
+        }
+    });
+
+    await t.test("explicit operator limits still govern", async () => {
+        for (const opts of [{ routeModels: { [model]: { context: 160_000 } } }, { compressModelContextLimit: 160_000 }]) {
+            const rig = await startRig(opts);
+            try {
+                await assertBlocked(await post(rig, body), 160_000);
+                assert.equal(rig.upstreamHits, 0);
+            } finally {
+                await closeRig(rig);
+            }
+        }
+    });
+
+    await t.test("explicit operator headroom still applies", async () => {
+        const rig = await startRig({ outputHeadroomMaxPct: 0.25 });
+        try {
+            await assertBlocked(await post(rig, withOutputBudget), 208_400);
+            assert.equal(rig.upstreamHits, 0);
+        } finally {
+            await closeRig(rig);
+        }
+    });
+});
+
 test("e2e: overflow 400 on a side request arms the stated window; next one is blocked locally (#554)", async () => {
     const rig = await startRig(); // 200_000 configured window
     try {
@@ -1177,7 +1601,8 @@ test("e2e: overflow 400 on a side request arms the stated window; next one is bl
         // reports in its overflow marker. #987: the marker's number is no longer
         // LEARNED, but it arms the one-shot evidence at 120k — enough for the
         // guard to block the second attempt locally.
-        const big = mainConversation(1200);
+        // #7882: user-only (no history) so the replay veto keeps it on the side lane.
+        const big = sideOnlyConversation(1200);
         rig.sideErrorStatus = 400;
         rig.sideErrorBody = JSON.stringify({ error: { message: "exceed_context_size_error (198,277 / 198,661 > 120,000)" } });
 
@@ -1258,7 +1683,8 @@ test("e2e: real usage report RETIRES the overflow arm — the blocked side reque
         // 1) ARM — same shape as the #554 arm test: ~155k payload fits the
         //    declared 200k window (first attempt forwards) but exceeds the real
         //    120,000 the upstream states in its overflow marker.
-        const big = mainConversation(1200);
+        //    #7882: user-only (no history) so the replay veto keeps it on the side lane.
+        const big = sideOnlyConversation(1200);
         rig.sideErrorStatus = 400;
         rig.sideErrorBody = JSON.stringify({ error: { message: "exceed_context_size_error (198,277 / 198,661 > 120,000)" } });
         const r1 = await fetch(url, { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_tokens: 100, stream: true, messages: big }) });
@@ -1310,7 +1736,8 @@ test("e2e: the overflow arm survives a restart round-trip; usage after reload re
         const headers: Record<string, string> = { "content-type": "application/json", "x-acp-session": SESSION };
 
         // ARM: overflow 400 → arm at the stated 120k.
-        const big = mainConversation(1200);
+        // #7882: user-only (no history) so the replay veto keeps it on the side lane.
+        const big = sideOnlyConversation(1200);
         rig.sideErrorStatus = 400;
         rig.sideErrorBody = JSON.stringify({ error: { message: "exceed_context_size_error (198,277 / 198,661 > 120,000)" } });
         const r1 = await fetch(url, { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_tokens: 100, stream: true, messages: big }) });
@@ -1440,8 +1867,187 @@ test("e2e: google-lane dsh side request resolves verbatim — no kernel state, n
 // config-gated tools (absorb/rule/retrieve custom names) stay out.
 test("#5765: BILI_TOOL_NAMES covers the kernel-fixed ACP names + block ops", async () => {
     const { BILI_TOOL_NAMES } = await import("../src/server/side-request.ts");
-    const { ACP_TOOL_NAMES, BLOCK_OP_TOOL_NAMES, ABSORB_TOOL_NAME, RULE_TOOL_NAME, RETRIEVE_TOOL_NAME } = await import("acp-kernel");
-    for (const name of [...ACP_TOOL_NAMES, ...BLOCK_OP_TOOL_NAMES, ABSORB_TOOL_NAME, RULE_TOOL_NAME, RETRIEVE_TOOL_NAME]) {
+    const { ACP_TOOL_NAMES, BLOCK_OP_TOOL_NAMES, ABSORB_TOOL_NAME, RULE_TOOL_NAME } = await import("acp-kernel");
+    for (const name of [...ACP_TOOL_NAMES, ...BLOCK_OP_TOOL_NAMES, ABSORB_TOOL_NAME, RULE_TOOL_NAME]) {
         assert.ok(BILI_TOOL_NAMES.has(name), `${name} must be bili-owned`);
+    }
+});
+
+test("#8206: side request on raw key with newer legacy fork lane skips adoption and leaves legacyForkChecked unset", async () => {
+    _resetSessionsForTest();
+    setRegistryForTest({});
+    const { anthropicToCore } = await import("acp-kernel/wire");
+    const { createSession, zeroStats } = await import("../src/session.ts");
+    const { setLogCapture } = await import("../src/logger.ts");
+    const dir = mkdtempSync(join(tmpdir(), "bili-side-8206-"));
+    const prevUnified = process.env.BILI_STORAGE_UNIFIED;
+    process.env.BILI_STORAGE_UNIFIED = "sqlite";
+    const store = new SessionStore({ dir, enabled: true, debounceMs: 0 });
+    _setStoreForTest(store);
+
+    const upstream = http.createServer((_req, res) => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+            JSON.stringify({
+                id: "msg_side_8206",
+                type: "message",
+                role: "assistant",
+                model: "claude-sonnet-4-5",
+                content: [{ type: "text", text: "ok" }],
+                stop_reason: "end_turn",
+                usage: { input_tokens: 500, output_tokens: 10 },
+            }),
+        );
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    const upstreamOrigin = `http://127.0.0.1:${upstreamPort}`;
+
+    const rawId = "side-8206-raw";
+    const laneId = `${rawId}|sub:0123456789abcdef:fedcba9876543210`;
+    const mainWire = Array.from({ length: 7 }, (_, i) => ({
+        role: (i % 2 === 0 ? "user" : "assistant") as "user" | "assistant",
+        content: `main-8206 message #${i + 1}`,
+    }));
+    const mainCore = anthropicToCore({ model: "claude-sonnet-4-5", max_tokens: 1024, messages: mainWire }).msgs;
+
+    const buildSeed = (id: string, msgs: typeof mainCore, blockCount: number, requests: number) => {
+        const s = createSession(id, { protocol: "anthropic", upstreamOrigin, label: rawId });
+        s.state = createInitialState();
+        const byRaw: Record<string, string> = {};
+        const byRef: Record<string, string> = {};
+        for (let i = 0; i < msgs.length; i++) {
+            const ref = `m${String(i + 1).padStart(5, "0")}`;
+            byRaw[msgs[i]!.id] = ref;
+            byRef[ref] = msgs[i]!.id;
+        }
+        s.state.messageRefs = { byRaw, byRef };
+        s.state.blocks = Array.from({ length: blockCount }, (_, b) => {
+            const bid = `b${b + 1}`;
+            const covered = msgs.slice(b, Math.min(b + 2, msgs.length)).map((m) => m.id);
+            s.blockContents.set(bid, { one: null, full: { text: `summary ${bid}`, count: covered.length } });
+            return {
+                blockId: bid,
+                runId: "r1",
+                tier: 1 as const,
+                summary: `summary ${bid}`,
+                directMessageIds: covered,
+                effectiveMessageIds: covered,
+                directBlockIds: [],
+                compressedTokens: 100,
+                createdAt: Date.now() - 10_000,
+                survivedCount: 0,
+                generation: "young" as const,
+                active: true,
+                expanded: false,
+            };
+        });
+        s.state.nextBlockId = blockCount + 1;
+        s.stats = { ...zeroStats(), requests, lastInputTokens: 20_000 };
+        s.lastMessages = msgs;
+        s.lastMessagesFolded = false;
+        return s;
+    };
+
+    store.flushSync(buildSeed(rawId, mainCore.slice(0, 3), 1, 5));
+    await store.waitForReplicas();
+    await new Promise((r) => setTimeout(r, 5));
+    store.flushSync(buildSeed(laneId, mainCore.slice(0, 6), 4, 25));
+    await store.waitForReplicas();
+
+    const captured: { level: string; msg: string }[] = [];
+    setLogCapture((level, msg) => captured.push({ level, msg }));
+    const proxy = await startServer({
+        port: 0,
+        host: "127.0.0.1",
+        upstream: upstreamOrigin,
+        routes: { [upstreamOrigin]: { models: { "claude-sonnet-4-5": { context: 200_000 } } } },
+        modelContextLimit: 200_000,
+        kernelConfig: defaultConfig(200_000),
+        compress: { injectTool: true, injectNudge: false },
+        promptCache: { routing: "auto" },
+        sessionHeader: "x-acp-session",
+        log: true,
+        debug: false,
+        passthrough: false,
+        autoUpdate: false,
+        autoRestartOnUpdate: false,
+        advisoryCheck: false,
+        releaseNotesCheck: false,
+        compat: { roles: {} },
+        streamErrorShape: "protocol",
+        passthroughSource: null,
+        updateTag: "latest",
+        mitm: { enabled: false, domains: [] },
+    } as ProxyOptions);
+    await once(proxy, "listening");
+    const proxyPort = (proxy.address() as { port: number }).port;
+    const headers = {
+        "content-type": "application/json",
+        "x-api-key": "test-key",
+        "anthropic-version": "2023-06-01",
+        "x-claude-code-session-id": rawId,
+    };
+
+    try {
+        // First request is a tiny-budget sidecar (sideRequestLike === true):
+        // must NOT run the legacy fork adoption check or set legacyForkChecked.
+        const rSide = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+                model: "claude-sonnet-4-5",
+                max_tokens: 100,
+                messages: [{ role: "user", content: "Generate a short title." }],
+            }),
+        });
+        assert.equal(rSide.status, 200);
+        await rSide.text();
+
+        const afterSide = peekSession(rawId);
+        assert.ok(afterSide, "raw session loaded");
+        assert.equal(afterSide.state.blocks.length, 1, "side request must not adopt the legacy lane");
+        assert.equal(afterSide.legacyForkChecked, undefined, "side request must leave legacyForkChecked unset");
+        assert.equal(
+            captured.some((l) => l.msg.includes("pre-#7525 fork lane")),
+            false,
+            "side request must not emit legacy fork adoption/warning logs",
+        );
+
+        // Next real main turn runs the check and adopts the 4-block legacy lane.
+        const rMain = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+                model: "claude-sonnet-4-5",
+                max_tokens: 1024,
+                messages: mainWire,
+            }),
+        });
+        assert.equal(rMain.status, 200);
+        await rMain.text();
+
+        const afterMain = peekSession(rawId);
+        assert.ok(afterMain);
+        assert.equal(afterMain.legacyForkChecked, true, "main turn marks legacyForkChecked");
+        assert.equal(afterMain.state.blocks.length, 4, "main turn adopts the newer continued legacy lane");
+        assert.ok(
+            captured.some((l) => l.level === "warn" && l.msg.includes("[persist] adopted orphaned pre-#7525 fork lane") && l.msg.includes(laneId)),
+            "main turn logs adoption warning",
+        );
+    } finally {
+        setLogCapture(null);
+        proxy.closeAllConnections?.();
+        upstream.closeAllConnections?.();
+        proxy.close();
+        await once(proxy, "close");
+        upstream.close();
+        await once(upstream, "close");
+        store.closeQuietly();
+        _setStoreForTest(new SessionStore({ enabled: false }));
+        if (prevUnified === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+        else process.env.BILI_STORAGE_UNIFIED = prevUnified;
+        rmrf(dir);
     }
 });

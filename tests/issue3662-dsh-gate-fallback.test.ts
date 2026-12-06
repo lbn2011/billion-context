@@ -16,7 +16,10 @@ import * as gate from "../src/agent/dsh-compaction-gate.ts";
 import { writeDshAcpPatch } from "../src/launcher.ts";
 
 const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
-const GATE_INSERT = `- insert:\n    - id: bili-native\n      name: billion-context\n    - id: bili-compaction-gate\n      name: billion-context/dsh-compaction-gate\n`;
+// #4627: the carriers target different-but-equivalent gate packages (bundle
+// subpath vs own bare package), so they cannot share one byte-exact constant.
+const BUNDLE_GATE_INSERT = `- insert:\n    - id: bili-native\n      name: billion-context\n    - id: bili-compaction-gate\n      name: billion-context/dsh-gate\n`;
+const LAUNCHER_BARE_GATE_INSERT = `- insert:\n    - id: bili-native\n      name: billion-context\n    - id: bili-compaction-gate\n      name: billion-context-dsh-gate\n`;
 
 type GateHost = {
     on?: (event: string, listener: (fiber: unknown, next: () => unknown) => unknown, options?: { global?: boolean }) => void;
@@ -48,6 +51,9 @@ function mockGateHost() {
 // #7112: the fiber is the FIRST listener argument (cordis binds no `this`);
 // the mock calls below pass it there, not as `this`.
 const PRESET_FIBER = { entry: { options: { name: "@deepseek-ai/dsh-agent-preset" } } };
+// #5245: the host-plane compaction-basic entry — its resolved config is the
+// plugin's own config, which the bundle patch replaces wholesale with {auto:false}
+const BASIC_FIBER = { entry: { options: { name: "@deepseek-ai/dsh-compaction-basic" } } };
 function presetPlugins(): Array<Record<string, unknown>> {
     return [
         { name: "@deepseek-ai/dsh-compaction-basic", config: { auto: true } },
@@ -104,6 +110,47 @@ test("#3662: bili-native absent (disabled / kill-switched) — service still pro
     }
 });
 
+test("#5245: bili-native absent — the static bundle-patch auto:false line is undone, host plane back to stock", () => {
+    try {
+        _resetDshCompactionVerdictForTest();
+        assert.ok(!isDshCompactionActive());
+        const m = mockGateHost();
+        gate.apply(m.host);
+        const mw = m.middleware() as (raw: unknown, next: () => unknown) => unknown;
+        // the bundle patch replaced the host-plane row's config wholesale with {auto:false}
+        const patched: Record<string, unknown> = { auto: false };
+        const out = mw.call(null, BASIC_FIBER, () => patched) as Record<string, unknown>;
+        assert.notEqual(out, patched, "the patched row must be rewritten, not passed through");
+        assert.deepEqual(out, { auto: true }, "host-plane auto compaction restored to stock");
+        assert.equal(patched.auto, false, "the input config must not be mutated");
+        const multi: Record<string, unknown> = { auto: false, foo: "bar" };
+        assert.deepEqual(mw.call(null, BASIC_FIBER, () => multi), { auto: true, foo: "bar" }, "other keys survive the restore");
+        // negatives: nothing to restore ⇒ identity passthrough
+        const stock: Record<string, unknown> = { auto: true };
+        assert.equal(mw.call(null, BASIC_FIBER, () => stock), stock, "already-stock row passes through verbatim");
+        const otherEntry: Record<string, unknown> = { auto: false };
+        assert.equal(mw.call(null, { entry: { options: { name: "@deepseek-ai/dsh-other" } } }, () => otherEntry), otherEntry, "only the compaction-basic entry is targeted");
+        const arr = [{ auto: false }];
+        assert.equal(mw.call(null, BASIC_FIBER, () => arr), arr, "array configs are not a compaction-basic shape");
+    } finally {
+        _resetDshCompactionVerdictForTest();
+    }
+});
+
+test("#5245: verdict active — the static line stays authoritative, host plane NOT restored", () => {
+    try {
+        _resetDshCompactionVerdictForTest();
+        declareDshCompactionActive();
+        const m = mockGateHost();
+        gate.apply(m.host);
+        const mw = m.middleware() as (raw: unknown, next: () => unknown) => unknown;
+        const patched: Record<string, unknown> = { auto: false };
+        assert.equal(mw.call(null, BASIC_FIBER, () => patched), patched, "active verdict leaves the host-plane row exactly as the patch wrote it");
+    } finally {
+        _resetDshCompactionVerdictForTest();
+    }
+});
+
 test("#3662: normal boot (verdict active) — the gate entry disables the compaction rows", () => {
     try {
         _resetDshCompactionVerdictForTest();
@@ -139,21 +186,21 @@ test("#3662: both patch carriers mount the gate entry alongside bili-native", ()
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-3662-carrier-"));
     try {
         const bundle = fs.readFileSync(path.join(TESTS_DIR, "..", "dsh.bundle.patch.yml"), "utf8").replaceAll("\r\n", "\n");
-        assert.ok(bundle.includes(GATE_INSERT), "bundle patch must insert the always-on gate entry after bili-native");
-        for (const id of ["preset-standard", "preset-ptc", "preset-minimal", "preset-cordis"]) {
-            assert.ok(bundle.includes(`- id: ${id}\n  inject: [${BILI_COMPACTION_DISABLE_SERVICE}]\n`));
-        }
+        assert.ok(bundle.includes(BUNDLE_GATE_INSERT), "bundle patch must insert the always-on gate entry after bili-native");
+        assert.ok(!bundle.includes(`inject: [${BILI_COMPACTION_DISABLE_SERVICE}]`),
+            "the bundle patch must not gate the presets on the gate service (#7111)");
         // launcher overlay, bare lane (shim resolves the subpath export)
         const file = writeDshAcpPatch(home, "billion-context");
         assert.ok(file, "writeDshAcpPatch must produce the overlay file");
         const overlay = fs.readFileSync(file, "utf8").replaceAll("\r\n", "\n");
-        assert.ok(overlay.includes(GATE_INSERT));
+        assert.ok(overlay.includes(LAUNCHER_BARE_GATE_INSERT));
         // launcher overlay, URL lane (no shim): the gate rides the same dist root
         const file2 = writeDshAcpPatch(home, "file:///does/not/matter/agent/dsh-native.js");
         assert.ok(file2);
         const overlay2 = fs.readFileSync(file2, "utf8").replaceAll("\r\n", "\n");
-        assert.match(overlay2, /^ {4}- id: bili-compaction-gate\n {6}name: file:\/\/.+dsh-compaction-gate\.js$/m);
-        assert.ok(overlay2.includes(`- id: preset-standard\n  inject: [${BILI_COMPACTION_DISABLE_SERVICE}]\n`));
+        assert.match(overlay2, /^ {4}- id: bili-compaction-gate\n {6}name: file:\/\/.+dsh-gate\/index\.js$/m);
+        assert.ok(!overlay2.includes(`inject: [${BILI_COMPACTION_DISABLE_SERVICE}]`),
+            "the URL-lane overlay must not gate the presets either (#7111)");
     } finally {
         fs.rmSync(home, { recursive: true, force: true });
         fs.rmSync(`${home}-bili`, { recursive: true, force: true });

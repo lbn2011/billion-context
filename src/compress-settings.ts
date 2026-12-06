@@ -1,12 +1,29 @@
 import { DEFAULT_ABSORB_CONFIG, DEFAULT_CCR_CONFIG, defaultPrompts, resolvePrompts, createPackResolver, builtinSource, createDirPackSource, isValidPackName, type AbsorbConfig, type Config, type CoreMessage, type CcrConfig, type Pack, type PackSurface, type Prompts } from "acp-kernel";
 import * as path from "node:path";
 import { findRoute, resolveModelEntryOnRoute, type CompressSettings, type NamedProviderRecipe, type ProviderRoutes } from "./config.js";
+import { ADAPTIVE_DEFAULT_BASE, ADAPTIVE_DEFAULT_MAX, ADAPTIVE_DEFAULT_MIN, computeAdaptiveStep } from "./nudge-adaptive.js";
 import { configDir } from "./paths.js";
 import { log as loggerLog } from "./logger.js";
 import { expandExternalSummaryChainTolerant, type ExternalSummarySettings } from "./external-summary-settings.js";
 import { shippedPacksSource } from "./chat-pack.js";
 
 export type { CompressSettings } from "./config.js";
+
+/** #1701: visibility-marker delivery mode. `stream` = dual delivery (marker
+ *  line streamed to the client AND marker messages re-injected model-side —
+ *  the historical behavior); `model-only` = model-side injection on, client
+ *  stream silent (a terminal compression failure still surfaces to the client
+ *  as one visible ❌ line); `off` = both sides suppressed (#862). */
+export type VisibilityMode = "stream" | "model-only" | "off";
+
+/** Normalize the raw `compress.visibilityMarkers` value (legacy booleans plus
+ *  the #1701 tri-state strings) into a mode. Unset and `true` map to `stream`
+ *  (the historical default); `false` maps to `off`. */
+export function resolveVisibilityMode(value: boolean | string | undefined): VisibilityMode {
+    if (value === false || value === "off") return "off";
+    if (value === "model-only") return "model-only";
+    return "stream";
+}
 
 /** Resolve a raw `contextLimit` value to an absolute token count.
  *  - `number` → used as-is (absolute window).
@@ -76,6 +93,9 @@ export function mergeCompress(
         maxContextLimit: pick("maxContextLimit"),
         emergencyThresholdPercent: pick("emergencyThresholdPercent"),
         nudgeGrowthTokens: pick("nudgeGrowthTokens"),
+        nudgeAdaptive: pick("nudgeAdaptive"),
+        nudgeGrowthMin: pick("nudgeGrowthMin"),
+        nudgeGrowthMax: pick("nudgeGrowthMax"),
         minPressureBenefitTokens: pick("minPressureBenefitTokens"),
         requireUsageSampleForPressure: pick("requireUsageSampleForPressure"),
         maxEstimateHoldRounds: pick("maxEstimateHoldRounds"),
@@ -486,4 +506,25 @@ export function resolveRequestConfig(
     const limit = resolveContextLimitValue(compress.modelContextLimit, native ?? base.modelContextLimit);
     if (!hasCompressSettings(compress) && limit === base.modelContextLimit) return base;
     return applyCompressSettings(base, limit, compress, namedProviders ?? {});
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function piProjectPacksAllowed(agent: string | undefined, trustedHeader: string | undefined): boolean {
+    if (agent !== "pi") return true;
+    return trustedHeader === "1";
+}
+
+export function applyAdaptiveNudgeStep(
+    cfg: ResolvedKernelConfig,
+    history: readonly number[],
+    s: CompressSettings,
+): ResolvedKernelConfig {
+    if (s.nudgeAdaptive !== true) return cfg;
+    const step = computeAdaptiveStep(history, {
+        base: s.nudgeGrowthTokens ?? ADAPTIVE_DEFAULT_BASE,
+        min: s.nudgeGrowthMin ?? ADAPTIVE_DEFAULT_MIN,
+        max: s.nudgeGrowthMax ?? ADAPTIVE_DEFAULT_MAX,
+    });
+    return { ...cfg, nudge: { ...cfg.nudge, growthFloor: step, growthCap: step } };
 }
