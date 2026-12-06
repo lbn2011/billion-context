@@ -1,6 +1,7 @@
 import { DEFAULT_ABSORB_CONFIG, DEFAULT_CCR_CONFIG, defaultPrompts, resolvePrompts, createPackResolver, builtinSource, createDirPackSource, isValidPackName, type AbsorbConfig, type Config, type CoreMessage, type CcrConfig, type Pack, type PackSurface, type Prompts } from "acp-kernel";
 import * as path from "node:path";
 import { findRoute, resolveModelEntryOnRoute, type CompressSettings, type NamedProviderRecipe, type ProviderRoutes } from "./config.js";
+import { ADAPTIVE_DEFAULT_BASE, ADAPTIVE_DEFAULT_MAX, ADAPTIVE_DEFAULT_MIN, computeAdaptiveStep } from "./nudge-adaptive.js";
 import { configDir } from "./paths.js";
 import { log as loggerLog } from "./logger.js";
 import { expandExternalSummaryChainTolerant, type ExternalSummarySettings } from "./external-summary-settings.js";
@@ -92,6 +93,9 @@ export function mergeCompress(
         maxContextLimit: pick("maxContextLimit"),
         emergencyThresholdPercent: pick("emergencyThresholdPercent"),
         nudgeGrowthTokens: pick("nudgeGrowthTokens"),
+        nudgeAdaptive: pick("nudgeAdaptive"),
+        nudgeGrowthMin: pick("nudgeGrowthMin"),
+        nudgeGrowthMax: pick("nudgeGrowthMax"),
         minPressureBenefitTokens: pick("minPressureBenefitTokens"),
         requireUsageSampleForPressure: pick("requireUsageSampleForPressure"),
         maxEstimateHoldRounds: pick("maxEstimateHoldRounds"),
@@ -509,4 +513,18 @@ export function resolveRequestConfig(
 export function piProjectPacksAllowed(agent: string | undefined, trustedHeader: string | undefined): boolean {
     if (agent !== "pi") return true;
     return trustedHeader === "1";
+}
+
+export function applyAdaptiveNudgeStep(
+    cfg: ResolvedKernelConfig,
+    history: readonly number[],
+    s: CompressSettings,
+): ResolvedKernelConfig {
+    if (s.nudgeAdaptive !== true) return cfg;
+    const step = computeAdaptiveStep(history, {
+        base: s.nudgeGrowthTokens ?? ADAPTIVE_DEFAULT_BASE,
+        min: s.nudgeGrowthMin ?? ADAPTIVE_DEFAULT_MIN,
+        max: s.nudgeGrowthMax ?? ADAPTIVE_DEFAULT_MAX,
+    });
+    return { ...cfg, nudge: { ...cfg.nudge, growthFloor: step, growthCap: step } };
 }

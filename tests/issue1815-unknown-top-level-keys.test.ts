@@ -115,6 +115,36 @@ test("#1815: multiple unknown keys list together; fixing some re-warns about the
     }
 });
 
+test("#1815: retained subsystem and dsh fields are recognized while unknown dsh fields still warn", () => {
+    const { captured, stop } = captureLogs();
+    const dsh = {
+        authoredCompaction: false, contextTab: false, contextTabLabel: "Context",
+        nativeCompactionModels: [{ provider: "local", model: "test-*" }],
+        autoReviewBlock: false, settingsTab: false, keepCommandCompact: true,
+    };
+    try {
+        withConfigFile(JSON.stringify({
+            providers: {}, dsh, watchdog: { intervalMs: 5000, failureLimit: 2 },
+            audit: { offline: { enabled: true } }, handoff: { reveal: false },
+            degenerateRetry: { exemptEnvelopes: ["task-notification"] },
+        }), (file) => {
+            loadRoutes();
+            assert.equal(captured.filter((entry) => entry.level === "warn").length, 0,
+                `retained fields must not warn: ${captured.map((entry) => entry.msg).join(" | ")}`);
+            fs.writeFileSync(file, JSON.stringify({ providers: {}, dsh: { ...dsh, retiredRetentionProbe: true } }));
+            loadRoutes();
+            const warnings = captured.filter((entry) => entry.level === "warn");
+            assert.equal(warnings.length, 1, "an unknown dsh field must still warn");
+            assert.ok(warnings[0].msg.includes("dsh.retiredRetentionProbe"), warnings[0].msg);
+            for (const live of Object.keys(dsh)) {
+                assert.ok(!warnings[0].msg.includes(`dsh.${live}`), `live field ${live} must not be reported removed`);
+            }
+        });
+    } finally {
+        stop();
+    }
+});
+
 test("#1815: the full documented top-level surface produces no warning (#2062)", () => {
     const { captured, stop } = captureLogs();
     try {
