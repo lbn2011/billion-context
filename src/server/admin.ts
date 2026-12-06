@@ -123,7 +123,7 @@ function isTrustedAdminOrigin(origin: string | undefined, host: string | undefin
         // rebinding attacks arrive with http/https attacker hostnames and
         // still fail the hostname check below. Any other custom scheme or a
         // different dsh-app hostname stays rejected.
-        if (parsed.protocol === "dsh-app:") {
+        if (parsed.protocol === "dsh-app:" || parsed.protocol === "dsh-desktop:") {
             return normalizeAdminHostname(parsed.hostname) === "app";
         }
         if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
@@ -1071,7 +1071,10 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         } catch {
             // fs hiccup: report the running version only, never fail the 404
         }
-        res.writeHead(404, { "content-type": "application/json" });
+        const notFoundHeaders: Record<string, string> = { "content-type": "application/json" };
+        const probeOrigin = req.headers.origin;
+        if (typeof probeOrigin === "string" && probeOrigin.length > 0) notFoundHeaders["access-control-allow-origin"] = probeOrigin;
+        res.writeHead(404, notFoundHeaders);
         res.end(JSON.stringify({ error: { type: "not_found", message: "no such management endpoint", version: VERSION, commit: BUILD_COMMIT, diskVersion, stale } }));
         return;
     }
