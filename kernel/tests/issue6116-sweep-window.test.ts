@@ -4,6 +4,7 @@ import { createCore } from "../src/compress.js";
 import { assignRefs } from "../src/refs.js";
 import { hideConsumedCompressCalls } from "../src/hide-consumed.js";
 import { createInitialState } from "../src/state.js";
+import { mergeCompressionState } from "../src/persist/state-merge.js";
 import type { CompressionState, Config, CoreMessage } from "../src/types.js";
 
 // #6116 regression: the fold-gated orphan sweep (#3769) is bounded by a WINDOW —
@@ -322,4 +323,92 @@ test("the full pipeline carries the max bound and consumes BOTH markers one-shot
   assert.deepEqual(turn.state.sweptOrphanCallIds, ["f2"], "swept id folded into the persistent set");
   assert.equal(turn.state.pendingOrphanSweepMinRef, undefined, "min marker consumed one-shot");
   assert.equal(turn.state.pendingOrphanSweepMaxRef, undefined, "max marker consumed one-shot");
+});
+
+test("standalone reload preserves the committed window through the real sweep (#6116)", () => {
+  const core = createCore();
+  const history: CoreMessage[] = [
+    ...failPair("remembered"),
+    ...failPair("legacy"),
+    msg("h1", "first detailed work item alpha content"),
+    msg("h2", "second detailed work item beta content"),
+    msg("h3", "third detailed work item gamma content"),
+    ...failPair("inside"),
+    msg("last", "latest user intent theta"),
+  ];
+  const state = createInitialState();
+  state.messageRefs = assignRefs(history, { existing: state.messageRefs, nextIndex: 1 }).map;
+  state.sweptOrphanCallIds = ["remembered"];
+  state.hiddenOrphanRefs = ["m00003", "m00004"];
+
+  const folded = core.applyCompression({
+    ranges: [{ startRef: "m00005", endRef: "m00007", summary: "fold the spent head", topic: "head" }],
+    messages: history,
+    state,
+    config: config(),
+  });
+  assert.deepEqual(folded.result.errors, []);
+  assert.ok(folded.result.blocksCreated > 0, "a real successful fold arms the window");
+  assert.equal(folded.state.pendingOrphanSweepMinRef, 5);
+  assert.equal(folded.state.pendingOrphanSweepMaxRef, 10);
+
+  const messages = [...history, ...failPair("fresh")];
+  folded.state.messageRefs = assignRefs(messages, {
+    existing: folded.state.messageRefs,
+    nextIndex: 11,
+  }).map;
+  const restored = mergeCompressionState(JSON.parse(JSON.stringify({
+    ...folded.state,
+    suppressMintingOnce: true,
+    imageShrinks: [{ ref: "m00005" }],
+    imageFullRestored: ["m00005"],
+  })));
+  assert.deepEqual(restored.sweptOrphanCallIds, ["remembered"]);
+  assert.deepEqual(restored.hiddenOrphanRefs, ["m00003", "m00004"]);
+  assert.equal(restored.pendingOrphanSweepMinRef, 5);
+  assert.equal(restored.pendingOrphanSweepMaxRef, 10, "reload does not widen to the newly allocated frontier");
+  assert.equal(restored.suppressMintingOnce, undefined, "the process-only minting arm is not restored");
+  assert.equal("imageShrinks" in restored, false, "retired image keys stay retired");
+  assert.equal("imageFullRestored" in restored, false);
+
+  const cfg = { ...config(), isCompressTool: isMcp };
+  const turn = core.processTurn({ messages, state: restored, config: cfg, tokenCount: 1000, renderTags: "none" });
+  const ids = turn.messages.map((m) => m.id);
+  for (const callId of ["remembered", "legacy", "inside"]) {
+    assert.ok(!ids.includes(`c-${callId}`) && !ids.includes(`r-${callId}`), `${callId} stays hidden after reload`);
+  }
+  assert.ok(ids.includes("c-fresh") && ids.includes("r-fresh"), "fresh above-max failure feedback remains visible");
+  assert.deepEqual(new Set(turn.state.sweptOrphanCallIds), new Set(["remembered", "inside"]));
+  assert.equal(turn.state.pendingOrphanSweepMinRef, undefined);
+  assert.equal(turn.state.pendingOrphanSweepMaxRef, undefined, "the two bounds are consumed together");
+
+  const afterRestart = mergeCompressionState(JSON.parse(JSON.stringify(turn.state)));
+  const quiet = core.processTurn({ messages, state: afterRestart, config: cfg, tokenCount: 1000, renderTags: "none" });
+  const quietIds = quiet.messages.map((m) => m.id);
+  assert.ok(!quietIds.includes("c-inside") && !quietIds.includes("r-inside"), "the swept pair stays hidden after another restart");
+  assert.ok(quietIds.includes("c-fresh") && quietIds.includes("r-fresh"), "a quiet turn does not start another sweep");
+  assert.equal(quiet.state.pendingOrphanSweepMinRef, undefined);
+  assert.equal(quiet.state.pendingOrphanSweepMaxRef, undefined);
+});
+
+test("a rejected batch neither arms nor widens the pending sweep window (#6116)", () => {
+  for (const pending of [false, true]) {
+    const { state, messages } = windowLayout();
+    if (pending) {
+      state.pendingOrphanSweepMinRef = 5;
+      state.pendingOrphanSweepMaxRef = 9;
+    }
+    const before = structuredClone(state);
+    const out = createCore().applyCompression({
+      ranges: [{ startRef: "m99998", endRef: "m99999", summary: "invalid range", topic: "invalid" }],
+      messages,
+      state,
+      config: config(),
+    });
+    assert.equal(out.result.blocksCreated, 0);
+    assert.ok(out.result.errors.length > 0, "the batch is actually rejected");
+    assert.equal(out.state.pendingOrphanSweepMinRef, before.pendingOrphanSweepMinRef);
+    assert.equal(out.state.pendingOrphanSweepMaxRef, before.pendingOrphanSweepMaxRef);
+    assert.deepEqual(state, before, "failure rollback leaves the caller's state unchanged");
+  }
 });

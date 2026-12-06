@@ -408,6 +408,9 @@ export function hideConsumedCompressCalls(
   // carrier (#1567) and are exempt from the sweep (quotesActiveBlock).
   const sweptSet = new Set(state.sweptOrphanCallIds ?? []);
   const foldMinRef = state.pendingOrphanSweepMinRef;
+  // #6116 freezes the upper frontier at fold commit, before fresh failure
+  // feedback receives refs. Legacy min-only snapshots remain unbounded.
+  const foldMaxRef = state.pendingOrphanSweepMaxRef;
   const newlySweptCallIds: string[] = [];
 
   const keepCallIds = new Set<string>();
@@ -433,7 +436,7 @@ export function hideConsumedCompressCalls(
         hide = true;
       } else if (foldMinRef !== undefined && !quotesActiveBlock(messages[i]!.text, activeRangeKeys)) {
         const num = refNum(ref);
-        if (num !== null && num >= foldMinRef) {
+        if (num !== null && num >= foldMinRef && (foldMaxRef === undefined || num <= foldMaxRef)) {
           hide = true;
           newlySweptCallIds.push(callId);
         }

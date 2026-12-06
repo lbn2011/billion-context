@@ -27,6 +27,7 @@ const FIELD_INVENTORY: FieldInventory = {
   hiddenOrphanRefs: "hiddenOrphanRefs",
   sweptOrphanCallIds: "sweptOrphanCallIds",
   pendingOrphanSweepMinRef: "pendingOrphanSweepMinRef",
+  pendingOrphanSweepMaxRef: "pendingOrphanSweepMaxRef",
   emergencyTruncateLatch: "emergencyTruncateLatch",
   refLedgerAligned: "refLedgerAligned",
   timestampsHighWaterRefSeq: "timestampsHighWaterRefSeq",
@@ -50,6 +51,7 @@ function fullyPopulated(): CompressionState {
   s.hiddenOrphanRefs = ["m00001"];
   s.sweptOrphanCallIds = ["call-1"];
   s.pendingOrphanSweepMinRef = 7;
+  s.pendingOrphanSweepMaxRef = 11;
   s.emergencyTruncateLatch = [{ ref: "m00003", text: "clipped" }];
   s.refLedgerAligned = true;
   s.timestampsHighWaterRefSeq = 0;

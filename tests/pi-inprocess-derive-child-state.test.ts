@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
-import { activeBlocks, blockById, createInitialState, type CompressionBlock, type CompressionState } from "acp-kernel";
+import { activeBlocks, blockById, createCore, createInitialState, type CompressionBlock, type CompressionState, type Config, type CoreMessage } from "acp-kernel";
 import { SessionStateStore, deriveChildState } from "../src/agent/pi-inprocess/state.js";
 import { createRuntime } from "../src/agent/pi-inprocess/runtime.js";
 
@@ -252,4 +252,125 @@ test("explicit derivation upgrades implicit header inheritance (inline sub-agent
   assert.equal(after.nudge.baselineTokens, 0, "rhythm restarted");
   assert.equal(store.getDerivedFrom(childJsonl, "child-sid")?.parentSessionId, "parent-sid");
   await rm(dir, { recursive: true, force: true });
+});
+
+test("deriveChildState does not inherit a parent's pending orphan sweep or retired image keys", () => {
+  const parent = makeParentState();
+  parent.hiddenOrphanRefs = ["m00001"];
+  parent.sweptOrphanCallIds = ["parent-failure"];
+  parent.pendingOrphanSweepMinRef = 1;
+  parent.pendingOrphanSweepMaxRef = 7;
+  const child = deriveChildState(parent);
+  for (const key of ["hiddenOrphanRefs", "sweptOrphanCallIds", "pendingOrphanSweepMinRef", "pendingOrphanSweepMaxRef"] as const) {
+    assert.equal(key in child, false, `${key} belongs to the parent, not a new child`);
+  }
+  assert.equal("imageShrinks" in child, false);
+  assert.equal("imageFullRestored" in child, false);
+  assert.deepEqual(child.messageRefs, parent.messageRefs, "ref inheritance is unchanged");
+  assert.deepEqual(child.rules, parent.rules, "rule inheritance is unchanged");
+});
+
+test("parent-header inheritance does not import a parent's pending orphan window", async () => {
+  const dir = await tempDir();
+  try {
+    const parentJsonl = path.join(dir, "parent.jsonl");
+    const childJsonl = path.join(dir, "child.jsonl");
+    await writeSessionHeader(parentJsonl);
+    await writeSessionHeader(childJsonl, { parentSession: parentJsonl });
+    const parent = makeParentState();
+    parent.hiddenOrphanRefs = ["m00001"];
+    parent.sweptOrphanCallIds = ["parent-failure"];
+    parent.pendingOrphanSweepMinRef = 1;
+    parent.pendingOrphanSweepMaxRef = 7;
+    await new SessionStateStore().save(parent, parentJsonl, "parent-sid");
+
+    const child = await new SessionStateStore().load(childJsonl, "child-sid");
+    assert.equal(child.blocks.length, 2, "existing block inheritance still works");
+    assert.equal(child.nudge.baselineTokens, 5000, "existing header rhythm inheritance is unchanged");
+    for (const key of ["hiddenOrphanRefs", "sweptOrphanCallIds", "pendingOrphanSweepMinRef", "pendingOrphanSweepMaxRef"] as const) {
+      assert.equal(key in child, false, `${key} is not widened by the same-session reload repair`);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+function orphanSweepConfig(): Config {
+  return {
+    tiers: { enabled: true, tier2Trigger: 5, tier3Trigger: 10 },
+    nudge: {
+      maxContextLimitPct: 0.55, minContextLimitPct: 0.45, frequency: 5,
+      iterationThreshold: 15, force: "soft", growthRatio: 0.05,
+      growthFloor: 6000, growthCap: 50000, minGrowthFloor: 5000,
+      minGrowthRatio: 0.45, emergencyThresholdPct: 0.98,
+    },
+    promotionThreshold: 5,
+    truncate: { threshold: 1 },
+    merge: { maxSummaryLength: 3000, minOldGenBlocks: 3 },
+    compress: { minCompressRange: 0, maxSummaryLength: 0, minSummaryLength: 0 },
+    protectedTools: [], preserveRecentMessages: 0, preserveRecentTokens: 0,
+    modelContextLimit: 100000,
+    isCompressTool: (name) => name === "compress",
+  };
+}
+
+test("same-session Pi reload retains the orphan quartet through a real one-shot sweep", async () => {
+  const dir = await tempDir();
+  try {
+    const sessionFile = path.join(dir, "session.jsonl");
+    await writeSessionHeader(sessionFile);
+    const pair = (callId: string): CoreMessage[] => [
+      { id: `c-${callId}`, role: "assistant", contentType: "tool-call", toolName: "compress", toolCallId: callId, text: "{}" },
+      { id: `r-${callId}`, role: "tool", contentType: "tool-result", toolCallId: callId, text: "nothing to compress" },
+    ];
+    const messages: CoreMessage[] = [
+      ...pair("legacy"), ...pair("remembered"), ...pair("inside"), ...pair("fresh"),
+      { id: "tail", role: "user", contentType: "text", text: "latest user intent" },
+    ];
+    const state = createInitialState();
+    messages.forEach((message, index) => {
+      const ref = `m${String(index + 1).padStart(5, "0")}`;
+      state.messageRefs.byRaw[message.id] = ref;
+      state.messageRefs.byRef[ref] = message.id;
+    });
+    state.hiddenOrphanRefs = ["m00001", "m00002"];
+    state.sweptOrphanCallIds = ["remembered"];
+    state.pendingOrphanSweepMinRef = 5;
+    state.pendingOrphanSweepMaxRef = 6;
+    state.suppressMintingOnce = true;
+    await new SessionStateStore().save(state, sessionFile, "same-session");
+
+    const store = new SessionStateStore();
+    const restored = await store.load(sessionFile, "same-session");
+    assert.deepEqual(restored.hiddenOrphanRefs, state.hiddenOrphanRefs);
+    assert.deepEqual(restored.sweptOrphanCallIds, state.sweptOrphanCallIds);
+    assert.equal(restored.pendingOrphanSweepMinRef, 5);
+    assert.equal(restored.pendingOrphanSweepMaxRef, 6, "same-session reload keeps the committed upper bound");
+    assert.equal(restored.suppressMintingOnce, undefined);
+    assert.equal("imageShrinks" in restored, false);
+    assert.equal("imageFullRestored" in restored, false);
+
+    const core = createCore();
+    const cfg = orphanSweepConfig();
+    const turn = core.processTurn({ messages, state: restored, config: cfg, tokenCount: 1000, renderTags: "none" });
+    const ids = turn.messages.map((message) => message.id);
+    for (const callId of ["legacy", "remembered", "inside"]) {
+      assert.ok(!ids.includes(`c-${callId}`) && !ids.includes(`r-${callId}`), `${callId} stays hidden through reload and sweep`);
+    }
+    assert.ok(ids.includes("c-fresh") && ids.includes("r-fresh"), "fresh above-max failure feedback survives");
+    assert.deepEqual(new Set(turn.state.sweptOrphanCallIds), new Set(["remembered", "inside"]));
+    assert.equal(turn.state.pendingOrphanSweepMinRef, undefined);
+    assert.equal(turn.state.pendingOrphanSweepMaxRef, undefined, "both markers are consumed together");
+
+    await store.save(turn.state, sessionFile, "same-session");
+    const reloaded = await new SessionStateStore().load(sessionFile, "same-session");
+    assert.equal(reloaded.pendingOrphanSweepMinRef, undefined);
+    assert.equal(reloaded.pendingOrphanSweepMaxRef, undefined);
+    const quiet = core.processTurn({ messages, state: reloaded, config: cfg, tokenCount: 1000, renderTags: "none" });
+    const quietIds = quiet.messages.map((message) => message.id);
+    assert.ok(!quietIds.includes("c-inside") && !quietIds.includes("r-inside"), "the consumed sweep stays monotonic after another reload");
+    assert.ok(quietIds.includes("c-fresh") && quietIds.includes("r-fresh"), "a quiet turn cannot sweep fresh feedback");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

@@ -983,6 +983,14 @@ export function createCore(ports: Ports = {}): CompressionCore {
           state.pendingOrphanSweepMinRef === undefined
             ? foldStartRef
             : Math.min(state.pendingOrphanSweepMinRef, foldStartRef);
+        // Freeze the frontier before the next turn allocates refs to fresh
+        // compress calls and failure feedback (#6116).
+        const frontier = highestUsedIndex(state.messageRefs);
+        if (frontier > 0) {
+          state.pendingOrphanSweepMaxRef = state.pendingOrphanSweepMaxRef === undefined
+            ? frontier
+            : Math.max(state.pendingOrphanSweepMaxRef, frontier);
+        }
       }
       // Compress succeeded: clear the growth baseline so the next turn
       // re-establishes it at the new (lower) token count. Without this the
@@ -1455,6 +1463,7 @@ const hideCompressCallsNode: PipelineNode = {
     const patch: Partial<CompressionState> = {
       hiddenOrphanRefs: hidden.hiddenOrphanRefs,
       pendingOrphanSweepMinRef: undefined,
+      pendingOrphanSweepMaxRef: undefined,
     };
     if (hidden.newlySweptCallIds.length > 0) {
       patch.sweptOrphanCallIds = [
@@ -2787,7 +2796,7 @@ function computeContextBreakdown(
   return { system, tool, summaries, code, text, total, growth };
 }
 
-function cloneState(state: CompressionState): CompressionState {
+export function cloneState(state: CompressionState): CompressionState {
   return {
     blocks: state.blocks.map((block) => ({
       ...block,
@@ -2819,6 +2828,7 @@ function cloneState(state: CompressionState): CompressionState {
       ? [...state.sweptOrphanCallIds]
       : undefined,
     pendingOrphanSweepMinRef: state.pendingOrphanSweepMinRef,
+    pendingOrphanSweepMaxRef: state.pendingOrphanSweepMaxRef,
     deadRefs: state.deadRefs ? [...state.deadRefs] : undefined,
     lastPassIds: state.lastPassIds ? [...state.lastPassIds] : undefined,
     // #4797: the one-time ledger-alignment gate must survive the fold clone

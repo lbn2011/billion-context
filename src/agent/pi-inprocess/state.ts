@@ -81,7 +81,7 @@ export class SessionStateStore {
           logWarn("state", { event: "schema-newer", file, schemaVersion: parsed.schemaVersion, known: SIDECAR_SCHEMA_VERSION });
         }
         if (parsed && Array.isArray(parsed.blocks)) {
-          state = mergeInitialState(parsed);
+          state = mergeInitialState(parsed, true);
           liveRefOrigins = parseLiveRefOrigins(parsed.liveRefOrigins);
           derivedFrom = parseDerivedFrom(parsed.derivedFrom);
           if (typeof parsed.activePack === "string" && parsed.activePack) activePack = parsed.activePack;
@@ -234,13 +234,6 @@ export function deriveChildState(parent: CompressionState): CompressionState {
     absorbed: [],
     rules: structuredClone(parent.rules ?? []),
     nextRuleId: parent.nextRuleId ?? fresh.nextRuleId,
-    // Ref space is NOT re-issued on derive (byRaw/byRef carry verbatim), so the
-    // image ledgers stay valid for inherited content: imageShrinks gates
-    // image_full for inherited shrunk refs, imageFullRestored keeps
-    // parent-restored refs at full resolution. The kernel's MUST-clear
-    // (resetImageFullState) applies only to ref-reissue resets.
-    imageFullRestored: structuredClone(parent.imageFullRestored ?? []),
-    imageShrinks: structuredClone(parent.imageShrinks ?? []),
     nextBlockId: parent.nextBlockId,
     nextRunId: parent.nextRunId,
   };
@@ -255,7 +248,7 @@ export function parseLiveRefOrigins(value: unknown): LiveRefOrigin[] {
   });
 }
 
-function mergeInitialState(parsed: CompressionState): CompressionState {
+function mergeInitialState(parsed: CompressionState, restoreOwnOrphanState = false): CompressionState {
   const fresh = createInitialState();
   return {
     blocks: parsed.blocks ?? fresh.blocks,
@@ -267,6 +260,14 @@ function mergeInitialState(parsed: CompressionState): CompressionState {
     rules: parsed.rules ?? fresh.rules,
     nextRuleId: parsed.nextRuleId ?? fresh.nextRuleId,
     ...(parsed.terminalStreak !== undefined ? { terminalStreak: parsed.terminalStreak } : {}),
+    // Only an own-sidecar reload restores this session's sweep state. The
+    // parent-header caller keeps the existing targeted inheritance policy.
+    ...(restoreOwnOrphanState ? {
+      hiddenOrphanRefs: parsed.hiddenOrphanRefs,
+      sweptOrphanCallIds: parsed.sweptOrphanCallIds,
+      pendingOrphanSweepMinRef: parsed.pendingOrphanSweepMinRef,
+      pendingOrphanSweepMaxRef: parsed.pendingOrphanSweepMaxRef,
+    } : {}),
     nextBlockId: parsed.nextBlockId ?? fresh.nextBlockId,
     nextRunId: parsed.nextRunId ?? fresh.nextRunId,
   };

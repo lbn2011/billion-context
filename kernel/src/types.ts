@@ -360,6 +360,14 @@ export interface CompressionState {
    *  Carries the position so the sweep is cache-neutral: it only removes records
    *  the fold already invalidated. Optional: absent until the first post-fix fold. */
   pendingOrphanSweepMinRef?: number;
+  /** Numeric HIGH WATER of refs allocated when a successful fold committed
+   *  (#6116). Together with pendingOrphanSweepMinRef this bounds the one-shot
+   *  sweep inclusively; later failure feedback must remain visible. Frozen
+   *  before the next processTurn allocates new refs. Multiple pending folds
+   *  accumulate the maximum frontier. Optional for pre-fix persisted states:
+   *  a legacy min-only window retains its unbounded upper end. Consumed and
+   *  cleared together with the min marker. */
+  pendingOrphanSweepMaxRef?: number;
   /** Emergency-truncation latch (#3939 ③/#3691): the clipped texts (post-clip
    *  bytes, keyed by padded ref) of messages clipped by the emergency-truncate
    *  node. The watermark decision is made ONCE — replaying these clips on every
