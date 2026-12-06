@@ -2619,7 +2619,9 @@ test("ensureProxyRunning: orphaned same-lane holder on the pinned port is reaped
                 },
                 readInstanceFile: () => (orphanAlive ? O : undefined),
                 scriptPath: FP_SCRIPT,
-                isPidAlive: (pid: number) => pid === process.pid,
+                // #7156: graceful shutdown ends the mocked predecessor's life,
+                // not only its listener; no second writer may precede its exit.
+                isPidAlive: (pid: number) => pid === process.pid && orphanAlive,
             },
         );
         assert.deepEqual(shutdownCalls, ["http://127.0.0.1:8787"], "the orphan's graceful shutdown is requested exactly once");
@@ -2638,8 +2640,9 @@ test("ensureProxyRunning: orphan reap aborts when a live owner appears before th
     try {
         // Discovery sees an orphan, but by the time the pre-shutdown re-probe
         // runs a NEW owner has registered (watchers: [424243], alive) — the
-        // candidate is no longer orphaned. No shutdown may be requested; the
-        // normal spawn ladder runs (the orphan is simply not attached).
+        // candidate is no longer orphaned. No shutdown may be requested. If its
+        // listener then closes while its pid survives, #7156 also forbids a
+        // second writer until the predecessor has actually exited.
         const O = liveRegistryInstance({ instanceId: "inst-6257-o2", origin: "http://127.0.0.1:8787", port: 8787, lane: "pi" });
         registerInstanceAndWarn(O, () => {});
         const orphanHealth = () => ({ ok: true, instanceId: "inst-6257-o2", watchdog: { armed: true, parentPid: 424242, watchers: [] } });
@@ -2647,7 +2650,9 @@ test("ensureProxyRunning: orphan reap aborts when a live owner appears before th
         const shutdownCalls: string[] = [];
         let spawnCalls = 0;
         let spawned = false;
-        const handle = await ensureProxyRunning(
+        let freshReprobes = 0;
+        let clock = 0;
+        await assert.rejects(ensureProxyRunning(
             { host: "127.0.0.1", port: 8787, passthrough: false, debug: false, lane: "pi", strictPort: true },
             {
                 spawnImpl: () => {
@@ -2656,17 +2661,17 @@ test("ensureProxyRunning: orphan reap aborts when a live owner appears before th
                     return makeFakeChild(42471);
                 },
                 fetchImpl: async () => ({ ok: true }),
-                // Discovery sees the orphan; the reap's re-probe (noReuse) sees
-                // the adopted health → abort. In the real world the holder is
-                // attachable once its live owner exists, so the spawn ladder
-                // converges through the #3654/#1903 machinery; here the child
-                // is modeled as answering health on the port once it spawns so
-                // the ladder completes.
+                // Discovery sees the orphan; the fresh pre-shutdown probe sees
+                // the live co-owner. The closed listener is not proof of pid
+                // death, so the second-writer gate must still refuse the spawn.
                 fetchHealthInfo: async (origin) =>
                     origin.endsWith(":8787") && !spawned
                         ? orphanHealth()
                         : { ok: true, pid: 42471 },
-                fetchHealthInfoNoReuse: async () => adoptedHealth(),
+                fetchHealthInfoNoReuse: async () => {
+                    freshReprobes++;
+                    return adoptedHealth();
+                },
                 requestInstanceShutdown: async (origin) => {
                     shutdownCalls.push(origin);
                     return true;
@@ -2674,11 +2679,15 @@ test("ensureProxyRunning: orphan reap aborts when a live owner appears before th
                 readInstanceFile: () => undefined,
                 scriptPath: FP_SCRIPT,
                 isPidAlive: (pid: number) => pid === process.pid || pid === 424243,
+                isConnectable: async () => false,
+                now: () => clock,
+                sleep: async (ms) => { clock += ms; },
             },
-        );
+        ), /refusing to spawn a second writer.*still draining/);
+        assert.ok(freshReprobes >= 1, "the pre-shutdown probe observes the newly registered live owner");
         assert.deepEqual(shutdownCalls, [], "no shutdown may be requested once a live owner exists");
-        assert.equal(spawnCalls, 1, "the spawn ladder runs untouched after the abort");
-        assert.equal(handle.origin, "http://127.0.0.1:8787");
+        assert.equal(spawnCalls, 0, "a surviving predecessor must not be doubled by a second writer");
+        assert.equal(spawned, false, "the refusal happens before any child spawn");
     } finally {
         unregisterInstance("inst-6257-o2");
         st.restore();
