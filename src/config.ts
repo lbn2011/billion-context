@@ -3898,8 +3898,8 @@ export function adaptiveDeadlineMs(samples: number[] | undefined, ceilingMs: num
     return Math.min(Math.max(3 * fcP95(samples), FC_ADAPTIVE_FLOOR_MS), ceilingMs);
 }
 // integration/final: restored from the merged branch that owned it.
-export const FC_BUILTIN_DEFAULT_MS = 720_000;
-export const FC_ADAPTIVE_FLOOR_MS = 120_000;
+const FC_BUILTIN_DEFAULT_MS = 720_000;
+const FC_ADAPTIVE_FLOOR_MS = 120_000;
 export const FC_ADAPTIVE_MIN_SAMPLES = 8;
 // integration/final: restored from the merged branch that owned it.
 export const FC_ADAPTIVE_WINDOW = 32;
@@ -3945,7 +3945,7 @@ export function _resetRouteRefreshTrackerForTest(): void {
     lastAppliedRouteConfigRaw = "\u0000__bili_route_refresh_forced__\u0000";
 }
 
-export interface FirstContentDeadlines {
+interface FirstContentDeadlines {
     initialMs?: number;
     gapMs?: number;
     initialSource?: "config" | "adaptive" | "builtin";
