@@ -24,11 +24,12 @@ jobs:
       BILI_MESSAGE_TIMESTAMPS: '0'
       BILI_PERF_TELEMETRY: '0'
       ACP_TEST_CLAUDE_NATIVE: '1'
-      PROBE_LOG_DIR: ${{ runner.temp }}/recovery-probes
     defaults:
       run:
         shell: bash
     steps:
+      - name: Set runtime log directory
+        run: echo "PROBE_LOG_DIR=$RUNNER_TEMP/recovery-probes" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
