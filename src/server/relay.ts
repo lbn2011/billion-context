@@ -27,7 +27,7 @@ import { resolveCompress, resolveVisibilityMode } from "../compress-settings.js"
 import { buildAbsorbSystemPrompt, buildCompressHybridSystemPrompt, buildCompressSystemPrompt, withMarkerIntegrityNote, withMcpDialectNote, withProjectAttribution, withSummaryBudgetNote } from "../compress-tool.js";
 import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
 import { joinResponsesSystemSections } from "../responses-system-sections.js";
-import { findRoute, resolveDeclaredProtocol, resolveStrictReasoningEcho, type ProxyOptions } from "../config.js";
+import { findRoute, findRouteKey, loadConfigFile, resolveDeclaredProtocol, resolveFirstContentDeadlines, resolveStrictReasoningEcho, type ProxyOptions } from "../config.js";
 import { makeContinuationRefetch } from "../degenerate-retry.js";
 import { dumpRejectedBody } from "../error-dump.js";
 import { conversationPromptSections, externalSummaryEnabled, messageTimestampSections } from "../external-summary-surface.js";
@@ -43,7 +43,7 @@ import { applyLaneCredential, laneCredential } from "../lane-credentials.js";
 import { getStore } from "../persist.js";
 import { CREDENTIAL_HEADER_RE, maskHeaderForLog, maskHeadersForLog, maskHostPortForDisplay, maskUrlForLog } from "../log-mask.js";
 import { createCommandcodeAdapter } from "../loop/adapter-commandcode.js";
-import { pickAdapter, runCompressLoop } from "../loop/index.js";
+import { pickAdapter, readFcSamples, runCompressLoop } from "../loop/index.js";
 import { ABSORB_INSTRUCTION_MARKER, containsToolCallXmlFragment } from "../loop/tag-echo-filter.js";
 import { dumpsDir } from "../paths.js";
 import { noteKnownAttachmentIds } from "../phantom-attachment.js";
@@ -2827,9 +2827,14 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             // the loop has no access to the provider route table. Same billing
             // upstream expression as outboundPayloadBreakdown.
             const loopBillingUpstream = route?.rewrittenUrl ?? (/^https?:\/\//i.test(req.url ?? "") ? req.url ?? undefined : opts.upstream);
+            const fcRouteKey = findRouteKey(opts.routes, loopBillingUpstream) ?? (() => {
+                if (!loopBillingUpstream) return "unknown";
+                try { return new URL(loopBillingUpstream).host; } catch { return loopBillingUpstream; }
+            })();
+            const firstContentDeadline = resolveFirstContentDeadlines(opts.routes, loopBillingUpstream, typeof parsedReq.model === "string" ? parsedReq.model : prepared.google?.model, loadConfigFile().network, readFcSamples(prepared.session, fcRouteKey));
             const loop = runCompressLoop(
                 responseBody,
-                { core, config, messages: prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages, compressMessages: prepared.originalMessages, session: prepared.session, reply, log: ctx.log, proxyUrl, skippedProxy, upstreamOrigin: targetOrigin, strictEchoConfigured: resolveStrictReasoningEcho(opts.routes, loopBillingUpstream, throttleModel), protocol: prepared.protocol, textProtocol, debug: opts.debug, refreshFolded, separatorSlots: () => loopSeparatorSlots, visibilityMode, dumpSse: loopDumpDir ? (name, stream) => dumpStreamToFile(stream, loopDumpDir, name) : undefined, imageLearn: { host: upstreamHost(loopBillingUpstream), fp: `${imageBillingFor(opts, loopBillingUpstream)}:${imageTokenCapFor(opts, loopBillingUpstream)}` } },
+                { core, config, messages: prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages, compressMessages: prepared.originalMessages, session: prepared.session, reply, log: ctx.log, proxyUrl, skippedProxy, upstreamOrigin: targetOrigin, strictEchoConfigured: resolveStrictReasoningEcho(opts.routes, loopBillingUpstream, throttleModel), protocol: prepared.protocol, textProtocol, debug: opts.debug, refreshFolded, separatorSlots: () => loopSeparatorSlots, visibilityMode, dumpSse: loopDumpDir ? (name, stream) => dumpStreamToFile(stream, loopDumpDir, name) : undefined, imageLearn: { host: upstreamHost(loopBillingUpstream), fp: `${imageBillingFor(opts, loopBillingUpstream)}:${imageTokenCapFor(opts, loopBillingUpstream)}` }, firstContentDeadline, fcRouteKey },
                 parsedReq,
                 // #3280: egress goes out enveloped via wireTransform, so every
                 // round-2+ response comes back enveloped too — unwrap at the loop's
