@@ -67,7 +67,6 @@ interface ClampCapture {
     capped: number;
     window: number;
     planningInput: number;
-    ledgerFloor: number;
 }
 
 /** Clamp a rebuild carrying max_tokens=REQUESTED against NATIVE_WINDOW with the

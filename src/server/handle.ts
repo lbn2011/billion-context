@@ -11,7 +11,8 @@ import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed
 import { storeUnpromptedGate } from "../unprompted-gate.js";
 import { FALLBACK_EFFECTIVE_WINDOW_FLOOR, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveDeclaredProtocol, resolveModelEntry, type ProxyOptions } from "../config.js";
 import { resolveProxyDecision } from "../upstream-proxy.js";
-import { bundledSnapshotOutputLimit, contextFromRegistry, peekRegistryContext, peekRegistryPriceProfile } from "../registry.js";
+import { bundledSnapshotOutputLimit, contextFromRegistry, peekRegistryContext, peekRegistryPriceProfile, peekRegistryPriceSourceRow } from "../registry.js";
+import { absoluteProfileFromConfig } from "./budget.js";
 import { stampBillingPrice } from "../billing.js";
 import { recordClientUa } from "../client-ua-registry.js";
 import { codexAlignedWindow, codexWindowNetsOutputHeadroom } from "../codex-models.js";
@@ -3469,17 +3470,46 @@ async function handleRequest(
                     // while every existing consumer keeps reading the profile
                     // verbatim. The flag clears with the profile.
                     const priceHost = (() => { try { return new URL(route?.rewrittenUrl ?? upstreamOrigin).host; } catch { return undefined; } })();
+                    const costRow = peekRegistryPriceSourceRow(requestModel, priceHost);
+                    const sourceStamp = costRow !== undefined
+                        ? {
+                            ...(costRow.key ? { modelKey: costRow.key } : {}),
+                            inputPerMtok: costRow.input,
+                            ...(costRow.output !== undefined ? { outputPerMtok: costRow.output } : {}),
+                            ...(costRow.cacheRead !== undefined ? { cacheReadPerMtok: costRow.cacheRead } : {}),
+                            ...(costRow.cacheWrite !== undefined ? { cacheWritePerMtok: costRow.cacheWrite } : {}),
+                        }
+                        : undefined;
                     if (cs.priceProfile !== undefined && Object.keys(cs.priceProfile).length > 0) {
-                        session.metadata.cachePriceProfile = cs.priceProfile;
-                        session.metadata.cachePriceProfileAbs = false;
+                        const cfgAbs = absoluteProfileFromConfig(cs.priceProfile);
+                        if (cfgAbs !== undefined) {
+                            session.metadata.cachePriceProfile = cfgAbs.profile;
+                            session.metadata.cachePriceProfileAbs = true;
+                            session.metadata.cachePriceSource = {
+                                kind: "config" as const,
+                                absolute: true,
+                                inputPerMtok: cfgAbs.input,
+                                ...(cfgAbs.output !== undefined ? { outputPerMtok: cfgAbs.output } : {}),
+                                ...(cfgAbs.cacheRead !== undefined ? { cacheReadPerMtok: cfgAbs.cacheRead } : {}),
+                                ...(cfgAbs.cacheWrite !== undefined ? { cacheWritePerMtok: cfgAbs.cacheWrite } : {}),
+                            };
+                        } else {
+                            session.metadata.cachePriceProfile = Object.fromEntries(
+                                Object.entries(cs.priceProfile).filter(([k]) => !k.endsWith("PerMtok")),
+                            );
+                            session.metadata.cachePriceProfileAbs = false;
+                            session.metadata.cachePriceSource = sourceStamp !== undefined ? { kind: "config" as const, ...sourceStamp } : { kind: "config" as const };
+                        }
                     } else {
                         const registryProfile = peekRegistryPriceProfile(requestModel, priceHost);
-                        if (registryProfile !== undefined) {
+                        if (registryProfile !== undefined && sourceStamp !== undefined) {
                             session.metadata.cachePriceProfile = registryProfile;
                             session.metadata.cachePriceProfileAbs = true;
+                            session.metadata.cachePriceSource = { kind: "registry" as const, ...sourceStamp };
                         } else {
                             delete session.metadata.cachePriceProfile;
                             delete session.metadata.cachePriceProfileAbs;
+                            delete session.metadata.cachePriceSource;
                         }
                     }
                     // #4899: stamp the billing price for this request's model

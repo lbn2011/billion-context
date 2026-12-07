@@ -1,42 +1,8 @@
-// #5596: the dsh ledger floor plans the output clamp on an over-counting,
-// stale-by-construction proxy — two independent distortions compounded.
-//
-// Field shape (proxy 0.0.7827-pr.5469, dsh lane, 256K window): dsh native
-// compaction replay refused (~866KB envelope) → metadata
-// dshCompactionRefusedBytes → floor = 866760/4 = 216690 tokens while dsh's
-// OWN meter read ~184K (bytes/4 over-counts by ~18%). The requested output
-// (128384 = the dsh profile's 50%-of-window default) crosses the #3384
-// giant line (>= 25% of the window), so the floor drove planning every
-// turn; on top of the already-over-counting proxy the #5278 ×1.12 safe pass
-// ran, plus the 5% margin on the inflated value — ≈1.36× total — and the
-// clamp slammed into the 4096 capability-floor plateau
-// (cap floor(256000 - 242693 - 12135) = 1172, floored at 4096). Every
-// answer on that lane left with a 4096-token budget; two real answers got
-// cut off mid-work. The session lane of the same case (floor 164287) was
-// lighter but still clamped (62797 instead of the raw formula's 83498).
-//
-// Fix A1 (budget.ts): when the floor IS the planning basis (the #3384 gate
-// fired AND it is strictly above the folded estimate) it is a high-water
-// BYTES proxy, not a low-biased local estimate — the #5278 safe pass would
-// double-count it, so skip it and judge raw. Gate OFF, the floor never
-// plans: the est-driven path keeps the safe pass byte-identical (a sticky
-// floor above the est must not strip #5278's under-estimator protection).
-//
-// Fix A2 (handle.ts): an AUTHORED checkpoint landing resets dsh's raw
-// ledger (#3723), so the refused-replay high-water no longer bounds any
-// future raw scale — the guard deletes the key on the authored path
-// instead of recording it. The floor stays sticky-while-refused for the
-// #2490 kill chain (refused checkpoints never land, the ledger only grows);
-// only a landed checkpoint or session eviction ends a floor early.
-//
-// What stays byte-identical (pinned elsewhere, re-pinned where a value
-// flows through the new flag path): the #2490/#3384 pinned ledger shapes
-// (5909, 55000), the #3071 capability floor, the doomed-probe surrender
-// (cap < OUTPUT_CLAMP_FLOOR), the refusal-side high-water recording
-// (tests/issue2490-ledger-floor-doomed-probe.test.ts e2e, tests/issue3384-
-// ledger-floor-starvation.test.ts e2e), and every non-floor lane
-// (dshCompactionRefusedBytes is written only by the dsh guard — other
-// lanes see floor 0, flag false, the legacy two-pass).
+// #5596: refused replay bytes are a diagnostic watermark, never an output
+// planning input. The earlier raw-floor calibration proposal is retired by
+// 3aa04c984b3295681c5abc153d368d4ee2f50eeb. Keep the incident shapes pinned
+// against measured input, including the #5278 safe pass, #3071 capability
+// floor, near-wall surrender, and refusal/authored watermark lifecycle.
 import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
@@ -55,7 +21,7 @@ import { DSH_COMPACTION_INSTRUCTION_PREFIX } from "../src/server/dsh-compaction-
 import { BILI_SNAPSHOT_TAG_PREFIX } from "../src/server/dsh-authored-compaction.ts";
 
 // ---------------------------------------------------------------------------
-// Unit: clampOutgoingOutput through the new flag path.
+// Unit: measured-input planning after the refused-floor retirement.
 
 type CtxArgs = Parameters<typeof clampOutgoingOutput>[2];
 
@@ -74,102 +40,69 @@ const ctxOf = (over: Partial<CtxArgs>): CtxArgs => ({
 const clampLog = (lines: string[]): ((level: string, msg: string) => void) =>
     (level, msg) => { if (level === "info" || level === "warn") lines.push(msg); };
 
-test("A1: the #5596 field sub-lane — floor-driven planning skips the #5278 inflation (28475, not the 4096 plateau)", () => {
+test("A1 #5596: measured 184K input gets 39614 instead of the refused-floor plateau", () => {
     const lines: string[] = [];
     const rebuilt: Record<string, unknown> = { max_tokens: 128_384 };
-    // 128384 >= 0.25 * 256000 → the #3384 giant ground engages the floor
-    // (folded est 30K << floor 216690 → the floor IS the planning basis).
-    clampOutgoingOutput(rebuilt, "max_tokens", ctxOf({ ledgerFloorTokens: 216_690 }), "s-5596-a", clampLog(lines));
-    // Raw formula: 256000 - 216690 - ceil(216690 * 0.05) = 256000 - 216690 - 10835 = 28475.
-    // Pre-fix the safe pass inflated to ceil(216690*1.12) = 242693 → cap 1172
-    // → clamped to the 4096 capability floor — the field lane's starvation.
-    assert.equal(rebuilt.max_tokens, 28_475, "raw formula on the over-counting proxy; pre-fix this was 4096");
-    assert.match(lines[0] ?? "", /planning floor 216690 from the refused dsh compaction replay \(#2490\)/);
+    clampOutgoingOutput(rebuilt, "max_tokens", ctxOf({ lastInputTokens: 184_000 }), "s-5596-a", clampLog(lines));
+    assert.equal(rebuilt.max_tokens, 39_614, "safe input 206080 plus margin 10304 leaves 39614");
+    assert.match(lines[0] ?? "", /input~184000/);
 });
 
-test("A1: the #5596 field session lane — 83498 (pre-fix 62797)", () => {
+test("A1 #5596: healthy measured 100K input keeps the full 128384", () => {
     const lines: string[] = [];
     const rebuilt: Record<string, unknown> = { max_tokens: 128_384 };
-    clampOutgoingOutput(rebuilt, "max_tokens", ctxOf({ ledgerFloorTokens: 164_287 }), "s-5596-b", clampLog(lines));
-    // Raw: 256000 - 164287 - ceil(164287 * 0.05) = 256000 - 164287 - 8215 = 83498.
-    // Pre-fix: safe est ceil(164287*1.12) = 184002, margin 9201 → cap 62797.
-    assert.equal(rebuilt.max_tokens, 83_498, "raw formula; pre-fix this was 62797");
-});
-
-test("A1: est-driven planning keeps the #5278 safe pass byte-identical", () => {
-    const lines: string[] = [];
-    const rebuilt: Record<string, unknown> = { max_tokens: 384_000 };
-    // Folded usage 700K against a 1M window, no floor: the safe pass must
-    // still apply (it corrects a LOW-biased local estimator).
-    clampOutgoingOutput(rebuilt, "max_tokens", ctxOf({ lastInputTokens: 700_000, nativeWindow: 1_000_000, headroomWindow: 1_000_000, ledgerFloorTokens: 0 }), "s-5596-c", clampLog(lines));
-    // Safe: est 700000 + a ~0.4-token local residue (the estimator's
-    // fractional delta, cf. #3384's 89699.41) → ceil(*1.12) = 784001,
-    // margin 39201 → cap 1000000 - 784001 - 39201 = 176798. The raw no-
-    // inflation path would give ~265000 — the difference IS the #5278
-    // inflation, which must survive here.
-    assert.equal(rebuilt.max_tokens, 176_798, "#5278 safe pass intact on est-driven planning");
-});
-
-test("A1: the #3384 pinned shape stays 5909 through the flag path (raw and flag paths agree)", () => {
-    const lines: string[] = [];
-    const rebuilt: Record<string, unknown> = { max_tokens: 384_000 };
-    clampOutgoingOutput(rebuilt, "max_tokens", ctxOf({ lastInputTokens: 89_699, nativeWindow: 1_000_000, headroomWindow: 1_000_000, ledgerFloorTokens: 946_753 }), "s-5596-d", clampLog(lines));
-    // 946753 > 89699 → flag on → raw: 1000000 - 946753 - 47338 = 5909 —
-    // the exact pre-fix value (the pre-fix safe path surrendered to the raw
-    // fallback on this shape, so both paths agree).
-    assert.equal(rebuilt.max_tokens, 5_909, "#3384 pinned value preserved (re-pinned: tests/issue3384-ledger-floor-starvation.test.ts)");
-});
-
-test("A1: boundary — est equal to the floor still takes the safe pass (#3071 plateau territory)", () => {
-    const lines: string[] = [];
-    const rebuilt: Record<string, unknown> = { max_tokens: 128_384 };
-    // floorDrives is strict (>): at equality the planning basis reads as the
-    // folded estimate and the safe pass applies — the 4096 result is the
-    // #3071 capability-floor behavior, unchanged by this fix.
-    clampOutgoingOutput(rebuilt, "max_tokens", ctxOf({ lastInputTokens: 216_690, ledgerFloorTokens: 216_690 }), "s-5596-e", clampLog(lines));
-    // Safe: est 242693 → cap 1172 → floored at 4096.
-    assert.equal(rebuilt.max_tokens, 4_096, "equality boundary keeps the legacy safe path");
-});
-
-test("A1: gate off + sticky floor above the est — the est-driven path keeps the #5278 safe pass", () => {
-    const lines: string[] = [];
-    const rebuilt: Record<string, unknown> = { max_tokens: 20_000 };
-    // est 70K < headroom 75K (viewAtEnforcedTarget off) and raw 20K < 25K
-    // (giant off): the #3384 gate is OFF, so the sticky floor 82.5K must not
-    // plan this turn — and must not strip the #5278 safe pass from the
-    // est-driven clamp either. The pre-review flag (bare floor > est) took
-    // the raw path here: cap 100000-70000.4-3501=26498 >= 20000 → no clamp
-    // at all, re-exposing the #5278 under-estimator hole in the firing band.
-    clampOutgoingOutput(rebuilt, "max_tokens", ctxOf({ lastInputTokens: 70_000, nativeWindow: 100_000, headroomWindow: 75_000, ledgerFloorTokens: 82_500 }), "s-5596-g", clampLog(lines));
-    // Safe: est 70000 + a ~0.4-token local residue (the estimator's
-    // fractional delta, cf. test s-5596-c) → ceil(*1.12) = 78401,
-    // margin 3921 → cap 100000 - 78401 - 3921 = 17678. The raw no-
-    // inflation path would give cap 26498 >= 20000 → NO clamp at all —
-    // the difference IS the #5278 inflation, which must survive here.
-    assert.equal(rebuilt.max_tokens, 17_678, "#5278 safe pass intact on the est-driven path even with a sticky floor above the est");
-});
-
-test("A1: the doomed-probe surrender survives on the flag path (cap below the floor → no clamp)", () => {
-    const lines: string[] = [];
-    const rebuilt: Record<string, unknown> = { max_tokens: 128_384 };
-    // Floor 254000 against a 256K window: the host's own counter is at the
-    // wall — no output budget recovers the session; preflight owns it.
-    clampOutgoingOutput(rebuilt, "max_tokens", ctxOf({ ledgerFloorTokens: 254_000 }), "s-5596-f", clampLog(lines));
-    assert.equal(rebuilt.max_tokens, 128_384, "cap below OUTPUT_CLAMP_FLOOR → surrender, no clamp (the #2490 pin)");
+    clampOutgoingOutput(rebuilt, "max_tokens", ctxOf({ lastInputTokens: 100_000 }), "s-5596-b", clampLog(lines));
+    assert.equal(rebuilt.max_tokens, 128_384, "refused bytes cannot reduce a healthy measured-input budget");
     assert.equal(lines.length, 0);
 });
 
-test("A1: dshLedgerFloorTokens — a cleared key reads 0 (the A2 end state)", () => {
-    assert.equal(dshLedgerFloorTokens({}), 0, "deleted key → no floor");
-    assert.equal(dshLedgerFloorTokens({ dshCompactionRefusedBytes: 866_760 }), 216_690, "recorded high-water → floor");
+test("A1: measured-input planning keeps the #5278 safe pass byte-identical", () => {
+    const lines: string[] = [];
+    const rebuilt: Record<string, unknown> = { max_tokens: 384_000 };
+    clampOutgoingOutput(rebuilt, "max_tokens", ctxOf({ lastInputTokens: 700_000, nativeWindow: 1_000_000, headroomWindow: 1_000_000 }), "s-5596-c", clampLog(lines));
+    assert.equal(rebuilt.max_tokens, 176_798, "#5278 safe pass intact on measured-input planning");
+});
+
+test("A1 #5596: the healthy #3384 giant-request shape keeps 384000", () => {
+    const lines: string[] = [];
+    const rebuilt: Record<string, unknown> = { max_tokens: 384_000 };
+    clampOutgoingOutput(rebuilt, "max_tokens", ctxOf({ lastInputTokens: 89_699, nativeWindow: 1_000_000, headroomWindow: 1_000_000 }), "s-5596-d", clampLog(lines));
+    assert.equal(rebuilt.max_tokens, 384_000, "the retired 25% request gate cannot activate refused-byte planning");
+    assert.equal(lines.length, 0);
+});
+
+test("A1: measured near-wall input still reaches the #3071 capability floor", () => {
+    const lines: string[] = [];
+    const rebuilt: Record<string, unknown> = { max_tokens: 128_384 };
+    clampOutgoingOutput(rebuilt, "max_tokens", ctxOf({ lastInputTokens: 216_690 }), "s-5596-e", clampLog(lines));
+    assert.equal(rebuilt.max_tokens, 4_096, "measured safe input 242693 leaves cap 1172, raised to 4096");
+});
+
+test("A1: the #5278 safe pass survives below the former giant-request gate", () => {
+    const lines: string[] = [];
+    const rebuilt: Record<string, unknown> = { max_tokens: 20_000 };
+    clampOutgoingOutput(rebuilt, "max_tokens", ctxOf({ lastInputTokens: 70_000, nativeWindow: 100_000, headroomWindow: 75_000 }), "s-5596-g", clampLog(lines));
+    assert.equal(rebuilt.max_tokens, 17_678, "safe input 78401 plus margin 3921 leaves 17678");
+});
+
+test("A1: measured input beyond the wall preserves the sub-floor surrender", () => {
+    const lines: string[] = [];
+    const rebuilt: Record<string, unknown> = { max_tokens: 128_384 };
+    clampOutgoingOutput(rebuilt, "max_tokens", ctxOf({ lastInputTokens: 254_000 }), "s-5596-f", clampLog(lines));
+    assert.equal(rebuilt.max_tokens, 128_384, "cap below OUTPUT_CLAMP_FLOOR leaves per-request defenses to handle overflow");
+    assert.equal(lines.length, 0);
+});
+
+test("A1: dshLedgerFloorTokens reads the diagnostic watermark and a cleared key", () => {
+    assert.equal(dshLedgerFloorTokens({}), 0, "deleted key has no watermark");
+    assert.equal(dshLedgerFloorTokens({ dshCompactionRefusedBytes: 866_760 }), 216_690, "recorded high-water remains observable");
 });
 
 // ---------------------------------------------------------------------------
 // E2E: the field shape end-to-end (100K window, openai wire).
 //
-// Filler 330_000 chars → envelope ~330.1KB → floor ~82.5K = 82.5% of the
-// 100K window — exactly the field band where the pre-fix safe path lands in
-// [1024, 4096) (the plateau) while the raw formula leaves real budget.
+// Filler 330_000 chars creates a refusal watermark around 82.5K tokens.
+// The next short request must retain its full budget despite that watermark.
 
 const E2E_WINDOW = 100_000;
 const GIANT = 25_000; // 25% of the window — the #3384 giant line (inclusive)
@@ -315,7 +248,7 @@ function compactionEnvelope(filler: string): string {
     });
 }
 
-test("e2e A1: a refused envelope's floor plans the next giant turn with the raw formula — out of the 4096 plateau", async () => {
+test("e2e A1 #5596: a refused envelope records a watermark without shrinking the next giant turn", async () => {
     await withHarness(async (h) => {
         const envelope = compactionEnvelope("x".repeat(330_000));
         const r = await postRaw(h, "s-5596-r", envelope);
@@ -327,11 +260,9 @@ test("e2e A1: a refused envelope's floor plans the next giant turn with the raw 
         // Giant normal turn (25% of the window — the #3384 giant line):
         const g = await turn(h, "s-5596-r", [{ role: "user", content: "hello" }], { max_tokens: GIANT });
         assert.equal(g.status, 200, g.body);
-        const margin = Math.max(2_048, Math.ceil(floor * 0.05));
-        const expected = Math.max(E2E_WINDOW - floor - margin, Math.min(4_096, E2E_WINDOW - floor));
-        assert.ok(expected > 4_096, `test band check: the raw formula must leave the plateau (got ${expected})`);
-        assert.equal(h.calls[h.calls.length - 1].maxTokens, expected,
-            `raw-formula clamp ${expected} (pre-fix the #5278 safe pass landed the clamp in [1024, 4096) → the 4096 field plateau)`);
+        assert.ok(floor > E2E_WINDOW * 0.75 && floor < E2E_WINDOW, "watermark remains in the discriminating near-wall band");
+        assert.equal(h.calls[h.calls.length - 1].maxTokens, GIANT, "measured short input retains the full requested budget");
+        assert.equal(dshLedgerFloorTokens(s.metadata), floor, "normal planning preserves the diagnostic refusal watermark");
     });
 });
 

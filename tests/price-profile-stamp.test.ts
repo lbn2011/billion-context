@@ -126,6 +126,54 @@ function optsFor(upstreamPort: number, withPriceProfile: boolean, priceProfile: 
     };
 }
 
+for (const scenario of [
+    {
+        name: "explicit zero rates retain absolute provenance",
+        configured: { inputPerMtok: 1, cacheReadPerMtok: 0, outputPerMtok: 0 },
+        expectedProfile: { w: 1, r: 0, q: 0 },
+        expectedAbsolute: true,
+        expectedSource: { kind: "config", absolute: true, inputPerMtok: 1, outputPerMtok: 0, cacheReadPerMtok: 0 },
+    },
+    {
+        name: "all-zero rates remain explicitly free",
+        configured: { inputPerMtok: 0, cacheReadPerMtok: 0, outputPerMtok: 0 },
+        expectedProfile: { w: 0, r: 0, q: 0 },
+        expectedAbsolute: true,
+        expectedSource: { kind: "config", absolute: true, inputPerMtok: 0, outputPerMtok: 0, cacheReadPerMtok: 0 },
+    },
+    {
+        name: "incomplete absolute rates retain honest ratio mode",
+        configured: { inputPerMtok: 1, outputPerMtok: 15, q: 2 },
+        expectedProfile: { q: 2 },
+        expectedAbsolute: false,
+        expectedSource: { kind: "config" },
+    },
+]) {
+    test(`priceProfile stamp: ${scenario.name}`, async () => withFixtureResources(async (own, request) => {
+        _setStoreForTest(new SessionStore({ enabled: false }));
+        setRegistryForTest({});
+        _resetPluginStateForTest();
+        _resetSessionsForTest();
+        const upstream = await anthropicUpstream(own);
+        const proxy = own(await startServer(optsFor(upstream.port, true, scenario.configured)));
+        await once(proxy, "listening");
+        const address = proxy.address();
+        assert.ok(address && typeof address !== "string");
+        const response = await request(`http://127.0.0.1:${address.port}/bili/http://127.0.0.1:${upstream.port}/v1/messages`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-api-key": "test", "x-acp-session": "absolute-zero-price" },
+            body: JSON.stringify({ model: "claude-test", max_tokens: 1024, messages: [{ role: "user", content: "hello" }] }),
+        });
+        assert.equal(response.status, 200);
+        await response.text();
+        const session = listSessions().find((value) => value.metadata.cachePriceProfile !== undefined);
+        assert.ok(session, "the actual prepare path stamped a session");
+        assert.deepEqual(session.metadata.cachePriceProfile, scenario.expectedProfile);
+        assert.equal(session.metadata.cachePriceProfileAbs, scenario.expectedAbsolute);
+        assert.deepEqual(session.metadata.cachePriceSource, scenario.expectedSource);
+    }));
+}
+
 test("priceProfile stamp: provider-level priceProfile stamps session.metadata; a later unstamped lane clears it (#1279)", async () => withFixtureResources(async (own, request) => {
     _setStoreForTest(new SessionStore({ enabled: false }));
     setRegistryForTest({});

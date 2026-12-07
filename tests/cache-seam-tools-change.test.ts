@@ -9,6 +9,17 @@
 // reordered. Stable tools, a missing capture on either side, and no-tools lanes
 // keep the legacy arms untouched (fail soft, like the message ladder).
 import { test } from "node:test";
+import http from "node:http";
+import { once } from "node:events";
+import { createCore, createInitialState, defaultConfig } from "acp-kernel";
+import { startServer } from "../src/server.ts";
+import type { ProxyOptions } from "../src/config.ts";
+import { SessionStore, _setStoreForTest } from "../src/persist.ts";
+import { _setForTest as setRegistryForTest } from "../src/registry.ts";
+import { _resetSessionsForTest, listSessions } from "../src/session.ts";
+import { runCompressLoop, createResponsesAdapter } from "../src/loop/index.ts";
+import { buildCompressSystemPrompt } from "../src/compress-tool.ts";
+import { lastForwardedBody } from "../src/cache-ledger.ts";
 import assert from "node:assert/strict";
 import { noteForwardedBody, noteInboundMessages, settleUsageReport, getCacheLedger, buildSessionCacheReport, handleAcpCache, toolsArrayFps } from "../src/cache-ledger.ts";
 import type { CoreMessage } from "acp-kernel";
@@ -165,3 +176,93 @@ test("delta classifies removed / redefined / reordered entries by name", () => {
     assert.equal(d3.moved, 2);
     assert.match(d3.summary, /reordered/);
 });
+
+for (const withTools of [true, false]) {
+    test(`#5466 production relay captures final tools (${withTools ? "present" : "absent"})`, async () => {
+        _setStoreForTest(new SessionStore({ enabled: false }));
+        _resetSessionsForTest();
+        setRegistryForTest({});
+        const snapshots: Record<string, unknown>[] = [];
+        const upstream = http.createServer((req, res) => {
+            const chunks: Buffer[] = [];
+            req.on("data", (chunk: Buffer) => chunks.push(chunk));
+            req.on("end", () => {
+                snapshots.push(JSON.parse(Buffer.concat(chunks).toString()));
+                res.writeHead(200, { "content-type": "text/event-stream" });
+                const event = (type: string, data: unknown) => `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
+                res.end(event("message_start", { type: "message_start", message: { id: "tool-capture", role: "assistant", content: [], usage: { input_tokens: 1000 } } })
+                    + event("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })
+                    + event("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Hello." } })
+                    + event("content_block_stop", { type: "content_block_stop", index: 0 })
+                    + event("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } })
+                    + event("message_stop", { type: "message_stop" }));
+            });
+        });
+        upstream.listen(0, "127.0.0.1");
+        await once(upstream, "listening");
+        const upstreamPort = (upstream.address() as { port: number }).port;
+        let proxy: http.Server | undefined;
+        try {
+            proxy = await startServer({
+                port: 0, host: "127.0.0.1", upstream: "http://127.0.0.1",
+                routes: { [`http://127.0.0.1:${upstreamPort}`]: { models: { "claude-test": { context: 100_000 } } } },
+                modelContextLimit: 100_000, kernelConfig: defaultConfig(100_000),
+                compress: { injectTool: false, injectNudge: false }, promptCache: { routing: "auto" },
+                sessionHeader: "x-acp-session", log: false, debug: false, passthrough: false,
+                passthroughSource: null, autoUpdate: false, autoRestartOnUpdate: false, updateTag: "latest",
+                advisoryCheck: false, releaseNotesCheck: false, compat: { roles: {} },
+                streamErrorShape: "protocol", mitm: { enabled: false, domains: [] },
+            } as ProxyOptions);
+            await once(proxy, "listening");
+            const response = await fetch(`http://127.0.0.1:${(proxy.address() as { port: number }).port}/bili/http://127.0.0.1:${upstreamPort}/v1/messages`, {
+                method: "POST", headers: { "content-type": "application/json", "x-api-key": "test", "x-acp-session": `tools-relay-${withTools}`, "x-bili-plugin": "test-agent" },
+                body: JSON.stringify({ model: "claude-test", stream: true, max_tokens: 1024, messages: [{ role: "user", content: "hello" }], ...(withTools ? { tools: [A, B] } : {}) }),
+            });
+            const responseText = await response.text();
+            assert.equal(response.status, 200, responseText);
+            assert.equal(snapshots.length, 1, "one actual upstream send");
+            const session = listSessions()[0];
+            assert.ok(session, "actual proxy session exists");
+            const settled = session.transient?.settledBody;
+            assert.ok(settled, "actual relay response settled its outbound capture");
+            assert.deepEqual(settled.tools, toolsArrayFps(snapshots[0]), "capture fingerprints the body received by upstream");
+            assert.deepEqual(settled.tools?.map((tool) => tool.name), withTools ? [A.name, B.name] : undefined);
+        } finally {
+            if (proxy) { proxy.close(); proxy.closeAllConnections(); await once(proxy, "close"); }
+            upstream.close(); upstream.closeAllConnections(); await once(upstream, "close");
+        }
+    });
+
+    test(`#5466 production loop captures rebuilt tools (${withTools ? "present" : "absent"})`, async () => {
+        const session = makeSession();
+        Object.assign(session, { state: createInitialState(), meta: {}, pendingRetrievals: [], blockContents: new Map() });
+        const event = (type: string, data: unknown) => `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
+        const complete = event("response.completed", { response: { id: "done", status: "completed", output: [], usage: { input_tokens: 1000, output_tokens: 1, total_tokens: 1001 } } });
+        const call = { type: "function_call", id: "fc_cache", call_id: "cache", name: "acp_cache", arguments: "{}" };
+        const first = event("response.output_item.added", { item: call, output_index: 0 })
+            + event("response.output_item.done", { item: call, output_index: 0 }) + complete;
+        const originalFetch = globalThis.fetch;
+        const sent: Record<string, unknown>[] = [];
+        const pending: ReturnType<typeof lastForwardedBody>[] = [];
+        try {
+            globalThis.fetch = async (_url, options) => {
+                sent.push(JSON.parse(String(options?.body)));
+                pending.push(lastForwardedBody(session));
+                return new Response(complete, { headers: { "content-type": "text/event-stream" } });
+            };
+            const body = { model: "gpt-resp", stream: true, input: [], ...(withTools ? { tools: [{ type: "function", name: "read_file", parameters: { type: "object" } }] } : {}) };
+            const context = { core: createCore(), config: defaultConfig(200_000), messages: [], session, log: () => {}, protocol: "responses" as const };
+            for await (const _chunk of runCompressLoop(new Response(first).body!, context, body, { url: "http://mock", headers: {} }, createResponsesAdapter(), buildCompressSystemPrompt())) { /* drain */ }
+            assert.equal(sent.length, 1, "proxy call caused one real loop re-request");
+            assert.equal(pending.length, 1, "one send-time capture observation");
+            assert.ok(pending[0], "actual loop re-request has a pending outbound capture");
+            assert.deepEqual(pending[0].tools, toolsArrayFps(sent[0]), "pending capture fingerprints the rebuilt body sent by the loop");
+            const settled = session.transient?.settledBody;
+            assert.ok(settled, "actual loop response settled its outbound capture");
+            assert.deepEqual(settled.tools, toolsArrayFps(sent[0]), "capture fingerprints the rebuilt body sent by the loop");
+            assert.deepEqual(settled.tools?.map((tool) => tool.name), withTools ? ["read_file"] : undefined);
+        } finally {
+            globalThis.fetch = originalFetch;
+        }
+    });
+}

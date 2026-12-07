@@ -4,6 +4,37 @@ import { estimateCoreMessages } from "../preflight.js";
 import { SELF_HEAL_SUPPRESS_CAP_MS, reductionKeyOf } from "../session-self-heal.js";
 import type { Session } from "../session.js";
 import { applyEstimateCalibration, currentCalibrationFactor } from "../util.js";
+import { log as loggerLog } from "../logger.js";
+
+type PriceProfileLike = { w?: number; r?: number; q?: number; inputPerMtok?: number; outputPerMtok?: number; cacheReadPerMtok?: number; cacheWritePerMtok?: number };
+const warnedAbsoluteProfileNoInput = { hit: false };
+export function absoluteProfileFromConfig(pp: PriceProfileLike | undefined): { profile: { w: number; r: number; q: number }; input: number; output?: number; cacheRead?: number; cacheWrite?: number } | undefined {
+    if (pp === undefined) return undefined;
+    const nonNegative = (v: unknown): number | undefined => typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined;
+    const input = nonNegative(pp.inputPerMtok);
+    const output = nonNegative(pp.outputPerMtok);
+    const cacheRead = nonNegative(pp.cacheReadPerMtok);
+    const cacheWrite = nonNegative(pp.cacheWritePerMtok);
+    // Absolute consumers use all three rates as money: missing is not zero,
+    // and ratio defaults must not silently become invented absolute prices.
+    if (input === undefined || output === undefined || cacheRead === undefined
+        || (pp.cacheWritePerMtok !== undefined && cacheWrite === undefined)) {
+        if (!warnedAbsoluteProfileNoInput.hit && [pp.inputPerMtok, pp.outputPerMtok, pp.cacheReadPerMtok, pp.cacheWritePerMtok].some((value) => value !== undefined)) {
+            warnedAbsoluteProfileNoInput.hit = true;
+            loggerLog("warn", "[acp-price] incomplete or invalid absolute $/Mtok profile — falling back to ratio mode (w/r/q); supply finite non-negative inputPerMtok, outputPerMtok and cacheReadPerMtok, and a valid cacheWritePerMtok if set");
+        }
+        return undefined;
+    }
+    const w = cacheWrite ?? input;
+    return {
+        profile: { w, r: cacheRead, q: output },
+        input,
+        output,
+        cacheRead,
+        ...(cacheWrite !== undefined ? { cacheWrite } : {}),
+    };
+}
+
 
 // #6752: the output-budget field plumbing moved here from side-request.ts —
 // it is generic wire plumbing (used by the clamp, the restore path, and the
