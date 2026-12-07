@@ -8,7 +8,7 @@ import { ACP_READONLY_TOOLS_RESPONSES, ACP_TOOLS_ANTHROPIC, ACP_TOOLS_OPENAI, AC
 import { anthropicToCore, type AnthropicRequestBody } from "acp-kernel/wire";
 import { BILI_ACP_READONLY_TOOLS_RESPONSES, BILI_ACP_TOOLS_ANTHROPIC, BILI_ACP_TOOLS_OPENAI, BILI_ACP_TOOLS_RESPONSES } from "../src/compress-tool.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
-import { _resetSessionsForTest, getSession, type Session } from "../src/session.ts";
+import { zeroStats, _resetSessionsForTest, getSession, type Session } from "../src/session.ts";
 import { executeSearchContext, executeSearchContextTarget } from "../src/decompress-shared.ts";
 import { rmrf } from "./tmp-rm.ts";
 
@@ -16,7 +16,7 @@ function makeSession(id: string): Session {
     return {
         id,
         meta: {},
-        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0,         rangeRestores: 0 },
+        stats: { ...zeroStats(), requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0,         rangeRestores: 0 },
         pendingRetrievals: [],
         metadata: {},
         state: createInitialState(),

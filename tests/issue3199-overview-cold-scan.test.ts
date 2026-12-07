@@ -59,7 +59,7 @@ function makeSession(id: string, meta: Session["meta"] = {}, patch: Partial<Stat
     return {
         id,
         meta,
-        stats: { ...zeroStats(), ...patch },
+        stats: { retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, ...zeroStats(), ...patch },
         metadata: {},
         state: createInitialState(),
         createdAt: lastSeen,

@@ -7,7 +7,7 @@ import http from "node:http";
 import { once } from "node:events";
 import type { Config, CoreMessage } from "acp-kernel";
 import { createCore, createInitialState, defaultConfig } from "acp-kernel";
-import { listSessions, _resetSessionsForTest, type Session } from "../src/session.ts";
+import { zeroStats, listSessions, _resetSessionsForTest, type Session } from "../src/session.ts";
 import { runCompressLoop, createResponsesAdapter, createOpenaiAdapter, createAnthropicAdapter } from "../src/loop/index.ts";
 import { promptInputTotal, usageTotals } from "../src/util.ts";
 import { pipePluginChatWithStrip, pipePluginResponsesWithStrip, pipePluginJson, _resetPluginStateForTest } from "../src/plugin.ts";
@@ -26,7 +26,7 @@ function makeSession(id: string): Session {
     return {
         id,
         meta: {},
-        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0 , rangeRestores: 0 },
+        stats: { ...zeroStats(), requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0 , rangeRestores: 0 },
         metadata: {},
         state: createInitialState(),
         createdAt: Date.now(),

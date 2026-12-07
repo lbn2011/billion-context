@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import type { CoreMessage } from "acp-kernel";
 import { createCore, createInitialState, assignRefs, emptyRefMap, defaultConfig } from "acp-kernel";
 import type { Session } from "../src/session.ts";
-import { noteTruncatedUpstream, truncatedUpstreamOf, TRUNCATED_UPSTREAM_MAX_AGE_MS } from "../src/session.ts";
+import { zeroStats, noteTruncatedUpstream, truncatedUpstreamOf, TRUNCATED_UPSTREAM_MAX_AGE_MS } from "../src/session.ts";
 import { parseCompressInput } from "../src/compress-tool.ts";
 import { applyRanges, type RewriteCtx } from "../src/stream.ts";
 
@@ -18,7 +18,7 @@ function makeCtx(messages: CoreMessage[]): Ctx {
         session: {
             id: "truncated-upstream-test",
             meta: {},
-            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, rangeRestores: 0 },
+            stats: { ...zeroStats(), requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, rangeRestores: 0 },
             metadata: {},
             state: createInitialState(),
             createdAt: Date.now(),

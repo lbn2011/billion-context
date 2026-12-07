@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import type { Config, CoreMessage } from "acp-kernel";
 import { createCore, createInitialState, defaultConfig } from "acp-kernel";
 import type { Session } from "../src/session.ts";
-import { getSession } from "../src/session.ts";
+import { zeroStats, getSession } from "../src/session.ts";
 import { parseCompressSettings } from "../src/config.ts";
 import { mergeCompress, resolveVisibilityMode, type VisibilityMode } from "../src/compress-settings.ts";
 import { runCompressLoop, createResponsesAdapter } from "../src/loop/index.ts";
@@ -60,7 +60,7 @@ function makeCtx(): {
         session: {
             id: "vm-marker-test",
             meta: {},
-            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, rangeRestores: 0 },
+            stats: { ...zeroStats(), requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, rangeRestores: 0 },
             metadata: {},
             state: createInitialState(),
             createdAt: Date.now(),

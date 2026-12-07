@@ -11,7 +11,7 @@ import type { Session } from "../src/session.ts";
 function session(): Session {
     return {
         id: "jsonl-output", meta: { title: "Export output", protocol: "responses" },
-        stats: { requests: 1, tokensSaved: 0, inputTokens: 10, cachedTokens: 0, outputTokens: 0,
+        stats: { retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, requests: 1, tokensSaved: 0, inputTokens: 10, cachedTokens: 0, outputTokens: 0,
             cacheSamples: 0, lastInputTokens: 10, contextTokens: 10, compressCreditTokens: 0,
             rangeRestores: 0 },
         metadata: {}, createdAt: 1, lastSeen: 2, state: createInitialState(), pendingRetrievals: [],

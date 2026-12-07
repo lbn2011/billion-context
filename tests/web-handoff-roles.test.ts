@@ -9,7 +9,7 @@ import vm from "node:vm";
 import { WEB_CLIENT } from "../src/web/client.ts";
 import { createInitialState } from "acp-kernel";
 import { renderHandoff, HANDOFF_THINK_END } from "../src/export.ts";
-import { snapshotMessages, type Session } from "../src/session.ts";
+import { zeroStats, snapshotMessages, type Session } from "../src/session.ts";
 
 interface DomEl {
     tagName: string;
@@ -119,7 +119,7 @@ test("latest reply uses the existing assistant block without adding a heading to
     const session: Session = {
         id: "latest-reply-layout",
         meta: {},
-        stats: { requests: 1, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0, rangeRestores: 0 },
+        stats: { ...zeroStats(), requests: 1, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0, rangeRestores: 0 },
         metadata: { handoffResponse: { request: 1, messages: [{ id: "reply", role: "assistant", contentType: "text", text: "ok" }] } },
         createdAt: 0,
         lastSeen: 0,

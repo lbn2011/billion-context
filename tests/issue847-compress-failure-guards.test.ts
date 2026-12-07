@@ -4,7 +4,7 @@ import { test } from "node:test";
 import type { Config, CoreMessage } from "acp-kernel";
 import { createCore, createInitialState, assignRefs, emptyRefMap, defaultConfig, defaultPrompts } from "acp-kernel";
 import type { Session } from "../src/session.ts";
-import { getSession } from "../src/session.ts";
+import { zeroStats, getSession } from "../src/session.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { handleAcpStatus } from "../src/acp-status.ts";
 import { applyRanges, type RewriteCtx } from "../src/stream.ts";
@@ -23,7 +23,7 @@ function makeSession(): Session {
     return {
         id: `issue847-${randomUUID()}`,
         meta: {},
-        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 15000, compressCreditTokens: 0, contextTokens: 0, rangeRestores: 0 },
+        stats: { ...zeroStats(), requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 15000, compressCreditTokens: 0, contextTokens: 0, rangeRestores: 0 },
         metadata: {},
         state: createInitialState(),
         createdAt: Date.now(),

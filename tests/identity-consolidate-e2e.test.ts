@@ -83,7 +83,7 @@ function makeCtx(sessionId: string, messages: CoreMessage[] = MESSAGES): Ctx {
     const session = {
         id: sessionId,
         meta: { protocol: "anthropic" },
-        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, rangeRestores: 0 },
+        stats: { retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, rangeRestores: 0 },
         metadata: {} as Record<string, unknown>,
         state: createInitialState(),
         createdAt: Date.now(),

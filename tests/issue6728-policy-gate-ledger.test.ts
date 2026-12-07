@@ -43,6 +43,11 @@ function makeCtx(
       id: "issue6728-test",
       meta: {},
       stats: {
+        retrieveCalls: 0,
+        retrieveHits: 0,
+        retrieveMisses: 0,
+        storedBytes: 0,
+        storeBytesSaved: 0,
         requests: 0,
         tokensSaved: 0,
         inputTokens: 0,

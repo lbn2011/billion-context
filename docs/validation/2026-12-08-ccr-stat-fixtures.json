@@ -1,0 +1,1734 @@
+{
+  "task": "t147",
+  "base": "131774ae6f989b06b588cc60acce167c0f74ee8e",
+  "files": [
+    {
+      "path": "tests/absorb-emission.test.ts",
+      "base_blob": "8f4a956e86e8c0b9c2410c35e26d224aee864dae",
+      "blob": "3caafb4c08bd5a6b2b87f171d434b27140d6fc4c",
+      "before_sha256": "408a44957d2cb1c6944dccd9aac58b37f617d9d40510708ade57be138ac4dbd8",
+      "sha256": "30ee136205b929cc1eab28f8dcb7f0b12326b7c90484118e78aa90beb8704be9",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0138"
+      ]
+    },
+    {
+      "path": "tests/acp-status-estimator.test.ts",
+      "base_blob": "ccdc9210722a6ad8ff7787b2e2c8ec54fcedfe54",
+      "blob": "8511c0c3037a08bf1d95e0fca4672e4e70b6369e",
+      "before_sha256": "00e768aacc2bd9fc95d58a09d144ca0d711dd72a34a7039839a881dee98a6e16",
+      "sha256": "8eb5b959fa43a84f59fa5c9c008cdadbea72fd87dc40371061cf408c1754fad2",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0139"
+      ]
+    },
+    {
+      "path": "tests/acp-status.test.ts",
+      "base_blob": "17486be93f5dfb4ba3571820cf93e9d08cd9c616",
+      "blob": "c6c2d939210b36f81d2fcc0637a48b39135fc911",
+      "before_sha256": "4a412a32ca2346b7d640adfb42f6466df2b0b52e101917575d1bba7f3c0e5c3e",
+      "sha256": "13b02f22feb91f8fa4d07af5455c0cdab9d4e63c4e702ae1bafa0b16f9e2cc4f",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0140"
+      ]
+    },
+    {
+      "path": "tests/anthropic-round2-thinking-hold.test.ts",
+      "base_blob": "915b96130b8d46228ed85b52f94a61f1bc40c8e8",
+      "blob": "b73c8650bd8ba5d63ce5a200676a8ec09d4e10e5",
+      "before_sha256": "dfc06a265098bfe95dc73460a546fb8a5ab88fb6d8e9e38cae2b39a29a6a7dc6",
+      "sha256": "262f56ec09057812df21080626ec70ea38a901aa7c1e1ad878f21672287f78e2",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0143"
+      ]
+    },
+    {
+      "path": "tests/anthropic-truncation-unsigned-thinking.test.ts",
+      "base_blob": "8e7ae33f78b7306936a761f4bb4173f141f60625",
+      "blob": "4126d879bd746060822ed6a44e65289fa3d6a573",
+      "before_sha256": "66b18f7b78554a29dfe26d8e11acc9cc8c4a4b236686964ed74481e94e99b60e",
+      "sha256": "e8b2b8215b678f99d3f57938f64d275347c5689dd148e7e9f255b75e3486ae4e",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0146"
+      ]
+    },
+    {
+      "path": "tests/cli-export.test.ts",
+      "base_blob": "6875fad42778042238001aac62c9cdfc01e44273",
+      "blob": "46f1cfe84a700a0c5e82a54e2fd5b244096f8f31",
+      "before_sha256": "79576677c178fb17553e771f5e624cffefba20ea7373f73201e795212b39b2cd",
+      "sha256": "2592959c7e4b66acef6932a3b47184a6d2b0b32f2d4fd46b6d8fc11cb8294900",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0162"
+      ]
+    },
+    {
+      "path": "tests/codex-compact.test.ts",
+      "base_blob": "e6b9a18e0e5f67626d2bde1934ae1f62cfaa5dae",
+      "blob": "824ab50b1dba89940a03407090b2f5820f95ab38",
+      "before_sha256": "db8ef4f30dfecf8ca6f8a237c4281098c90438a40127c18d9dea0896b04efa07",
+      "sha256": "61191624a4531ff1706f25f5bad3c664a263c2185716b3feff8c4108844396f1",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0165"
+      ]
+    },
+    {
+      "path": "tests/commandcode-proxy-tools.test.ts",
+      "base_blob": "d68a2bf17b28952688ce7dcb0d392d85628584bd",
+      "blob": "df6effd32110949471a81580ee28afb5d68cc49d",
+      "before_sha256": "9fde2c89251d323adfeb853a616475aa598287c4b67ce20ff7424b7560182ab5",
+      "sha256": "18855c9919bbd9f7910f8f6c4c439016d16f0e78d76ccb1eda5ffb992f8222ae",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0166"
+      ]
+    },
+    {
+      "path": "tests/compaction-archive.test.ts",
+      "base_blob": "fdc044c22365d0e317e3036d9ce34cb4a2c5d64e",
+      "blob": "391d7bfa7dc7e8901248d4882f0a376e41627535",
+      "before_sha256": "439e73888e2b9cbfecec8cab0a21727749e08a7e91f02281a57ca20176f87543",
+      "sha256": "b7fb4054ac9be88bf6e6e675c46a1d4eeaf528787fdbe08a646c1cb3e3c4e13c",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0167"
+      ]
+    },
+    {
+      "path": "tests/compress-credit.test.ts",
+      "base_blob": "519d508dce32f68a6017938eb3f5a439ceb83113",
+      "blob": "18131886778329d5048c58fafaa82fcd609650a0",
+      "before_sha256": "6eb8bff57e5f4de56cbb22b1a7a9f0cd57a301cdd7bfa5e13a8c2dacdf9bf346",
+      "sha256": "7d5df5b9ebe8784fe6bea280143b1782bb3120be73ef12aad27dd757bcce371f",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0168"
+      ]
+    },
+    {
+      "path": "tests/compress-from-store.test.ts",
+      "base_blob": "38cfe7e13c6254f33775a717e045f741e24260f9",
+      "blob": "90292f6b137a3b484f15fdec815972365686f878",
+      "before_sha256": "fffc267e8a73eca628530d594640e1ba56542208644827d7198d2f4d15fbdadd",
+      "sha256": "cac0208e880659098f0b23962637d0d52e9ecccbf08c59629663798aef55b098",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0169"
+      ]
+    },
+    {
+      "path": "tests/compress-observability.test.ts",
+      "base_blob": "e6fc210640e2d11431fceac83084ac63f517532c",
+      "blob": "7d060652e6324e018e235011fedf24708b77362c",
+      "before_sha256": "8106e74b1d9cec2d3ae324955e0645cf928bf67839948292776527dac0de6c47",
+      "sha256": "13cc5a8092afb7c98ee6e713aa217b237133e80a418916f95b1432b3fe081f55",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0170"
+      ]
+    },
+    {
+      "path": "tests/compress-reject-reasons.test.ts",
+      "base_blob": "cf38a4afda7431f0ef8a5cf38a667ce702abc678",
+      "blob": "9f1f37986d0b81d41a284cd139a36eb4a464f71b",
+      "before_sha256": "5ea9558a857b378c980221f56fa0ea15595988ae14e0087bb8814ccdb1a866d5",
+      "sha256": "2e04c08b38684324fe39307a31413d478e754526f1449ee3a1b38e0ed2f31b59",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0171"
+      ]
+    },
+    {
+      "path": "tests/compress-span-hint.test.ts",
+      "base_blob": "96f87693d944dd0648c9c47dc56ec9ee233c1b0a",
+      "blob": "8f053ed46102b7610a8dadde266ad05292de0f03",
+      "before_sha256": "5ebef46a9936a7e9a3f1354d17a09124fcb66a8dca3d9455b88af0ee769516a6",
+      "sha256": "9dbdb0c3e7319357c2f96fdf6fe6715f309aacfc532e4a8108323ed6d23ae0c1",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0174"
+      ]
+    },
+    {
+      "path": "tests/conflict-lifecycle.test.ts",
+      "base_blob": "c58a20665de67e91295d8e39e1167b7168de3145",
+      "blob": "41fa46463076eca9b7d0827ade08444f12849a38",
+      "before_sha256": "68e2911dd2d67e760181ffe539bbacab52c5ab1d8a40d71a806acd6b8c1068c7",
+      "sha256": "c0b56aea1b68329325aae8ecd7c716dd614e23804345cf918c3725fd01c01b51",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0186"
+      ]
+    },
+    {
+      "path": "tests/conflict-remediation.test.ts",
+      "base_blob": "4de517b28c325361a17762cba3842ebbf7dd6f10",
+      "blob": "175a8b6c9dc76683e4fda76f1e28023cd33c0bf2",
+      "before_sha256": "786eaee150b284b99f6f307fb9b6566d9da2de8c9d1b9f7a74c574e487a62f81",
+      "sha256": "dfa21c3b527cf421fe7b8b8cac5654b8c6670fcebc8a0ea5dfbd1be1ff175028",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0187"
+      ]
+    },
+    {
+      "path": "tests/count-tokens.test.ts",
+      "base_blob": "cb5d9d2245f1adadf8226130ebc1bfc9567b19c2",
+      "blob": "9a03bf7a711c9c6be3b36d3411edca2f5a2d0a8a",
+      "before_sha256": "71146016647cff3ccefd9841a8e84204503e9588cb9e8178ab8e7039a1dd4fe3",
+      "sha256": "915bee2333a56b2b949f43785156f0167a7082a61f606b73f474b3eca09e560e",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0188"
+      ]
+    },
+    {
+      "path": "tests/emergency-nudge-escalation-scale.test.ts",
+      "base_blob": "4aca29e9c53337bdc50e99cedb1358abeeddf9a2",
+      "blob": "0a2e33c30000f95eb8820a45724aace92f0ba2b0",
+      "before_sha256": "fdd026c0cab5e0e080b1a57a1e41148c59b1be71b3ebd44a106a8eef9c4e0738",
+      "sha256": "200ca765c4562f3e0cc70cd92dfbbfc4a94dffbd6ca196c6937e16419b973166",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0203"
+      ]
+    },
+    {
+      "path": "tests/export-block-summaries.test.ts",
+      "base_blob": "fc503a95b82a2ef1e6533789fa251489ed3416d4",
+      "blob": "f85d7b4578ab1659aa8eccb8aba6e97d95cb07c0",
+      "before_sha256": "43e6743e6a9eac905f36a10c1740fb54e6dfd1f02c79b92bd261cd32ecc024e7",
+      "sha256": "7d19c664e7c2e1f337706459359f48f3fba2895eabaec541861d73b47085d29a",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0212"
+      ]
+    },
+    {
+      "path": "tests/export-jsonl-content.test.ts",
+      "base_blob": "987cc5c74d011323959a8ce6ff39fb9ec445bf8a",
+      "blob": "8c6bf8cfeb1bab8ed96628a8ffcdba6ebcfcb174",
+      "before_sha256": "04eda4b01ce07afa94ef3afa449829accf0894a2b6066192396350c36ce341ae",
+      "sha256": "aba9fa6e0a1e8f7e675eb103a5efa01c29a5e69e667217ff47a5079b92f780f8",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0213"
+      ]
+    },
+    {
+      "path": "tests/export-jsonl-output.test.ts",
+      "base_blob": "4ee46f1eb91c952076113f78e518c9a4ff11c641",
+      "blob": "17191ae04c026ec0c83212c7b4373070afead15d",
+      "before_sha256": "3885c9d799e2e844b1fd1ec888d94711f9110235326945f243d8c273d7b1ee6e",
+      "sha256": "f5e2fcbcda70f713ec2bcbe73f98e7ffad4660a475beb9bcf24ab12aec99c739",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0215"
+      ]
+    },
+    {
+      "path": "tests/export-subagent-title.test.ts",
+      "base_blob": "fbea216dbb37c872fbc55d837a846f31c328ca3e",
+      "blob": "23a1ee24225180f537f2ad8d1247f784faa4dbaf",
+      "before_sha256": "594a49d7aac8daa6912d92b0c5ceb6c1d8b24512fb9ec5c2bf53493d61a26c99",
+      "sha256": "1d1aa5698a711907157761372b60cc5e70d3716ec7bd089e8ea5df5a7e963155",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0219"
+      ]
+    },
+    {
+      "path": "tests/export-uncompressed.test.ts",
+      "base_blob": "0fe07e7d2539537eb31e8db842acf0ca789b2ac1",
+      "blob": "0644db3a7f94a58a8d30320363b3ba968edbbbc8",
+      "before_sha256": "8fd2f6eb76c5ce1c1a1f68777556c5e3ad4571077a9abed094d12b21fcf3d3ee",
+      "sha256": "6dcc0dfe2797cde57a4da02ccf0551073ca83f749415cb9e9de364ab625312ce",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0220"
+      ]
+    },
+    {
+      "path": "tests/fix-1001-history-rewrite.test.ts",
+      "base_blob": "4df62968946a4ff32cdf04e587bb5650de8fa208",
+      "blob": "43aeb19ff1156ea5b07d0c73e8237be913459cbb",
+      "before_sha256": "497b567f5d5c959df558cbe12d5fdc7154f261cfa4855cf44434cbfb2bfa92e3",
+      "sha256": "7b9dfbb5075ea92ff0350aa02d6c76f93d0c1b1b84df43554c769909a9302c00",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0254"
+      ]
+    },
+    {
+      "path": "tests/fix-1075-side-request.test.ts",
+      "base_blob": "5a3fedc19c5cef8cdba03ea090f4785f905367a1",
+      "blob": "cf1ec743d2ef665a728f1301f0c294f255a92ac4",
+      "before_sha256": "8a1abaef5c9b85f21b6c340c0b80585c37b172517f466fb3bb83e84ad65aad06",
+      "sha256": "dc9dd5c673a0a87cf74507b8e72d1e719c1e45ce82f8a3ef2a04d0b181f91e42",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0255"
+      ]
+    },
+    {
+      "path": "tests/fix-1124-compress-receipt.test.ts",
+      "base_blob": "89ba210251046c5e2ccae1db2b0275a7ac40b46f",
+      "blob": "251ddbc21b440db58820a6647e3b1015c285213d",
+      "before_sha256": "79141ee5f909b773da2bbb69f8cddb7646302bfe8a2e91459806cad809c107e4",
+      "sha256": "9401f4853f9e57c3a8fae7125cbc5c9df6802d09bea5f1d17e467ecdeeb9a407",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0256"
+      ]
+    },
+    {
+      "path": "tests/fix-401-storage.test.ts",
+      "base_blob": "261bf97bba816e766c26aecbce3b627cbae85c6e",
+      "blob": "0f4f8bf9d8adb965ed09ec78b781db4b515f7dfd",
+      "before_sha256": "f1f653a837ea0aaea9aca2d24ce0cecb1b0ceca9f5f7e197a2b1a9d2fc22a018",
+      "sha256": "dac25a46b24af383798f9c17ff84d15a7fec691036033cec48ea963d9a6af706",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0257"
+      ]
+    },
+    {
+      "path": "tests/fix-stream.test.ts",
+      "base_blob": "dfb09b503fed0da01a1064e72acffa6235b28812",
+      "blob": "3d6d5ff7f0c35cf3fe4d860e519cbe71731907e0",
+      "before_sha256": "7b3560f42e04e41a2bf98d78cb930870b65f5a048c6b2d294b8e9cbc67284e45",
+      "sha256": "3a0f6c82871912d21b0f97928c750377cb6ba8d14a3f0bb24fb7eebceee9328e",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0258"
+      ]
+    },
+    {
+      "path": "tests/fold-drift.test.ts",
+      "base_blob": "ddfa24e4a70158bdd9ad8fcf317bd96e5e2c18a4",
+      "blob": "1addb262da1584f9364373d860d6a7ee4c4ccfd2",
+      "before_sha256": "6382ef2f3952b0fba5051ab3db708d1711918c756496aa946d59b85eef3565a2",
+      "sha256": "3fc47b79b94e7ab90797ded8fc973409f90c85d9795fa89b17b2bcca214b16ed",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0259"
+      ]
+    },
+    {
+      "path": "tests/google-stream-errors.test.ts",
+      "base_blob": "e8076f4088d40dce3887916e04a6f460da091f58",
+      "blob": "39e987238d600d9f9a5d67f2f3608cbade163393",
+      "before_sha256": "f62e811dcc452cec96cce3bb054cb33a584778bd21537b777f4cb2da7194c7c9",
+      "sha256": "9252e2fc4e49d8f29330ba15577e543d0aae51ba6b38e8add93f2042c12edb45",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0262"
+      ]
+    },
+    {
+      "path": "tests/host-usage-postfold.test.ts",
+      "base_blob": "030055e995e588cea24a78acb272a65635f29ee7",
+      "blob": "496f23f8df5b1323ffe2bb9a11211d1c9e113050",
+      "before_sha256": "377c4720adf020b43eb3153b811dbcd0eca38edea2912cc5f7c186660343ab8c",
+      "sha256": "b87144e0dd46333450a37dda12fe7a60585e50fa4c60ba82d239e54ae63ea6d2",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0279"
+      ]
+    },
+    {
+      "path": "tests/identity-consolidate-e2e.test.ts",
+      "base_blob": "b846ec0bd6f6d7549372b2068fe82795e1c4b725",
+      "blob": "8d4850e25b45e4f8bdbbb913b99c6f329fd2df84",
+      "before_sha256": "95855772f9fc5cd5955416ee73ff21d250b4136ff9663dcdab3a863a546a545f",
+      "sha256": "e21e0a2ac70064327eb878db714663b28343aea7e94afa51469d34d8a69ebec1",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0280"
+      ]
+    },
+    {
+      "path": "tests/issue1029-acp-marker-stale-refs.test.ts",
+      "base_blob": "854a28f836b2d80e60c2cf0d05dadb05c6e5a205",
+      "blob": "004639c129667ac63b6ee12b3aee556a228be4e6",
+      "before_sha256": "6f3e50641b261ee5e1049e090a2148938c7f10fa0f899dc6fcd74f7d0fa80a9d",
+      "sha256": "78a02248993d1d9e89deb6379544c6f745fa7a4bd7adb3fc8262f274e0c71392",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0284"
+      ]
+    },
+    {
+      "path": "tests/issue1206-thirdparty-scan.test.ts",
+      "base_blob": "d1545687ab735a178cc142b9acc72309446a3919",
+      "blob": "88bc32a12cc81727c5de8e69e22be24bab667b52",
+      "before_sha256": "f611b9b6807411915335a796ec20215cc3f375d2861d781c748e1acfcf069c54",
+      "sha256": "3db29a64fc8a7d8e5d78a4dce60bb32db20c30aabbf3269175a1a1a28fe0cb37",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0285"
+      ]
+    },
+    {
+      "path": "tests/issue1333-derived-inheritance.test.ts",
+      "base_blob": "03b5502911a7dccb515c78036ec4d75eef5ec9c3",
+      "blob": "8c671ae83d51b3fc17c3106cb1cbb9341495a70c",
+      "before_sha256": "704bc73ca30eb101a313d45744bbbdb3268f277513a465b74e452d3a31528f21",
+      "sha256": "222ae2354b5500e7784b6f5e45408aafd66cb6edb10b5bbc4dad7a4efd4d2d98",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0286"
+      ]
+    },
+    {
+      "path": "tests/issue1372-preflight-skip-diagnostics.test.ts",
+      "base_blob": "37918a10d32515ada89aa813f8484e68a2617d22",
+      "blob": "4a2070bf31481083669937dbb96f30cf170d1fea",
+      "before_sha256": "ffd7cbf15f52bb5b487a1ef9fea39875ca4e44c9a57994bf637122ae9ecdc56a",
+      "sha256": "b9fcfd319ed523cc645f6f924acc9d553063dcd40825ca4b9c46437ff00f10ba",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0287"
+      ]
+    },
+    {
+      "path": "tests/issue1453-rerequest-transport.test.ts",
+      "base_blob": "8d87e436255e178c7396b5cd9265a8e0716f9733",
+      "blob": "a9c6f0eeba98cdb6e0b48708e7ff06e29fb1ac26",
+      "before_sha256": "256377aa70e8425a8e923c36c5492403dd697007ae19559501d526e04d367d17",
+      "sha256": "4b103c835a6ea53ffe8c3fccef44550dbe57bbb2265053ad3c89d74e8770374b",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0290"
+      ]
+    },
+    {
+      "path": "tests/issue1455-truncation-ping.test.ts",
+      "base_blob": "7f4af41b44967c679905724dc41bef83be8cbd6c",
+      "blob": "ae55a4f1c29b6ee92869ed2269c8602f38e7db38",
+      "before_sha256": "b412626f8db90e960ab711d6e0774b75a19fdaa3a7c546bcadbb52ee368ffd2a",
+      "sha256": "f99115725fcadb347f645db2bcefc6606053231973610755b051b40a8a17a421",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0291"
+      ]
+    },
+    {
+      "path": "tests/issue1494-compress-params.test.ts",
+      "base_blob": "ffee5aadd91f55d75aa86305e703f6b88b071df2",
+      "blob": "6a80535087334737d23cd185617f4113f5c81c46",
+      "before_sha256": "96f813d03cee908c2a958f30af7e4292ddf5c095c6c684258d5af62eeb3a42b4",
+      "sha256": "2d379d21097132d0b8b0a30f8bec995bfd050bc824ae90ff72f2c636bfaa31dd",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0292"
+      ]
+    },
+    {
+      "path": "tests/issue1495-partial-compress-drop.test.ts",
+      "base_blob": "6513c5f6c0cbbfa889b649d15d3951e3b919ef67",
+      "blob": "6a25c8d392c19fdf6a2cc9eb9f6546ad1c9555c8",
+      "before_sha256": "7e0e815ab36898614768cedf642fa116856ff14a3e9e4e58ceb65d732ac20070",
+      "sha256": "f2d90baeb492230c6efe97164a4ba1e0125d78a0c8eb9395ae16f10ceabd4059",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0293"
+      ]
+    },
+    {
+      "path": "tests/issue1502-raw-args-salvage.test.ts",
+      "base_blob": "7aa31339c5d13b890e6cb54d3554e43c852d59d0",
+      "blob": "1dd82509474c2b94afdbac341a2e2b5acfc269a1",
+      "before_sha256": "87edbbe2e35090b2635405d50557da359d1d1b2b6f8970f820ff4f32c384eead",
+      "sha256": "7893bce4ffde5be96b921acb4fa8935083b4dee8a593d0d9c55ea15b90f47368",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0294"
+      ]
+    },
+    {
+      "path": "tests/issue1547-nonstream-cache-ledger.test.ts",
+      "base_blob": "927e8a938133f04bd380ff125ed0c1f1a2cfcd8f",
+      "blob": "9de5c801a76694d76202a7db987c5cac40724e47",
+      "before_sha256": "13c10bacb738c23ae54175f80080f5f829bb2d63f115a61c04e9a1ae79e3ecea",
+      "sha256": "55dcc08ed0a6e3b244899be5d3e10266fa03dcf50a75910c760026a24a2619ce",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0295"
+      ]
+    },
+    {
+      "path": "tests/issue1766-terminal-extra.test.ts",
+      "base_blob": "7ea66a8c18370f3accec3f17c751b8c0b4386d3d",
+      "blob": "b2f58d4d45df0a109af02f4e2e4b62baa1576f71",
+      "before_sha256": "95130e0b9ae8454c63975e4867254178224c05b3fe9bdf8af46d80cc00319fd8",
+      "sha256": "88ca6a186b6057fec15ab1b5a5b0a3d10e9ff6d1d3990d23888e4ee27135e8d0",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0296"
+      ]
+    },
+    {
+      "path": "tests/issue1960-loop-redacted.test.ts",
+      "base_blob": "efe1987325e2a56d4433432c951e10058a0f83ec",
+      "blob": "0b020da435b48fa366d3a976dfcdb453dcf71b34",
+      "before_sha256": "27e965f6dd7c0de8efcc5aa3069b4431978ec97ed26c7673deefd3887bc87485",
+      "sha256": "209b29642a572709ce0bacc05415160eb360e9397e8deeebb76df505db136837",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0297"
+      ]
+    },
+    {
+      "path": "tests/issue1960-steady-redacted.test.ts",
+      "base_blob": "bb0a163a5c1cbf6dad7d7a71d7cb29aad839f356",
+      "blob": "7664bf0f67472619843eba65fa0d09d51247b9f0",
+      "before_sha256": "7f9993e7ccf98dbc827f867805ab2db74a6127f44d57d01493cce45f1bb1c43d",
+      "sha256": "07fd38a7b73481ea4d5ed4960a3e6b8159cbccbaa0bd40fcd15c361bce5ed855",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0298"
+      ]
+    },
+    {
+      "path": "tests/issue1960-thinking-verbatim.test.ts",
+      "base_blob": "33fed856067dcdc0f11cf5bdf76498f3073f3980",
+      "blob": "5c0999ff5f864de5064b0600ed583e215fbd3bb0",
+      "before_sha256": "c3ac27f9d7a2fc0c9eee8b1883d7906b0e51b73785b12675d99712647b1cb65a",
+      "sha256": "38660995be3f7b54f89af0a1e78ed5ac1b44eba453b439d685fd753f8b50f4ca",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0299"
+      ]
+    },
+    {
+      "path": "tests/issue2129-restart-measurement-state.test.ts",
+      "base_blob": "b75bca67e0dfe201f05b4d084530f7798e219ed2",
+      "blob": "75b098fb7c2e6f5448437c9d4a049ccfee0f75ad",
+      "before_sha256": "7f26fd609a4d6a16f164d38064773f2a4b5cd2feb017d9da7f4a6f13bc6496ff",
+      "sha256": "31a71f1931c0d637180cf694f327c9945d5328881ed3d9844104bd6e62510075",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0300"
+      ]
+    },
+    {
+      "path": "tests/issue2360-compress-receipt.test.ts",
+      "base_blob": "7d5a64ea933ffcb250e30b0ddd12a744b2cc00e3",
+      "blob": "2bc72d6e3a7e87023bf3dccf0a483528db666375",
+      "before_sha256": "64708ec1c954dfd47f9fc664e7702e774847cd34c1af5b0889eceb91cd085839",
+      "sha256": "5f52eee00c525fbfcced32925a65d36ec5f04f9a7cbd773e96ab2b0fdee00698",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0304"
+      ]
+    },
+    {
+      "path": "tests/issue2432-breaker-awareness.test.ts",
+      "base_blob": "1b73734cfc69d44f4742771abdecee2a90ab650a",
+      "blob": "1dd0f598d509bd3df9eedbcde53ed27e1ed88012",
+      "before_sha256": "cfed7b83e03b498200227ef8e25af214e96421896a040929f3ccfb656d6b7e16",
+      "sha256": "5143775d019d3910eedd1d84a6838c714faec43eacd7034b6d564e3147121ccd",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0305"
+      ]
+    },
+    {
+      "path": "tests/issue2563-transparent-truncation.test.ts",
+      "base_blob": "34356747f4d9f1ef6d1af9ea728af2e292dd3391",
+      "blob": "16d29435047c898b38ed2fc1b5f330c1612f8f4c",
+      "before_sha256": "0e280678d0c0a8d562127695b9fe1f37c23e50431c4390dac272bfbdcf2d7826",
+      "sha256": "c6574aa3c59e6379e5749954ff91b866d72765a70706a5db194884a67fde4680",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0313"
+      ]
+    },
+    {
+      "path": "tests/issue2701-threads-continue.test.ts",
+      "base_blob": "c6ddc1f2907ae634c8c330631f446f0e36710db9",
+      "blob": "56208bd075f7bb158d9168b8a342b11c6afc82fe",
+      "before_sha256": "6cc4c49282cee207f70143a5e508b2025162087b24b516be879c5361e5b03f39",
+      "sha256": "40c9086a8c63b874b9bb76ea1cd8c9c24a0bf77bc3b0f312a04465cf2fea4481",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0314"
+      ]
+    },
+    {
+      "path": "tests/issue2709-dsh-native-compaction-attribution.test.ts",
+      "base_blob": "a3720f3d1bcdc13111752174c43c4b64bc73f5a5",
+      "blob": "5e3f67266c60a0a255b001c86ca24f041f8d6576",
+      "before_sha256": "91b4fbf5945e3c84c3d8fac89c9ae83db2eb174f508e67567fd8412fb41170d2",
+      "sha256": "732520df7a15f1b4bdaf03d3dfa73ac51316d87dcadf17e1b00b1af38c941474",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0315"
+      ]
+    },
+    {
+      "path": "tests/issue2952-preflight-tier-recovery.test.ts",
+      "base_blob": "05270f212982ab7e8ae1840045f0853c5dbe6f36",
+      "blob": "9580be71f7a1c1983d1fa126429b744b8e9c3347",
+      "before_sha256": "8d969d12c1458eb0b98afe8eea88bf03164b8ab4ffcfc4638fa7af4f008d5864",
+      "sha256": "68decd0bcb03a12f3780bd1370df04f23424d57984062a416a84b5d6f08fcf7d",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0316"
+      ]
+    },
+    {
+      "path": "tests/issue3126-no-visible-context.test.ts",
+      "base_blob": "43e9ef7eea82be1dcf1c2272fe1858b9fbd26abb",
+      "blob": "5829969039eac4d07958c1e6026d3021901927f3",
+      "before_sha256": "28d3976e48cbaecaa3d8d351050ef87d7dae51fbf13d753b8a6ed6501857f834",
+      "sha256": "3e88d5c54da97f59c4db8c1e5d7fd2bdad0434f4cc7e50fc9a63f016000cf20b",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0317"
+      ]
+    },
+    {
+      "path": "tests/issue3157-persist-durability.test.ts",
+      "base_blob": "3ce0c897560713a0efac995dd391e18f2aef4c86",
+      "blob": "886ce58fce9c2b1f01c53713a9f44afdd7ceb2e0",
+      "before_sha256": "b22ac85a72ca09729232313c40361d45935325808b05821983c79ed2fbc562a3",
+      "sha256": "f0e83dece7696dd15ad3b8a361ede7c1e374c67b95bab5211f4c1cecd0b1cb26",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0320"
+      ]
+    },
+    {
+      "path": "tests/issue3158-google-standalone-signature.test.ts",
+      "base_blob": "f2eb6ed8afdb3cb086af8132c5792c79359e2d79",
+      "blob": "7a364b5f11d17de053f87335c8a539a6c9db86fd",
+      "before_sha256": "6bc9ef4d2782c7c229cde2781b652ffc1dfbe077a275681d58846b43aeb4c53f",
+      "sha256": "6d20b3e5f0cdfb384c974e2d220170db4c25abbf11cca435730373fa91f6e7cb",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0321"
+      ]
+    },
+    {
+      "path": "tests/issue3199-overview-cold-scan.test.ts",
+      "base_blob": "dbe8f4bb033dcb7f6a03d5014a8053ff29027524",
+      "blob": "bf7f3b6d9f3e93f46d02bb7d21f45ee4a5d90809",
+      "before_sha256": "1bd261f8e9d4f7856800169046b2c1faf00ca85b12d0f81e157673f977363c9b",
+      "sha256": "c11b3424f9e99d8858893080d404f155f83338963e3afd3b6c2dfaa8e00224e7",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0322"
+      ]
+    },
+    {
+      "path": "tests/issue3307-fold-view-basis.test.ts",
+      "base_blob": "34a7b8704d0110819b8520490a05951ba78288de",
+      "blob": "ba6e6d95625c8b4338c1b224273e3d719201f790",
+      "before_sha256": "62692aaf5365ad39b20cc52450a6a3e353b601f14431c9b48160e5b2df657b44",
+      "sha256": "9a87fd5bbf9bcba4e28094545d6342075ce426330a9f68044c4633bca60e3e5d",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0323"
+      ]
+    },
+    {
+      "path": "tests/issue3406-writenow-concurrent.test.ts",
+      "base_blob": "6b33f69adc2cd4d1ecf084435df0a2d14b99b7b5",
+      "blob": "c06fa7d77786f4949088848d18207ce6b54ed1a7",
+      "before_sha256": "3fbfcc510b8bda31722b264e4f3b33dbc11a559fb020e48d520ae5e16ab523f7",
+      "sha256": "a4e25164c41630a82c734fe6613b8c5f81c79b85113e0c2bdbe7cf2a5ed7e32d",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0336"
+      ]
+    },
+    {
+      "path": "tests/issue3573-cold-load-diagnostics.test.ts",
+      "base_blob": "e9d7a2a1cf00f17077e7eef8c6cf944494aa75ef",
+      "blob": "2fe7f767c93833ff9b5e6ec5463bfa75ff6ac26e",
+      "before_sha256": "f0d55a1abed1943c6cd405a9eb83515e23bb07d234daab7361b8844f40e74b73",
+      "sha256": "e16e2b6f2cb53ecedc3ffa297266f8115ec7685c1e78a9191f6652064a2ed48e",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0339"
+      ]
+    },
+    {
+      "path": "tests/issue3646-tier-recovery-picker.test.ts",
+      "base_blob": "9806a93bdc408f599006890bc94fa2ef1bc93bf6",
+      "blob": "c856c4d32851e72e3b18316d4dcf31796ee30ae0",
+      "before_sha256": "a37e7814ef6b145ed99ca542ed304150d8543024e330367815a54cacd2398df3",
+      "sha256": "154ed0575c4a27ec478c7e6a3875bfdcc3cd96f29960b482501cc725550fbc57",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0340"
+      ]
+    },
+    {
+      "path": "tests/issue3661-malformed-proxy-args-replay.test.ts",
+      "base_blob": "482288c31aee7e04e40007354763c48c3304ebb9",
+      "blob": "66fb56dd4eeea20adf9f91173acf525154578c06",
+      "before_sha256": "7be24b7ed47303bbd1f1fed693dbef2253066dd2d87b477898ad6b9dbaf036cd",
+      "sha256": "4defc385bdd6961cc77db57ff9e38f4817da486ea113f28b4a1f7421f131b2e2",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0341"
+      ]
+    },
+    {
+      "path": "tests/issue3752-lite-anchors.test.ts",
+      "base_blob": "0a255b76398aac49bc194a243317aaf552d12a66",
+      "blob": "9f6de43e3672423407f0f02cb9b060b75ba52a59",
+      "before_sha256": "a6bf328c491bf1892e4e64d4daac0c44aeb7dbef1ed2620ba007855fbdf5734f",
+      "sha256": "5e54e407fb11e23aad97e84c2421573847b1a0d4fb29283078452cae1663be74",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0342"
+      ]
+    },
+    {
+      "path": "tests/issue3859-no-visible-context-overlap.test.ts",
+      "base_blob": "30b9a9cb1a1ac801cc20d84c00e23fa635071713",
+      "blob": "a9ba12ff4385267ea1f38a4e3941e1c26f528af3",
+      "before_sha256": "5a9ff1b4362fb042a9b634caa9b611d988175e61e71c7b45333eaa7a70489aff",
+      "sha256": "d746810a19279b9fda2a06caf61235f7a565f5463d5e77e1383514d1cb9c752b",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0343"
+      ]
+    },
+    {
+      "path": "tests/issue3926-empty-tool-calls.test.ts",
+      "base_blob": "d52baec7329daab7618cf32d1cc520c07f08a0f0",
+      "blob": "fdf6bf45b392ff93896e83037a030894906b0e1c",
+      "before_sha256": "8a56d975ac256f4b914060c7f9b2ac6ebc81ed885e1097e687792df97bfcd0e0",
+      "sha256": "6983dc33cd2785f2c7824dda1b1daa699f738ad714f606076c779982ddb7e56c",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0346"
+      ]
+    },
+    {
+      "path": "tests/issue404-restore-timestamps.test.ts",
+      "base_blob": "949845d20df2dec435c57f2ee57f5877a2cbf3f5",
+      "blob": "2d37cbe47488faf4d6a6dd494e17605b873591d0",
+      "before_sha256": "d7c72f2c657fd685c71de153616cbe7c46fa02db51bcc1e4d45b5708bea658cc",
+      "sha256": "2d7a78c9435f147bc52f9600ddd4015d741af132d4e5461817517dd146af72ee",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0348"
+      ]
+    },
+    {
+      "path": "tests/issue4131-cross-version-churn-gate.test.ts",
+      "base_blob": "ef2389f597d21bfbf9ad5e2f1a7847f1f5c3c836",
+      "blob": "d6b6d20a8e0bf5c417ee422146dd7921ecb9e50e",
+      "before_sha256": "9e010f44178d5a60f8b63c158f8eed5f6f8c0d52128384e1db0b5a8f4606b53e",
+      "sha256": "a7a1dc5dce43d45e100b670ab9bf02a3e2aea4e1f8f3398862c1eeb613f05cfe",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0354"
+      ]
+    },
+    {
+      "path": "tests/issue4227-compression-observability.test.ts",
+      "base_blob": "59110847b71de1b5deeba7ade57f157dbc5ad418",
+      "blob": "a44d3661a603edd7845c8f5f66c96b20871dc6c5",
+      "before_sha256": "856f2489c6e2722000a504544325173042a37803809d0661b968b5fdd0c11b67",
+      "sha256": "0fff069de30ada1b491fcdfcbafff761cd04036c435d9c836ba80ce15a68de23",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0356",
+        "D0357"
+      ]
+    },
+    {
+      "path": "tests/issue4313-message-timestamp-toggle.test.ts",
+      "base_blob": "a640e6f7863b5456fcb26966692170bba5e091e6",
+      "blob": "2cfd21d9b99f64f6f188049e8840ce697d643662",
+      "before_sha256": "745ac4c0065e3690c2417397747d21b215b247ebcdeebd2e861cdecb3aa92ced",
+      "sha256": "7904dee3eab17e6cb1d254b178acb5322728c5cfeb3d4d5aba7a4df0efee5026",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0358"
+      ]
+    },
+    {
+      "path": "tests/issue4331-uncovered-history.test.ts",
+      "base_blob": "fde1a4bef334f6678a488788b3512cb7aefe1b64",
+      "blob": "6441df6aa4cb82f51f9cde214ae8e0028ff874dc",
+      "before_sha256": "c050acdc45545870bcf02ca8ecec6919ec228969925d3698a6884f137ea2575b",
+      "sha256": "095c1e4e0a7831bee3ebc6e8976688ec9e92fd025fc5947724d6b847417e3e2d",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0359"
+      ]
+    },
+    {
+      "path": "tests/issue4739-bounded-session-load.test.ts",
+      "base_blob": "69edde3507368595eda38db2a9ad896c3f91d3bf",
+      "blob": "1d9c1266fafbdef01b97ce9f4b4773276aada381",
+      "before_sha256": "082f066a1db3ed09b19434350764e252596f811dc821ed1cdd46bbe4a85979bb",
+      "sha256": "fb2cc45702d8317bf89bbce2ec82ddcce00d76dda58aff6cc8874ff7bb6a969c",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0398"
+      ]
+    },
+    {
+      "path": "tests/issue4740-chunk-fragment.test.ts",
+      "base_blob": "89c01bee61bfe1f09246496e0fdda61081981a76",
+      "blob": "a808cacce46303e91db16522ea0ada01beb6a2a8",
+      "before_sha256": "c38c549313ab1d3f0800a3562f5f3679e1f7fbd6a2a46f5d373613ff28805ee9",
+      "sha256": "935c7bcdf49f2940fbc79dc778afdd9e08abb0affdb96d26a9316861a10469eb",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0400"
+      ]
+    },
+    {
+      "path": "tests/issue4990-web-single-store.test.ts",
+      "base_blob": "b25047880b403f506950d7e6b89f5ce83c15c4ca",
+      "blob": "37a8b2fec1797ae281b078f3fad432e941f981e4",
+      "before_sha256": "2304d6b2bbd43dd2311af961d0657d87c764b4d7dec90e48587c18d014b6c507",
+      "sha256": "63465eb481ee41e9ff52bdefd8b9e4a7d27a8e9a665db1c85b586a2e281d3e40",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0417"
+      ]
+    },
+    {
+      "path": "tests/issue5161-compress-scan-log-noise.test.ts",
+      "base_blob": "d64cc710e40f070e7f32414aecfe84a7cbc69cdc",
+      "blob": "6a9fa5bcdd1426c7d95e1a61111ba5c54b184184",
+      "before_sha256": "3d63a533396e207a389a93a03e0bc481464244c067724b8658fae7775a578d02",
+      "sha256": "4683dc9ba348cf63976171b0ae0e1ec760298274c584d12356e61876587ef059",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0434"
+      ]
+    },
+    {
+      "path": "tests/issue5179-anthropic-early-stop-reason.test.ts",
+      "base_blob": "4832f00ebe50c550d3aeb9e714ac399c2b57155b",
+      "blob": "f9d600d8943b389f8bc9075f49ed55f41f7ed35c",
+      "before_sha256": "6bd7f10f689dd51aabf6cea7714ee06db748ce5f3ea500f8b498c059d087e3db",
+      "sha256": "4be9228e7a83affc78d7758a3bc45383b771541504036002eeff415f92494d1d",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0435"
+      ]
+    },
+    {
+      "path": "tests/issue5220-failed-compress-receipt.test.ts",
+      "base_blob": "5f32c8ca40c02d970d3b16ff58cc66f438b14ed1",
+      "blob": "a2615281aba51ef2e99f5a46a7668e4cbf398a37",
+      "before_sha256": "c3d30580d3489dfe880e33e5846dfbf1293165ef70f6876cd11cc1c12b573b0e",
+      "sha256": "e2aae53e05e495ed3b73f9a3d6c7dceb4a65852fb13915fc76c34d37d6c5c9bd",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0442"
+      ]
+    },
+    {
+      "path": "tests/issue5303-costusd-restore.test.ts",
+      "base_blob": "b8f7bfe6796320b79ce5cc68aa3e1ffb66f98e1e",
+      "blob": "6292661903295c5d844e2c63e4ecee62fa26578e",
+      "before_sha256": "546a4f730bae91917ed1fe6778a66330f971b616e4fb3c415d19efcf2b8d2d26",
+      "sha256": "7db0edd04b8b51776e9f8da2cb5f90cc9517355a27285d9b4b1a06cc73e538c2",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0458"
+      ]
+    },
+    {
+      "path": "tests/issue539-loop-reasoning.test.ts",
+      "base_blob": "a9a6cdc5d684da64198fed7cdd0896908563d270",
+      "blob": "5a12e85e6103243c6f4bd528153e29ef22ba89e8",
+      "before_sha256": "76499347d78d4c7bf93eb43ecd1dab493e06512b28f945e0e60bcbca92ff5072",
+      "sha256": "09f3605cada92e0aa8148b804e02cab8e2450ecaa51e07188b74efc4af8c4bd1",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0469"
+      ]
+    },
+    {
+      "path": "tests/issue5495-unsigned-thinking-replay.test.ts",
+      "base_blob": "160e9fd79922813819e04f20c4bff8d46a86f660",
+      "blob": "58f6b8f120579c130d5674924248385f4cfb5967",
+      "before_sha256": "4502c6d4d1daa8fd255efe67ad8403fd68450d15ec5941f9e276271b103df2f4",
+      "sha256": "24ed2b13960e5196cdefa42686e1cff781f36a6054521060799b71917f4cadfb",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0472"
+      ]
+    },
+    {
+      "path": "tests/issue5555-compress-salvage.test.ts",
+      "base_blob": "3da8f8609b0125b9547ebe0ced2d272514178ac3",
+      "blob": "928c6472c33e261e2555098b943fef0c430e5f53",
+      "before_sha256": "8f0c3933de17f385aee6c16f7cbda14b92d9a98ce85065ae50929da5372313bd",
+      "sha256": "b160a30c399d1fcb2abc38959f80e8639acd6f53f5ff1e05600464cb4cbb3451",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0505"
+      ]
+    },
+    {
+      "path": "tests/issue5558-ext-summary-noop.test.ts",
+      "base_blob": "cdfbf4c9000ccf2ebf483f55bf71a380cc3d3221",
+      "blob": "71232b5a2eaf6a5118d568f787697136a263ee89",
+      "before_sha256": "75aea957956736ff9bf978a8602b90eeb2e85553880c1ff40a244745ed8fc5e8",
+      "sha256": "658caacb44ec4a5f8769cbdffc41122d8c83b62542f253dbea9829fa3e197ca4",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0506"
+      ]
+    },
+    {
+      "path": "tests/issue564-responses-ordering.test.ts",
+      "base_blob": "06137cb77ed4474200c20479d7513a1bcf4179eb",
+      "blob": "87386994592a6387cc78f601359e3c9d0a9567da",
+      "before_sha256": "333de4dc1c8db63a786f53547bbc9ea5737b1b58bcdbf49fa45b458fe066795d",
+      "sha256": "0daea3ae5467e4c224ca3559535f175e148adb12699a92bbbfb52f508f9f42a9",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0516"
+      ]
+    },
+    {
+      "path": "tests/issue5683-forbid-unprompted-compress.test.ts",
+      "base_blob": "6bf302c46c974c9b70f18f37caea9be0b5d5a05c",
+      "blob": "6a3b2e423a7836fed88ad97226a90ab7b6ddfa8d",
+      "before_sha256": "a9c66a0011f8f86eb2c1da7a3c8f273eb47562d63f58cf430bee7d29bb7113af",
+      "sha256": "93ef52d73d75af5a1a3419334c2aac73e67a54dd6559ad4cc33eabce3c1bf38f",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0605"
+      ]
+    },
+    {
+      "path": "tests/issue5765-acp-block-ops.test.ts",
+      "base_blob": "2a807113bfe2ea5301b4246be8b0708730c03503",
+      "blob": "2dab68846c3c311ce33a83b51b6c8c05460ac86b",
+      "before_sha256": "84f6a05e9f979f51881555bdc4d2813d057dea6b1fb5fabe61c80d50770eb0a7",
+      "sha256": "c315c36879e68327b1f241c2f327bb0d376bdacf0a0d159e1931c59db09b8346",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0614"
+      ]
+    },
+    {
+      "path": "tests/issue5779-corrupt-quarantine-cap.test.ts",
+      "base_blob": "b505682dc8b4ca962ffd00f20b8a4019c9c3b794",
+      "blob": "1dfd5a4dcb4d94c9df99cf9698d7243f6a76722b",
+      "before_sha256": "349522f44cb18acb0112323c01e446f9dba43f01c72048134edc98356a135685",
+      "sha256": "26aff843230f21eb1830297721bc419bb3c818116efd0c04c42081e2a149f94e",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0616"
+      ]
+    },
+    {
+      "path": "tests/issue5805-jsonwriter-ownership.test.ts",
+      "base_blob": "fd91cecdaa4d971f6c69ed183b7b17d09748c2d2",
+      "blob": "0433a41654496e3deb8e0a9142f34ec12199a840",
+      "before_sha256": "c3129e4783d502514c07450fb07f3e8675bc755be081fb3313f3fb0f94a1ff3c",
+      "sha256": "9e0ed4d051087634cc5e507e3586ed96d0a848fed142a769d1432b3cdcb863c4",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0634"
+      ]
+    },
+    {
+      "path": "tests/issue5952-image-calibration-contamination.test.ts",
+      "base_blob": "0759f622613c687944e03ae1a308bab7bfdc5bec",
+      "blob": "753894018addebbf45d672b2166eee3f696ee0ce",
+      "before_sha256": "487ad6157c7b7e06f934a6ac7c9ac1b21357f6f07836ac1778ed64aca155c1bf",
+      "sha256": "447df7629f48bb85c186918f43fa10b1851d45f3960c9b6db0c5edf0a2fb8a90",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0644",
+        "D0645"
+      ]
+    },
+    {
+      "path": "tests/issue5981-truncated-upstream-compress.test.ts",
+      "base_blob": "bf2d3ab152480b2f99fffd55c3ff3b6ba01c90a8",
+      "blob": "b347242c6b723d0f86ec709c55c968944c4e10e6",
+      "before_sha256": "a92afdb10450ad93293981ac937655d78db1d3485fd26fee839cc0c9215864ce",
+      "sha256": "c67d232db4ca5606436991a95e72c46283181e3650daad2d7e3c6a6163329787",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0646"
+      ]
+    },
+    {
+      "path": "tests/issue6712-compress-receipt-stale-refs.test.ts",
+      "base_blob": "bf839c2377ac235e8b1c4b29185b2b3e2fe91b1d",
+      "blob": "96c6768e809209ff79e6beaaea719ee2d4543699",
+      "before_sha256": "7e2eefc68a36731e5d09f4ff1aebca4335425285123db24fac0e9a4d0450a280",
+      "sha256": "220c9cca47c0ed3d70dd38dfbfeceab2976852af7c3c2dd57158b27af5ceddea",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0655"
+      ]
+    },
+    {
+      "path": "tests/issue6728-policy-gate-ledger.test.ts",
+      "base_blob": "f32497f123f9238c819fa9aa5747a7f3be6c2d03",
+      "blob": "890cff68d8fae5024eaed3596e78fe12d466d45c",
+      "before_sha256": "c2941da23ab2393d74b3dc52f6de6bd6ac4ba02eb19106e85f78c7faa3ef2b3c",
+      "sha256": "b5a6d469cbd7ce0d9f9ece581421f4d6a4f911fb05d82cd1f681f58da2a91e01",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0656"
+      ]
+    },
+    {
+      "path": "tests/issue6855-compress-headline.test.ts",
+      "base_blob": "771c074fa0172df81fc4b3ce21ef039bed8002cb",
+      "blob": "ad0e2a8360ce8c5bb1a11c9618bfa9eb7bbf0f61",
+      "before_sha256": "cb2fe5540f0486cdc0647739826d51fffca8d8f79c8f50c81fdb9c73d83d494c",
+      "sha256": "8994f4dc76cd569b17eeab90aa9000c24c2de6a01cde291a3046df84f196d955",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0657"
+      ]
+    },
+    {
+      "path": "tests/issue6916-media-eviction-displaced-ids.test.ts",
+      "base_blob": "4a40119f2b9c2e019100e4d228b4497c652f84f9",
+      "blob": "dda6537a6b6366ef0aa21af317e8ecc9836577bb",
+      "before_sha256": "6b6cd5884d7e722a7b8b6598112d5bacd3906b0e9e64a8b28c55f7f1432ea51b",
+      "sha256": "d58b9a2dfe86493d271b5b6cabbf7c9d846254a56756a930031197570f432119",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0658"
+      ]
+    },
+    {
+      "path": "tests/issue7300-compress-loop-trivial.test.ts",
+      "base_blob": "42a71989be616f909340fcf5ba40d9805205e184",
+      "blob": "8812fe96a7feb8af471cbae98daff10f99149aed",
+      "before_sha256": "85bb48ac3ff8b2421e12c927af230c54651bf6ff82d8620a470b8b0b84770932",
+      "sha256": "357908f3b2eb85cccd79485e12cc2d227251753cbd5208ce54bb229db7b92502",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0662"
+      ]
+    },
+    {
+      "path": "tests/issue7318-post-compress-tail.test.ts",
+      "base_blob": "a8b00ed35cf5534ea53c41b665afe223b2df227f",
+      "blob": "e23a06b098fc64dbc2a42a721000b9916ae03986",
+      "before_sha256": "577627d2d9f12c025cbebcdf6b22be70bbabc2587aee0d2ce15682afa7e680ca",
+      "sha256": "12e739db62f938df328f8fc5ad3ceb8cd80cc20cb81175330861bbbc6776c2bb",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0663"
+      ]
+    },
+    {
+      "path": "tests/issue7463-protected-mass.test.ts",
+      "base_blob": "5a63e0a758385a13c2123c01e7dedb2c460d5775",
+      "blob": "b7bbd5c0158a5d98daa98f7df5dca7b56c49ba4a",
+      "before_sha256": "7ea86f1c6953f35b7c4e0d7e68c820bdcf217737c60221b4779e1b22e7172d56",
+      "sha256": "1fc5cb41d7eb5747ead7c43b56b94e338235ece87ceda22e65ece52926fa6ae9",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0664"
+      ]
+    },
+    {
+      "path": "tests/issue7497-plugin-reconcile-line-format.test.ts",
+      "base_blob": "ff8d119b3b7e28bb803d394746c07f5dc7dcc2ed",
+      "blob": "59e16f722ba25a1dcfbbc4202777ff5b30f4e6f4",
+      "before_sha256": "260808d3300e9c693e5053dc128899e18d7bc90d8c4b5e7c9be591ce8ba040d1",
+      "sha256": "94a46c369d36ffcf5240962436926baa668684141267a63792b23c95cd5ce343",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0665"
+      ]
+    },
+    {
+      "path": "tests/issue7577-block-flow-e2e.test.ts",
+      "base_blob": "c5af94d12fe07ed2fdea6f6594d21c7c86825d57",
+      "blob": "1f0bea93e2b8907bbca5a3dd85f3e3af91046b1c",
+      "before_sha256": "0c8b2a503798d37027a5750708cb51454c4497c65551785d0a1edd311e72af27",
+      "sha256": "c98c4b2a3acea3ad80e71aa37742f115e4ea317aac57b5ea882e4015a0d7288c",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0667"
+      ]
+    },
+    {
+      "path": "tests/issue793-zero-usage-abort.test.ts",
+      "base_blob": "371b91cc2e46de3769b1e6224abfa7b7fc1bf11c",
+      "blob": "6d0848c31249a5d81fe7fecb5574608ab6236587",
+      "before_sha256": "22927624eee05720ffe97c3b77212b51cd2ac985d2455e58c23645c0c1507738",
+      "sha256": "dc124ec8ef0e8c71e5235d3103ebc0ed1963c3e6f2d6015a17c32d99f1afabdf",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0680"
+      ]
+    },
+    {
+      "path": "tests/issue8193-breaker-emergency-rescue.test.ts",
+      "base_blob": "cdf95e2adbddd26ba88a098bfd42cf19275b24fd",
+      "blob": "f503e96f85270714066495f17503ff3cd8f2b59b",
+      "before_sha256": "5e858584b19fb4a46a6b0e64e651c5fdb2bb49569a9b9a8b8f3b5ccd3c7a83df",
+      "sha256": "22a21244ae9be5dbaf6bbf3e35b0cf4ce8ec3ce706d1136106c938948a563b2e",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0684"
+      ]
+    },
+    {
+      "path": "tests/issue8205-rescue-kernel-decisions.test.ts",
+      "base_blob": "9d5ffa84888d3a7079fce1cca0f5c157c053c2dd",
+      "blob": "018c7b09cdeff1df34201298ca4c610719ff6511",
+      "before_sha256": "e0fd19be6da116345bde04a92cf1182c85bb4e9ab48180bbceb822a277f79bcb",
+      "sha256": "425764a9d6165a76e03fe10fa50e8657d765acf02fa408c1e4328adcceb2a6d2",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0685"
+      ]
+    },
+    {
+      "path": "tests/issue847-compress-failure-guards.test.ts",
+      "base_blob": "1e53ef9a3ae67d204fe013ad99feb61e26a3c759",
+      "blob": "7ad28a6240ad878edb94eba7be87bec0b19804fa",
+      "before_sha256": "4ec4f96b2e220fca819c9a532490bb31eb06b98c7b6a6ec6062cb452863e87ac",
+      "sha256": "c85c0b74e478c6d9ab51cbd92e912acb41001b685a2bc25acf23cd77916b044e",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0686"
+      ]
+    },
+    {
+      "path": "tests/loop-adapters.test.ts",
+      "base_blob": "d3dbf22e3fe4dc4336b27cc6b5eda7662f191d32",
+      "blob": "0f0aa25fb92b25ab641d0446ab3f8688e6bd8e49",
+      "before_sha256": "730674c5c3d1c22da74ef110f240616e61df4ad06937f40dd6cd9c131b12b97b",
+      "sha256": "1f56274af792914d5de88aabcee912dee9c664efc07facdd1552d6a2cfba6b83",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0700"
+      ]
+    },
+    {
+      "path": "tests/loop-compress.test.ts",
+      "base_blob": "cbaac85accb0429c67079e32090676b19d335314",
+      "blob": "5c65339243b1c714a78ea6fa029bbb85c4504ca3",
+      "before_sha256": "4dcfabdb529f71e12e63f4c493c13e54a0e39c8e51a0a4bc453c1f051da0c1f4",
+      "sha256": "37b719dc7e5c69661a69660a724aebf0a386f8453e3771e3a5821aedbf21a116",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0701"
+      ]
+    },
+    {
+      "path": "tests/loop-core.test.ts",
+      "base_blob": "7c5a452b34232d0420c1b9d0b83a5906a09ad0bd",
+      "blob": "7b539e336df481310de8989670f7cee74dcdddae",
+      "before_sha256": "dc42408de6df90aeba60f14cd60b477f092c2eb48b74af667d8d5a92cf6ab5a0",
+      "sha256": "42e4c272df5857752274c650c27c929d452c7516bb9bac848e37c1c38363d98f",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0702"
+      ]
+    },
+    {
+      "path": "tests/loop-stream-cleanup.test.ts",
+      "base_blob": "1a9b6693c6f5b6c855abf4af347af80421432d51",
+      "blob": "7fa0acc0c39c54c661012084f07bc7d53c407a80",
+      "before_sha256": "5cec4e0847be214e7fe9b3d67573f3efd9d080a463d8db6fa57e3bfdca5ac9b3",
+      "sha256": "4ac9e817dc8322971e6135e962a06026d84bdd2e9843e79407cf6512bc423ac7",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0703"
+      ]
+    },
+    {
+      "path": "tests/loop-truncation-reasoning.test.ts",
+      "base_blob": "52fa08271013f962e5df6f2ce0d9b1534e573aa1",
+      "blob": "c509351cf758bf637dccc81c8a6a67c113a8c7ce",
+      "before_sha256": "da0077e161ddae8a15967cac6eeda84943355ff23c2fbafdaa74780a78bf0796",
+      "sha256": "f199325ceaab0878f47034497863707228a985f6f466f73da53253f077d503f6",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0704"
+      ]
+    },
+    {
+      "path": "tests/loop-truncation.test.ts",
+      "base_blob": "160bd8ad71b897259ac6b4b710d8878f3309e0ab",
+      "blob": "76d68b6a6ddd43f42ccf6acb7508d8c0b4928886",
+      "before_sha256": "365135e4f5aa024cd95fc08083ce93362a832ac77b53381f31bc9aaeaf633dad",
+      "sha256": "4c4d6cc974af7403baa1e258316625246449fad0fa291df072e3edaa88fc77f3",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0705"
+      ]
+    },
+    {
+      "path": "tests/marker-echo.test.ts",
+      "base_blob": "e0af5cd79a0eb7272231c40d7d609a5b55498cab",
+      "blob": "b3d6b46867a7137784d82b33afa69a36f436d257",
+      "before_sha256": "7dd1bd3968a4862ea8a915511dac48beb4c47da86e9878ef4203681bfcec66ec",
+      "sha256": "1b2b84e4d9f4a10f9f757472b386ac07819f9ecd6df009ab675aa9032f935747",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0706"
+      ]
+    },
+    {
+      "path": "tests/memory-blockcontent-lazy.test.ts",
+      "base_blob": "f1e95c3c7c59ed2816cda01178818ec50e60667b",
+      "blob": "945311b82f88090be3cc0112b54cb303510a67dd",
+      "before_sha256": "8e77803e5cf3b3e7884de4e9d76dbe90fb937f2392b77e8a619ddafd0df97fd2",
+      "sha256": "681f3476d72dc7713e42b6ce321c82992b4817c12ea3a5f4860c7a15e5639a67",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0707"
+      ]
+    },
+    {
+      "path": "tests/memory-metadata-lazy.test.ts",
+      "base_blob": "53e017013ae46ee230fbec5e001f0b52fdba78ab",
+      "blob": "e54fc4d0b738501c39febd962694a4e9d045e7b2",
+      "before_sha256": "7aa076e4006fc2dc02b56ebab0871b479cde9eef1f65d70085937d1e95b9e309",
+      "sha256": "91683582da5e66e244eb15bf29163e4dc436a55c08231978cd57e7ce89d88657",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0708"
+      ]
+    },
+    {
+      "path": "tests/memory-tail-folding.test.ts",
+      "base_blob": "8d3797d57a3347a0b3fbe433106c8faaeec74a11",
+      "blob": "0f0692b72e88cc185678214e5fb768aff29061e4",
+      "before_sha256": "8911237a8afa5aa0cbe899a916cdad95a32d3aac71000fb71380373ee3500b9a",
+      "sha256": "452816b61408f42b2ff803d946b98b5c7f1348db8df95c586c75eaaac7615e73",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0709"
+      ]
+    },
+    {
+      "path": "tests/multi-agent-namespace.test.ts",
+      "base_blob": "3a94863ea6de27774ffc1b8f2a08c4ecf850e311",
+      "blob": "1e9b8163911d9494ef47826c3b4b70efbfcd78a8",
+      "before_sha256": "f8291c7e826a32d05a99eb9828fd9e97f97fc296587637a66699949d8f618832",
+      "sha256": "4d1343e498cdc2cf2afdfd4269113966a049766401271629c23ab45415c940d4",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0717"
+      ]
+    },
+    {
+      "path": "tests/multi-instance-persist.test.ts",
+      "base_blob": "ebc55f17c97d40361dc769ae574266dd33e34f31",
+      "blob": "0421fd7c5f1fe35b74afd7c61b9e3b5de55b4b1b",
+      "before_sha256": "6344d6957e292d5529c8ab4058c283c6c4e6d8d9f5b50f7fc5184ef847dfe0d1",
+      "sha256": "65b3c33574f55fa6287a9be7cbd92296b035dda9bd9738ceeec109139862a21b",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0718"
+      ]
+    },
+    {
+      "path": "tests/openai-toolcall-finish-reason.test.ts",
+      "base_blob": "33c190d8a4e1475951da747399cb0b1ae782952b",
+      "blob": "5c3fc88154513a35512dea70874f7c40082281fd",
+      "before_sha256": "d0cff88da926c195cad5061ac8c87e6bd2d35cc65a3aa067475fe541938194bb",
+      "sha256": "51fd4a46e9e61e88672608c16aa1c7dc11fd6bbff3305c02ee6267214934c2f4",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0753"
+      ]
+    },
+    {
+      "path": "tests/persist-active-pack.test.ts",
+      "base_blob": "0dd5fbbd0f0e5f5df763b19775db219da81b41ee",
+      "blob": "e3478d593e6bb443b7272e471776bf838708a473",
+      "before_sha256": "2b959835aa5b3ef5090c2ffc528c317e7c675c80cf6899df454edb8f6e3e8919",
+      "sha256": "965344dbc4b03af4c15490c92b363ed5cc93026eb6657e2bf9456f020b97829f",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0760"
+      ]
+    },
+    {
+      "path": "tests/persist-calibration-model.test.ts",
+      "base_blob": "1a7b2b965fc56d8a6d7ede0c3439c076ee9d10a5",
+      "blob": "b70a3321d237196b68e030e3f085749b5843f758",
+      "before_sha256": "2cf9e3f84022350245c81dc6c18a1cd1a292f3fc1b36c2c987524af2413078f6",
+      "sha256": "985538356d006e65f517430658a6e490b7b7e83d45d16848cd6cc5e122375cd4",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0761"
+      ]
+    },
+    {
+      "path": "tests/persist-emergency-marker.test.ts",
+      "base_blob": "83cd9bf1a663de58f4205a4d58d3dea8bfe182cd",
+      "blob": "498999ebe7eda1d2e7ed077db8b4303229581b5c",
+      "before_sha256": "307358ff3c6e8050b8ddc58cc20ba9b3be4dadfc73cb5a3e0f1e2d2ea3e5b925",
+      "sha256": "e7465884e634e385f7267b738775fdf4e10c1a7c9603d65f280e9271369ea53a",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0762"
+      ]
+    },
+    {
+      "path": "tests/persist-encryption.test.ts",
+      "base_blob": "8abbce8890ee87e1e9900e24ac314ef21a12f779",
+      "blob": "16ac46755b83f1b20daa180e2cfa010b144f9893",
+      "before_sha256": "496b1cb91e55ba7382380a661a6a2c95b663ce564a07de5cfd163b218d2f57be",
+      "sha256": "b96dad041c17c6bd32a04b2067d386322c960e265201592d89eedc7896f935fa",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0763"
+      ]
+    },
+    {
+      "path": "tests/persist-guard-ownership.test.ts",
+      "base_blob": "fb95d2f09d48711d6dc7d7e0635a9f41941fcb78",
+      "blob": "c24dcfa0cf5647b065c64ee4f5d4bc0077ca111c",
+      "before_sha256": "3d956eb33ecc6654daec5303d8cdbe612daefc66def4be02f9b950ee84283be0",
+      "sha256": "1d61a209aa4eff6ef7f18d409fcfa4a7756ddfddc099325e890a7733f19bc4f5",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0764"
+      ]
+    },
+    {
+      "path": "tests/persist-lazy-narrow-reads.test.ts",
+      "base_blob": "6c9aa38411dddcdf4a90c592a2e207bb07352490",
+      "blob": "641e693d928e17c7f83d0b1a5695a3b49cac71a5",
+      "before_sha256": "9e46d1368a9f63626b17825923368753beec9b0b914a2246afd9282d957dcac3",
+      "sha256": "b99863a321aa413a3d21769431626352342b69b1b0f4415bfd2f6fa46c343926",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0765"
+      ]
+    },
+    {
+      "path": "tests/persist-metadata-fold-gate.test.ts",
+      "base_blob": "f9963b63f933187c6c171f8bdd3f2feeeece739d",
+      "blob": "9a23136d856a3f981fd02b39cfa5dcd4634a9b67",
+      "before_sha256": "31650762f871570e89b63be1f261484ae000cd067355a66568a832dcab14f009",
+      "sha256": "221a2b817e2b63efe497bce3f6d56b711360b088b1bef4e9a900086920fc3c6d",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0766"
+      ]
+    },
+    {
+      "path": "tests/persist-rollback-guard.test.ts",
+      "base_blob": "ea3d914c216ec96bc306e3fde976d52473773e60",
+      "blob": "8bbbe06eb382490a8d25a81b364713c9b298108e",
+      "before_sha256": "8621acac0bcdaf39f74be4963eb376b24eb12bee4593d6aca0624835443a4010",
+      "sha256": "3d49acd879b819f5d4a5ac1a48cc3e100d3f6db8cc475ea591d00da671296169",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0767"
+      ]
+    },
+    {
+      "path": "tests/persist-stats-roundtrip.test.ts",
+      "base_blob": "e7f29b04a1b010ac872f33d0c8a5379af8c6f420",
+      "blob": "93d5d67bfb23cdb8063a42e863bd272bcbeec6d2",
+      "before_sha256": "f3eb55ea57f13d856e4260eec35678e15e539d9aedf339b087f0187240dc9c2f",
+      "sha256": "29f6ac56e5f3d4c0e83d00679c7782fab3e8d76d6d2833e28055f3bea394f673",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0768"
+      ]
+    },
+    {
+      "path": "tests/persist-tail.test.ts",
+      "base_blob": "71b64c7cf223650c64785699408b9d0f0b47cab6",
+      "blob": "05628b270d4ebfdf45aed3005191efde2d89f7a6",
+      "before_sha256": "985bb21a6e30224852f2033dce5852a78c08962aea06e67700b28d52ae31e5f5",
+      "sha256": "9783dfa599a94a07a88214574bd6f163ff2c25f2b4f27a7f038305217a39eb8c",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0773"
+      ]
+    },
+    {
+      "path": "tests/persist-zstd.test.ts",
+      "base_blob": "ce07a3093d584909ec9f876763fddc147afcd2dc",
+      "blob": "c59b233601736b6ff6fdd8473b316d1456b77cc2",
+      "before_sha256": "ba0b90a515fd7af65606806918a233785d5744c7f6ef728909df937e0fc94b87",
+      "sha256": "2f40825091505e55ac655bd42144c131617e3b21fb44287fba502f78ae0777c7",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0774"
+      ]
+    },
+    {
+      "path": "tests/preflight-covered-ranges.test.ts",
+      "base_blob": "2e073a96d6a1db8028af8699947a11a57e46e0e6",
+      "blob": "0bcc3603289a64a5e3b75b6ea91036288995f02a",
+      "before_sha256": "f7a79116f1da6244ece518eae68aa5057f8a6f1248f5e9de84502e7ebb99d176",
+      "sha256": "b08fa956c8858e9ae08657af62de663d6d26012fd262c298c4615d13cda9137d",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0793"
+      ]
+    },
+    {
+      "path": "tests/proxy-orphan-gc.test.ts",
+      "base_blob": "e1d9bb0c1b17b3dd0eb53039953528a002efaad4",
+      "blob": "47f59f8dae562b75ee47d3a223e4794ac9202e9c",
+      "before_sha256": "9d545bc407b9f6c176183bf00b52a9ce11c3c63dbf55aac8b235937057fbaa3f",
+      "sha256": "cfcebc3b49decc336cc7ddd04518b9647c694fb8584c2e36cfc3f8ddfc5e3a5e",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0796"
+      ]
+    },
+    {
+      "path": "tests/proxy-persist.test.ts",
+      "base_blob": "a13dd61f7beaec4ba4ba88762fd24377e39b60fa",
+      "blob": "78f98d806a9dd687dea30501d939d57834816ee2",
+      "before_sha256": "72242e2264ab738482508b0596b4230aac4b5eea8f0fedd2370ca197d24d3675",
+      "sha256": "8a7c10726bc62a4d7d3d20f32126732655ea61b40866fb01018e820206e11ee5",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0797"
+      ]
+    },
+    {
+      "path": "tests/remote-text-bounds.test.ts",
+      "base_blob": "8cef342cd1535d4a127a6be31c93eef2c1e8eda8",
+      "blob": "920ed4591d3c393e26bcfcc71c868b87a3b3191b",
+      "before_sha256": "51da015adf5c4260688ecf7751c3a7ad4fe8242e4753696e0367e2cac2b6882d",
+      "sha256": "0260b42321508846add588ea0fa0a00b2561086f693456c3c6f367e33790c152",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0798"
+      ]
+    },
+    {
+      "path": "tests/search-context-cross-session.test.ts",
+      "base_blob": "5102ea3e0f102e1fc38878062cce8af902433c21",
+      "blob": "848a11cfedeca13c2bad493862db55fbb0bdcfc5",
+      "before_sha256": "d58b129bbdbbf623118daf3745a3483e1bf260f5d122f57e21e7921354cfce7f",
+      "sha256": "531f3d14aba0dd1463519acf924f44dbe316c14e1d05e51c6d39347466fb97a8",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0799"
+      ]
+    },
+    {
+      "path": "tests/search-context.test.ts",
+      "base_blob": "e6ebef6ccf4b7eb767f31b4f06893842b69f36a3",
+      "blob": "4eb6c4080bdcf641bcb7da673b53c4529da1000a",
+      "before_sha256": "0d13ceb997550650d4b4ca57a59d4fca2a53e49674eda278cbad54c2938a5518",
+      "sha256": "5b4652237a8c032b0d6412a8cc4d1f939a631814ed59e1816d2a2f175ae38ddc",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0800"
+      ]
+    },
+    {
+      "path": "tests/storage-maintenance-cli.test.ts",
+      "base_blob": "0ce25e0dcad1ea80da7617f8b7f701b004e944ca",
+      "blob": "50e9fa15317547bd8378ff68ed0f3b3cd9f6dbec",
+      "before_sha256": "69de7f2c63e3b13df51671a58cce8bed9689d420563f9cba10710bb4887f538a",
+      "sha256": "785a8c5efc253bcd9b1e0a553d44583b93b1daf3290c8ee528e21ba58c08a534",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0810"
+      ]
+    },
+    {
+      "path": "tests/storage-removal-identity.test.ts",
+      "base_blob": "0ec1cee04e216725a08ccb62ff8702544c75affc",
+      "blob": "307f809e264008ffb32d604d7308bdc78da78b4e",
+      "before_sha256": "8ff2c80826ef7a24bf32d82035fd1b814929e1e9872ca205ee70e71e42f91d9d",
+      "sha256": "03184a43c78d1ece4db0fb4e6aaad29e5aefc16a2c523f7251ff97e79dddfc92",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0820"
+      ]
+    },
+    {
+      "path": "tests/storage-tipseq-narrow-read.test.ts",
+      "base_blob": "937a366564450b33e6436e195f7e4aeb0bc2981e",
+      "blob": "4c3c94561cb391e16d131c05baed5336c78ee9fc",
+      "before_sha256": "5011413ace32ce1ff83620fe04ed970bb8e0df6e49b24adada6e703566d63457",
+      "sha256": "cc2858f25f34e3bc6af6e5f6ee0d24186b718988636fb7677d802f0d94ba6f7f",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0823"
+      ]
+    },
+    {
+      "path": "tests/stub-resubmission-guard.test.ts",
+      "base_blob": "df1fcca4a48eb87d61fca4f98d6e975728f5e44f",
+      "blob": "a628aebe8ec52eef684a7ce500db6d33dcda0189",
+      "before_sha256": "997361c13ad931213bc48fe2b84017c7111cbfe81e4602b65ed5a20e918feb1d",
+      "sha256": "83b2a498a4a37fc5648f29f848316969a34a45b3a4c2d4478d1cdc112f3f7372",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0827"
+      ]
+    },
+    {
+      "path": "tests/subagent-sessions.test.ts",
+      "base_blob": "9b35b9df04ae5d827a6a074c119d7d59d7b6292f",
+      "blob": "ad33e733dc8f76f03f019269e00cc8bbcdde24f6",
+      "before_sha256": "936111596d6080712f3f5249374eb2b788e06d591d879d804585f1fee5321165",
+      "sha256": "e43e2ae584c5e494b3647de7de8d5c11ffedb1d20addf15182ad86fda333c409",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0828"
+      ]
+    },
+    {
+      "path": "tests/tag-echo.test.ts",
+      "base_blob": "928a4ffa2d0124c0683620963cd75badb3bfc528",
+      "blob": "dbade0acaa884561bfc9fac7dca7560dad811ef2",
+      "before_sha256": "5eb931fd974a0db8cc68a1c1dd376a5fd51db18e636a3387745da1330ac76e5f",
+      "sha256": "5cc1666bf1d35dee4e4c645ed6e4bffba232643280938c7f03f4025070f94406",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0829"
+      ]
+    },
+    {
+      "path": "tests/update-notes.test.ts",
+      "base_blob": "85da52def72ac4858282b5356fa7e1e93adc82a7",
+      "blob": "6a80de1bec56194c25b81031bbae1ad1ff76b1e0",
+      "before_sha256": "48830aee291896c2180a2b7c3ec632810a45fef161893b259d77c7badee93eec",
+      "sha256": "7bdf603da5f66048af2e898862a566dd319b8f2234902b82d1ced519e621e381",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0838"
+      ]
+    },
+    {
+      "path": "tests/usage-observability.test.ts",
+      "base_blob": "cea095486a6d5adba42df09f3a207285e31762e5",
+      "blob": "f2a9fbb66a562841595bce1715824d7c90d11c2b",
+      "before_sha256": "33e328a543adbcc95fde019e1b89e31d93984e8a5c0708b3e7b94bc7935350e7",
+      "sha256": "35a30b066fb62b32783da5441ab57caf2b7755aa44b29b68d67896562d21bc59",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0839"
+      ]
+    },
+    {
+      "path": "tests/verify-sig-roundtrip.test.ts",
+      "base_blob": "c0d632eafc343a1676a0ad57cdc1d1e516e3073b",
+      "blob": "be465f05250ac7fc3eadf2b7829eb659aab72e30",
+      "before_sha256": "038ce61cf681e838050ac406c711bca5ec3377e5dc39ef543b5b223190daa7c2",
+      "sha256": "ed83c5297b4d9c23153322230f4b85b4255ab420019bab39ae0857f21c9bad77",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0840"
+      ]
+    },
+    {
+      "path": "tests/visibility-markers.test.ts",
+      "base_blob": "2c822e2d72ed083f4bbea6b8c5238e0f19886809",
+      "blob": "b5094579f01a7d1aee5678ed242312fbe994c9cb",
+      "before_sha256": "3112d356b8f777d3c491db7e59fa157185ca347c84bf3cd47dab4d02da536b40",
+      "sha256": "90be70653ee2cc53573aabea974b4db73501967d355acb4b5b8a878b1a9c981a",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0841"
+      ]
+    },
+    {
+      "path": "tests/web-handoff-roles.test.ts",
+      "base_blob": "44f9a68bfb05814b3de699241f26083a5845a181",
+      "blob": "cfe35f5991dd4bfced0ecc09be69e325ebb7371a",
+      "before_sha256": "96e9e8af58fa663d0f04b76a476c2e6116e5d7ae0f82a9a6940c8f763dc227e7",
+      "sha256": "9185dc9baa6cd9cd131e691b7064d68cf12893fd6d59cba09349bc65e1a595eb",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0842"
+      ]
+    },
+    {
+      "path": "tests/web-sessions.test.ts",
+      "base_blob": "bc75c10d31467588427ed57e45d4249a850175ec",
+      "blob": "ff1914f4a5cce256bf56b6a8353052cb756a8ba8",
+      "before_sha256": "43251124850d3df72d16f8093d2af490d3c54d1b5ab9cb3b3d4d38bb0d483ec2",
+      "sha256": "7bc6aa28f26cdaac3114ab1f8a0e5e2d5a12d48911a8286ce98fd7c1a09e2cdc",
+      "forward_exact": true,
+      "inverse_exact": true,
+      "diagnostic_ids": [
+        "D0843"
+      ]
+    }
+  ],
+  "allowed_insertions": {
+    "retrieveCalls:0,retrieveHits:0,retrieveMisses:0,storedBytes:0,storeBytesSaved:0,": 115,
+    "...zeroStats(),": 30,
+    "zeroStats,": 30
+  },
+  "source_files_changed_by_verifier": false,
+  "Node_or_tests_run": false,
+  "historical_review": "t143 source Standards+Spec PASS; process failed and unchanged",
+  "protected_D0175": "excluded",
+  "typecheck_delta": "UNRUN"
+}

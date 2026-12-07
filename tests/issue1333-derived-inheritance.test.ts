@@ -13,7 +13,7 @@ import {
 } from "acp-kernel";
 import { parentConversationIdOf } from "../src/agent/pi.ts";
 import { consumePluginRegisterFor, handlePluginRegister, queuePluginRegister, takePendingPluginRegister, _resetPluginStateForTest as _reset_for_test } from "../src/plugin.ts";
-import { getSession, listSessions, type Session } from "../src/session.ts";
+import { zeroStats, getSession, listSessions, type Session } from "../src/session.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { derivedAncestorSessions, executeSearchContextTarget, resolveDecompress, type ProxyToolCtx } from "../src/decompress-shared.ts";
 import { startServer } from "../src/server.ts";
@@ -41,7 +41,7 @@ function freshSession(id: string): Session {
     return {
         id,
         meta: {},
-        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, rangeRestores: 0 },
+        stats: { ...zeroStats(), requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, rangeRestores: 0 },
         metadata: {},
         state: createInitialState(),
         createdAt: Date.now(),

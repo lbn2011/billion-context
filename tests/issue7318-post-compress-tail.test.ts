@@ -18,7 +18,7 @@ import { applyRanges, type RewriteCtx } from "../src/stream.ts";
 import { parseCompressSettings } from "../src/config.ts";
 import { mergeCompress } from "../src/compress-settings.ts";
 import { storeUnpromptedGate } from "../src/unprompted-gate.ts";
-import { getSession } from "../src/session.ts";
+import { zeroStats, getSession } from "../src/session.ts";
 import { handlePluginTool, rememberPluginMessages } from "../src/plugin.ts";
 import { _setStoreForTest, SessionStore } from "../src/persist.ts";
 
@@ -41,7 +41,7 @@ function makeCtx(messages: CoreMessage[], overrides?: Record<string, unknown>): 
         session: {
             id: "issue7318-test",
             meta: {},
-            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 100000, compressCreditTokens: 0, contextTokens: 0, rangeRestores: 0 },
+            stats: { ...zeroStats(), requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 100000, compressCreditTokens: 0, contextTokens: 0, rangeRestores: 0 },
             metadata: {},
             state: createInitialState(),
             createdAt: Date.now(),

@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { SessionStore } from "../src/persist.ts";
-import { Session, cacheBlockContent } from "../src/session.ts";
+import { zeroStats, Session, cacheBlockContent } from "../src/session.ts";
 import { exportSession, listSessions, renderHandoff } from "../src/export.ts";
 import { parseArgs } from "../src/cli.ts";
 import { createInitialState } from "acp-kernel";
@@ -14,7 +14,7 @@ function makeSession(id: string, title: string, label: string | undefined): Sess
     return {
         id,
         meta: { protocol: "responses", upstreamOrigin: "https://api.openai.com/v1", title, ...(label ? { label } : {}) },
-        stats: { requests: 12, tokensSaved: 0, inputTokens: 100, cachedTokens: 0, outputTokens: 50, cacheSamples: 1, lastInputTokens: 100, contextTokens: 99000, compressCreditTokens: 0, rangeRestores: 0 },
+        stats: { ...zeroStats(), requests: 12, tokensSaved: 0, inputTokens: 100, cachedTokens: 0, outputTokens: 50, cacheSamples: 1, lastInputTokens: 100, contextTokens: 99000, compressCreditTokens: 0, rangeRestores: 0 },
         metadata: {},
         createdAt: Date.now() - 1000,
         lastSeen: Date.now(),

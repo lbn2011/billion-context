@@ -8,7 +8,7 @@ import { startServer } from "../src/server.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { getSession } from "../src/session.ts";
+import { zeroStats, getSession } from "../src/session.ts";
 import { buildSessionCacheReport, getCacheLedger, settleUsageReport } from "../src/cache-ledger.ts";
 
 function listen(server: http.Server): Promise<void> {
@@ -140,7 +140,7 @@ function makeSession(): Session {
     return {
         id: "issue-1547-unit",
         meta: {},
-        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, rangeRestores: 0 },
+        stats: { ...zeroStats(), requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, rangeRestores: 0 },
         metadata: {},
         state: createInitialState(),
         createdAt: Date.now(),

@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { SessionStore } from "../src/persist.ts";
-import { Session, residentBreakdown, snapshotMessages } from "../src/session.ts";
+import { zeroStats, Session, residentBreakdown, snapshotMessages } from "../src/session.ts";
 import { createInitialState, type CoreMessage } from "acp-kernel";
 import { rmrf } from "./tmp-rm.ts";
 
@@ -25,7 +25,7 @@ function makeSession(id: string): Session {
     return {
         id,
         meta: { label: id, protocol: "openai", upstreamOrigin: "http://up:1" },
-        stats: { requests: 3, tokensSaved: 0, inputTokens: 10, cachedTokens: 0, outputTokens: 5, cacheSamples: 0, lastInputTokens: 10, contextTokens: 1000, compressCreditTokens: 0, rangeRestores: 0 },
+        stats: { ...zeroStats(), requests: 3, tokensSaved: 0, inputTokens: 10, cachedTokens: 0, outputTokens: 5, cacheSamples: 0, lastInputTokens: 10, contextTokens: 1000, compressCreditTokens: 0, rangeRestores: 0 },
         metadata: {},
         state: createInitialState(),
         createdAt: Date.now() - 1000,
