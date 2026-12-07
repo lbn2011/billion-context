@@ -66,99 +66,173 @@ function turn2Messages(): Record<string, unknown>[] {
     ];
 }
 
+// Each scenario owns its listeners, accepted sockets, and fetched bodies.
+// Teardown starts for every resource even when another cleanup rejects.
+async function withFixtureResources<T>(run: (
+    own: <S extends http.Server>(server: S) => S,
+    request: typeof fetch,
+) => Promise<T>): Promise<T> {
+    const servers = new Map<http.Server, Set<import("node:net").Socket>>();
+    const responses = new Set<Response>();
+    const own = <S extends http.Server>(server: S): S => {
+        const sockets = new Set<import("node:net").Socket>();
+        servers.set(server, sockets);
+        server.on("connection", (socket) => {
+            sockets.add(socket);
+            socket.once("close", () => sockets.delete(socket));
+        });
+        return server;
+    };
+    const request: typeof fetch = async (input, init) => {
+        const response = await fetch(input, init);
+        responses.add(response);
+        return response;
+    };
+    let failed = false;
+    let primaryFailure: unknown;
+    try {
+        return await run(own, request);
+    } catch (error) {
+        failed = true;
+        primaryFailure = error;
+        throw error;
+    } finally {
+        const tasks: Promise<void>[] = [];
+        for (const response of responses) {
+            if (response.body && !response.bodyUsed) tasks.push(response.body.cancel());
+        }
+        for (const [server, sockets] of servers) {
+            tasks.push(new Promise<void>((resolve, reject) => {
+                if (!server.listening) {
+                    for (const socket of sockets) socket.destroy();
+                    resolve();
+                    return;
+                }
+                server.close((error) => error ? reject(error) : resolve());
+                server.closeIdleConnections?.();
+                for (const socket of sockets) socket.destroy();
+            }));
+        }
+        const settled = await Promise.allSettled(tasks);
+        const errors = settled.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
+        if (errors.length) {
+            throw new AggregateError(failed ? [primaryFailure, ...errors] : errors, "fixture cleanup failed");
+        }
+    }
+}
+
 interface ScenarioOptions {
     wire?: Wire;
     fallback?: boolean;
     decisionError?: "role" | "placement" | "other" | "otherAfterSystem";
     repeatDecision?: boolean;
     configuredSystem?: boolean;
+    extraCompress?: Record<string, unknown>;
+    extraBody?: Record<string, unknown>;
+    sideDelayMs?: number;
 }
 
 async function runScenario(sessionId: string, modelDecided: boolean, verdict: string | null, options: ScenarioOptions = {}) {
-    const { wire = "openai", fallback, decisionError, configuredSystem, repeatDecision } = options;
-    const mains: Msg[][] = [];
-    const sides: { maxTokens: number; messages: Msg[] }[] = [];
-    const upstream = http.createServer((req, res) => {
-        // #5030 A1: the decision fetch may be aborted mid-delay; writing the
-        // late answer to a dead socket must not crash the test process.
-        req.on("error", () => {});
-        res.on("error", () => {});
-        const chunks: Buffer[] = [];
-        req.on("data", (c: Buffer) => chunks.push(c));
-        req.on("end", () => {
-            const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
-            const messages = (wire === "openai" ? body.messages : body.input) as Msg[];
-            const maxTokens = wire === "openai" ? body.max_tokens : body.max_output_tokens;
-            // Only the separate decision request has the tiny output budget.
-            if (typeof maxTokens === "number" && maxTokens <= 200) {
-                sides.push({ maxTokens, messages });
-                const hasDeveloper = messages.some((m) => m.role === "developer");
-                const misplaced = messages.some((m, i) => i > 0 && m.role === "system");
-                let error: string | undefined;
-                if (decisionError === "other" || (decisionError === "otherAfterSystem" && !hasDeveloper)) {
-                    error = "temperature is not one of [0, 1]";
-                } else if (decisionError && hasDeveloper) {
-                    error = "developer is not one of ['system', 'assistant', 'user', 'tool', 'function']";
-                } else if (decisionError === "placement" && misplaced) {
-                    error = "Only one system message is allowed, and it must be at the beginning.";
-                }
-                if (error) {
-                    res.writeHead(400, { "content-type": "application/json" });
-                    res.end(JSON.stringify({ error: { message: error } }));
+    return withFixtureResources(async (own, request) => {
+        const { wire = "openai", fallback, decisionError, configuredSystem, repeatDecision,
+            extraCompress, extraBody, sideDelayMs = 0 } = options;
+        const mains: Msg[][] = [];
+        const sides: { maxTokens: number; messages: Msg[]; reasoningEffort: string | undefined }[] = [];
+        const delayedReplies = new Set<ReturnType<typeof setTimeout>>();
+        const upstream = own(http.createServer((req, res) => {
+            // #5030 A1: the decision fetch may be aborted mid-delay; writing the
+            // late answer to a dead socket must not crash the test process.
+            req.on("error", () => {});
+            res.on("error", () => {});
+            const chunks: Buffer[] = [];
+            req.on("data", (c: Buffer) => chunks.push(c));
+            req.on("end", () => {
+                const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+                const messages = (wire === "openai" ? body.messages : body.input) as Msg[];
+                const maxTokens = wire === "openai" ? body.max_tokens : body.max_output_tokens;
+                // Only the separate decision request has the tiny output budget.
+                if (typeof maxTokens === "number" && maxTokens <= 200) {
+                    sides.push({ maxTokens, messages, reasoningEffort: typeof body.reasoning_effort === "string" ? body.reasoning_effort : undefined });
+                    const hasDeveloper = messages.some((m) => m.role === "developer");
+                    const misplaced = messages.some((m, i) => i > 0 && m.role === "system");
+                    let error: string | undefined;
+                    if (decisionError === "other" || (decisionError === "otherAfterSystem" && !hasDeveloper)) {
+                        error = "temperature is not one of [0, 1]";
+                    } else if (decisionError && hasDeveloper) {
+                        error = "developer is not one of ['system', 'assistant', 'user', 'tool', 'function']";
+                    } else if (decisionError === "placement" && misplaced) {
+                        error = "Only one system message is allowed, and it must be at the beginning.";
+                    }
+                    if (error) {
+                        res.writeHead(400, { "content-type": "application/json" });
+                        res.end(JSON.stringify({ error: { message: error } }));
+                        return;
+                    }
+                    const reply = () => {
+                        res.writeHead(200, { "content-type": "application/json" });
+                        res.end(okJson(wire, verdict ?? "Let me think about whether we should compress...", 50_000));
+                    };
+                    if (sideDelayMs > 0) {
+                        const timer = setTimeout(() => {
+                            delayedReplies.delete(timer);
+                            reply();
+                        }, sideDelayMs);
+                        delayedReplies.add(timer);
+                    } else reply();
                     return;
                 }
+                mains.push(messages);
                 res.writeHead(200, { "content-type": "application/json" });
-                res.end(okJson(wire, verdict ?? "Let me think about whether we should compress...", 50_000));
-                return;
-            }
-            mains.push(messages);
-            res.writeHead(200, { "content-type": "application/json" });
-            res.end(okJson(wire, "ok", 50_000));
+                res.end(okJson(wire, "ok", 50_000));
+            });
+        }));
+        upstream.once("close", () => {
+            for (const timer of delayedReplies) clearTimeout(timer);
+            delayedReplies.clear();
         });
-    });
-    upstream.listen(0, "127.0.0.1");
-    await once(upstream, "listening");
-    const upstreamPort = (upstream.address() as { port: number }).port;
+        const upstreamListening = once(upstream, "listening");
+        upstream.listen(0, "127.0.0.1");
+        await upstreamListening;
+        const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
-    setRegistryForTest({});
-    const proxy = await startServer({
-        port: 0,
-        host: "127.0.0.1",
-        upstream: "http://127.0.0.1",
-        routes: { [`http://127.0.0.1:${upstreamPort}`]: { models: { "deepseek-v4-flash": { context: 64_000 } } } },
-        modelContextLimit: 200_000,
-        kernelConfig: defaultConfig(200_000),
-        compress: {
-            injectTool: true,
-            injectNudge: true,
-            ...(modelDecided ? { nudgeModelDecided: true } : {}),
-            ...extraCompress,
-        },
-        promptCache: { routing: "auto" },
-        sessionHeader: "x-acp-session",
-        log: false,
-        debug: false,
-        passthrough: false,
-        chainContentDetection: false,
-        autoUpdate: false,
-        mitm: { enabled: false, domains: [] },
-        compat: { roles: configuredSystem ? { developer: "system" } : {} }, streamErrorShape: "protocol", passthroughSource: null, autoRestartOnUpdate: false, updateTag: "latest", advisoryCheck: false, releaseNotesCheck: false,
-    } as ProxyOptions);
-    await once(proxy, "listening");
-    const proxyPort = (proxy.address() as { port: number }).port;
+        _setStoreForTest(new SessionStore({ enabled: false }));
+        setRegistryForTest({});
+        const proxy = own(await startServer({
+            port: 0,
+            host: "127.0.0.1",
+            upstream: "http://127.0.0.1",
+            routes: { [`http://127.0.0.1:${upstreamPort}`]: { models: { "deepseek-v4-flash": { context: 64_000 } } } },
+            modelContextLimit: 200_000,
+            kernelConfig: defaultConfig(200_000),
+            compress: {
+                injectTool: true,
+                injectNudge: true,
+                ...(modelDecided ? { nudgeModelDecided: true } : {}),
+                ...extraCompress,
+            },
+            promptCache: { routing: "auto" },
+            sessionHeader: "x-acp-session",
+            log: false,
+            debug: false,
+            passthrough: false,
+            chainContentDetection: false,
+            autoUpdate: false,
+            mitm: { enabled: false, domains: [] },
+            compat: { roles: configuredSystem ? { developer: "system" } : {} }, streamErrorShape: "protocol", passthroughSource: null, autoRestartOnUpdate: false, updateTag: "latest", advisoryCheck: false, releaseNotesCheck: false,
+        } as ProxyOptions));
+        await once(proxy, "listening");
+        const proxyPort = (proxy.address() as { port: number }).port;
 
-    try {
         const path = wire === "openai" ? "chat/completions" : "responses";
         const url = `http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1/${path}`;
-        const post = (history: Msg[]) => {
+        const post = (history: Msg[], bodyOverrides?: Record<string, unknown>) => {
             const messages = decisionError === "placement" ? [{ role: "system", content: "You are a local catalogue assistant." }, ...history] : history;
-            return fetch(url, {
+            return request(url, {
                 method: "POST",
                 headers: { "content-type": "application/json", "x-acp-session": sessionId },
                 body: JSON.stringify({ model: "deepseek-v4-flash", ...(wire === "openai"
                     ? { max_tokens: 64_000, messages }
-                    : { max_output_tokens: 64_000, input: messages }) }),
+                    : { max_output_tokens: 64_000, input: messages }), ...bodyOverrides }),
             });
         };
         const r1 = await post([{ role: "user", content: "hello" }]);
@@ -169,7 +243,7 @@ async function runScenario(sessionId: string, modelDecided: boolean, verdict: st
             assert.ok(session);
             session.metadata.nudgeDecideFails = DECIDE_FALLBACK_THRESHOLD;
         }
-        const r2 = await post(turn2Messages());
+        const r2 = await post(turn2Messages(), extraBody);
         assert.equal(r2.status, 200);
         await r2.text();
 
@@ -179,15 +253,16 @@ async function runScenario(sessionId: string, modelDecided: boolean, verdict: st
             await r3.text();
         }
         assert.equal(mains.length, repeatDecision ? 3 : 2, "each business turn reached the upstream once");
-        return { main: mains[1]!, mains, sides };
-    } finally {
-        proxy.close();
-        proxy.closeIdleConnections?.();
-        await once(proxy, "close");
-        upstream.close();
-        upstream.closeIdleConnections?.();
-        await once(upstream, "close");
-    }
+        const main = mains[1]!;
+        return { main, mains, sides,
+            mainLen: main.length,
+            mainLastText: textOf(main.at(-1)),
+            sideCalls: sides.length,
+            sideMaxTokens: sides.map((side) => side.maxTokens),
+            sideLastText: sides.map((side) => textOf(side.messages.at(-1))),
+            sideReasoningEfforts: sides.map((side) => side.reasoningEffort),
+        };
+    });
 }
 
 function assertInstructionTail(messages: Msg[], role: "developer" | "system" = "developer"): void {
@@ -295,7 +370,7 @@ test("#2228: unparseable answer → treated as failure, nothing injected", async
 // #5030 A2: nudgeDecisionReasoning "off" stamps reasoning_effort:"none" on the
 // decision side call even when the host's main request carries a thinking knob.
 test("#5030: nudgeDecisionReasoning \"off\" disables reasoning on the side call only", async () => {
-    const out = await runScenario("decide-reasoning-off", true, '{"compress": false}', { nudgeDecisionReasoning: "off" }, { reasoning_effort: "high" });
+    const out = await runScenario("decide-reasoning-off", true, '{"compress": false}', { extraCompress: { nudgeDecisionReasoning: "off" }, extraBody: { reasoning_effort: "high" } });
     assert.equal(out.sideCalls, 1);
     assert.deepEqual(out.sideReasoningEfforts, ["none"], "side call carries the protocol-native disable");
 });
@@ -303,14 +378,14 @@ test("#5030: nudgeDecisionReasoning \"off\" disables reasoning on the side call 
 // #5030 A2: default (unset) keeps the #3004 strip behavior — host knob deleted,
 // nothing stamped.
 test("#5030: unset nudgeDecisionReasoning keeps the #3004 strip", async () => {
-    const out = await runScenario("decide-reasoning-default", true, '{"compress": false}', {}, { reasoning_effort: "high" });
+    const out = await runScenario("decide-reasoning-default", true, '{"compress": false}', { extraBody: { reasoning_effort: "high" } });
     assert.equal(out.sideCalls, 1);
     assert.deepEqual(out.sideReasoningEfforts, [undefined], "host knob stripped, nothing stamped");
 });
 
 // #5030 A2: "follow" forwards the host's knob verbatim to the side call.
 test("#5030: nudgeDecisionReasoning \"follow\" forwards the host's effort", async () => {
-    const out = await runScenario("decide-reasoning-follow", true, '{"compress": false}', { nudgeDecisionReasoning: "follow" }, { reasoning_effort: "low" });
+    const out = await runScenario("decide-reasoning-follow", true, '{"compress": false}', { extraCompress: { nudgeDecisionReasoning: "follow" }, extraBody: { reasoning_effort: "low" } });
     assert.equal(out.sideCalls, 1);
     assert.deepEqual(out.sideReasoningEfforts, ["low"], "side call obeys the host-configured effort");
 });
@@ -319,7 +394,7 @@ test("#5030: nudgeDecisionReasoning \"follow\" forwards the host's effort", asyn
 // the round degrades to "inject nothing" (ladder records the hard failure;
 // the legacy fallback only arms after 3 consecutive failures).
 test("#5030: nudgeDecisionTimeoutMs under the side call's latency fails the decision", async () => {
-    const out = await runScenario("decide-timeout-small", true, '{"compress": true}', { nudgeDecisionTimeoutMs: 100 }, {}, 1000);
+    const out = await runScenario("decide-timeout-small", true, '{"compress": true}', { extraCompress: { nudgeDecisionTimeoutMs: 100 }, sideDelayMs: 1000 });
     assert.equal(out.sideCalls, 1, "the side call left the proxy before the abort");
     assert.equal(out.mainLen, 30, "aborted decision injects nothing this round");
     assert.ok(!out.mainLastText.includes("[bili-compress-directive]"));
@@ -328,7 +403,7 @@ test("#5030: nudgeDecisionTimeoutMs under the side call's latency fails the deci
 // #5030 A1 control: the same slow side call survives a larger budget — the
 // knob bounds the decision window, it does not disable the lane.
 test("#5030: nudgeDecisionTimeoutMs over the side call's latency lets the decision through", async () => {
-    const out = await runScenario("decide-timeout-large", true, '{"compress": true}', { nudgeDecisionTimeoutMs: 5000 }, {}, 1000);
+    const out = await runScenario("decide-timeout-large", true, '{"compress": true}', { extraCompress: { nudgeDecisionTimeoutMs: 5000 }, sideDelayMs: 1000 });
     assert.equal(out.sideCalls, 1);
     assert.equal(out.mainLen, 31, "a slow-but-timely decision still injects the directive");
     assert.ok(out.mainLastText.includes("[bili-compress-directive]"));
