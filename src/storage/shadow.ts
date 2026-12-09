@@ -423,6 +423,12 @@ export class UnifiedShadow {
         return this.consecutiveFailures;
     }
 
+    /** #7561: real SQLite source path for the online backup worker; null on
+     *  network backends and whenever no local database path was configured. */
+    get dbFilePath(): string | null {
+        return this.dbPath;
+    }
+
     /** Opens the sidecar when a knob asks for one; null (no cost) otherwise.
      *  THROWS when the environment is broken (transient open failures) or
      *  when a PROVEN-corrupt index would leave a pure-sqlite process without

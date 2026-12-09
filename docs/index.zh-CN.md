@@ -32,6 +32,10 @@
 
 ## 工程与运维
 
+| 审查 | 证据 |
+|---|---|
+| [异步备份独立审查](validation/2026-12-10-backup-review.md) | #7561：Standards/Spec PASS 及历史 owning8/helper4 验证。保留唯一英文原始证据记录以避免翻译改变可复核内容；联网 MySQL 和当前完整 CI 尚未验证。 |
+
 | 文档 | 说明 |
 |---|---|
 | [technical-notes](technical-notes.zh-CN.md) / [English](technical-notes.md) / [日本語](technical-notes.ja.md) | 机制深潜大杂烩（wire 行为、双压缩模式、快路径） |

@@ -34,6 +34,10 @@
 
 ## Engineering & operations
 
+| Review | Evidence |
+|---|---|
+| [Independent async backup review](validation/2026-12-10-backup-review.md) | #7561: Standards/Spec PASS and historical owning8/helper4 acceptance. English-only to preserve one canonical literal evidence record; connected MySQL and current full CI remain unverified. |
+
 | Doc | What it is |
 |---|---|
 | [technical-notes](technical-notes.md) / [中文](technical-notes.zh-CN.md) / [日本語](technical-notes.ja.md) | Large compendium of mechanism deep-dives (wire behavior, compression modes, fastpaths) |
