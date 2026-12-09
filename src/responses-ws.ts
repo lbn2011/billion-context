@@ -4,15 +4,18 @@ import type { ResponsesRequestBody } from "acp-kernel/wire";
 import { WebSocket as UpstreamWebSocket, type Dispatcher } from "undici";
 import WebSocket from "ws";
 import { fetchWithTimeout, type FetchOptions } from "./fetch-util.js";
-import { limitsReceiveBytes } from "./knobs.js";
+import { limitsReceiveBytes, wsIdleTimeoutMs } from "./knobs.js";
 import { featureEnabled } from "./rollout.js";
 import { getStore } from "./persist.js";
 import { responsesToCoreWithToolImages } from "./responses-tool-output.js";
 import { identitySig, SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "./server/snapshot-render.js";
-import { withFetchTransport } from "./fetch-transport.js";
+import { markCodexWsReplayTransport, withFetchTransport, type FetchTransport } from "./fetch-transport.js";
+import { isCodexHost } from "./codex-compact.js";
+import { normalizeCodexResponsesEgressItem, normalizeCodexWsReplayInput } from "./codex-ws-replay.js";
 import { BILI_HOP_HEADER } from "./server/context-window.js";
 import { connectionNamedHeaders, stripRemoteCompactionBetaFeature, UPSTREAM_HOP_HEADERS } from "./server/headers.js";
 import { BILI_TUNNEL_HEADER } from "./tunnel-guard.js";
+import { proxyDispatcher } from "./upstream-proxy.js";
 import { normalizeSseLineEndings, finalizeSseLineEndings, sseEventData } from "./sse-util.js";
 import type { WsBridgeCodec, WsBridgeContext, WsBridgeSession } from "./ws-bridge.js";
 
@@ -21,6 +24,54 @@ type DiagnosticLog = (level: "debug" | "info" | "warn", message: string) => void
 
 function closeCode(event: Event): number | "none" {
     return "code" in event && typeof event.code === "number" ? event.code : "none";
+}
+
+const FAILURE_DETAIL_MAX_CHARS = 160;
+
+// #6171: failure-event text is untrusted upstream input — strip control chars,
+// collapse whitespace and cap the length before it touches the log. Frame bodies
+// never pass through this helper.
+function sanitizeDetail(value: unknown): string {
+    if (typeof value !== "string") return "none";
+    const cleaned = value.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
+    if (cleaned === "") return "none";
+    return cleaned.length <= FAILURE_DETAIL_MAX_CHARS ? cleaned : `${cleaned.slice(0, FAILURE_DETAIL_MAX_CHARS - 1)}…`;
+}
+
+// #6171: sanitized one-line description of a WebSocket failure event. The old log
+// line only carried event.type + close_code, so a raw-TCP drop (undici fires
+// error THEN a synchronous close(1006)) read as `event=error close_code=none` and
+// every failure looked identical. Only STRUCTURED facts land here: the close
+// REASON is arbitrary upstream-set text (untrusted content) and must never reach
+// the log — the leak guard in tests/responses-websocket.test.ts pins that; the
+// standard codes (1006/1009/1011/1013 …) already carry the intent.
+function describeFailureEvent(event: Event): string {
+    if (event.type === "close") {
+        const wasClean = "wasClean" in event && typeof event.wasClean === "boolean" ? event.wasClean : false;
+        return `close_code=${closeCode(event)} was_clean=${wasClean}`;
+    }
+    const cause = "error" in event ? event.error : undefined;
+    if (cause instanceof Error) return `error_class=${cause.name} error_message=${sanitizeDetail(cause.message)}`;
+    const message = "message" in event && typeof event.message === "string" ? sanitizeDetail(event.message) : "none";
+    return `error_class=unknown error_message=${message}`;
+}
+
+// #6171: inter-event idle watchdog for the WS leg. The HTTP lane gets this from
+// fetchWithTimeout; the upstream WebSocket owns its own socket and had no
+// server-side bound, so a stalled supplier (no events, no close) hung the
+// exchange until the client gave up. Re-armed on every liveness signal; unref'd
+// so it never holds the process open.
+function idleWatchdog(onFire: () => void, timeoutMs: number): { arm: () => void; disarm: () => void } {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const disarm = (): void => { if (timer !== undefined) { clearTimeout(timer); timer = undefined; } };
+    return {
+        arm: () => {
+            disarm();
+            timer = setTimeout(onFire, timeoutMs);
+            timer.unref();
+        },
+        disarm,
+    };
 }
 
 // #3342: the ONLY failure that may trigger the HTTP/SSE egress fallback is a
@@ -92,6 +143,11 @@ export function extractWsOversizeError(error: unknown): ResponsesWsUpstreamError
 
 function object(value: unknown): value is JsonObject {
     return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isPrewarmProbe(body: JsonObject): boolean {
+    return body.generate === false && Array.isArray(body.input) && body.input.every(item =>
+        object(item) && (item.type === undefined || item.type === "message") && (item.role === "developer" || item.role === "system" || item.role === "user"));
 }
 
 // x.ai's Responses WebSocket rejects a stale previous_response_id with an
@@ -247,7 +303,7 @@ class ResponsesWsOutput {
 
 export class ResponsesWsHistory {
     private checkpoint?: Checkpoint;
-    constructor(private readonly limitBytes = limitsReceiveBytes()) {}
+    constructor(private readonly limitBytes = limitsReceiveBytes(), private readonly codexReplay = false) {}
 
     expand(frame: JsonObject): JsonObject {
         const { type: _type, previous_response_id: previous, ...request } = frame;
@@ -294,7 +350,8 @@ export class ResponsesWsHistory {
         const { input: _priorInput, ...priorFields } = prior.request;
         if (canonical(fields) !== canonical(priorFields)) return request;
         const baseline = [...prior.request.input, ...prior.output];
-        if (items.length <= baseline.length || !baseline.every((item, i) => canonical(comparable(item)) === canonical(comparable(items[i])))) return request;
+        const comparison = (item: unknown): unknown => comparable(this.codexReplay ? normalizeCodexResponsesEgressItem(item) : item);
+        if (items.length <= baseline.length || !baseline.every((item, i) => canonical(comparison(item)) === canonical(comparison(items[i])))) return request;
         return { ...fields, input: items.slice(baseline.length), previous_response_id: prior.id };
     }
 
@@ -349,10 +406,12 @@ export class ResponsesWsUpstream {
     private connectionGeneration = 0;
     private sendSequence = 0;
     private key?: string;
-    private history = new ResponsesWsHistory();
+    private readonly history: ResponsesWsHistory;
     private active?: { fail: (error: Error, reason?: string) => void };
 
-    constructor(private readonly log: DiagnosticLog = () => {}, private readonly requestBytes = limitsReceiveBytes(), private readonly hopStamp?: string, private readonly forwardTransportFields = false) {}
+    constructor(private readonly log: DiagnosticLog = () => {}, private readonly requestBytes = limitsReceiveBytes(), private readonly hopStamp?: string, private readonly forwardTransportFields = false, codexReplay = false) {
+        this.history = new ResponsesWsHistory(limitsReceiveBytes(), codexReplay);
+    }
 
     private resetHistory(reason: string): void {
         this.history.clear();
@@ -399,23 +458,49 @@ export class ResponsesWsUpstream {
         this.socket = socket;
         this.connectionGeneration++;
         this.key = key;
+        const startedAt = Date.now();
         await new Promise<void>((resolve, reject) => {
-            const clean = (): void => {
+            let failureEvents = 0;
+            let done = false;
+            // #6171: a wedged upgrade request (TCP up, no response) used to wait
+            // forever — the handshake now shares the exchange's idle budget. A
+            // timeout is NOT a refusal (#3342): it rejects with its own message so
+            // the HTTP/SSE fallback does not fire for a supplier that merely stalled.
+            const watchdog = idleWatchdog(() => {
+                if (done) return;
+                done = true;
+                clean();
+                this.log("warn", `upstream failed phase=handshake event=timeout reason=idle-timeout elapsed_ms=${Math.max(0, Date.now() - startedAt)}`);
+                reject(new Error("Responses WebSocket handshake timed out"));
+            }, wsIdleTimeoutMs());
+            const clean = (keepCloseListener = false): void => {
+                watchdog.disarm();
                 socket.removeEventListener("open", opened);
+                if (!keepCloseListener) socket.removeEventListener("close", failed);
                 socket.removeEventListener("error", failed);
-                socket.removeEventListener("close", failed);
                 options.signal?.removeEventListener("abort", aborted);
             };
-            const opened = (): void => { clean(); this.log("debug", "upstream connected phase=handshake"); resolve(); };
+            const opened = (): void => { done = true; clean(); this.log("debug", "upstream connected phase=handshake"); resolve(); };
             const failed = (event: Event): void => {
-                clean();
-                this.log("warn", `upstream failed phase=handshake event=${event.type} close_code=${closeCode(event)}`);
+                // #6171: undici fires 'error' and, on transport loss, a synchronous
+                // follow-up 'close'(1006). The first event decides the terminal state
+                // (and keeps the close listener alive to observe the follow-up); the
+                // second is logged informationally. Max two lines per handshake.
+                if (failureEvents >= 2) return;
+                const isFollowUp = failureEvents === 1;
+                if (!isFollowUp && done) return;
+                failureEvents++;
+                this.log("warn", `upstream failed phase=handshake event=${event.type} ${describeFailureEvent(event)} elapsed_ms=${Math.max(0, Date.now() - startedAt)}`);
+                if (isFollowUp) { clean(); return; }
+                done = true;
+                clean(event.type === "error");
                 reject(new Error("Responses WebSocket handshake failed"));
             };
-            const aborted = (): void => { clean(); this.log("debug", "upstream aborted phase=handshake"); this.close("handshake-abort"); reject(new DOMException("Aborted", "AbortError")); };
+            const aborted = (): void => { done = true; clean(); this.log("debug", "upstream aborted phase=handshake"); this.close("handshake-abort"); reject(new DOMException("Aborted", "AbortError")); };
             socket.addEventListener("open", opened, { once: true });
             socket.addEventListener("error", failed, { once: true });
             socket.addEventListener("close", failed, { once: true });
+            watchdog.arm();
             if (options.signal?.aborted) aborted();
             else options.signal?.addEventListener("abort", aborted, { once: true });
         });
@@ -494,6 +579,10 @@ export class ResponsesWsUpstream {
             let ended = false;
             let retryFull = request.previous_response_id !== undefined;
             let receivedEvents = 0;
+            // #6171: elapsed is measured from the LAST create frame, so a resend-full
+            // retry reports its own wait instead of the whole exchange's age.
+            let failureEvents = 0;
+            let startedAt = Date.now();
             let send = 0;
             const encoder = new TextEncoder();
             // #3701: log the EXACT outbound frame bytes — the upstream gateway judges by
@@ -511,6 +600,8 @@ export class ResponsesWsUpstream {
                     previous_response_id_sha256: typeof payload.previous_response_id === "string" ? cacheDiagnosticHash(payload.previous_response_id) : null,
                 })}`);
                 socket.send(frameText);
+                startedAt = Date.now();
+                watchdog.arm();
             };
             // Backpressure (#2076): the WS socket cannot be paused, so frames arriving
             // while the consumer lags wait in the stream's own queue — delivery is
@@ -518,30 +609,57 @@ export class ResponsesWsUpstream {
             // the queue is under the highWaterMark, conservative beyond) so the guard
             // below still bounds memory for a consumer that never catches up.
             let retained = 0;
-            const clean = (): void => {
+            // #6171: inter-event idle budget for the exchange — any upstream frame re-arms
+            // it, so steady streaming never trips it; only a full stall does. On fire the
+            // exchange gets its single terminal state and the connection drops so the next
+            // turn reconnects fresh. The HTTP lane's equivalent is fetchWithTimeout.
+            const watchdog = idleWatchdog(() => {
+                if (ended) return;
+                const phase = receivedEvents > 0 ? "stream" : "await-first-event";
+                this.log("warn", `upstream failed phase=${phase} event=timeout reason=idle-timeout elapsed_ms=${Math.max(0, Date.now() - startedAt)} received_events=${receivedEvents}`);
+                fail(new ResponsesWsUpstreamError(
+                    `Responses WebSocket upstream timed out before completion (idle_ms=${wsIdleTimeoutMs()}, received_events=${receivedEvents})`,
+                    "none",
+                    phase,
+                    receivedEvents,
+                ), "upstream-idle-timeout");
+                this.close("upstream-idle-timeout");
+            }, wsIdleTimeoutMs());
+            const clean = (keepCloseListener = false): void => {
                 ended = true;
+                watchdog.disarm();
                 socket.removeEventListener("message", message);
                 socket.removeEventListener("error", failed);
-                socket.removeEventListener("close", failed);
+                if (!keepCloseListener) socket.removeEventListener("close", failed);
                 options.signal?.removeEventListener("abort", aborted);
                 this.active = undefined;
             };
-            const fail = (error: Error, reason = "transport-close"): void => {
+            const fail = (error: Error, reason = "transport-close", opts?: { keepCloseListener?: boolean }): void => {
                 if (ended) return;
                 this.resetHistory(reason);
-                clean();
+                clean(opts?.keepCloseListener === true);
                 if (settled) controller?.error(error);
                 else reject(error);
             };
             const failed = (event: Event): void => {
+                // #6171: undici fires 'error' and, on transport loss, a synchronous
+                // follow-up 'close'(1006). The first event decides the terminal state
+                // (and keeps the close listener alive to observe the follow-up); the
+                // second is logged informationally so the close code/reason are never
+                // lost again. Max two lines per exchange.
+                if (failureEvents >= 2) return;
+                const isFollowUp = failureEvents === 1;
+                if (!isFollowUp && ended) return;
+                failureEvents++;
                 const phase = receivedEvents > 0 ? "stream" : "await-first-event";
-                this.log("warn", `upstream failed phase=${phase} event=${event.type} close_code=${closeCode(event)} received_events=${receivedEvents}`);
+                this.log("warn", `upstream failed phase=${phase} event=${event.type} ${describeFailureEvent(event)} elapsed_ms=${Math.max(0, Date.now() - startedAt)} received_events=${receivedEvents}`);
+                if (isFollowUp) { clean(); return; }
                 fail(new ResponsesWsUpstreamError(
-                    `Responses WebSocket upstream disconnected before completion (close_code=${closeCode(event)}, received_events=${receivedEvents})`,
+                    `Responses WebSocket upstream disconnected before completion (${describeFailureEvent(event)}, received_events=${receivedEvents})`,
                     closeCode(event),
                     phase,
                     receivedEvents,
-                ), "upstream-disconnect");
+                ), "upstream-disconnect", { keepCloseListener: event.type === "error" });
             };
             const aborted = (): void => {
                 this.log("debug", `upstream aborted phase=${receivedEvents > 0 ? "stream" : "await-first-event"}`);
@@ -550,6 +668,7 @@ export class ResponsesWsUpstream {
             };
             const message = (event: { data: unknown }): void => {
                 if (ended) return;
+                watchdog.arm(); // #6171: any upstream frame is a liveness signal
                 try {
                     if (typeof event.data !== "string" || Buffer.byteLength(event.data) > this.requestBytes) throw new Error("Invalid or oversized Responses WebSocket frame");
                     const frame: unknown = JSON.parse(event.data);
@@ -674,7 +793,7 @@ class ResponsesWsResponse extends http.ServerResponse {
     restoredOutputItems = 0;
     terminal = false;
 
-    constructor(req: http.IncomingMessage, private readonly peer: WebSocket) {
+    constructor(req: http.IncomingMessage, private readonly peer: WebSocket, private readonly log: DiagnosticLog = () => {}) {
         super(req);
         Object.defineProperty(this, "headersSent", { get: () => this.sent });
         Object.defineProperty(this, "writableEnded", { get: () => this.ended });
@@ -743,6 +862,7 @@ class ResponsesWsResponse extends http.ServerResponse {
             let details: unknown;
             try { details = JSON.parse(this.buffer); } catch { details = undefined; }
             const status = this.statusCode >= 400 ? this.statusCode : 502;
+            let code = "incomplete_response";
             if (!object(details)) {
                 this.peer.send(errorFrame("incomplete_response", "Responses exchange ended without a terminal event", status));
             } else {
@@ -756,8 +876,13 @@ class ResponsesWsResponse extends http.ServerResponse {
                     : typeof rawError === "string"
                         ? { code: "proxy_failure", message: detailText !== "" && detailText !== rawError ? `${rawError}: ${detailText}` : rawError }
                         : { code: "incomplete_response", message: "Responses exchange ended without a terminal event" };
+                if (typeof error.code === "string") code = error.code;
                 this.peer.send(JSON.stringify({ ...details, error, type: "error", status }));
             }
+            // #6171: the client-visible terminal state was synthesized by bili, not
+            // received from upstream — name it so the log line pairs with the
+            // upstream-side failure line under the same conn/session stamp.
+            this.log("warn", `client terminal=synthesized code=${code} status=${status}`);
         }
         this.ended = true;
         this.emit("finish");
@@ -778,19 +903,60 @@ class ResponsesWsResponse extends http.ServerResponse {
 export class ResponsesWsSession implements WsBridgeSession {
     private readonly transport: ResponsesWsUpstream;
     private readonly history = new ResponsesWsHistory();
+    private readonly codexReplay: boolean;
     private readonly budget = limitsReceiveBytes();
     private active?: ResponsesWsResponse;
     private busy = false;
+    // #6171: timestamp of a turn that ended without an upstream terminal event —
+    // the next successful turn logs how long the recovery took, pairing the
+    // failure line with its outcome under the same conn/session stamp.
+    private lastFailedExchangeAt?: number;
+    // #6172: admission state machine made observable. Every rejection must
+    // answer "which request holds the lane, since when, how did we get here"
+    // — ids/counts/bytes/ages only, NEVER message bodies.
+    private gen = 0;
+    private activeMeta?: { gen: number; kind: "probe" | "turn"; startedAt: number; prevId?: string; items: number; bytes: number };
+    private readonly transitions: string[] = [];
+    private readonly bornAt = Date.now();
 
     constructor(private readonly context: WsBridgeContext) {
-        this.transport = new ResponsesWsUpstream(context.log, undefined, context.instanceId, context.codec.allowStreamFlag === true);
+        this.codexReplay = context.codec.name === "codex-responses-ws" && context.source.headers["x-bili-plugin"] === undefined && isCodexHost(context.source.headers);
+        this.transport = new ResponsesWsUpstream(context.log, undefined, context.instanceId, context.codec.allowStreamFlag === true, this.codexReplay);
         context.log("info", "Responses socket connected (ACP request pipeline)");
     }
 
     onMessage(data: Buffer, binary: boolean): void {
         const peer = this.context.peer;
         if (binary) { peer.close(1003, "Responses requires text frames"); return; }
-        if (this.busy) { this.context.log("warn", "client rejected reason=response-in-progress"); peer.send(errorFrame("response_in_progress", "Only one active response is supported", 409)); return; }
+        if (this.busy) {
+            // #6172: the bare reason hid whether the lane holder was still
+            // executing or a wedged prewarm probe — correlate the REJECTED
+            // frame against the ACTIVE admission. Best-effort identifiers: a
+            // busy-lane frame is normally well-formed JSON; on parse failure
+            // the req_* fields are simply omitted and the reject still happens.
+            let reqPrevId: string | undefined;
+            let reqItems: number | undefined;
+            try {
+                const rawFrame: unknown = JSON.parse(data.toString());
+                if (object(rawFrame)) {
+                    if (typeof rawFrame.previous_response_id === "string") reqPrevId = rawFrame.previous_response_id;
+                    if (Array.isArray(rawFrame.input)) reqItems = rawFrame.input.length;
+                }
+            } catch { /* unparseable frame while busy — identifiers omitted */ }
+            const meta = this.activeMeta;
+            const fields: string[] = [`req_bytes=${data.length}`];
+            if (reqPrevId !== undefined) fields.push(`req_prev_id=${reqPrevId}`);
+            if (reqItems !== undefined) fields.push(`req_items=${reqItems}`);
+            if (meta !== undefined) {
+                fields.push(`active_gen=${meta.gen}`, `active_kind=${meta.kind}`, `active_age_ms=${Date.now() - meta.startedAt}`, `active_prev_id=${meta.prevId ?? "none"}`, `active_items=${meta.items}`);
+                if (meta.kind === "turn") fields.push(`active_terminal=${this.active?.terminal ?? false}`);
+            }
+            fields.push(`admitted=${this.gen}`);
+            if (this.transitions.length > 0) fields.push(`transitions=[${this.transitions.join(" ")}]`);
+            this.context.log("warn", `client rejected reason=response-in-progress ${fields.join(" ")}`);
+            peer.send(errorFrame("response_in_progress", "Only one active response is supported", 409));
+            return;
+        }
         // Each admission failure names its own branch on the wire AND in the log:
         // the old shared "invalid_request" / "Invalid or oversized" bucket (#2126)
         // hid whether the client sent an unsupported event, an unsupported
@@ -849,6 +1015,10 @@ export class ResponsesWsSession implements WsBridgeSession {
                 // instead of the fixed 100 MiB cap that killed long sessions pre-dispatch.
                 body = { ...this.history.expand(frame), stream: true };
             }
+            if (this.codexReplay && Array.isArray(body.input)) {
+                body.input = normalizeCodexWsReplayInput(body.input);
+                if (deltaContinuation) deltaContinuation.tail = normalizeCodexWsReplayInput(deltaContinuation.tail);
+            }
             wire = JSON.stringify(body);
             if (Buffer.byteLength(wire) > this.budget) {
                 refuse("request_too_large", `response.create exceeds the ${Math.round(this.budget / (1024 * 1024))} MiB request limit`, 413);
@@ -863,26 +1033,44 @@ export class ResponsesWsSession implements WsBridgeSession {
             return;
         }
         this.busy = true;
+        this.gen += 1;
+        const probe = Array.isArray(body.input) && body.input.length === 0 && body.generate === false;
+        this.activeMeta = {
+            gen: this.gen,
+            kind: probe ? "probe" : "turn",
+            startedAt: Date.now(),
+            prevId: typeof body.previous_response_id === "string" ? body.previous_response_id : undefined,
+            items: Array.isArray(body.input) ? body.input.length : 0,
+            bytes: Buffer.byteLength(wire),
+        };
+        this.note(`${probe ? "probe" : "turn"}-admit#${this.gen}`);
         const source = this.context.source;
         const handshakeHeaders: Record<string, string> = {};
         const connectionHeaders = connectionNamedHeaders(source.headers.connection);
         for (const [key, value] of Object.entries(source.headers)) {
             if (!UPSTREAM_HOP_HEADERS.has(key) && !connectionHeaders.has(key) && !key.startsWith("sec-websocket-") && key !== "content-encoding") handshakeHeaders[key] = Array.isArray(value) ? value.join(", ") : String(value);
         }
-        // Prewarm probes (empty input, generate:false) are transport-layer
-        // noise, not conversation turns. Codex sends one on every new
-        // connection and expects only a terminal event back. Routing them
-        // through the ACP pipeline would normalize the empty input into a
-        // synthesized message (#1862) and record a phantom turn in the
-        // kernel's ref sequence, shifting every later fold anchor; injecting
-        // tools and compression prompts into a no-generation request is pure
-        // byte inflation. Forward verbatim on the upstream transport.
-        if (Array.isArray(body.input) && body.input.length === 0 && body.generate === false) {
+        // Prewarm probes (generate:false replaying no conversation turn) are
+        // transport-layer noise, not conversation turns. Codex sends one on
+        // every new connection — empty input (0.147), or only its developer /
+        // user context items (startup and idle-thread warmup) — and expects
+        // only a terminal event back. Routing them through the ACP pipeline
+        // would normalize empty input into a synthesized message (#1862) and
+        // record a phantom turn in the kernel's ref sequence, shifting every
+        // later fold anchor; a context-only view also deactivates every fold
+        // block and re-injects every forged summary (#4594). Injecting tools
+        // and compression prompts into a no-generation request is pure byte
+        // inflation. Forward verbatim on the upstream transport, through the
+        // relay's upstream proxy. A history prewarm replays real turns and
+        // stays on the pipeline.
+        if (isPrewarmProbe(body)) {
             void (async () => {
                 const sendFrame = (payload: string): void => { if (peer.readyState === WebSocket.OPEN) peer.send(payload); };
                 let sawTerminal = false;
+                let probeOutcome = "failed";
+                let clearProbeTimer: (() => void) | undefined;
                 try {
-                    const response = await this.transport.fetch(this.context.upstreamUrl, { method: "POST", headers: { ...handshakeHeaders, "content-type": "application/json" }, body: JSON.stringify(body) });
+                    const response = await this.transport.fetch(this.context.upstreamUrl, { method: "POST", headers: { ...handshakeHeaders, "content-type": "application/json" }, body: JSON.stringify(body), dispatcher: proxyDispatcher(this.context.egressProxyFor?.(this.context.upstreamUrl)) });
                     if (response.body === null) {
                         const text = await response.text();
                         if (!response.ok) {
@@ -890,6 +1078,7 @@ export class ResponsesWsSession implements WsBridgeSession {
                             sendFrame(text || errorFrame("probe_failed", "Warmup failed", response.status >= 400 ? response.status : 502));
                             return;
                         }
+                        probeOutcome = "completed";
                         sendFrame(text);
                         return;
                     }
@@ -922,19 +1111,21 @@ export class ResponsesWsSession implements WsBridgeSession {
                         }
                         if (done) break;
                     }
+                    probeOutcome = sawTerminal ? "completed" : "incomplete";
                     if (!sawTerminal) {
                         this.history.clear();
                         sendFrame(response.ok
                             ? errorFrame("incomplete_response", "Warmup ended without a terminal event", 502)
                             : errorFrame("probe_failed", "Warmup failed", response.status >= 400 ? response.status : 502));
                     }
-                } catch {
+                } catch (error) {
                     this.history.clear();
-                    this.context.log("warn", "probe relay failed");
+                    probeOutcome = error instanceof Error && error.name === "AbortError" ? "aborted" : "failed";
+                    this.context.log("warn", `probe relay failed error=${error instanceof Error ? error.name : "unknown"}`);
                     sendFrame(errorFrame("invalid_request", "Probe relay failed", 502));
                 } finally {
-                    this.active = undefined;
-                    this.busy = false;
+                    clearProbeTimer?.();
+                    this.settle("probe", probeOutcome);
                 }
             })();
             return;
@@ -950,12 +1141,17 @@ export class ResponsesWsSession implements WsBridgeSession {
         }
         req.push(Buffer.from(wire));
         req.push(null);
-        const res = new ResponsesWsResponse(req, peer);
+        const res = new ResponsesWsResponse(req, peer, this.context.log);
         res.on("error", () => {});
         this.active = res;
         // Install the WS-backed fetch as the request transport so the relay's
-        // fetchWithTimeout lands here (lane routing, #3701).
-        void withFetchTransport((url, options) => this.transport.fetch(url, options), async () => {
+        // fetchWithTimeout lands here (lane routing, #3701). Tag the Codex WS
+        // lane so its replay compatibility is not applied to generic Responses
+        // clients, plugins, or regular HTTP requests.
+        const transport: FetchTransport = (url, options) => this.transport.fetch(url, options);
+        if (this.codexReplay) markCodexWsReplayTransport(transport);
+        let turnOutcome: string | undefined;
+        void withFetchTransport(transport, async () => {
             try {
                 await this.context.dispatch(req, res);
                 if (res.response) {
@@ -965,6 +1161,7 @@ export class ResponsesWsSession implements WsBridgeSession {
                         tail: deltaContinuation?.tail,
                     });
                     if (res.restoredOutputItems > 0) this.context.log("debug", `checkpoint restored ${res.restoredOutputItems} streamed output item(s) absent from terminal output`);
+                    if (typeof res.response.status === "string") turnOutcome = String(res.response.status);
                 }
             } catch (error) {
                 if (error instanceof SnapshotAnchorFallbackError) {
@@ -976,19 +1173,52 @@ export class ResponsesWsSession implements WsBridgeSession {
                     this.context.log("warn", `delta continuation rejected reason=${error.reason} — requesting full replay`);
                     this.active?.destroy();
                     if (peer.readyState === WebSocket.OPEN) peer.send(errorFrame("previous_response_not_found", "Send full input without previous_response_id", 400));
+                    turnOutcome = "anchor-fallback";
                     return;
                 }
                 this.context.log("warn", `exchange failed phase=dispatch terminal=${res.terminal}`);
                 if (!res.writableEnded) res.end();
+                turnOutcome = error instanceof Error ? error.name : "error";
             } finally {
-                this.active = undefined;
-                this.busy = false;
+                this.settle("turn", turnOutcome ?? (res.statusCode >= 400 ? `http-${res.statusCode}` : res.terminal ? "ended" : "no-terminal"));
+                // #6171: pair each failed exchange with its recovery outcome — the next
+                // terminal turn reports how long the client had to wait for a usable lane.
+                if (res.terminal) {
+                    if (this.lastFailedExchangeAt !== undefined) {
+                        this.context.log("info", `recovery=ok after_ms=${Math.max(0, Date.now() - this.lastFailedExchangeAt)}`);
+                        this.lastFailedExchangeAt = undefined;
+                    }
+                } else {
+                    this.lastFailedExchangeAt = Date.now();
+                }
             }
         });
     }
 
+    // #6172: every admission releases EXACTLY its own lane state in one place.
+    // The old duplicated finally blocks were correct only because nothing else
+    // touched the active/busy pair; centralizing keeps that invariant auditable
+    // and gives every settle a single observable line.
+    private settle(kind: "probe" | "turn", outcome: string): void {
+        const meta = this.activeMeta;
+        const ageMs = meta !== undefined ? Date.now() - meta.startedAt : -1;
+        this.active = undefined;
+        this.busy = false;
+        this.activeMeta = undefined;
+        this.note(`${kind}-settle#${meta?.gen ?? "?"}(${outcome})`);
+        this.context.log("debug", `exchange settled kind=${kind} gen=${meta?.gen ?? "?"} outcome=${outcome} duration_ms=${ageMs}`);
+    }
+
+    /** Ring buffer (last 8) of labeled state transitions at session-relative seconds. */
+    private note(label: string): void {
+        this.transitions.push(`${label}@${Math.round((Date.now() - this.bornAt) / 1000)}s`);
+        if (this.transitions.length > 8) this.transitions.shift();
+    }
+
     onClose(code: number): void {
-        this.context.log("debug", `client closed phase=${this.busy ? "active" : "idle"} close_code=${code}`);
+        const meta = this.activeMeta;
+        this.context.log("debug", `client closed phase=${this.busy ? "active" : "idle"} close_code=${code}${meta !== undefined ? ` active_kind=${meta.kind} active_gen=${meta.gen} active_age_ms=${Date.now() - meta.startedAt}` : ""}`);
+        this.note(`client-close(${code})`);
         this.active?.destroy();
         this.transport.close("client-close");
         this.history.clear();

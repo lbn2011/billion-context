@@ -11,7 +11,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { defaultConfig, ABSORB_TOOL_NAME, RULE_TOOL_NAME, RETRIEVE_TOOL_NAME, type CoreMessage } from "acp-kernel";
+import { defaultConfig, ABSORB_TOOL_NAME, RULE_TOOL_NAME, type CoreMessage } from "acp-kernel";
 import { settleUsageReport } from "../src/cache-ledger.ts";
 import { startServer, BILI_TOOL_NAMES, effectiveTokenCount } from "../src/server.ts";
 import { READ_ORIGINAL_IMAGE_TOOL_NAME } from "../src/compress-tool.ts";
@@ -49,11 +49,17 @@ async function harness() {
     _setStoreForTest(store);
     _setForTest({});
     const forwarded: Record<string, unknown>[] = [];
-    const upstream = await new Promise<{ url: string; close: () => Promise<void> }>((resolve) => {
+    const upstream = await new Promise<{ url: string; close: () => Promise<void>; setFail: (v: boolean) => void }>((resolve) => {
+        let fail = false;
         const server = http.createServer((req, res) => {
             const chunks: Buffer[] = [];
             req.on("data", (c: Buffer) => chunks.push(c));
             req.on("end", () => {
+                if (fail) {
+                    res.writeHead(500, { "content-type": "application/json" });
+                    res.end(JSON.stringify({ type: "error", error: { type: "api_error", message: "forced failure" } }));
+                    return;
+                }
                 forwarded.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>);
                 res.writeHead(200, { "content-type": "application/json" });
                 res.end(JSON.stringify(req.url?.endsWith("/chat/completions")
@@ -63,7 +69,7 @@ async function harness() {
                       : { id: "msg_test", role: "assistant", content: [{ type: "text", text: "answer" }], usage: { input_tokens: 10000, output_tokens: 10 } }));
             });
         });
-        server.listen(0, "127.0.0.1", () => resolve({ url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, close: async () => { server.close(); } }));
+        server.listen(0, "127.0.0.1", () => resolve({ url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, close: async () => { server.close(); }, setFail: (v: boolean) => { fail = v; } }));
     });
     const proxy = await startServer({ port: 0, host: "127.0.0.1", upstream: upstream.url, routes: { [upstream.url]: { models: { "claude-test": { context: 400000 } } } }, modelContextLimit: 400000, kernelConfig: defaultConfig(400000), compress: { injectTool: true, injectNudge: true, preserveRecentMessages: 1, preserveRecentTokens: 0, minCompressRangeChars: 100 }, promptCache: { routing: "auto" }, sessionHeader: "x-acp-session", log: false, debug: false, passthrough: false, autoUpdate: false, mitm: { enabled: false, domains: [] } } as ProxyOptions);
     await once(proxy, "listening");
@@ -89,7 +95,7 @@ async function harness() {
         const response = await fetch(`${origin}/bili/${upstream.url}/v1/responses`, { method: "POST", headers, body: JSON.stringify(body) });
         assert.equal(response.status, 200, await response.text());
     };
-    return { request, forwarded, dshSend, dshRespSend, origin, upstreamUrl: upstream.url, close: async () => { store.cancelAll(); proxy.close(); upstream.close(); await new Promise((r2) => setTimeout(r2, 50)); } };
+    return { request, forwarded, dshSend, dshRespSend, origin, upstreamUrl: upstream.url, setFail: upstream.setFail, close: async () => { store.cancelAll(); proxy.close(); upstream.close(); await new Promise((r2) => setTimeout(r2, 50)); } };
 }
 
 const mainMsg = (n: number) => ({ role: "user", content: `main turn ${n} `.repeat(120) });
@@ -344,12 +350,19 @@ test("(F2) output-budget plumbing re-export identity (#6752 / #1440 P2 cut 2)", 
 // isAudioOutputCall — same category once more: a pure toolless audio-output
 // shape predicate (no threshold, no session state) consulted to set sideIntent
 // and to keep the call out of the restoreOutputBudget high-water path,
-// exactly like the #5073 structured-output predicate.
+// exactly like the #5073 structured-output predicate. #4840 adds
+// isClaudeNotificationRequest — same category once more: a pure Claude Desktop
+// notification-classifier shape predicate (no threshold, no session state)
+// consulted to set sideIntent, keep the request off the persona-fork path, and
+// skip restoreOutputBudget for its oversized 3072 budget.
+// exactly like the #5073 structured-output predicate. Fork issue 11 adds
+// isClaudeCodeSubagentHelper — same category once more: a pure claude-code
+// subagent one-shot helper shape predicate consulted to set sideIntent.
 test("(G) extracted pipeline module keeps the side-lane boundary (#1440 P2 cut 3)", () => {
     const text = readFileSync(fileURLToPath(new URL("../src/server/handle.ts", import.meta.url)), "utf8");
     const laneInternals = /\bSIDE_REQUEST_MAX_TOKENS\b|\bSIDE_REQUEST_AGENTS\b|\bDemoteGateSignals\b|\bSideLaneSignals\b|\bSideLaneDecision\b|\bBILI_TOOL_NAMES\b|\bOutputBudgetField\b|\boutputBudgetField\b|\breadOutputBudget\b|\bwriteOutputBudget\b|\b_resetNoOutputCeilingWarningsForTest\b/;
     assert.doesNotMatch(text, laneInternals, "handle.ts must stay decoupled from the side-lane engine internals");
-    const allowlist = new Set(["hasLeakedBiliToolsOnly", "hasSingleShotBudget", "isAudioOutputCall", "isClaudeCodeTitleRequest", "isDshAutoReviewRequest", "isDshSingleShotSidecar", "isDshTitleRequest", "isMcodeOneShotAuxRequest", "isMcodeTitleRequest", "isOpencodeTitleRequest", "isResponsesServerToolSingleShot", "isServerToolUtilityCall", "isSideRequest", "isStructuredOutputCall", "resolveSideLane", "demoteGate", "stripLeakedBiliTools", "restoreOutputBudget", "sideRequestGuard"]);
+    const allowlist = new Set(["hasLeakedBiliToolsOnly", "hasSingleShotBudget", "isAudioOutputCall", "isClaudeCodeTitleRequest", "isClaudeCodeSubagentHelper", "isClaudeNotificationRequest", "isDshAutoReviewRequest", "isDshSingleShotSidecar", "isDshTitleRequest", "isMcodeOneShotAuxRequest", "isMcodeTitleRequest", "isOpencodeTitleRequest", "isResponsesServerToolSingleShot", "isServerToolUtilityCall", "isSideRequest", "isStructuredOutputCall", "resolveSideLane", "demoteGate", "stripLeakedBiliTools", "restoreOutputBudget", "sideRequestGuard"]);
     let sawImport = false;
     for (const m of text.matchAll(/\{([^}]*)\}\s*from\s*["'][^"']*side-request\.js["']/g)) {
         sawImport = true;
@@ -386,7 +399,6 @@ test("(H) extracted relay module keeps the side-lane boundary (#1440 P2 cut 4)",
 test("(I) revival (#3402): the absorb tool name is bili-owned again", () => {
     assert.ok(BILI_TOOL_NAMES.has(ABSORB_TOOL_NAME), "absorb is back in the bili-owned set");
     assert.ok(BILI_TOOL_NAMES.has(RULE_TOOL_NAME), "rules tool still bili-owned");
-    assert.ok(BILI_TOOL_NAMES.has(RETRIEVE_TOOL_NAME), "retrieve tool still bili-owned");
 });
 
 // (#3400): acp_read_original_image is bili's own context-management tool. A
@@ -430,18 +442,18 @@ function longHistory(count: number): CoreMessage[] {
     return msgs;
 }
 
-test("(K) settle keeps usage-grade truth: a far-smaller usage sample supersedes AND snapshots its payload size (#4805/#1492 B)", () => {
-    // #1492 B contract: the next real usage report ALWAYS self-heals the anchor —
-    // the settle side must not magnitude-gate (a poisoned 1.2M anchor over a
-    // folded 5K conversation is the SAME small-sample shape as side-lane
-    // pollution). #4805's protection moved entirely to the meter (K2): settle
-    // records WHICH request produced the anchor (lastUsagePayloadUpper) so the
-    // meter can refuse anchors written by tiny requests.
+test("(K) settle gates sub-scale samples billing-only; main-scale reports write and snapshot (#4425/#4805/#1492 B)", () => {
+    // #1492 B self-heal survives the #4425 write-side gate: a legitimate
+    // main-turn report at this conversation's scale always bills above 1/10
+    // of the established load (post-fold re-requests bill the UNFOLDED body;
+    // native compaction resets the anchor to zero). What the gate blocks is
+    // the auxiliary shape — billing two orders of magnitude below the session,
+    // whose acceptance WAS the #4805 pollution event. The reader-side meter
+    // guard (K2, lastUsagePayloadUpper) remains defense-in-depth.
     const session = anchorSession(300_000);
     session.stats.localInputEstimate = 2_600; // the side-lane request's own payload upper
     settleUsageReport(session, { total: 5_100, reportedCached: 128, output: 30, protocol: "openai" });
-    assert.equal(session.stats.lastInputTokens, 5_100, "usage-grade samples supersede unconditionally (#1492 B self-heal)");
-    assert.equal(session.stats.lastUsagePayloadUpper, 2_600, "the anchor carries its producing request's payload snapshot");
+    assert.equal(session.stats.lastInputTokens, 300_000, "#4425: sub-scale samples are billing-only — the main anchor stands");
     assert.equal(session.stats.inputTokens, 5_100, "counters accrue");
     // same-lane reports keep writing and re-snapshot
     session.stats.localInputEstimate = 295_000;
@@ -484,6 +496,52 @@ test("(K2) side-lane meter guard: an anchor written by a request far smaller tha
     small.stats.lastUsagePayloadUpper = 900;
     const early = effectiveTokenCount(small, longHistory(3), 0);
     assert.equal(early.tokens, 800, "small payloads keep sizing off the anchor");
+});
+
+// (#4974/#388): the relay-side half of the #388 lane contract — a FAILED side
+// request must never arm the MAIN session's emergency-shrink meter: its wire
+// body describes the ~10KB auxiliary call, not the conversation (incident: one
+// failed title-gen pinned lastInputTokens tiny while preflight measured the
+// real multi-MB payload — the #4974 livelock's arming leg). Negative direction
+// (#3617): a failed MAIN request must still arm, or the #604/#1839 relay-5xx
+// rescue dies. Lands alongside the src/server/relay.ts edit per #2170 (lane
+// logic moves ⇔ a dedicated side-lane suite moves with it).
+test("(L) a FAILED side request must not arm the main session's meter (#4974/#388)", async () => {
+    const h = await harness();
+    try {
+        const conv = "armfail";
+        h.setFail(true);
+        // side shape 1: declared side agent (dsh title-gen persona)
+        await fetch(`${h.origin}/bili/${h.upstreamUrl}/v1/messages`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-acp-session": conv, "x-bili-plugin": "dsh", "x-bili-plugin-conversation": conv, "x-bili-plugin-agent": "title" },
+            body: JSON.stringify({ model: "claude-test", max_tokens: 1024, system: "MAIN OPERATING SYSTEM", messages: [{ role: "user", content: "Generate a title." }] }),
+        }).then((r) => r.text());
+        // side shape 2: budget heuristic (no agent header, max_tokens <= 200, no tools)
+        await fetch(`${h.origin}/bili/${h.upstreamUrl}/v1/messages`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-acp-session": conv, "x-bili-plugin": "dsh", "x-bili-plugin-conversation": conv },
+            body: JSON.stringify({ model: "claude-test", max_tokens: 64, system: "MAIN OPERATING SYSTEM", messages: [{ role: "user", content: "summarize" }] }),
+        }).then((r) => r.text());
+        const s = resolveConversation(conv).session!;
+        assert.equal(s.stats.lastInputTokens, 0, "failed side requests must not arm lastInputTokens");
+        assert.notEqual(s.stats.lastInputTokensSource, "estimate", "no estimate-grade baseline may exist after side failures");
+        assert.equal(s.stats.emergencyShrinkAt, undefined, "side failures must not arm the emergency shrink");
+        // negative direction (#3617): a FAILED MAIN request still arms (#604/#1839)
+        const conv2 = "mainfail";
+        await fetch(`${h.origin}/bili/${h.upstreamUrl}/v1/messages`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-acp-session": conv2, "x-bili-plugin": "dsh", "x-bili-plugin-conversation": conv2, "x-bili-plugin-agent": "main" },
+            body: JSON.stringify({ model: "claude-test", max_tokens: 256, system: "MAIN OPERATING SYSTEM", messages: [{ role: "user", content: "work ".repeat(500) }, { role: "assistant", content: "ok ".repeat(300) }] }),
+        }).then((r) => r.text());
+        const m = resolveConversation(conv2).session!;
+        assert.ok(m.stats.lastInputTokens > 0, "a failed main request must still arm lastInputTokens");
+        assert.equal(m.stats.lastInputTokensSource, "estimate", "the main-lane arm stays estimate-grade");
+        assert.ok(m.stats.emergencyShrinkAt !== undefined, "the main-lane arm sets the emergency-shrink marker");
+        h.setFail(false);
+    } finally {
+        await h.close();
+    }
 });
 
 // (#4352): the header-less claude-code persona gate landed in src/server/handle.ts's
@@ -675,17 +733,13 @@ test("(N) #6104 dsh 0.2.2 review shape: banner-shifted policy + replayed user bo
     }
 });
 
-test("(O) #7009: the preflight egress-fuse probe block is structurally unreachable from the side lane", async () => {
+test("(O) #7009: the preflight egress-fuse probe block is structurally unreachable from the side lane (#7537)", async () => {
     // #2170 duty: a lane-gate edit lands WITH the suite that pins it. The
     // preflight egress-fuse probe block (#7009) guards on !prepared.sidePassthrough,
     // but side requests never reach preflight at all — handle.ts forwards them
-    // with a minimal prepared before the preflight call. Pin the exact shape
-    // that WOULD trip the block on the main lane (stuck estimate meter plus a
-    // body above the fuse's 1M floor): on the side lane it is rejected by the
-    // existing side payload guard (413 side_request_payload_too_large, #554) —
-    // NOT forwarded, NOT folded, no summary call, no refusal record, meter
-    // untouched. Teeth: if a future change routes side requests through
-    // preflight, or the new block stops skipping side, this test fails.
+    // with a minimal prepared before the preflight call. #7537 removed the
+    // side payload guard's local-estimation 413: the payload is ALWAYS
+    // forwarded, the upstream's verdict is authoritative.
     const h = await harness();
     try {
         const conv = "side-probe-fuse";
@@ -706,12 +760,11 @@ test("(O) #7009: the preflight egress-fuse probe block is structurally unreachab
             headers: { "content-type": "application/json", "x-acp-session": conv, "x-bili-plugin": "dsh", "x-bili-plugin-conversation": conv, "x-bili-plugin-agent": "title" },
             body: JSON.stringify({ model: "claude-test", max_tokens: 1024, stream: false, system: "You generate short titles.", messages: [...msgs, { role: "user", content: "Generate a title." }] }),
         });
-        const body = (await response.json()) as { error?: { code?: string } };
-        assert.equal(response.status, 413, "the side payload guard fails fast locally (#554), not the egress fuse");
-        assert.equal(body.error?.code, "side_request_payload_too_large", "the existing side-lane guard owns this rejection — unchanged by #7009");
-        assert.equal(h.forwarded.length, hits0, "nothing is forwarded: no probe, no fold, no retry, no summary call");
-        assert.equal(session.stats.requests, requests0, "the side request counts nowhere (#388)");
-        assert.equal(session.stats.lastInputTokens, 7_300_000, "the meter is untouched by the side rejection");
+        // #7537: the payload is ALWAYS forwarded; the upstream's verdict is authoritative.
+        assert.equal(response.status, 200, "payload is forwarded, upstream 200 is the verdict");
+        await response.text();
+        assert.ok(h.forwarded.length > hits0, "the payload was forwarded");
+        assert.equal(session.stats.lastInputTokens, 7_300_000, "the meter is untouched by the side request");
         assert.equal(session.metadata.localRefusals, undefined, "no refusal record may be written");
     } finally {
         await h.close();

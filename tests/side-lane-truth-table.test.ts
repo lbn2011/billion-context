@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { demoteGate, DSH_TITLE_SYSTEM_PREFIX, isDshTitleRequest, isSideRequest, resolveSideLane, SIDE_REQUEST_AGENTS, SIDE_REQUEST_MAX_TOKENS } from "../src/server/side-request.ts";
+import { demoteGate, DSH_TITLE_SYSTEM_PREFIX, isDshTitleRequest, isSideRequest, isStructuredOutputCall, resolveSideLane, SIDE_REQUEST_AGENTS, SIDE_REQUEST_MAX_TOKENS } from "../src/server/side-request.ts";
 import { PLUGIN_PURPOSE_CONVERSATION, pluginAgentHeader, pluginPurposeHeader, pluginRequestAgentHeader } from "../src/plugin.ts";
 
 // #2170 measure 1: exhaustive truth-table pin for the two extracted lane
@@ -174,6 +174,42 @@ test("isDshTitleRequest: non-object bodies stay closed", () => {
     assert.equal(isDshTitleRequest("nope"), false);
 });
 
+// #5073: a toolless request demanding STRUCTURED output (OpenAI chat
+// response_format, Responses text.format — json_object/json_schema only) is a
+// one-shot utility call riding the #388 verbatim side passthrough: bili's proxy
+// must not inject its ACP tools next to response_format (strict backends 400 on
+// that pair). The row table pins every matched carrier and every veto; the
+// lane-guard job (#2170) ties this table to the gate edit in
+// src/server/side-request.ts.
+const STRUCTURED_OUTPUT_ROWS: [string, Record<string, unknown>, boolean][] = [
+    ["openai: response_format json_object, toolless", { response_format: { type: "json_object" }, messages: [{ role: "user", content: "hi" }] }, true],
+    ["openai: response_format json_schema, toolless", { response_format: { type: "json_schema", json_schema: { name: "facts" } } }, true],
+    ["responses: text.format json_object, toolless", { text: { format: { type: "json_object" } }, input: [{ role: "user", content: "hi" }] }, true],
+    ["responses: text.format json_schema, toolless", { text: { format: { type: "json_schema", schema: {} } } }, true],
+    ["empty tools array is still toolless", { tools: [], response_format: { type: "json_object" } }, true],
+    ["a client tool vetoes (#546 owns it)", { tools: [{ type: "function", function: { name: "get_weather" } }], response_format: { type: "json_object" } }, false],
+    ["legacy bare-string response_format never matches", { response_format: "json_object" }, false],
+    ["non-structured type (text) does not match", { response_format: { type: "text" } }, false],
+    ["null response_format does not match", { response_format: null }, false],
+    ["response_format object without a string type does not match", { response_format: {} }, false],
+    ["Gemini generationConfig.responseMimeType never matches", { generationConfig: { responseMimeType: "application/json" }, contents: [{ role: "user", parts: [{ text: "hi" }] }] }, false],
+    ["responses text.format as a bare string does not match", { text: { format: "json_object" } }, false],
+    ["a large-budget plain completion has no structured carrier", { max_tokens: 64_000, messages: [{ role: "user", content: "hi" }] }, false],
+];
+
+test("isStructuredOutputCall: both documented carriers match, every veto closes (#5073)", () => {
+    for (const [name, body, want] of STRUCTURED_OUTPUT_ROWS) {
+        assert.equal(isStructuredOutputCall(body), want, name);
+    }
+});
+
+test("isSideRequest: the structured shape rides the side lane; #546 and explicit intent still outrank it (#5073)", () => {
+    const body = { messages: [{ role: "user", content: "hi" }], response_format: { type: "json_object" } };
+    assert.equal(isSideRequest(body), true, "a toolless structured-output request is a side request despite its budget");
+    assert.equal(isSideRequest({ ...body, tools: [{ name: "compress" }] }), false, "#546 veto: a tool-carrying structured request stays a main turn");
+    assert.equal(isSideRequest(body, "main"), false, "explicit main intent vetoes the structure");
+    assert.equal(isSideRequest(body, "title"), true, "declared side agent stays side");
+});
 
 // #6880: the DECLARED purpose is a third isSideRequest input. It only reaches
 // the gate pre-gated (plugin.ts surfaces it behind the x-bili-plugin marker
@@ -238,33 +274,41 @@ test("isSideRequest: the conversation sentinel normalizes to absent; only real p
     }
 });
 
-// #6884: pi's leg of the #6880 declaration. The "conversation" sentinel from
-// a PI-marked request is a FACT ("this is the session's main conversation
-// turn" — pi has no auxiliary-call concept, so an undeclared aux call cannot
-// exist), not an inference: handle.ts derives declaredPiMainTurn and rides
-// the #1699 explicit-"main" rung, so the agent becomes "main" and outranks
-// every body heuristic. The dsh leg of the SAME sentinel stays ≡ absent
-// (the #6880 pin above) — the asymmetry is the point.
-test("isSideRequest: the pi conversation sentinel declares main — side-shaped bodies stay main (#6884)", () => {
+// #6884: pi's leg of the #6880 declaration; #7572 extends it to dsh. The
+// "conversation" sentinel from a PI- or DSH-marked request is a FACT ("this
+// is the session's main conversation turn" — pi has no auxiliary-call concept
+// at all; dsh's contract is that ordinary conversation leaves
+// GenerateOptions.purpose UNSET while every auxiliary call sets a real
+// purpose, so the sentinel can only appear on a main turn), not an
+// inference: handle.ts derives declaredMainTurn and rides the #1699
+// explicit-"main" rung, so the agent becomes "main" and outranks every body
+// heuristic. #7572 supersedes #6884's "dsh sentinel ≡ absent" default — the
+// pre-#7572 pi/dsh asymmetry is now the shared main behavior.
+test("isSideRequest: the pi/dsh conversation sentinel declares main — side-shaped bodies stay main (#6884, #7572)", () => {
     // reference: the derivation exactly as handle.ts applies it (both call
-    // sites share declaredPiMainTurn ? "main" : <agent>)
+    // sites share declaredMainTurn ? "main" : <agent>)
     const classify = (headers: Record<string, string | string[] | undefined>, body: Record<string, unknown>) => {
         const raw = pluginPurposeHeader(headers);
         const declared = raw === PLUGIN_PURPOSE_CONVERSATION ? undefined : raw;
-        const declaredPiMainTurn = raw === PLUGIN_PURPOSE_CONVERSATION && pluginAgentHeader(headers) === "pi";
-        return isSideRequest(body, declaredPiMainTurn ? "main" : pluginRequestAgentHeader(headers), declared);
+        const declaredMainTurn = raw === PLUGIN_PURPOSE_CONVERSATION && (pluginAgentHeader(headers) === "pi" || pluginAgentHeader(headers) === "dsh");
+        return isSideRequest(body, declaredMainTurn ? "main" : pluginRequestAgentHeader(headers), declared);
     };
     // the #388 killer shape: toolless body under the 200-token budget —
     // pre-#6884 this demoted a declared pi main turn to the passthrough
     const sideShaped = { max_tokens: 64, messages: [{ role: "user", content: "one-shot" }] };
     // the fix: a declared pi main turn is NOT demoted by the shape
     assert.equal(classify({ "x-bili-plugin": "pi", "x-bili-plugin-purpose": PLUGIN_PURPOSE_CONVERSATION }, sideShaped), false, "pi + sentinel outranks the budget heuristic");
-    // the asymmetry: the SAME sentinel from dsh stays ≡ absent — the heuristic still demotes
-    assert.equal(classify({ "x-bili-plugin": "dsh", "x-bili-plugin-purpose": PLUGIN_PURPOSE_CONVERSATION }, sideShaped), true, "dsh + sentinel is an inference, not a fact");
+    // #7572: the SAME sentinel from dsh now ALSO declares main — the pre-#7572
+    // asymmetry (dsh ≡ absent, the heuristic demoted) is superseded
+    assert.equal(classify({ "x-bili-plugin": "dsh", "x-bili-plugin-purpose": PLUGIN_PURPOSE_CONVERSATION }, sideShaped), false, "dsh + sentinel declares main too (#7572)");
     // a real pi purpose still declares side (declaration outranks the main turn)
     assert.equal(classify({ "x-bili-plugin": "pi", "x-bili-plugin-purpose": "session-title" }, sideShaped), true);
+    // a real dsh purpose still declares side too (aux calls keep their real purpose)
+    assert.equal(classify({ "x-bili-plugin": "dsh", "x-bili-plugin-purpose": "session-title" }, sideShaped), true);
     // an UNstamped pi dispatch keeps the pre-#6884 behavior: the heuristic classifies
     assert.equal(classify({ "x-bili-plugin": "pi" }, sideShaped), true);
+    // an UNstamped dsh dispatch keeps the pre-#7572 behavior: the heuristic classifies
+    assert.equal(classify({ "x-bili-plugin": "dsh" }, sideShaped), true);
     // and the main rung is what does the work: an explicit "main" persona
     // header was never demoted (the #1699 rung the sentinel now rides)
     assert.equal(classify({ "x-bili-plugin": "pi", "x-bili-plugin-agent": "main" }, sideShaped), false);

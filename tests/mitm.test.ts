@@ -7,7 +7,7 @@ import tls from "node:tls";
 import net from "node:net";
 import { once } from "node:events";
 import http from "node:http";
-import { isMitmHost, readMitmUpstream, MITM_UPSTREAM_KEY, setupMitm, noteMitmTlsError, _resetCertRejectionWarningForTest, recordBlindTunnel, getBlindTunnelStats, _resetBlindTunnelStatsForTest } from "../src/mitm.js";
+import { isMitmHost, readMitmUpstream, MITM_UPSTREAM_KEY, setupMitm, noteMitmTlsError, _resetCertRejectionWarningForTest, recordBlindTunnel, getBlindTunnelStats, _resetBlindTunnelStatsForTest, recordMitmHandshakeReject, getMitmHandshakeRejectStats, _resetMitmHandshakeRejectStatsForTest } from "../src/mitm.js";
 import { ensureRootCA, rootCaPath, getSecureContext, mintHostCert, _resetForTest } from "../src/ca.js";
 import { _resetDiscoveryCacheForTest } from "../src/discover.js";
 import { setMaskHostsEnabled } from "../src/log-mask.js";
@@ -15,7 +15,8 @@ import { rmrf } from "./tmp-rm.ts";
 
 // isMitmHost now calls discoverMitmDomains(), which reads real client config
 // files. Isolate discovery to an empty temp HOME so the isMitmHost assertions
-// are deterministic (only DEFAULT_MITM_DOMAINS apply, no discovered hosts).
+// are deterministic (only DEFAULT_MITM_DOMAINS + the always-on stock-gateway
+// seeds — opencode.ai, api.kimi.com — apply; no file-discovered hosts).
 const _discoverySavedEnv: Record<string, string | undefined> = {};
 let _discoveryTmpHome: string | undefined;
 
@@ -85,6 +86,13 @@ test("isMitmHost: rejects unknown hosts and suffix-spoofing", () => {
     // prevents this attack.
     assert.equal(isMitmHost("open.bigmodel.cn.evil.com"), false);
     assert.equal(isMitmHost("notchatgpt.com"), false);
+});
+
+test("isMitmHost: omp built-in kimi-code host is seeded even with empty discovery", () => {
+    // OMP hardcodes api.kimi.com in its source (invisible to models.yml), so
+    // the seed must fire even when discovery finds no config files at all.
+    assert.equal(isMitmHost("api.kimi.com"), true);
+    assert.equal(isMitmHost("coding.api.kimi.com"), true);
 });
 
 test("isMitmHost: honors extra domains from config", () => {
@@ -356,6 +364,73 @@ await test("setupMitm e2e: blind TCP tunnel to a non-whitelisted host passes byt
     });
 });
 
+await test("setupMitm e2e: blind tunnel closes when the remote FINs first and the client sends a last record (#7597)", async () => {
+    await withTmpCa(async () => {
+        // The remote (real upstream) closes first. The proxy pipes both ways, so
+        // upstream.pipe(clientSocket) ends the client's write side (FIN) and the
+        // clientSocket→upstream pipe leaves the client socket paused on the
+        // upstream close.
+        let resolveRemote!: (s: net.Socket) => void;
+        const remoteConnected = new Promise<net.Socket>((r) => { resolveRemote = r; });
+        const upstream = net.createServer((sock) => {
+            sock.on("data", () => {});
+            resolveRemote(sock);
+        });
+        upstream.listen(0, "127.0.0.1");
+        await once(upstream, "listening");
+        const upPort = (upstream.address() as { port: number }).port;
+
+        const server = http.createServer((_req, res) => { res.writeHead(500); res.end(); });
+        setupMitm(server, []);
+        // Capture the proxy-side client socket. The http server's 'connection'
+        // event hands the SAME socket object tunnelThrough() pipes, so its
+        // 'close' is the leak signal (a leaked socket never fires 'close').
+        const proxySockets: net.Socket[] = [];
+        server.on("connection", (s) => { proxySockets.push(s as net.Socket); });
+        server.listen(0, "127.0.0.1");
+        await once(server, "listening");
+        const port = (server.address() as { port: number }).port;
+        try {
+            // 127.0.0.1 is an IP, not a domain → isMitmHost is false → blind tunnel.
+            const { statusLine, socket } = await rawConnect(port, "127.0.0.1", `127.0.0.1:${upPort}`);
+            assert.match(statusLine, /^HTTP\/1\.1 200/, "blind tunnel must answer CONNECT with 200");
+            // rawConnect drops its data listener (pausing the socket); re-flow it
+            // so the client actually receives the proxy's FIN.
+            socket.resume();
+            // A TLS client answers the server's FIN with a final close_notify
+            // record before its own FIN. Simulate it: on the proxy's FIN, send a
+            // 24-byte TLS application-data record (the size of an encrypted
+            // close_notify) and then end.
+            socket.on("end", () => {
+                const record = Buffer.concat([Buffer.from([0x17, 0x03, 0x03, 0x00, 0x13]), Buffer.alloc(19)]);
+                socket.write(record);
+                socket.end();
+            });
+            // Wait for the remote leg to be established, then close it first —
+            // the trigger for the leak.
+            const remoteSock = await remoteConnected;
+            remoteSock.end();
+            // The proxy's client socket must close: the trailing record drains,
+            // 'end' fires, and autoDestroy closes it. Before the fix the socket
+            // was paused with the record in its buffer, so 'end'/'close' never
+            // fired and the socket (and its connRecords entry) leaked.
+            const proxySocket = proxySockets[0];
+            assert.ok(proxySocket, "proxy must have accepted the CONNECT socket");
+            const closed = await Promise.race([
+                (async () => { await once(proxySocket, "close"); return true; })(),
+                new Promise((r) => setTimeout(() => r(false), 2_000)),
+            ]);
+            assert.ok(closed, "proxy blind-tunnel client socket must close after the remote FINs first and the client sends a last record (#7597)");
+            socket.destroy();
+        } finally {
+            server.close();
+            server.closeAllConnections?.();
+            upstream.close();
+            (upstream as net.Server & { closeAllConnections?: () => void }).closeAllConnections?.();
+        }
+    });
+});
+
 test("recordBlindTunnel: counts per host and warns exactly once per host (#897)", () => {
     _resetBlindTunnelStatsForTest();
     const logs: string[] = [];
@@ -455,4 +530,149 @@ test("noteMitmTlsError: non-cert TLS errors (reset/close) do NOT trigger the CA 
     noteMitmTlsError("api.anthropic.com", 443, "read ECONNRESET", log);
     assert.equal(logs.filter((l) => l.includes("REJECTED the MITM certificate")).length, 0);
     assert.equal(logs.length, 2, "raw TLS error lines still logged");
+});
+
+// #7585: a client whose TLS stack ignores the ambient trust bundle (Hermes
+// 0.22.6-0.23.3 on macOS) resets the connection mid-handshake WITHOUT a TLS
+// alert — the alert-based warning above never fires, so these failures used to
+// be a wall of info-level lines with zero diagnosis.
+test("recordMitmHandshakeReject: counts per host and warns exactly once per host for non-alert errors (#7585)", () => {
+    _resetMitmHandshakeRejectStatsForTest();
+    const logs: string[] = [];
+    const log = (msg: string) => { logs.push(msg); };
+    recordMitmHandshakeReject("chatgpt.com", "read ECONNRESET", log);
+    recordMitmHandshakeReject("chatgpt.com", "read ECONNRESET", log);
+    recordMitmHandshakeReject("api.openai.com", "other side closed", log);
+    const stats = getMitmHandshakeRejectStats();
+    assert.equal(stats.total, 3);
+    assert.deepEqual(stats.hosts, { "chatgpt.com": 2, "api.openai.com": 1 });
+    const warnings = logs.filter((l) => l.includes("HANDSHAKE REJECT"));
+    assert.equal(warnings.length, 2, `one warning per distinct host, got ${warnings.length}`);
+    assert.match(warnings[0], /SSL_CERT_FILE/, "warning must name the known trust-bundle case");
+    assert.match(warnings[0], /NO_PROXY/, "warning must name the operator opt-out");
+    assert.match(warnings[0], /root-ca\.pem/, "warning must point at the root CA file path");
+    // Public host (chatgpt.com) appears verbatim; a private host stays masked.
+    assert.ok(warnings[0].includes("chatgpt.com"), "public host visible by default");
+    recordMitmHandshakeReject("relay.internal", "read ECONNRESET", log);
+    const privateWarning = logs.filter((l) => l.includes("HANDSHAKE REJECT")).at(-1);
+    assert.ok(privateWarning, "private host gets its own first-time warning");
+    assert.ok(!privateWarning.includes("relay.internal"), "private host must stay masked");
+    assert.match(privateWarning, /<private-host>/);
+});
+
+test("recordMitmHandshakeReject: TLS-alert errors count but do not add a second warning (#7585)", () => {
+    _resetMitmHandshakeRejectStatsForTest();
+    const logs: string[] = [];
+    const log = (msg: string) => { logs.push(msg); };
+    recordMitmHandshakeReject("api.anthropic.com", "ssl/tls alert certificate unknown", log);
+    recordMitmHandshakeReject("api.anthropic.com", "ssl/tls alert unknown ca", log);
+    const stats = getMitmHandshakeRejectStats();
+    assert.equal(stats.total, 2, "alert-based rejections are handshake failures too");
+    assert.deepEqual(stats.hosts, { "api.anthropic.com": 2 });
+    assert.equal(logs.filter((l) => l.includes("HANDSHAKE REJECT")).length, 0, "the alert case keeps noteMitmTlsError's specific warning only");
+});
+
+await test("setupMitm: logs the effective MITM whitelist at lane start (#7585)", async () => {
+    await withTmpCa(async () => {
+        const logs: string[] = [];
+        const server = http.createServer((_req, res) => { res.writeHead(500); res.end(); });
+        setupMitm(server, ["foo.example"], (msg) => { logs.push(msg); });
+        const line = logs.find((l) => l.startsWith("mitm active: effective whitelist ="));
+        assert.ok(line, "whitelist line must be logged at setup");
+        assert.match(line, /api\.anthropic\.com/, "built-in default present");
+        assert.match(line, /api\.openai\.com/, "built-in default present");
+        assert.match(line, /chatgpt\.com/, "built-in default present");
+        assert.match(line, /foo\.example/, "configured extra present");
+        server.close();
+        server.closeAllConnections?.();
+    });
+});
+
+await test("setupMitm e2e: client that aborts the handshake without a TLS alert is counted + warned once (#7585)", async () => {
+    await withTmpCa(async () => {
+        _resetMitmHandshakeRejectStatsForTest();
+        const logs: string[] = [];
+        const server = http.createServer((_req, res) => { res.writeHead(500); res.end(); });
+        setupMitm(server, [], (msg) => { logs.push(msg); });
+        server.listen(0, "127.0.0.1");
+        await once(server, "listening");
+        const port = (server.address() as { port: number }).port;
+        try {
+            for (let i = 0; i < 2; i++) {
+                const { statusLine, socket } = await rawConnect(port, "127.0.0.1", "chatgpt.com:443");
+                assert.match(statusLine, /^HTTP\/1\.1 200/);
+                // No ClientHello at all, then a hard reset — the truststore
+                // signature: the server's TLSSocket errors mid-handshake without
+                // any TLS alert from the client.
+                socket.resetAndDestroy();
+            }
+            // The server-side error event is async; poll the counter with a bound.
+            const deadline = Date.now() + 3000;
+            while (getMitmHandshakeRejectStats().total < 2 && Date.now() < deadline) {
+                await new Promise((r) => setTimeout(r, 10));
+            }
+            const stats = getMitmHandshakeRejectStats();
+            assert.equal(stats.total, 2, `each aborted handshake must be counted, got ${JSON.stringify(stats)}`);
+            assert.deepEqual(stats.hosts, { "chatgpt.com": 2 });
+            assert.equal(logs.filter((l) => l.includes("HANDSHAKE REJECT")).length, 1, "warning fires once per host, not per event");
+            assert.ok(logs.some((l) => l.includes("chatgpt.com") && l.includes("HANDSHAKE REJECT")), "public host named in the warning");
+            assert.equal(logs.filter((l) => l.includes("TLS error")).length, 2, "raw TLS error line stays per event");
+        } finally {
+            server.close();
+            server.closeAllConnections?.();
+            _resetMitmHandshakeRejectStatsForTest();
+        }
+    });
+});
+
+// #3617 negative direction for the `secured` gate: a reset AFTER a completed
+// handshake is mid-stream, not a handshake reject — it must stay info-level
+// (raw TLS error line) without counting or warning.
+await test("setupMitm e2e: mid-stream reset after a completed handshake is NOT counted as a handshake reject (#7585)", async () => {
+    await withTmpCa(async () => {
+        _resetMitmHandshakeRejectStatsForTest();
+        const logs: string[] = [];
+        let serverSawRequest = false;
+        const server = http.createServer((_req, res) => { serverSawRequest = true; res.writeHead(500); res.end(); });
+        setupMitm(server, [], (msg) => { logs.push(msg); });
+        server.listen(0, "127.0.0.1");
+        await once(server, "listening");
+        const port = (server.address() as { port: number }).port;
+        try {
+            const { statusLine, socket } = await rawConnect(port, "127.0.0.1", "api.anthropic.com:443");
+            assert.match(statusLine, /^HTTP\/1\.1 200/);
+            const tlsSock = tls.connect({ socket, rejectUnauthorized: false, servername: "api.anthropic.com" });
+            await once(tlsSock, "secureConnect");
+            // TLS 1.3: the client can finish the handshake before the server
+            // does, so `secureConnect` alone does not prove the server's
+            // `secured` flag is set. Round-trip a request first — the server
+            // can only decrypt and parse it after ITS side completed. No
+            // Connection: close: the server must keep the tunnel open for the
+            // mid-stream reset below to land on a live socket.
+            tlsSock.write("GET / HTTP/1.1\r\nHost: api.anthropic.com\r\n\r\n");
+            const deadline = Date.now() + 3000;
+            while (!serverSawRequest && Date.now() < deadline) {
+                await new Promise((r) => setTimeout(r, 10));
+            }
+            assert.ok(serverSawRequest, "server must have decrypted the request before the reset");
+            // Handshake proven complete on both sides — a hard reset now is a
+            // mid-stream failure. RST must come from the raw TCP socket: the
+            // wrapping TLSSocket cannot send one (ERR_INVALID_HANDLE_TYPE).
+            socket.resetAndDestroy();
+            // The server-side error handler logs the raw TLS error line BEFORE
+            // the record call; waiting for that line proves the handler ran,
+            // so the zero-counter assertion below is meaningful.
+            const errDeadline = Date.now() + 3000;
+            while (!logs.some((l) => l.includes("TLS error")) && Date.now() < errDeadline) {
+                await new Promise((r) => setTimeout(r, 10));
+            }
+            assert.ok(logs.some((l) => l.includes("TLS error")), "mid-stream reset must still log the raw TLS error line");
+            assert.equal(getMitmHandshakeRejectStats().total, 0, "post-handshake resets must not be counted as handshake rejects");
+            assert.equal(logs.filter((l) => l.includes("HANDSHAKE REJECT")).length, 0, "no warning for a completed handshake");
+        } finally {
+            server.close();
+            server.closeAllConnections?.();
+            _resetMitmHandshakeRejectStatsForTest();
+        }
+    });
 });

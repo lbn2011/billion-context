@@ -17,6 +17,9 @@ import {
     buildTriggerForgeBody,
     renderForgedSummary,
     mergeForgedSummaries,
+    normalizeForgedEntries,
+    pruneForgedEntries,
+    carriesConversationTurns,
     CODEX_COMPACT_ID_PREFIX,
     CODEX_COMPACT_SENTINEL,
 } from "../src/codex-compact.ts";
@@ -110,7 +113,7 @@ function mockSession(lastInputTokens: number, blocks: CompressionBlock[], opts: 
     return {
         id: "test",
         meta: {},
-        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens, lastInputTokensSource: opts.source, lastUsageGradeTokens: opts.grade, compressCreditTokens: 0, contextTokens: 0 , retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+        stats: { retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens, lastInputTokensSource: opts.source, lastUsageGradeTokens: opts.grade, compressCreditTokens: 0, contextTokens: 0 , rangeRestores: 0 },
         metadata: {},
         state,
         createdAt: 0,
@@ -169,6 +172,16 @@ test("codexCompactGatePre: the stale-small status fallback cannot replace retain
     retainedUsage.stats.contextTokensSource = "estimate";
     retainedUsage.stats.contextEstimateTokens = 450_000;
     assert.equal(codexCompactGatePre(retainedUsage, 475_000), true, "the stale-small status fallback is also an estimate");
+});
+
+test("codexCompactGatePre: view-aware block activity (#4036)", () => {
+    const limit = 10_000;
+    const foldBlock = (active: boolean): CompressionBlock => ({ ...block(active), effectiveMessageIds: ["h_fold_raw"] });
+    const viewMsg = (id: string) => ({ id, role: "user" as const, contentType: "text" as const, text: "x" });
+    assert.equal(codexCompactGatePre(mockSession(1_000, [foldBlock(false)]), limit, [viewMsg("h_fold_raw")]), true, "stored-inactive (prior short view) but carrier present in THIS view → forge");
+    assert.equal(codexCompactGatePre(mockSession(1_000, [foldBlock(true)]), limit, [viewMsg("h_unrelated")]), false, "stored-active but carrier absent from THIS view → honest pass-through");
+    assert.equal(codexCompactGatePre(mockSession(1_000, [foldBlock(false)]), limit), false, "no view argument → legacy stored-flag judgment");
+    assert.equal(codexCompactGatePre(mockSession(9_500, [foldBlock(false)], { source: "usage" }), limit, [viewMsg("h_fold_raw")]), false, "view does not loosen the 90% baseline wall");
 });
 
 test("replaceBiliCompactionItems: echo becomes a summary handoff message in place", () => {
@@ -241,21 +254,128 @@ test("renderForgedSummary: kernel render format (topic, no topic, empty body)", 
     assert.equal(renderForgedSummary({ summary: "   " }), "[Compressed conversation section]");
 });
 
-test("mergeForgedSummaries: append active, skip inactive, dedup, accumulate across forges", () => {
-    const a = blockWith("SUMMARY-A", true, "Topic A");
-    const b = blockWith("SUMMARY-B", true);
-    const c = blockWith("SUMMARY-C", false);
+test("mergeForgedSummaries: append active, skip inactive, dedup, accumulate across forges (#4600 entries)", () => {
+    const mk = (blockId: string, summary: string, active: boolean, topic?: string): CompressionBlock => {
+        const b = blockWith(summary, active, topic);
+        b.blockId = blockId;
+        return b;
+    };
+    const a = mk("b_a", "SUMMARY-A", true, "Topic A");
+    const b = mk("b_b", "SUMMARY-B", true);
+    const c = mk("b_c", "SUMMARY-C", false);
     let merged = mergeForgedSummaries(undefined, [a, b, c]);
     assert.equal(merged.length, 2, "inactive block skipped");
-    assert.equal(merged[0], "[Compressed conversation section] — Topic A\nSUMMARY-A");
-    assert.equal(merged[1], "[Compressed conversation section]\nSUMMARY-B");
+    assert.deepEqual(merged[0], { text: "[Compressed conversation section] — Topic A\nSUMMARY-A", blockId: "b_a" });
+    assert.deepEqual(merged[1], { text: "[Compressed conversation section]\nSUMMARY-B", blockId: "b_b" });
     merged = mergeForgedSummaries(merged, [a, b]);
     assert.equal(merged.length, 2, "exact-text dedup on re-capture");
-    const d = blockWith("SUMMARY-D", true);
+    const d = mk("b_d", "SUMMARY-D", true);
     merged = mergeForgedSummaries(merged, [d]);
     assert.equal(merged.length, 3, "second forge accumulates");
-    assert.equal(merged[2], "[Compressed conversation section]\nSUMMARY-D");
+    assert.deepEqual(merged[2], { text: "[Compressed conversation section]\nSUMMARY-D", blockId: "b_d" });
     assert.deepEqual(mergeForgedSummaries(undefined, []), []);
+});
+
+test("normalizeForgedEntries: legacy strings, object entries, garbage (#4600)", () => {
+    assert.deepEqual(normalizeForgedEntries(undefined), []);
+    assert.deepEqual(normalizeForgedEntries("not-an-array"), []);
+    assert.deepEqual(normalizeForgedEntries(["legacy-a", "legacy-b"]), [{ text: "legacy-a" }, { text: "legacy-b" }]);
+    assert.deepEqual(normalizeForgedEntries([
+        { text: "obj-entry", blockId: "b1" },
+        { text: "obj-entry", blockId: "OTHER" },
+        "plain-string",
+        null,
+        42,
+        { blockId: "no-text" },
+        { text: 7 },
+    ]), [
+        { text: "obj-entry", blockId: "b1" },
+        { text: "plain-string" },
+    ], "duplicate text keeps first-seen provenance; non-entry garbage dropped");
+});
+
+// #4600: supersession pruning. Helper builds full blocks with explicit ids.
+function blk(blockId: string, active: boolean, effectiveMessageIds: string[]): CompressionBlock {
+    return {
+        blockId, runId: `r_${blockId}`, tier: 1, summary: `S-${blockId}`,
+        directMessageIds: [], effectiveMessageIds, directBlockIds: [],
+        compressedTokens: 10, createdAt: 0, survivedCount: 0, generation: "young", active,
+    };
+}
+
+test("pruneForgedEntries: supersession matrix (#4600)", () => {
+    // Truncation debt stays: block deactivated without any consumer folding its summary message.
+    const debt = pruneForgedEntries([{ text: "T-debt", blockId: "b_debt" }], [blk("b_debt", false, ["orig-x"])]);
+    assert.equal(debt.length, 1, "unconsumed truncation debt is load-bearing and stays");
+
+    const pruned = pruneForgedEntries(
+        [{ text: "T-old", blockId: "b_old" }, { text: "T-new", blockId: "b_new" }],
+        [blk("b_old", false, ["orig-1"]), blk("b_new", true, ["orig-1", "acp_summary_b_old"])],
+    );
+    assert.deepEqual(pruned, [{ text: "T-new", blockId: "b_new" }], "entry dropped once an ACTIVE consumer carries the content");
+
+    const viaEntry = pruneForgedEntries(
+        [{ text: "T-old", blockId: "b_old" }, { text: "T-mid", blockId: "b_mid" }],
+        [blk("b_old", false, []), blk("b_mid", false, ["acp_summary_b_old"])],
+    );
+    assert.deepEqual(viaEntry, [{ text: "T-mid", blockId: "b_mid" }], "represented-by-own-entry consumer also supersedes");
+
+    const unrep = pruneForgedEntries(
+        [{ text: "T-old", blockId: "b_old" }],
+        [blk("b_old", false, []), blk("b_mid", false, ["acp_summary_b_old"])],
+    );
+    assert.equal(unrep.length, 1, "unrepresented consumer does not transfer representation");
+
+    const chain = pruneForgedEntries(
+        [
+            { text: "T-g1", blockId: "b_g1" },
+            { text: "T-g2", blockId: "b_g2" },
+            { text: "T-g3", blockId: "b_g3" },
+        ],
+        [
+            blk("b_g1", false, []),
+            blk("b_g2", false, ["acp_summary_b_g1"]),
+            blk("b_g3", false, ["acp_summary_b_g2"]),
+            blk("b_top", true, ["acp_summary_b_g3"]),
+        ],
+    );
+    assert.deepEqual(chain, [], "chain g1→g2→g3→active top: all links redundant");
+
+    const legacy = pruneForgedEntries([{ text: "T-legacy" }], [blk("b_top", true, [])]);
+    assert.deepEqual(legacy, [{ text: "T-legacy" }], "legacy entry without provenance is never pruned");
+
+    const ghost = pruneForgedEntries([{ text: "T-ghost", blockId: "b_ghost" }], [blk("b_top", true, ["acp_summary_b_ghost"])]);
+    assert.deepEqual(ghost, [{ text: "T-ghost", blockId: "b_ghost" }], "absent block cannot be verified as superseded");
+
+    const live = pruneForgedEntries([{ text: "T-live", blockId: "b_live" }], [blk("b_live", true, []), blk("b_other", true, ["acp_summary_b_live"])]);
+    assert.deepEqual(live, [{ text: "T-live", blockId: "b_live" }], "still-active block's entry is never pruned");
+
+    const subid = pruneForgedEntries([{ text: "T-old", blockId: "b_old" }], [blk("b_old", false, []), blk("b_new", true, ["acp_summary_b_old#r0"])]);
+    assert.deepEqual(subid, [], "sub-id form of the summary id counts as coverage");
+
+    const same = [{ text: "T-debt", blockId: "b_debt" }];
+    assert.equal(pruneForgedEntries(same, [blk("b_debt", false, ["orig-x"])]), same, "no-op returns the same array reference");
+    const empty: typeof same = [];
+    assert.equal(pruneForgedEntries(empty, []), empty, "empty input returns the same reference");
+});
+
+test("carriesConversationTurns: completed-turn evidence vs context-only traffic (#4600)", () => {
+    const msg = (role: string) => ({ type: "message", role, content: "x" });
+    assert.equal(carriesConversationTurns([msg("user"), msg("assistant")]), true, "assistant message");
+    assert.equal(carriesConversationTurns([{ type: "function_call", call_id: "c1", name: "bash", arguments: "{}" }]), true, "function_call");
+    assert.equal(carriesConversationTurns([{ type: "function_call_output", call_id: "c1", output: "ok" }]), true, "function_call_output");
+    assert.equal(carriesConversationTurns([{ type: "custom_tool_call", call_id: "c2", name: "apply_patch", input: "" }]), true, "custom_tool_call");
+    assert.equal(carriesConversationTurns([{ type: "custom_tool_call_output", call_id: "c2", output: "ok" }]), true, "custom_tool_call_output");
+    assert.equal(carriesConversationTurns([{ type: "computer_call", call_id: "c3", status: "completed", actions: [] }]), true, "computer_call");
+    assert.equal(carriesConversationTurns([{ type: "mcp_call", call_id: "c4", status: "completed", server_label: "s", tool: "t", arguments: {}, result: {} }]), true, "mcp_call");
+    assert.equal(carriesConversationTurns([{ type: "reasoning", id: "rs_1", summary: [] }]), true, "reasoning item");
+    assert.equal(carriesConversationTurns([null, 42, { role: "assistant" }]), true, "type-less assistant shorthand counts (lenient by design)");
+    assert.equal(carriesConversationTurns([msg("developer"), msg("user"), { type: "additional_tools" }]), false, "context-only probe traffic");
+    assert.equal(carriesConversationTurns([{ type: "compaction", id: "cmp_1", encrypted_content: "opaque" }, msg("user")]), false, "compaction item + user context only");
+    assert.equal(carriesConversationTurns([null, 42, { type: "message", role: "user" }]), false, "non-object noise and user-only items are not evidence");
+    assert.equal(carriesConversationTurns([]), false);
+    assert.equal(carriesConversationTurns("string input"), false);
+    assert.equal(carriesConversationTurns(null), false);
 });
 
 // ---------------------------------------------------------------------------
@@ -313,4 +433,167 @@ test("buildPromptForgeBody: one assistant message codex adopts as its summary (#
     assert.equal(parsed.output[0]!.role, "assistant");
     assert.equal(parsed.output[0]!.content[0]!.text, summary);
     assert.equal(parsed.usage.total_tokens, 10);
+});
+
+// ---------------------------------------------------------------------------
+// #4035: trigger/prompt forge handed off ONLY the fold summaries — the recent
+// work between the last fold and compaction time (assistant progress, tool
+// drafts/results) sat in neither the summaries nor codex's retention (user
+// messages only / prose summary), so it vanished from the model's view after
+// a local forge compaction. Fix: coverage-aware handoff — the forged blob
+// carries the uncovered tail (v2 envelope), the prompt form renders it into
+// the adopted summary text, and echo-time expansion splices it back in place
+// while deduping copies codex itself still retains.
+// ---------------------------------------------------------------------------
+
+import {
+    collectUncoveredTailItems,
+    renderUncoveredTailText,
+    FORGED_TAIL_HEADER,
+    CODEX_FORGED_HANDOFF_HEADER,
+} from "../src/codex-compact.ts";
+
+type Slot = { original: unknown; coreId?: string; coreIds?: string[] };
+
+function slot(original: unknown, coreId?: string, coreIds?: string[]): Slot {
+    return coreIds !== undefined ? { original, coreIds } : { original, coreId };
+}
+
+function coveredBlock(ids: string[], active = true): CompressionBlock {
+    return { ...block(active), effectiveMessageIds: ids };
+}
+
+test("collectUncoveredTailItems: coverage-aware selection over the wire layout", () => {
+    const coveredA = { type: "message", role: "user", content: [{ type: "input_text", text: "covered A" }] };
+    const coveredB = { type: "message", role: "assistant", content: [{ type: "output_text", text: "covered B" }] };
+    const subCovered = { type: "message", role: "assistant", content: [{ type: "output_text", text: "sub-id covered" }] };
+    const trigger = { type: "compaction_trigger" };
+    const dev = { type: "message", role: "developer", content: [{ type: "input_text", text: "dev" }] };
+    const partial = { type: "message", role: "user", content: "split item" };
+    const tailA = { type: "message", role: "assistant", content: [{ type: "output_text", text: "recent draft" }] };
+    const tailB = { type: "function_call", id: "fc_1", call_id: "call_1", name: "bash", arguments: "{\"command\":\"ls\"}" };
+    const tailC = { type: "function_call_output", call_id: "call_1", output: "ok" };
+    const tailD = { type: "reasoning", id: "rs_1", summary: [{ type: "summary_text", text: "thinking bytes" }] };
+    const projection = { layout: [
+        slot(coveredA, "id-a"),
+        slot(coveredB, "id-b"),
+        slot(subCovered, "id-z#2"),
+        slot(trigger),
+        slot(dev),
+        slot(partial, undefined, ["id-c", "id-d"]),
+        slot(tailA, "id-e"),
+        slot(tailB, "id-f"),
+        slot(tailC, "id-g"),
+        slot(tailD, "id-h"),
+    ] };
+    const blocks = [
+        coveredBlock(["id-a", "id-b"]),
+        coveredBlock(["id-c"]),
+        coveredBlock(["id-z"]),
+        coveredBlock(["id-e"], false),
+    ];
+    const tail = collectUncoveredTailItems(projection as never, blocks);
+    assert.deepEqual(tail, [tailA, tailB, tailC, tailD], "only uncovered slots ride, byte-exact, in wire order");
+    assert.deepEqual(collectUncoveredTailItems({ layout: [slot(coveredA, "id-a")] } as never, [coveredBlock(["id-a"])]), [], "fully covered → empty");
+    assert.deepEqual(collectUncoveredTailItems({ layout: [slot(coveredA)] } as never, [coveredBlock([])]), [], "core-less slot (preamble/sys-dev/unknown-type routing) is wire furniture → never carried");
+});
+
+test("collectUncoveredTailItems: prompt template excluded only when asked", () => {
+    const u1 = { type: "message", role: "user", content: [{ type: "input_text", text: "early question" }] };
+    const a1 = { type: "message", role: "assistant", content: [{ type: "output_text", text: "answer" }] };
+    const template = { type: "message", role: "user", content: [{ type: "input_text", text: `${CODEX_COMPACT_PROMPT_ANCHOR} Create a handoff summary.` }] };
+    const projection = { layout: [slot(u1, "1"), slot(a1, "2"), slot(template, "3")] };
+    assert.deepEqual(collectUncoveredTailItems(projection as never, []), [u1, a1, template], "default: everything uncovered rides");
+    assert.deepEqual(collectUncoveredTailItems(projection as never, [], { excludePromptTemplate: true }), [u1, a1], "prompt form: the template is the instruction, not content");
+});
+
+test("buildTriggerForgeBody: non-empty tail switches the blob to the v2 envelope; empty stays legacy-byte-stable", () => {
+    const usage = { inputTokens: 100, outputTokens: 0, totalTokens: 100 };
+    const tail = [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "draft" }] }];
+    const { body } = buildTriggerForgeBody("SUMMARY-TEXT", usage, false, tail);
+    const parsed = JSON.parse(body) as { output: { type: string; id: string; encrypted_content: string }[] };
+    const blob = parsed.output[0]!.encrypted_content;
+    assert.ok(blob.startsWith("bili:acp:v2:"), "v2 prefix");
+    const payload = JSON.parse(blob.slice("bili:acp:v2:".length)) as { v: number; summaries: string[]; tail: unknown[] };
+    assert.equal(payload.v, 2);
+    assert.deepEqual(payload.summaries, ["SUMMARY-TEXT"]);
+    assert.deepEqual(payload.tail, tail);
+
+    const legacy = JSON.parse(buildTriggerForgeBody("S", usage, false).body) as { output: { encrypted_content: string }[] };
+    assert.equal(legacy.output[0]!.encrypted_content, "bili:acp:S", "no tail arg → legacy plain shape unchanged");
+    const empty = JSON.parse(buildTriggerForgeBody("S", usage, false, []).body) as { output: { encrypted_content: string }[] };
+    assert.equal(empty.output[0]!.encrypted_content, "bili:acp:S", "explicit empty tail → legacy plain shape (byte-stable across builds)");
+});
+
+test("replaceBiliCompactionItems: v2 blob expands into handoff + uncovered tail, deduping codex-retained copies", () => {
+    const retained = { type: "message", role: "user", content: [{ type: "input_text", text: "retained recent question" }] };
+    const draft = { type: "message", role: "assistant", content: [{ type: "output_text", text: "uncovered draft" }] };
+    const toolCall = { type: "function_call", call_id: "call_x", name: "bash", arguments: "{}" };
+    const payload = { v: 2, summaries: ["S1", "S2"], tail: [draft, retained, toolCall] };
+    const v2Item = { type: "compaction", id: `${CODEX_COMPACT_ID_PREFIX}v2`, encrypted_content: `bili:acp:v2:${JSON.stringify(payload)}` };
+    const next = { type: "message", role: "user", content: "next" };
+    const { items, replaced, dropped, tailItems } = replaceBiliCompactionItems([v2Item, retained, next]);
+    assert.equal(replaced, 1);
+    assert.equal(dropped, 0);
+    assert.equal(tailItems, 2, "the codex-retained copy is deduped, the two dropped-by-codex items ride");
+    assert.equal(items.length, 5, "handoff + 2 tail + 2 originals, position-preserving");
+    const handoff = items[0]! as { type: string; role: string; content: { type: string; text: string }[] };
+    assert.equal(handoff.role, "user");
+    assert.ok(handoff.content[0]!.text.startsWith(CODEX_FORGED_HANDOFF_HEADER), "handoff header");
+    assert.ok(handoff.content[0]!.text.includes("S1\n\nS2"), "summaries joined verbatim");
+    assert.equal(handoff.content[0]!.text, "[bili] context summary after compaction:\nS1\n\nS2");
+    assert.deepEqual(items[1], draft, "order preserved: draft before tool call");
+    assert.deepEqual(items[2], toolCall);
+    assert.ok(items.includes(retained) && items.includes(next), "originals untouched");
+
+    // Same logical item, different key order (codex re-serializes) — the
+    // fingerprint must still catch the overlap.
+    const reordered = { role: "user", content: [{ text: "retained recent question", type: "input_text" }], type: "message" };
+    const r2 = replaceBiliCompactionItems([v2Item, reordered]);
+    assert.equal(r2.tailItems, 2, "key order must not defeat the dedup");
+});
+
+test("replaceBiliCompactionItems: malformed v2 blobs drop (fail-safe); legacy plaintext still expands", () => {
+    const badJson = { type: "compaction", id: `${CODEX_COMPACT_ID_PREFIX}a`, encrypted_content: "bili:acp:v2:{not json" };
+    const badVersion = { type: "compaction", id: `${CODEX_COMPACT_ID_PREFIX}b`, encrypted_content: `bili:acp:v2:${JSON.stringify({ v: 3, summaries: [], tail: [] })}` };
+    const badShape = { type: "compaction", id: `${CODEX_COMPACT_ID_PREFIX}c`, encrypted_content: `bili:acp:v2:${JSON.stringify({ v: 2, summaries: "s", tail: [] })}` };
+    const legacy = { type: "compaction", id: `${CODEX_COMPACT_ID_PREFIX}d`, encrypted_content: "bili:acp:legacy summary" };
+    const { items, replaced, dropped, tailItems } = replaceBiliCompactionItems([badJson, badVersion, badShape, legacy]);
+    assert.equal(dropped, 3, "all three malformed v2 shapes drop");
+    assert.equal(replaced, 1, "legacy plaintext still expands");
+    assert.equal(tailItems, 0, "legacy blobs carry no tail");
+    assert.equal(items.length, 1);
+    assert.ok(JSON.stringify(items[0]).includes("legacy summary"));
+});
+
+test("renderUncoveredTailText: labeled lines per item kind; unrenderable types filtered", () => {
+    const out = renderUncoveredTailText([
+        { type: "reasoning", summary: [{ type: "summary_text", text: "T1" }, { type: "summary_text", text: "T2" }] },
+        { type: "message", role: "user", content: [{ type: "input_text", text: "Q" }, { type: "input_image", image_url: "x" }] },
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: "A" }] },
+        { type: "function_call", call_id: "c1", name: "bash", arguments: "{\"cmd\":\"ls\"}" },
+        { type: "function_call_output", call_id: "c1", output: "ok" },
+        { type: "custom_tool_call", call_id: "c2", input: { a: 1 } },
+        { type: "custom_tool_call_output", call_id: "c2", output: "done" },
+        { type: "extra_tools" },
+    ] as never);
+    assert.ok(out.includes("[thinking]\nT1T2"), "reasoning summary parts joined");
+    assert.ok(out.includes("[user]\nQ[image]"), "user text + image placeholder");
+    assert.ok(out.includes("[assistant]\nA"));
+    assert.ok(out.includes('[tool call c1] bash({"cmd":"ls"})'), "tool call labeled with id/name/args");
+    assert.ok(out.includes("[tool result c1]\nok"));
+    assert.ok(out.includes('[custom tool call c2] {"a":1}'));
+    assert.ok(out.includes("[custom tool result c2]\ndone"));
+    assert.ok(!out.includes("extra_tools"), "unrenderable types filtered out");
+    assert.equal(out, [
+        "[thinking]\nT1T2",
+        "[user]\nQ[image]",
+        "[assistant]\nA",
+        '[tool call c1] bash({"cmd":"ls"})',
+        "[tool result c1]\nok",
+        '[custom tool call c2] {"a":1}',
+        "[custom tool result c2]\ndone",
+    ].join("\n\n"));
+    assert.equal(renderUncoveredTailText([]), "");
+    assert.ok(FORGED_TAIL_HEADER.startsWith("["), "header is a bracketed label");
 });

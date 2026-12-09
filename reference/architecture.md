@@ -1,13 +1,479 @@
-# Architecture Reference
-
-> **Not auto-loaded.** On-demand reference material pulled out of `AGENTS.md`
-> to keep the auto-loaded spec lean. The operative rules stay in
-> [`AGENTS.md`](../AGENTS.md); this file holds the file-by-file module map.
-> This map drifts as modules land — regenerate it when you add/remove a source
-> file; don't trust a stale copy.
-
 billion-context/
-├── src/
+└── src/
+    ├── agent/
+    │   ├── fetch-chain/
+    │   │   └── index.ts
+    │   ├── pi-inprocess/
+    │   │   ├── schema/
+    │   │   │   └── bcp-block-v1.json
+    │   │   ├── abort.ts
+    │   │   ├── cache-tool.ts
+    │   │   ├── commands.ts
+    │   │   ├── compat.ts
+    │   │   ├── compress-tool.ts
+    │   │   ├── config-dir.ts
+    │   │   ├── config.ts
+    │   │   ├── contract-entry.ts
+    │   │   ├── contract.ts
+    │   │   ├── decompress-tool.ts
+    │   │   ├── degeneration.ts
+    │   │   ├── export.ts
+    │   │   ├── floor-stale.ts
+    │   │   ├── host.ts
+    │   │   ├── index.ts
+    │   │   ├── live-only-tail.ts
+    │   │   ├── log.ts
+    │   │   ├── messages.ts
+    │   │   ├── omp.ts
+    │   │   ├── overflow-selfheal.ts
+    │   │   ├── prompt-pack.ts
+    │   │   ├── proxy-detect.ts
+    │   │   ├── reasoning-drop.ts
+    │   │   ├── rule-tool.ts
+    │   │   ├── runtime.ts
+    │   │   ├── search-index.ts
+    │   │   ├── search-tool.ts
+    │   │   ├── sequence-match.ts
+    │   │   ├── session-log.ts
+    │   │   ├── state-rebuild.ts
+    │   │   ├── state.ts
+    │   │   ├── status-tool.ts
+    │   │   ├── strip-images.ts
+    │   │   ├── summary-sanitize.ts
+    │   │   ├── surface.ts
+    │   │   ├── system-passthrough.ts
+    │   │   ├── system-prompt.ts
+    │   │   ├── tag-tokens.ts
+    │   │   ├── throttle-retry.ts
+    │   │   ├── tokens.ts
+    │   │   ├── tool-guardrails.ts
+    │   │   ├── tool-pair-sanitizer.ts
+    │   │   ├── turn-boundary.ts
+    │   │   ├── update.ts
+    │   │   └── user-config.ts
+    │   ├── body-encoding.ts
+    │   ├── client-build-note.ts
+    │   ├── conversation-recall.ts
+    │   ├── dsh-acp.ts
+    │   ├── dsh-compaction-disable.ts
+    │   ├── dsh-compaction-gate.ts
+    │   ├── dsh-native-client-react-shim.d.ts
+    │   ├── dsh-native-client.ts
+    │   ├── dsh-native-compaction.ts
+    │   ├── dsh-native.ts
+    │   ├── envelope-attach.ts
+    │   ├── envelope-client.ts
+    │   ├── fork-adopt.ts
+    │   ├── host-log.ts
+    │   ├── incremental-client.ts
+    │   ├── inline-engine-ref.ts
+    │   ├── inline-origin.ts
+    │   ├── media-bytes.ts
+    │   ├── native-attach.ts
+    │   ├── native-bootstrap.ts
+    │   ├── native-intercept.ts
+    │   ├── native-ws-intercept.ts
+    │   ├── omp-native.ts
+    │   ├── omp.ts
+    │   ├── opencode-acp-command.ts
+    │   ├── opencode-legacy.ts
+    │   ├── opencode-msgids.ts
+    │   ├── opencode-native.ts
+    │   ├── opencode-v2-msgids.ts
+    │   ├── opencode-v2.ts
+    │   ├── opencode.ts
+    │   ├── pf-channel.ts
+    │   ├── pi-host-stub.ts
+    │   ├── pi-inline.ts
+    │   ├── pi-msgids.ts
+    │   ├── pi-native.ts
+    │   ├── pi-subagent-registry.ts
+    │   ├── pi-subagents.ts
+    │   ├── pi.ts
+    │   ├── prompt-mass.ts
+    │   ├── shared.ts
+    │   └── tool-guardrails.ts
+    ├── codex/
+    │   └── bootstrap-hook.ts
+    ├── codex-integration/
+    │   ├── cc-switch.ts
+    │   ├── chatgpt-capability.ts
+    │   ├── hooks.ts
+    │   ├── route.ts
+    │   ├── skill.ts
+    │   ├── status.ts
+    │   └── toml-field.ts
+    ├── kimi/
+    │   ├── bootstrap-hook.ts
+    │   ├── native-mcp.ts
+    │   ├── native.ts
+    │   └── toml-edit.ts
+    ├── loop/
+    │   ├── adapter-anthropic.ts
+    │   ├── adapter-commandcode.ts
+    │   ├── adapter-google.ts
+    │   ├── adapter-openai.ts
+    │   ├── adapter-responses.ts
+    │   ├── adapter-trae.ts
+    │   ├── cache-control.ts
+    │   ├── core.ts
+    │   ├── index.ts
+    │   └── tag-echo-filter.ts
+    ├── marker/
+    │   ├── anchors.ts
+    │   ├── engine.ts
+    │   ├── spec.ts
+    │   └── status-body.ts
+    ├── proxy-service/
+    │   ├── service.ts
+    │   ├── systemd.ts
+    │   └── task-scheduler.ts
+    ├── server/
+    │   ├── admin.ts
+    │   ├── attribution-status.ts
+    │   ├── budget.ts
+    │   ├── chain-artifacts.ts
+    │   ├── claude-compaction-guard.ts
+    │   ├── codex-catalog-cache.ts
+    │   ├── context-window.ts
+    │   ├── dsh-authored-compaction.ts
+    │   ├── dsh-auto-review-block.ts
+    │   ├── dsh-compaction-guard.ts
+    │   ├── egress-lane-io.ts
+    │   ├── envelope.ts
+    │   ├── fastpath-scan.ts
+    │   ├── fastpath-v6-render.ts
+    │   ├── fastpath-v6.ts
+    │   ├── fastpath.ts
+    │   ├── google-sig-audit.ts
+    │   ├── handle.ts
+    │   ├── handoff-response.ts
+    │   ├── headers.ts
+    │   ├── inject.ts
+    │   ├── lane-decisions.ts
+    │   ├── native-compact-shape.ts
+    │   ├── native-identity-obs.ts
+    │   ├── native-identity-profiles.ts
+    │   ├── observability.ts
+    │   ├── openai-compact-forge.ts
+    │   ├── pi-subagent-channel.ts
+    │   ├── prepare-anthropic.ts
+    │   ├── prepare-google.ts
+    │   ├── prepare-openai.ts
+    │   ├── prepare-responses.ts
+    │   ├── rejection-diagnostics.ts
+    │   ├── relay.ts
+    │   ├── request-cost.ts
+    │   ├── responses-ordering.ts
+    │   ├── responses-separator.ts
+    │   ├── session-lane.ts
+    │   ├── side-request.ts
+    │   ├── snapshot-render.ts
+    │   ├── stream-io.ts
+    │   ├── thinking-posture.ts
+    │   ├── thread-tracking.ts
+    │   ├── threads-lane.ts
+    │   ├── traecode-compact.ts
+    │   ├── unrouted-status.ts
+    │   └── update-actions.ts
+    ├── snapshot/
+    │   ├── identity.ts
+    │   ├── plane.ts
+    │   ├── stage0.ts
+    │   └── types.ts
+    ├── storage/
+    │   ├── backend.ts
+    │   ├── canonical.ts
+    │   ├── driver.ts
+    │   ├── egress-block.ts
+    │   ├── egress-record.ts
+    │   ├── egress-serve.ts
+    │   ├── egress-state.ts
+    │   ├── egress-usage.ts
+    │   ├── engine-bootstrap.ts
+    │   ├── identity.ts
+    │   ├── ingest.ts
+    │   ├── integrity-check.ts
+    │   ├── mysql.ts
+    │   ├── online-backup.ts
+    │   ├── runtime-status.ts
+    │   ├── schema.ts
+    │   ├── shadow.ts
+    │   ├── slim.ts
+    │   ├── snap.ts
+    │   ├── sqlite-errors.ts
+    │   └── store.ts
+    ├── web/
+    │   ├── api.ts
+    │   ├── blog-refresh.ts
+    │   ├── blogfeed.ts
+    │   ├── changelog.ts
+    │   ├── client.ts
+    │   ├── diagnostics.ts
+    │   ├── favicon.ts
+    │   ├── i18n.ts
+    │   ├── index.ts
+    │   ├── logs-query.ts
+    │   ├── markdown.ts
+    │   ├── mdrender.ts
+    │   ├── page.ts
+    │   ├── report.ts
+    │   ├── sessions-data.ts
+    │   └── styles.ts
+    ├── zcode/
+    │   ├── bootstrap-hook.ts
+    │   ├── json-edit.ts
+    │   ├── mcp-entry.ts
+    │   └── native.ts
+    ├── absorb.ts
+    ├── acp-block-ops.ts
+    ├── acp-cache-diff.ts
+    ├── acp-panel.ts
+    ├── acp-status.ts
+    ├── adoption-guard.ts
+    ├── advisory.ts
+    ├── affinity-neutral.ts
+    ├── affinity-persist.ts
+    ├── affinity-simhash.ts
+    ├── agent-providers.ts
+    ├── announcements.ts
+    ├── anon-provenance.ts
+    ├── apig-resign.ts
+    ├── attach-heartbeat.ts
+    ├── audit-offline.ts
+    ├── auto-mode-forge.ts
+    ├── bench.ts
+    ├── billing.ts
+    ├── ca.ts
+    ├── cache-keepalive.ts
+    ├── cache-ledger.ts
+    ├── cache-warn.ts
+    ├── chain-checkpoint.ts
+    ├── chat-pack.ts
+    ├── claude-lane-token.ts
+    ├── claude-mcp-entry.ts
+    ├── claude-native-bootstrap.ts
+    ├── claude-subagent-hook.ts
+    ├── claude-transcript-lineage.ts
+    ├── cli.ts
+    ├── client-config.ts
+    ├── client-ua-registry.ts
+    ├── codex-checkpoint.ts
+    ├── codex-compact.ts
+    ├── codex-models-snapshot.json
+    ├── codex-models.ts
+    ├── codex-ws-replay.ts
+    ├── commandcode-wire.ts
+    ├── compat-drop.ts
+    ├── compat-roles.ts
+    ├── compress-loop-anthropic.ts
+    ├── compress-loop-google.ts
+    ├── compress-loop-openai.ts
+    ├── compress-loop-responses.ts
+    ├── compress-settings.ts
+    ├── compress-tool.ts
+    ├── concurrent-forwards.ts
+    ├── config.ts
+    ├── conflict-watch.ts
+    ├── content-encoding.ts
+    ├── context-analysis.ts
+    ├── context-view.ts
+    ├── dead-ranges.ts
+    ├── decompress-shared.ts
+    ├── dedupe-adjacent-output-config.ts
+    ├── degenerate-retry.ts
+    ├── degenerate-turn.ts
+    ├── discover.ts
+    ├── doctor.ts
+    ├── dsh-channel.ts
+    ├── dsh-generation-reuse.ts
+    ├── dsh-ledger.ts
+    ├── dsh-message-times.ts
+    ├── dump-banner.ts
+    ├── durable-message-guards.ts
+    ├── duration.ts
+    ├── egress-transforms.ts
+    ├── encrypt.ts
+    ├── error-dump.ts
+    ├── event-loop-watchdog.ts
+    ├── exit-deadline.ts
+    ├── exit-matrix.ts
+    ├── export.ts
+    ├── external-summary-compress.ts
+    ├── external-summary-credentials.ts
+    ├── external-summary-http.ts
+    ├── external-summary-marker.ts
+    ├── external-summary-quarantine.ts
+    ├── external-summary-runtime.ts
+    ├── external-summary-settings.ts
+    ├── external-summary-surface.ts
+    ├── external-summary.ts
+    ├── fake-completion.ts
+    ├── fetch-transport.ts
+    ├── fetch-util.ts
+    ├── fold-decomposition-lookup.ts
+    ├── fold-reconcile.ts
+    ├── fold-taint.ts
+    ├── foreign-block-sweep.ts
+    ├── fork-adoption.ts
+    ├── generation-boundary.ts
+    ├── handoff-export.ts
+    ├── handoff.ts
+    ├── history-generations.ts
+    ├── host-plugin-notice.ts
+    ├── host-profiles.ts
+    ├── hostid-channel.ts
+    ├── identity-claude.ts
+    ├── identity-codebuddy.ts
+    ├── identity-codex.ts
+    ├── identity-goose.ts
+    ├── identity-harvest.ts
+    ├── identity-mcode.ts
+    ├── identity-qwen.ts
+    ├── identity-sources.ts
+    ├── image-note.ts
+    ├── image-rescale.ts
+    ├── image-restore.ts
+    ├── image-tokens.ts
+    ├── incremental-first-seen.ts
+    ├── incremental-lane.ts
+    ├── index.ts
+    ├── inline-engine.ts
+    ├── inline-ws.ts
+    ├── install-ref.ts
+    ├── instance.ts
+    ├── instructions-guard.ts
+    ├── integrity-label.ts
+    ├── invariant-judge.ts
+    ├── kernel-warn-channel.ts
+    ├── kiro.ts
+    ├── knobs.ts
+    ├── lane-credentials.ts
+    ├── launcher.ts
+    ├── legacy-fork-adopt.ts
+    ├── listen-policy.ts
+    ├── liveness.ts
+    ├── log-file-lines.ts
+    ├── log-mask.ts
+    ├── log-retention-coverage.ts
+    ├── log-retention.ts
+    ├── logger.ts
+    ├── mcp.ts
+    ├── memory-toc.ts
+    ├── mitm-domains.ts
+    ├── mitm.ts
+    ├── model-endpoints.ts
+    ├── msgid-algebra.ts
+    ├── msgid-pin.ts
+    ├── net-progress-guard.ts
+    ├── notice-store.ts
+    ├── notices.ts
+    ├── nudge-adaptive.ts
+    ├── nudge-debug.ts
+    ├── nudge-decide.ts
+    ├── opencode-fork-lineage.ts
+    ├── orphan-gc.ts
+    ├── output-steering.ts
+    ├── overflow-arm.ts
+    ├── pack-install.ts
+    ├── paths.ts
+    ├── pck-notice.ts
+    ├── pck-probe.ts
+    ├── perf-fixture.ts
+    ├── perf-telemetry.ts
+    ├── persist-eperm.ts
+    ├── persist.ts
+    ├── phantom-attachment.ts
+    ├── pi-channel.ts
+    ├── plugin-advisory.ts
+    ├── plugin-compress-salvage.ts
+    ├── plugin-install.ts
+    ├── plugin-render.ts
+    ├── plugin-spec.ts
+    ├── plugin.ts
+    ├── port-owner.ts
+    ├── prefix-affinity.ts
+    ├── preflight.ts
+    ├── private-host.ts
+    ├── proxy-tool-result.ts
+    ├── quiet-traffic.ts
+    ├── reasoning-drop.ts
+    ├── reasoning-guard.ts
+    ├── registry-snapshot.json
+    ├── registry.ts
+    ├── release-maturity.ts
+    ├── remote-notices.ts
+    ├── request-body-budget.ts
+    ├── request-membership.ts
+    ├── resolver-wedge.ts
+    ├── responses-input.ts
+    ├── responses-lane.ts
+    ├── responses-system-sections.ts
+    ├── responses-tool-output.ts
+    ├── responses-ws.ts
+    ├── restart.ts
+    ├── rollout.ts
+    ├── rules-feature.ts
+    ├── runaway-guard.ts
+    ├── salvage.ts
+    ├── served-markers.ts
+    ├── server.ts
+    ├── session-delete.ts
+    ├── session-gc.ts
+    ├── session-id.ts
+    ├── session-resolve.ts
+    ├── session-self-heal.ts
+    ├── session-title.ts
+    ├── session.ts
+    ├── size-pressure.ts
+    ├── snapshot-journal.ts
+    ├── sse-util.ts
+    ├── startup-failure-page.ts
+    ├── state-gc.ts
+    ├── state-hydration.ts
+    ├── storage-backup-repair.ts
+    ├── storage-maintenance.ts
+    ├── store.ts
+    ├── stream-error.ts
+    ├── stream-google.ts
+    ├── stream-openai.ts
+    ├── stream-responses.ts
+    ├── stream-terminal.ts
+    ├── stream.ts
+    ├── strict-echo.ts
+    ├── subagent-sessions.ts
+    ├── superseded-refs.ts
+    ├── system-anchor.ts
+    ├── text-safe.ts
+    ├── thirdparty-scan.ts
+    ├── toml-integer.ts
+    ├── tool-pair-order.ts
+    ├── tool-ring.ts
+    ├── trae-wire.ts
+    ├── tunnel-guard.ts
+    ├── turn-separator.ts
+    ├── uncovered.ts
+    ├── unprompted-gate.ts
+    ├── update-notes.ts
+    ├── update-pin.ts
+    ├── update-policy.ts
+    ├── update.ts
+    ├── upstream-alerts.ts
+    ├── upstream-ca.ts
+    ├── upstream-cert-probe.ts
+    ├── upstream-fail.ts
+    ├── upstream-proxy.ts
+    ├── upstream-throttle.ts
+    ├── util.ts
+    ├── v1internal.ts
+    ├── version.ts
+    ├── vertex.ts
+    ├── win-cmd.ts
+    ├── wire-body.ts
+    ├── wire-drop-warn.ts
+    ├── ws-bridge.ts
+    ├── yield-loop.ts
+    └── zed-wire.ts
 │   ├── index.ts                  # Entry point: runs cli.ts main()
 │   ├── cli.ts                    # CLI dispatcher: start/update/export/test/plugin + client launcher
 │   ├── server.ts                 # HTTP proxy server, request pipeline (hot file — §7.2)
@@ -109,6 +575,7 @@ billion-context/
 │   ├── orphan-gc.ts              # Orphan block garbage collection
 │   ├── foreign-block-sweep.ts    # Legacy cross-session fold-block sweep: covered-ids with zero transcript intersection → reversible archive (#5312)
 │   ├── fork-adoption.ts          # Fork block adoption on mid-history divergence (#629)
+│   ├── legacy-fork-adopt.ts      # Cold-load adoption of orphaned pre-#7525 |sub:<fp16>[:<fp16>] fork lanes (#8206)
 │   ├── prefix-affinity.ts        # Anonymous prefix-affinity session resolution (#309)
 │   ├── affinity-persist.ts       # Prefix-affinity persistence across proxy restarts (#499)
 │   ├── affinity-neutral.ts       # Wire-neutral affinity turn projection across protocol switches (#2791)
@@ -134,6 +601,7 @@ billion-context/
 │   ├── tool-ring.ts              # Zero-injection session identity witness ring (#1685)
 │   ├── tunnel-guard.ts           # Tunnel admission for /bili/<url> zero-config branch (#409)
 │   ├── mitm.ts                   # CONNECT MITM proxying (handshake timeout knob-resolved)
+│   ├── quiet-traffic.ts          # Rate-limited logging for Remote Control work polls and MITM tunnel setup
 │   ├── ca.ts                     # Lazy root CA generation + OS trust-bundle discovery
 │   ├── apig-resign.ts            # APIG SDK-HMAC-SHA256 re-signing after body rewrite (#1884)
 │   ├── compat-roles.ts           # Wire-compat role rewrite resolution (learn-on-failure)
@@ -204,7 +672,7 @@ billion-context/
 │   ├── launcher.ts               # `bili <client>` launcher (auto-proxies both schemes)
 │   ├── client-config.ts          # Read-only discovery of each client's own upstream config
 │   ├── toml-integer.ts           # Shared strict TOML integer reader for model token limits
-│   ├── plugin.ts                 # Cooperative plugin protocol (x-bili-plugin lane, legacy marker #920)
+│   ├── plugin.ts                 # Cooperative protocol + verified durable-fork selection/revalidation
 │   ├── plugin-install.ts         # `bili plugin install` driving host channels
 │   ├── plugin-spec.ts            # `bili plugin install [spec]` version pinning: spec grammar (npm version / PR / branch / tag / sha), local copy materialization, --force/--home
 │   ├── dsh-channel.ts            # dsh profile bundle management (refreshDshProfileCopy, #1196)
@@ -303,6 +771,7 @@ billion-context/
 │   ├── incremental-lane.ts       # Incremental-turn server lane: delta acks via x-bili-applied-seq (#3248)
 │   ├── inline-engine.ts          # In-process compression engine behind the pseudo-origin (#3278)
 │   ├── inline-ws.ts              # Loopback-only WS bridge for the inline engine (#3278)
+│   ├── instructions-guard.ts     # OpenAI Responses instructions size guard: overflow detect + keep-latest dedup rescue (#6258)
 │   ├── integrity-label.ts        # NTFS mandatory integrity label check for EPERM startup failures (#5154)
 │   ├── install-ref.ts            # bili install <ref>: source build from a git ref (branch/tag/PR) + auto-pin (#7806)
 │   ├── invariant-judge.ts        # Outbound-invariant judge: did bili rewrite client history this request (#3842)

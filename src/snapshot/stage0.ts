@@ -141,6 +141,12 @@ export function runStage0(opts: Stage0Input): Stage0Result {
     // anthropic clients go incremental with NO new server channel — they
     // just stop sending the full list in steady state (the client derives
     // the tail from its own previous full list, pfIdTailForm).
+    // RETIRE (#8279 §8.4, deferred): the length-discriminated two-form hack
+    // is the interim transport. Once the envelope is the id protocol (eg-on
+    // GA), this collapses to EXPLICIT incomingMsgIds (full) / incomingTailIds
+    // (tail) fields — no length guessing. Removal is deferred because the
+    // legacy biliMsgIds carriers (eg-on-off installs) still rely on the
+    // length form; see docs/proposals/msgid-protocol-convergence.zh-CN.md §8.4.
     const declaredIds = Array.isArray(incomingMsgIds) ? (incomingMsgIds as string[]) : null;
     // #7439 follow-up (cross-lane switching): WIRE-granularity form — the
     // host stamps one id per wire ELEMENT even when the kernel splits an
@@ -554,7 +560,7 @@ export function tryIncrementalPin(
     const out: BiliMessage[] = new Array(msgs.length);
     // #7836 Path A: the egress ledger stores a message's parts under ONE
     // element msgid ("no #pN in the log") while the kernel keeps per-core
-    // uniqueness (compression/CCR need per-core ids). A run of consecutive
+    // uniqueness (compression needs per-core ids). A run of consecutive
     // identical ledger rows is one split element — re-derive the parts' ids
     // with the SAME renderCoreId scheme as applyWireMsgIdPin and the
     // new-core loop below. Legacy ledgers never repeat an id → the restamp
@@ -601,8 +607,9 @@ export function tryIncrementalPin(
 function isEgressPinLedger(sessionId: string): boolean {
     if (!egressPlaneGateOn()) return false;
     try {
-        // Non-empty AFTER dropping the system row — a system-only view means
-        // snapPinLiveIds reads the empty (messages) ledger, so stay legacy.
+        // Non-empty AFTER dropping the system row — a system-only view leaves
+        // snapPinLiveIds with an empty id list (the egress view filters to
+        // nothing; the messages ledger is never read), so stay legacy.
         return (getStore()?.egressOpLogStore()?.egressStateView(sessionId) ?? []).some((r) => r.msgid !== EGRESS_SYSTEM_MSGID);
     } catch {
         return false; // corrupt view → the legacy messages ledger is in play

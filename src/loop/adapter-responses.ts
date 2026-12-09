@@ -2,11 +2,13 @@ import type { CoreMessage } from "acp-kernel";
 import { injectResponsesDeveloperMessage, type ResponseInputItem, type ResponsesProjection } from "acp-kernel/wire";
 import { keepResponseId as knobKeepResponseId } from "../knobs.js";
 import { joinResponsesSystemSections } from "../responses-system-sections.js";
+import { normalizeCodexResponsesEgressInput } from "../codex-ws-replay.js";
+import { isCodexWsReplayTransport } from "../fetch-transport.js";
 import { coreToResponsesWithToolImages as coreToResponses, patchResponsesInputWithToolImages as patchResponsesInput, mergeAdjacentConfigurationUpdates } from "../responses-tool-output.js";
 import { buildVisibilityMarker } from "./core.js";
 import { hoistTrappedToolItems } from "../tool-pair-order.js";
 import { hashId, strippedResponseIdWarning } from "../util.js";
-import { composeStreamFilters, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter, stripResponsesText, containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, ACP_NAME_ALT, type TagEchoFilter } from "./tag-echo-filter.js";
+import { composeStreamFilters, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter, stripResponsesText, containsBiliInternalText, containsDsmlCloseText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, ACP_NAME_ALT, type TagEchoFilter } from "./tag-echo-filter.js";
 import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
 import { createSseFramer } from "../sse-util.js";
@@ -18,6 +20,7 @@ import type {
     ParsedStreamEvent,
     ToolCallEmit,
 } from "./core.js";
+import { createBareRefHeadFilter } from "./tag-echo-filter.js";
 
 interface FunctionCallBuffer {
     itemId: string;
@@ -284,7 +287,7 @@ function buildCompleted(responseObj: Record<string, unknown> | null): Buffer {
     );
 }
 
-export function createResponsesAdapter(textProtocol?: boolean, projection?: ResponsesProjection, absorbName?: string, notes?: string[]): CompressLoopAdapter {
+export function createResponsesAdapter(textProtocol?: boolean, projection?: ResponsesProjection, absorbName?: string, notes?: string[], codexResponsesReplay?: boolean): CompressLoopAdapter {
     const suppressTextLifecycle = !!textProtocol;
     let outputIndex = 0;
     let responseObj: Record<string, unknown> | null = null;
@@ -337,7 +340,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
             const finalInput = notes && notes.length > 0
                 ? [...withDev, ...notes.map((text) => ({ type: "message" as const, role: "user" as const, content: text }))]
                 : withDev;
-            const rebuilt: Record<string, unknown> = { ...requestBody, input: finalInput };
+            const rebuilt: Record<string, unknown> = { ...requestBody, input: (codexResponsesReplay || isCodexWsReplayTransport()) ? normalizeCodexResponsesEgressInput(finalInput) : finalInput };
             // #1954: same as the HTTP path — warn when we strip a non-empty
             // chain ref, since a delta continuation then loses its history silently.
             if (!knobKeepResponseId()) {
@@ -391,6 +394,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
             // — the absorb section exists on this request's wire iff absorbName
             // was resolved for it).
             const absorbArmedLocal = absorbName !== undefined;
+            // #5259: outermost — the bare-ref head guard acts on final outgoing bytes.
             const makeFilter = () => composeStreamFilters(
                 composeStreamFilters(
                     createTagEchoFilter((snippet, duringDrain) => {
@@ -404,9 +408,14 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                         loggerLog("warn", `[marker-echo] stripped model-emitted ACP confirmation marker: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
                     }),
                 ),
-                createBiliArtifactFilter((snippet) => {
-                    loggerLog("warn", `[bili-artifact] stripped model-emitted internal artifact: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
-                }),
+                composeStreamFilters(
+                    createBiliArtifactFilter((snippet) => {
+                        loggerLog("warn", `[bili-artifact] stripped model-emitted internal artifact: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
+                    }),
+                    createBareRefHeadFilter((snippet) => {
+                        loggerLog("warn", `[bare-ref-head] stripped model-emitted bare ref head (#5259): ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
+                    }),
+                ),
             );
             const tagFilter = makeFilter();
             // Unified ACP invariant: reasoning summaries are the thinking channel —
@@ -524,7 +533,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                         // this fallthrough — strip on detection like the message
                         // branches above (stripResponsesText never touches tool
                         // argument fields).
-                        const chunk = (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr))) ? rebuildResponsesEvent(type, stripResponsesText(obj, absorbArmedLocal, shippedRequestText)) : rawBuf;
+                        const chunk = (containsRenderTagText(eventStr) || containsDsmlCloseText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr))) ? rebuildResponsesEvent(type, stripResponsesText(obj, absorbArmedLocal, shippedRequestText)) : rawBuf;
                         yield { kind: "meta", chunk, firstRoundOnly: true } as ParsedStreamEvent;
                     }
                 } else if (
@@ -536,7 +545,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                     if (mapped) {
                         yield { kind: "meta", chunk: rewriteRefEvent(type, stripResponsesText(obj), mapped), firstRoundOnly: false } as ParsedStreamEvent;
                     } else if (!suppressTextLifecycle) {
-                        const chunk = (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr))) ? rebuildResponsesEvent(type, stripResponsesText(obj, absorbArmedLocal, shippedRequestText)) : rawBuf;
+                        const chunk = (containsRenderTagText(eventStr) || containsDsmlCloseText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr))) ? rebuildResponsesEvent(type, stripResponsesText(obj, absorbArmedLocal, shippedRequestText)) : rawBuf;
                         yield { kind: "meta", chunk, firstRoundOnly: true } as ParsedStreamEvent;
                     }
                 } else if (type === "response.output_text.delta") {
@@ -662,7 +671,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                             remapped.delete(origId);
                             yield { kind: "meta", chunk: rewriteItemEvent(type, stripResponsesText(obj), mapped), firstRoundOnly: false } as ParsedStreamEvent;
                         } else if (!suppressTextLifecycle) {
-                            const chunk = (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr))) ? rebuildResponsesEvent(type, stripResponsesText(obj, absorbArmedLocal, shippedRequestText)) : rawBuf;
+                            const chunk = (containsRenderTagText(eventStr) || containsDsmlCloseText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr))) ? rebuildResponsesEvent(type, stripResponsesText(obj, absorbArmedLocal, shippedRequestText)) : rawBuf;
                             yield { kind: "meta", chunk, firstRoundOnly: true } as ParsedStreamEvent;
                         }
                     } else if (item?.type !== "message" || !suppressTextLifecycle) {
@@ -670,7 +679,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                         // this fallthrough — strip on detection like the message
                         // branches above (stripResponsesText never touches tool
                         // argument fields).
-                        const chunk = (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr))) ? rebuildResponsesEvent(type, stripResponsesText(obj, absorbArmedLocal, shippedRequestText)) : rawBuf;
+                        const chunk = (containsRenderTagText(eventStr) || containsDsmlCloseText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr))) ? rebuildResponsesEvent(type, stripResponsesText(obj, absorbArmedLocal, shippedRequestText)) : rawBuf;
                         yield { kind: "meta", chunk, firstRoundOnly: true } as ParsedStreamEvent;
                     }
                 } else if (type === "response.completed") {
@@ -710,7 +719,15 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                     yield* settleNamelessDiag();
                     terminalKind = "failed";
                     terminalRaw = rawBuf;
-                    yield { kind: "done", finishReason: "failed" } as ParsedStreamEvent;
+                    const rawError = (obj.response as Record<string, unknown> | undefined)?.error ?? obj.error;
+                    const error = rawError && typeof rawError === "object" ? rawError as Record<string, unknown> : undefined;
+                    yield {
+                        kind: "done", finishReason: "failed",
+                        upstreamError: error ? {
+                            code: typeof error.code === "string" ? error.code : undefined,
+                            message: typeof error.message === "string" ? error.message : undefined,
+                        } : undefined,
+                    } as ParsedStreamEvent;
                 } else if (type.startsWith("response.reasoning")) {
                     // #1881: reasoning prose (summaries) streams through its own
                     // per-summary filter instead of the raw passthrough this
@@ -762,11 +779,11 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
             return buf;
         },
 
-        emitMarker(toolName, result) {
+        emitMarker(toolName, result, failed) {
             return buildMessageItemSequence(
                 proxyMessageItemId(outputIndex),
                 outputIndex++,
-                buildVisibilityMarker(toolName, result),
+                buildVisibilityMarker(toolName, result, failed),
             );
         },
 
@@ -811,14 +828,14 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
             return buildCompleted(resp);
         },
 
-        emitError(message) {
+        emitError(message, rejection) {
             const parts: Buffer[] = [];
             const created = ensureCreated();
             if (created) parts.push(created);
             const resp = {
                 id: createdRespId ?? `resp-error-${Date.now()}`,
                 status: "failed",
-                error: { code: "server_error", message },
+                error: { code: rejection?.code ?? rejection?.type ?? "server_error", message },
             };
             parts.push(Buffer.from(
                 `event: response.failed\ndata: ${JSON.stringify({ type: "response.failed", response: resp })}\n\n`,

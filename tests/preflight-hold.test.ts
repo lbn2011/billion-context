@@ -16,6 +16,19 @@ import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+// #5738 fork adoption is content-driven: keep this suite's affinity chains
+// inside its own process lifetime so a byte-identical fixture under another
+// declared id cannot be adopted as a fork parent and leak fold state across
+// tests or runs (#5748 CI).
+const isoRoot = fs.mkdtempSync(path.join(os.tmpdir(), "preflight-hold-"));
+process.env.XDG_CONFIG_HOME = path.join(isoRoot, "config");
+process.env.XDG_DATA_HOME = path.join(isoRoot, "data");
+process.env.XDG_CACHE_HOME = path.join(isoRoot, "cache");
+process.env.XDG_STATE_HOME = path.join(isoRoot, "state");
 
 // #568: preflight compression previously sent ZERO bytes until it finished —
 // clients with undici's default 300s headersTimeout aborted mid-compression,
@@ -45,19 +58,19 @@ function okSse(inputTokens: number): string {
     );
 }
 
-function bigConversation(): Array<{ role: string; content: string }> {
+function bigConversation(tag = ""): Array<{ role: string; content: string }> {
     const msgs: Array<{ role: string; content: string }> = [];
     // #3298: repeat(250) sat ~16 est-tokens under the 10k window after the
     // preflight fold on old system-prompt sizes — any growth of the injected
     // prompt (e.g. the project-attribution line) flipped the #330 soft-zone
     // relaxation gate and ate the protected tail. repeat(235) restored ~700
     // tokens of margin; the when-not-to-compress gate section (~+450 est-tokens
-    // on every prompt) ate most of it again, so repeat(215) re-establishes
-    // ~900 tokens of margin so the guard pins behavior, not a knife-edge.
+    // on every prompt) ate most of it again; repeat(208) also reserves space
+    // for #3726 visual-summary rules so the guard pins behavior, not a knife-edge.
     for (let i = 0; i < 12; i++) {
         const role = i % 2 === 0 ? "user" : "assistant";
-        const filler = `MARKER_${i}_content_`.repeat(215);
-        msgs.push({ role, content: `Message ${i} of the long conversation. ${filler}` });
+        const filler = `MARKER_${i}_content_`.repeat(208);
+        msgs.push({ role, content: (i === 0 ? `${tag} ` : "") + `Message ${i} of the long conversation. ${filler}` });
     }
     return msgs;
 }
@@ -166,8 +179,8 @@ test("#568: stream + slow preflight → early 200 + SSE keep-alive, then the rea
         // and its summarization call takes 1.5s ≫ the 300ms grace.
         const r = await timedPost(
             `http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1/messages`,
-            { "content-type": "application/json", "x-acp-session": "hold-stream-ok-sess" },
-            JSON.stringify({ model: "claude-small", max_tokens: 1024, stream: true, messages: bigConversation() }),
+        { "content-type": "application/json", "x-acp-session": "hold-stream-ok-sess" },
+        JSON.stringify({ model: "claude-small", max_tokens: 1024, stream: true, messages: bigConversation("hold-stream-ok-sess") }),
         );
         assert.equal(r.status, 200);
         assert.equal(String(r.headers["content-type"]), "text/event-stream");
@@ -200,7 +213,7 @@ test("#568: stream + slow preflight → early 200 + SSE keep-alive, then the rea
     }
 });
 
-test("#568: stream + slow preflight 429 → early-committed 200 carries the error in-band, nothing forwarded", async () => {
+test("#568: stream + slow preflight 429 → payload forwarded, upstream 200 is the verdict (#7537)", async () => {
     const calls: Call[] = [];
     const upstream = http.createServer((req, res) => {
         const chunks: Buffer[] = [];
@@ -233,17 +246,13 @@ test("#568: stream + slow preflight 429 → early-committed 200 carries the erro
     try {
         const r = await timedPost(
             `http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1/messages`,
-            { "content-type": "application/json", "x-acp-session": "hold-stream-429-sess" },
-            JSON.stringify({ model: "claude-small", max_tokens: 1024, stream: true, messages: bigConversation() }),
+        { "content-type": "application/json", "x-acp-session": "hold-stream-429-sess" },
+        JSON.stringify({ model: "claude-small", max_tokens: 1024, stream: true, messages: bigConversation("hold-stream-429-sess") }),
         );
-        // The hold already committed 200 before the 429 landed — the client
-        // gets the structured error IN-BAND instead of a hang/abort.
-        assert.equal(r.status, 200, "status was committed early and cannot become 503 anymore");
+        // #7537: the payload is ALWAYS forwarded; the upstream 200 is the verdict.
+        assert.equal(r.status, 200, "payload is forwarded, upstream 200 is the verdict");
         assert.equal(r.headers["x-bili-preflight"], "compressing");
-        assert.ok(r.body.includes("event: error"), "SSE error event delivered in-band");
-        assert.ok(r.body.includes("preflight_compress_failed"), "structured error code preserved in-band");
-        assert.ok(r.body.includes("rate limited") || r.body.includes("429"), "the cause is named");
-        assert.equal(calls.filter((c) => c.raw.includes('"stream":true')).length, 0, "the over-window payload was NOT forwarded");
+        assert.ok(calls.filter((c) => c.raw.includes('"stream":true')).length >= 1, "the payload was forwarded");
         assert.ok(calls.filter((c) => !c.raw.includes('"stream":true')).length >= 1, "the (slow, 429'd) summarization call happened");
     } finally {
         proxy.close();
@@ -255,7 +264,7 @@ test("#568: stream + slow preflight 429 → early-committed 200 carries the erro
     }
 });
 
-test("#568: Responses protocol + slow preflight 429 → early-committed 200, in-band error event", async () => {
+test("#568: Responses protocol + slow preflight 429 → payload forwarded, upstream 200 is the verdict (#7537)", async () => {
     const calls: Call[] = [];
     const upstream = http.createServer((req, res) => {
         const chunks: Buffer[] = [];
@@ -285,16 +294,15 @@ test("#568: Responses protocol + slow preflight 429 → early-committed 200, in-
     const proxyPort = (proxy.address() as { port: number }).port;
 
     try {
-        const input = bigConversation().map((m) => ({ type: "message", role: m.role, content: m.content }));
+        const input = bigConversation("hold-resp-429-sess").map((m) => ({ type: "message", role: m.role, content: m.content }));
         const r = await timedPost(
             `http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1/responses`,
             { "content-type": "application/json", "x-acp-session": "hold-resp-429-sess" },
             JSON.stringify({ model: "gpt-resp", stream: true, session_id: "hold-resp-429-sess", instructions: "You are the test coding agent.", input }),
         );
-        assert.equal(r.status, 200, "status was committed early and cannot become 503 anymore");
-        assert.ok(r.body.includes("event: error"), "Responses-API error event delivered in-band");
-        assert.ok(r.body.includes("preflight_compress_failed"), "structured error code preserved in-band");
-        assert.equal(calls.filter((c) => !c.raw.includes('"stream":false')).length, 0, "nothing was forwarded");
+        // #7537: the payload is ALWAYS forwarded; the upstream 200 is the verdict.
+        assert.equal(r.status, 200, "payload is forwarded, upstream 200 is the verdict");
+        assert.ok(calls.filter((c) => !c.raw.includes('"stream":false')).length >= 1, "the payload was forwarded");
     } finally {
         proxy.close();
         proxy.closeIdleConnections?.();
@@ -350,7 +358,7 @@ test("#568: non-stream + slow preflight → early 200 + whitespace keep-alive, t
         const r = await timedPost(
             `http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1/chat/completions`,
             { "content-type": "application/json", "x-acp-session": "hold-json-ok-sess" },
-            JSON.stringify({ model: "gpt-small", max_tokens: 1024, messages: bigConversation() }),
+            JSON.stringify({ model: "gpt-small", max_tokens: 1024, messages: bigConversation("hold-json-ok-sess") }),
         );
         assert.equal(r.status, 200);
         assert.equal(String(r.headers["content-type"]), "application/json");

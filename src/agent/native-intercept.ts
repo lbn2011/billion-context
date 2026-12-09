@@ -18,6 +18,7 @@ import * as pfChannel from "./pf-channel.js";
 import { probeLiveness, type LivenessVerdict } from "../liveness.js";
 import { BILI_PASSTHROUGH_HEADER, CALIBRATED_TEXT_TOKEN_RATIO, MIN_ASSUMED_WINDOW_TOKENS } from "../util.js";
 import { DSH_COMPACTION_MARKER_SNIFF, isDshCompactionCall } from "../server/dsh-compaction-guard.js";
+import { checkInstructionsOverflow } from "../instructions-guard.js";
 import { APIG_RESIGN_HEADER, APIG_RESIGN_CREDENTIAL_HEADER, APIG_RESIGN_SCHEME, clearSignedRefusal, encodeApigCredential, inboundSignedScheme, recordSignedRefusal, resignEnabled, resignPassthroughEnabled, signedRefusal } from "../apig-resign.js";
 
 /** #2924: takeover-gate verdict. `true` claims the request; `false` keeps the
@@ -211,6 +212,25 @@ export interface NativeInterceptState {
      *  bili produces is re-signed); undefined falls back to the #1886 direct
      *  send — bytes untouched, inbound signature intact, no compression. */
     resignCredentialFor?: (url: string, scheme: string, inboundAk?: string) => Promise<{ ak: string; sk: string; token?: string } | undefined>;
+    /** #5931: sticky evidence that at least one model request completed a
+     *  successful dispatch THROUGH this process's fetch chain — set by
+     *  noteDispatchMode's "proxy" arm, the single chokepoint covering every
+     *  success path. Lanes whose pre-send transform produces bytes ONLY bili
+     *  understands (the opencode incremental envelope) consult this before
+     *  mutating: a host that pinned its egress fetch before the chain was
+     *  installed (opencode 2.2.6 / effect 4.1.0's cached Fetch reference)
+     *  would hand lane-only bytes to the raw upstream and lock into a 400
+     *  retry loop. Spawn/attach targets are real loopback origins reachable
+     *  WITHOUT the chain, so their transforms never need this gate. Sticky
+     *  by design: once any request proved the chain carries traffic, later
+     *  turns must not pay a full resend for a transient miss. */
+    chainEgressSeen?: boolean;
+    /** #4276: client-side exemption prefixes (`providers.<url>.direct`) — a
+     *  model-API request whose URL matches one of these origins sends DIRECT
+     *  (uncompressed, byte-untouched, no plugin headers stamped): the
+     *  documented per-route exemption completed for the fetch-intercept lanes.
+     *  Same boundary rule as the zcode store lane (exact key or key + "/"). */
+    directPrefixes?: readonly string[];
 }
 
 // #1410: same-process installs share one identity — Symbol.for keeps the
@@ -250,6 +270,16 @@ function noteSignedDirect(url: string, scheme: string, why: string): void {
     if (signedDirectSeen.has(key) || signedDirectSeen.size >= 128) return;
     signedDirectSeen.add(key);
     logHostEvent("warn", "[native-client]", `bili-native: ${scheme}-signed model request forwarded DIRECT (${why}): ${key}`);
+}
+
+// #4276: the documented client-side exemption (providers.<url>.direct) sends
+// model traffic uncompressed — loud exactly like the signed passthrough
+// (#2090): once per exempted upstream, never per request.
+const directExemptSeen = new Set<string>();
+function noteDirectExempt(prefix: string, url: string): void {
+    if (directExemptSeen.has(prefix) || directExemptSeen.size >= 128) return;
+    directExemptSeen.add(prefix);
+    logHostEvent("warn", "[native-client]", `bili-native: providers.direct exemption active — model traffic for ${prefix} sends direct (uncompressed): ${url}`);
 }
 
 // Model-API endpoint suffixes across the wires bili proxies: Anthropic
@@ -318,6 +348,14 @@ export function isModelApiUrl(url: string): boolean {
     } catch {
         return false;
     }
+}
+
+/** #4276: `providers.<url>.direct` exemption match — returns the matching
+ *  prefix (for once-per-prefix logging) or undefined. Same boundary rule as
+ *  the zcode store lane (src/zcode/json-edit.ts directExemptionHit): exact key
+ *  or key + "/", so "https://x.com" never exempts "https://x.com.evil". */
+export function directExemptMatch(url: string, directPrefixes: readonly string[]): string | undefined {
+    return directPrefixes.find((prefix) => url === prefix || url.startsWith(prefix + "/"));
 }
 
 /** Normalize either init.headers or a Request-object input — the two forms a
@@ -1203,9 +1241,12 @@ export async function withTimeout<T>(p: Promise<T>, ms: number): Promise<T | und
     }
 }
 
-export async function readyOrigin(state: NativeInterceptState): Promise<string | undefined> {
+export async function readyOrigin(state: NativeInterceptState, waitBudgetMs?: number): Promise<string | undefined> {
     if (state.origin !== undefined) return state.origin;
-    return withTimeout(state.ready, state.readyTimeoutMs ?? 15000);
+    // #5507: waitBudgetMs overrides the generic readiness cap for callers holding
+    // an in-flight launcher respawn under the bring-up budget (the V2 resolver);
+    // other callers keep the readyTimeoutMs semantics unchanged.
+    return withTimeout(state.ready, waitBudgetMs ?? state.readyTimeoutMs ?? 15000);
 }
 
 // ———— Routed-channel evidence (#1365) ————————————————————————————
@@ -1471,7 +1512,11 @@ export function createLiveOriginResolver(state: NativeInterceptState, deps: Live
             busyEpisodes.clear();
             state.ready = state.respawn();
         }
-        const o = await readyOrigin(state);
+        // #5507: same in-flight-respawn hold as the fetch-intercept #4516 branch —
+        // an armed lane waits out the launcher's own bring-up budget instead of
+        // the generic readiness cap. This resolver is opencode's model-traffic
+        // path, so without it the armed spawnWaitMs was never read on OpenCode 2.x.
+        const o = await readyOrigin(state, state.spawnWaitMs);
         if (o !== undefined) {
             const v = await probe(o);
             if (v.state === "alive") {
@@ -1528,6 +1573,7 @@ export function replaceRequestTarget(e: { request?: unknown }, target: string): 
         }
     }
 }
+
 
 /** Replace the hook's request with a new Request carrying a NEW BODY (and
  *  optionally extra headers) while preserving url/method/headers. The
@@ -1622,6 +1668,13 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
         const prev = dispatchMode;
         dispatchMode = next;
         if (next === "proxy") {
+            // #5931: a successful chain-carried dispatch is the evidence the
+            // inline-mode incremental gate waits on — one chokepoint covers
+            // all five success call sites. Read the LIVE slot (#3394
+            // discipline): a respawn may have swapped the state object out
+            // from under this closure.
+            const live = g[ACTIVE_STATE] as NativeInterceptState | undefined;
+            if (live !== undefined) live.chainEgressSeen = true;
             if (prev !== undefined) logHostEvent("info", "[native-client]", `bili-native: proxy recovered — model requests resume compression (was ${prev})`);
         } else {
             logHostEvent("error", "[native-client]", detail ?? `bili-native: model requests now go ${next}`);
@@ -1827,6 +1880,7 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
             defaultInput: string | URL | Request,
             init: RequestInit | undefined,
             degradeLog?: string,
+            noLiveProxy?: boolean,
         ): Promise<Response> => {
             const prep = await prepareForDirectSend(dispatchUrl, defaultInput, init);
             if (prep.outcome === "unrestorable") {
@@ -1859,7 +1913,7 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
             // readyOrigin here would hold every degraded send up to the 15 s
             // readiness timeout, and each caller below already ran that wait.
             if (
-                state.origin === undefined &&
+                (noLiveProxy === true || state.origin === undefined) &&
                 routedBiliModelUrl(dispatchUrl) === undefined &&
                 fetchMethodOf(defaultInput, init) === "POST" &&
                 isModelApiUrl(dispatchUrl)
@@ -1879,6 +1933,30 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
                             if (degradeLog !== undefined) noteDispatchMode("refused", `bili-native: ${degradeLog} — dsh native compaction summarize call refused locally (#5686)`);
                             logHostEvent("error", "[native-client]", `bili-native: dsh native compaction summarize call refused LOCALLY (422) instead of a direct send — no usable bili proxy at this moment, and forwarding would let the checkpoint land upstream and durably shadow this session's raw history (#1729/#5686); dsh logs 'step compaction failed' and continues the turn: ${dispatchUrl}`);
                             return compactionDirectRefusal(dispatchUrl);
+                        }
+                    }
+                }
+                // #6258: instructions size diagnostic on the direct-send path.
+                // DSH in-history mode appends a full system-prompt copy on every
+                // change; pi-ai concatenates all copies into body.instructions.
+                // OpenAI rejects at 1,048,576 chars, killing the whole session.
+                // This lane cannot safely modify the body (it may be a stream on
+                // the fallback path), so this is diagnostic-only: make the
+                // failure visible in the terminal so the user knows WHY every
+                // subsequent turn 400s. The passthrough lane (handle.ts) does
+                // the actual dedup rescue.
+                if (bodyText !== undefined) {
+                    const hint = modelProtocolHintFromUrl(dispatchUrl);
+                    if (hint === "responses") {
+                        let parsed: unknown;
+                        try {
+                            parsed = JSON.parse(bodyText);
+                        } catch {
+                            parsed = undefined;
+                        }
+                        const overflow = checkInstructionsOverflow(parsed);
+                        if (overflow !== null) {
+                            logHostEvent("error", "[native-client]", `bili-native: instructions overflow on direct-send path (#6258): ${overflow.length.toLocaleString("en-US")}/${overflow.limit.toLocaleString("en-US")} chars — DSH in-history system accumulation will 400 every turn on the Responses lane; the passthrough lane (handle.ts) dedupes to rescue, but this direct-send path cannot modify the body (stream risk) — start a new session or wait for the DSH root fix (deepseek-harness discussions/13010): ${dispatchUrl}`);
                         }
                     }
                 }
@@ -2093,7 +2171,10 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
                 // the steady-state verdict rewrites history. Steady-state
                 // degraded-mode visibility is #4516's dispatch-mode tracker's
                 // job (noteDispatchMode below), not this slot's.
-                return directSendOrRefuse(routedTarget, makeTarget(routedTarget), init, "no live proxy — model requests go direct (uncompressed)");
+                // #5686 P0-1: routedTarget IS the raw upstream (the /bili/ form
+                // was unrouted by construction) and recovery just failed — no
+                // live proxy, so marker-decisive compaction calls refuse here.
+                return directSendOrRefuse(routedTarget, makeTarget(routedTarget), init, "no live proxy — model requests go direct (uncompressed)", true);
             }
         }
         if (!isModelApiUrl(url)) {
@@ -2101,6 +2182,16 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
             // catalog JSONs, git refs and the rest of the host's tooling are
             // GET and would otherwise fire the hook once per boot per endpoint.
             if (!isBiliControlUrl(url) && fetchMethodOf(input, init) === "POST") state.onUnroutedModelUrl?.(url);
+            return send(input, init);
+        }
+        // #4276: documented client-side exemption (providers.<url>.direct) —
+        // this upstream is NEVER pointed at bili: byte-untouched direct send.
+        // The http.request hook marks such requests before stamping, so no
+        // x-bili-plugin-* header rides them either.
+        const exemptPrefix = state.directPrefixes !== undefined ? directExemptMatch(url, state.directPrefixes) : undefined;
+        if (exemptPrefix !== undefined) {
+            noteDirectExempt(exemptPrefix, url);
+            state.onDispatch?.(url, "direct");
             return send(input, init);
         }
         // #1884/#2090 plan A + owner binary-contract ruling ("要么一定压缩，
@@ -2150,7 +2241,12 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
                     }
                     clearSignedRefusal(signedScheme);
                     noteSignedDirect(url, signedScheme, "built-in passthrough opt-in (#1884) — byte-untouched, no compression");
-                    return directSendOrRefuse(url, input, init);
+                    // #5686 P0-1 (delta absorbed from parallel PR #5692): this
+                    // entry short-circuits BEFORE the origin machinery, so the
+                    // per-caller judgment is made here — refuse marker-decisive
+                    // compaction calls exactly when there is no live proxy
+                    // (mechanism B enumerates this signed-passthrough shape).
+                    return directSendOrRefuse(url, input, init, undefined, state.origin === undefined);
                 }
                 resignExtra = {
                     [APIG_RESIGN_HEADER]: APIG_RESIGN_SCHEME,
@@ -2200,7 +2296,11 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
                     state.onDispatch?.(url, "refused");
                     return verdict === "refuse-oversized" ? oversizeRefusal(url) : verdict === "refuse-oversized-unattributed" ? unattributedOversizeRefusal(url) : hostDyingRefusal(url);
                 }
-                return directSendOrRefuse(url, input, init);
+                // #5686 P0-1: any marker-sniffed POST reaching here already ran
+                // readyOrigin in the divert above and found no live origin —
+                // so the choke point's refusal applies; GETs and sniff-misses
+                // pass through it untouched.
+                return directSendOrRefuse(url, input, init, undefined, true);
             }
         }
 
@@ -2237,7 +2337,9 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
             // what provably cannot fit, send the rest direct (uncompressed),
             // and log every transition into this state (#4516).
             state.lastUnavailableReason = everHeldOrigin ? "dead" : "bootstrap-failed";
-            return directSendOrRefuse(url, input, init, everHeldOrigin ? "proxy respawn failed — model requests go direct (uncompressed)" : "proxy not ready — model requests go direct (uncompressed)");
+            // #5686 P0-1: origin is undefined after the respawn wait — no live
+            // proxy by construction of this branch.
+            return directSendOrRefuse(url, input, init, everHeldOrigin ? "proxy respawn failed — model requests go direct (uncompressed)" : "proxy not ready — model requests go direct (uncompressed)", true);
         }
         state.lastUnavailableReason = undefined;
         everHeldOrigin = true;
@@ -2326,8 +2428,10 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
                 state.onGiveUp?.();
                 // #4125/#4824: same as the routed branch — the branch reason
                 // stays readable after the fire; the degraded-mode tracker
-                // carries the steady-state visibility.
-                return directSendOrRefuse(url, input, init, "proxy respawn failed — model requests go direct (uncompressed)");
+                // carries the steady-state visibility. #5686 P0-1: recover()
+                // found no replacement — no live proxy, so marker-decisive
+                // compaction calls refuse here instead of landing upstream.
+                return directSendOrRefuse(url, input, init, "proxy respawn failed — model requests go direct (uncompressed)", true);
             }
             throw err;
         }
@@ -2368,6 +2472,7 @@ export function _resetForTest(opts: { anchor?: typeof globalThis.fetch } = {}): 
     delete g[ACTIVE_STATE];
     delete g[ACTIVE_STATE_SEQ];
     signedDirectSeen.clear();
+    directExemptSeen.clear();
     declaredPatterns = [];
     lastMissingStateLogSeq = Symbol("unset");
     lastKnownContextWindow = undefined;
@@ -2387,4 +2492,32 @@ export function _resetForTest(opts: { anchor?: typeof globalThis.fetch } = {}): 
 /** Test-only: override the #4516 cooldown-gated respawn retry cadence. */
 export function _setRespawnCooldownForTest(ms: number | undefined): void {
     respawnCooldownOverrideMs = ms;
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function formatStallDiagnostic(origin: string, waitedMs: number, verdict: LivenessVerdict): { level: "info" | "warn"; line: string } {
+    const detail = verdict.detail !== undefined && verdict.detail !== "" ? ` (${verdict.detail})` : "";
+    const cause =
+        verdict.state === "busy"
+            ? "event loop saturated — a concurrent compression/fold is in flight (#3654); the request proceeds once it drains"
+            : verdict.state === "alive"
+                ? "proxy answers its health probe, so this specific request is queued behind in-flight work"
+                : "proxy no longer answers — recovery respawns on the next failure";
+    const level: "info" | "warn" = verdict.state === "alive" ? "info" : "warn";
+    const line = `bili-native: model request to ${origin} still pending after ${Math.round(waitedMs / 1000)}s — health=${verdict.state}${detail}; ${cause}; still waiting`;
+    return { level, line };
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function _setStallTimingForTest(probeMs?: number, cooldownMs?: number): void {
+    stallProbeMsOverride = probeMs;
+    stallCooldownMsOverride = cooldownMs;
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function _setStallSinkForTest(sink?: (level: "info" | "warn", line: string) => void): void {
+    stallSinkForTest = sink;
 }

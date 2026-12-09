@@ -16,7 +16,7 @@ import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { getSession, _resetSessionsForTest, type Session } from "../src/session.ts";
+import { zeroStats, getSession, _resetSessionsForTest, isDroppedMetadata, type Session } from "../src/session.ts";
 import { rmrf } from "./tmp-rm.ts";
 
 // #2129: buildRecord() persists the entire stats object, but buildSession()
@@ -33,7 +33,7 @@ function makeSession(id: string): Session {
     return {
         id,
         meta: {},
-        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+        stats: { ...zeroStats(), requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, rangeRestores: 0 },
         metadata: {},
         state: createInitialState(),
         createdAt: Date.now(),
@@ -62,6 +62,7 @@ test("measurement-state stats survive a reload round-trip (#2129)", async () => 
         st.localInputEstimate = 12345;
         st.lastUsageGradeTokens = 9876;
         st.lastInputTokensOrigin = "http://127.0.0.1:8787";
+        st.lastInputTokensModel = "claude-opus-5-5";
         st.calibratedEstimate = 0.4375;
         st.calibratedEstimateOrigin = "http://127.0.0.1:8787";
         st.calibrationRing = { origin: "http://127.0.0.1:8787", values: [0.4, 0.45, 0.48] };
@@ -75,6 +76,7 @@ test("measurement-state stats survive a reload round-trip (#2129)", async () => 
         assert.equal(back.stats.localInputEstimate, 12345, "localInputEstimate round-trips");
         assert.equal(back.stats.lastUsageGradeTokens, 9876, "lastUsageGradeTokens round-trips");
         assert.equal(back.stats.lastInputTokensOrigin, "http://127.0.0.1:8787", "lastInputTokensOrigin round-trips");
+        assert.equal(back.stats.lastInputTokensModel, "claude-opus-5-5", "lastInputTokensModel round-trips (#6430)");
         assert.equal(back.stats.calibratedEstimate, 0.4375, "calibratedEstimate round-trips");
         assert.equal(back.stats.calibratedEstimateOrigin, "http://127.0.0.1:8787", "calibratedEstimateOrigin round-trips");
         assert.deepEqual(back.stats.calibrationRing, { origin: "http://127.0.0.1:8787", values: [0.4, 0.45, 0.48] }, "calibrationRing round-trips");
@@ -113,6 +115,12 @@ test("in-memory-only measurement fields ride to disk but are not restored (#2129
 
 test("corrupt persisted measurement values are rejected at restore (#2129)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "bili-2129-rt-"));
+    // #4004: pin to shadow — under the #3818 full-mode default the read goes
+    // unified-first and serves the INTACT index row, so corrupting only the
+    // envelope never reaches these value-rejection guards. Shadow keeps the
+    // envelope as the read path so they fire (this test's original intent).
+    const prevUnified = process.env.BILI_STORAGE_UNIFIED;
+    process.env.BILI_STORAGE_UNIFIED = "shadow";
     try {
         const store = new SessionStore({ dir, debounceMs: 5, enabled: true });
         const s = makeSession("i2129-rt3");
@@ -171,6 +179,8 @@ test("corrupt persisted measurement values are rejected at restore (#2129)", asy
         assert.equal(partial.stats.calibratedEstimate, undefined, "null k̂ rejected");
         assert.equal(partial.stats.localInputEstimate, 12345, "untouched valid fields still restore");
     } finally {
+        if (prevUnified === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+        else process.env.BILI_STORAGE_UNIFIED = prevUnified;
         rmrf(dir);
     }
 });
@@ -326,10 +336,28 @@ test("e2e: restart restores k̂ + usage anchor — the over-raw resend forwards 
         store2 = new SessionStore({ dir, debounceMs: 5, enabled: true });
         _setStoreForTest(store2);
         const env = JSON.parse(readFileSync(findRecordFile(dir), "utf8")) as { payload: { stats?: StatsBlob; metadata?: StatsBlob } };
-        assert.equal(env.payload.stats?.calibratedEstimate, preRestart.k, "k̂ must be on disk after restart");
-        assert.equal(env.payload.stats?.lastUsageGradeTokens, preRestart.anchor, "usage anchor must be on disk after restart");
-        assert.equal(env.payload.stats?.localInputEstimate, preRestart.est, "per-turn estimate must be on disk after restart");
-        assert.ok(env.payload.metadata?.anonymousPrefixAffinity, "PFA stamp must be on disk after restart");
+        try {
+            assert.equal(env.payload.stats?.calibratedEstimate, preRestart.k, "k̂ must be on disk after restart");
+            assert.equal(env.payload.stats?.lastUsageGradeTokens, preRestart.anchor, "usage anchor must be on disk after restart");
+            assert.equal(env.payload.stats?.localInputEstimate, preRestart.est, "per-turn estimate must be on disk after restart");
+            assert.ok(env.payload.metadata?.anonymousPrefixAffinity, "PFA stamp must be on disk after restart");
+        } catch (err) {
+            // #5379: unreproducible locally — on failure dump what landed on disk vs. what
+            // was set so the next occurrence self-diagnoses; each read is guarded so a
+            // lazy-metadata proxy trap can't mask the real assertion error.
+            const diag = (label: string, get: () => unknown): void => {
+                let v: unknown;
+                try { v = get(); } catch (e) { v = `<threw ${String(e)}>`; }
+                console.error(`[2129-diag] ${label}=${typeof v === "string" ? v : JSON.stringify(v)}`);
+            };
+            diag("stats.onDisk", () => env.payload.stats ?? null);
+            diag("metadata.onDiskKeys", () => Object.keys(env.payload.metadata ?? {}));
+            diag("metadata.pfa", () => env.payload.metadata?.anonymousPrefixAffinity ?? null);
+            diag("expected", () => ({ k: preRestart.k, anchor: preRestart.anchor, est: preRestart.est }));
+            diag("live.metadata.droppedProxy", () => isDroppedMetadata(s.metadata));
+            diag("store.hasPending", () => store.hasPending("i2129-e2e"));
+            throw err;
+        }
 
         // Phase 3 — READY resend: the raw local estimate crosses the target
         // while the calibrated one stays under. Pre-fix the dropped k̂ fired

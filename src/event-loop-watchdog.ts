@@ -24,6 +24,19 @@
  * seconds to minutes and yield between requests — so the hard threshold is
  * deadlock detection, not load detection.
  *
+ * Freeze detection (#7482): the worker's OWN tick interval is the signal that
+ * separates a real main-thread wedge from an OS-level freeze (a sleeping
+ * phone / deep-sleep laptop suspends the WHOLE process — main thread AND
+ * worker). On a wedge the worker keeps ticking on schedule, so its tick gap
+ * stays near `checkIntervalMs`; on a freeze the worker misses its own ticks
+ * and the tick gap jumps. When the tick gap exceeds 2× `checkIntervalMs` the
+ * worker resets its baseline (lastBeat/warned/tripped) instead of tripping, so
+ * an unattended lane survives the freeze and is still alive when the device
+ * wakes — instead of self-exiting into a dead port with no spawner to
+ * respawn it. A genuine wedge that happens to span a freeze is delayed by one
+ * freeze cycle, never masked permanently: after the reset the heartbeat gap
+ * grows again from the fresh baseline and trips as before.
+ *
  * Scope discipline: plugin-injection mode (dist/agent/*) never calls
  * startServer, so a wedged HOST process is never at risk of being killed by
  * this guardrail. Thresholds are deliberately hardcoded — a new config/env
@@ -41,6 +54,12 @@
  * wrote its FATAL line into exactly that dead pipe would wedge ITSELF instead
  * of tripping the exit. try/catch cannot rescue a synchronous blocking write,
  * so the condition has to be structural, not defensive.
+ *
+ * CI rerun trigger (2026-11-07, no behavior change): the only red on this
+ * branch was the documented msgid-lane-flow settle-race load flake (#4599
+ * floor-903 family) — a single stale read right after the #5155 ack/flush
+ * decoupling under CI load; not caused by this diff. This note re-triggers
+ * the matrix.
  */
 import { Worker, type WorkerOptions } from "node:worker_threads";
 
@@ -48,8 +67,13 @@ export const WATCHDOG_HEARTBEAT_MS = 5_000;
 const WATCHDOG_CHECK_INTERVAL_MS = 5_000;
 export const WATCHDOG_SOFT_WARN_MS = 30_000;
 export const WATCHDOG_HARD_TIMEOUT_MS = 5 * 60_000;
+/** Consecutive failed kill-0 probes of the owner before the off-loop axis may
+ *  act (#5449). Mirrors the in-loop watcher's confirm-tick posture (#3890):
+ *  Windows probe errors are transient, one bad read must not kill the proxy. */
+export const WATCHDOG_OWNER_DEAD_CONFIRM_TICKS = 3;
 
 type WatchdogVerdict = "ok" | "warn" | "trip";
+type WatchdogTripReason = "loop-wedge" | "parent-gone";
 
 /** Pure gap→verdict mapping — the worker's tick logic, unit-testable without
  *  spawning anything. `warned` prevents re-warning on every tick. */
@@ -57,6 +81,17 @@ export function watchdogVerdict(gapMs: number, warned: boolean, softWarnMs: numb
     if (gapMs >= hardTimeoutMs) return "trip";
     if (gapMs >= softWarnMs && !warned) return "warn";
     return "ok";
+}
+
+/** Pure freeze-detection (#7482): `true` when the worker's OWN tick interval
+ *  jumped far beyond `checkIntervalMs` — the worker missed its own ticks, so
+ *  the WHOLE process was frozen by the OS (a sleeping phone / deep-sleep
+ *  laptop), NOT a main-thread wedge (where the worker's event loop keeps
+ *  running on schedule). On a freeze the worker resets its baseline instead of
+ *  tripping, so an unattended lane survives the freeze instead of self-exiting
+ *  into a dead port with no spawner to respawn it. */
+export function watchdogFreezeVerdict(tickGapMs: number, checkIntervalMs: number): boolean {
+    return tickGapMs > 2 * checkIntervalMs;
 }
 
 interface EventLoopWatchdogHandle {
@@ -81,8 +116,16 @@ interface ArmEventLoopWatchdogOptions {
     fatalMode?: "exit" | "report";
     /** Test seam: swap the Worker constructor. */
     spawnWorker?: (code: string, opts: WorkerOptions) => Worker;
-    /** Called (report mode) when the worker trips. */
-    onTrip?: (gapMs: number) => void;
+    /** Owner pid to probe off-loop (#5449): BILI_PARENT_PID on spawned proxies.
+     *  undefined/0 = axis disabled (manual `bili start`) — zero behavior change. */
+    parentPid?: number | null;
+    /** Number of OTHER attached owners — excluding the probed parentPid, whose
+     *  removal from the in-loop set depends on the reaper this axis backstops
+     *  (#5449) — sampled per beat so a wedged loop freezes the last known value
+     *  (#7: reap only when the LAST owner is gone). */
+    getWatcherCount?: () => number;
+    /** Called when the worker trips (report mode). */
+    onTrip?: (gapMs: number, reason?: WatchdogTripReason) => void;
     /** Called once when the worker fails to spawn or dies early. */
     onSpawnFailure?: (err: unknown) => void;
     /** Test seam: pin the TTY verdict so both directions of the stderr gate
@@ -99,14 +142,19 @@ interface WatchdogInitMsg {
     checkIntervalMs: number;
     fatalMode: "exit" | "report";
     stderrTty: boolean;
+    parentPid: number;
+    parentConfirmTicks: number;
+    watcherCount: number;
 }
 interface WatchdogBeatMsg {
     type: "beat";
+    count: number;
 }
 type WatchdogToWorker = WatchdogInitMsg | WatchdogBeatMsg;
 interface WatchdogTripMsg {
     type: "trip";
     gapMs: number;
+    reason?: WatchdogTripReason;
 }
 
 // The worker runs as inline code (eval): dist/index.js is a SINGLE bundled
@@ -123,8 +171,16 @@ const WORKER_CODE = [
     "let hardTimeoutMs = 0;",
     "let fatalMode = \"exit\";",
     "let lastBeat = Date.now();",
+    "let lastWorkerTick = Date.now();",
+    "let checkIntervalMs = 5000;",
     "let warned = false;",
     "let tripped = false;",
+    "let parentPid = 0;",
+    "let parentConfirmTicks = 3;",
+    "let parentDeadStreak = 0;",
+    "let parentTripped = false;",
+    "let watcherCount = 0;",
+    "let lastOwnerProbeErr = \"\";",
     "let timer = null;",
     "let emitStderr = false;",
     "",
@@ -134,8 +190,22 @@ const WORKER_CODE = [
     "  return \"ok\";",
     "}",
     "",
+    "function isFrozen(tickGap) {",
+    "  return tickGap > 2 * checkIntervalMs;",
+    "}",
+    "",
     "function fmt(ms) {",
     "  return ms >= 1000 ? Math.round(ms / 1000) + \"s\" : ms + \"ms\";",
+    "}",
+    "",
+    // kill-0 liveness probe, #3890 discipline: EPERM means the pid EXISTS but
+    // belongs to someone else — alive. Only ESRCH (and friends) mean gone.
+    // lastOwnerProbeErr keeps the errno of the latest probe for the FATAL line:
+    // on Windows every non-ACCESS_DENIED OpenProcess failure collapses to
+    // ESRCH, so the code is the only clue left to attribute false-dead
+    // episodes (#3890 field instrumentation, mirrored from the in-loop reaper).
+    "function ownerAlive() {",
+    "  try { process.kill(parentPid, 0); lastOwnerProbeErr = \"\"; return true; } catch (e) { lastOwnerProbeErr = e != null && e.code ? e.code : String(e); return e !== null && e.code === \"EPERM\"; }",
     "}",
     "",
     "function line(level, msg) {",
@@ -150,7 +220,20 @@ const WORKER_CODE = [
     "}",
     "",
     "function tick() {",
-    "  const gap = Date.now() - lastBeat;",
+    "  const now = Date.now();",
+    "  const tickGap = now - lastWorkerTick;",
+    "  lastWorkerTick = now;",
+    "  if (isFrozen(tickGap)) {",
+    "    // The worker's own tick interval jumped: the WHOLE process was frozen",
+    "    // by the OS (sleeping device), not a main-thread wedge. Reset the",
+    "    // baseline so the freeze does not count as silence (#7482).",
+    "    lastBeat = now;",
+    "    warned = false;",
+    "    tripped = false;",
+    "    line(\"info\", \"[event-loop-watchdog] process frozen for \" + fmt(tickGap) + \" (worker tick interval jumped) — resetting baseline, not tripping (#7482)\");",
+    "    return;",
+    "  }",
+    "  const gap = now - lastBeat;",
     "  const v = verdict(gap);",
     "  if (v === \"warn\") {",
     "    warned = true;",
@@ -158,8 +241,20 @@ const WORKER_CODE = [
     "  } else if (v === \"trip\" && !tripped) {",
     "    tripped = true;",
     "    line(\"error\", \"[event-loop-watchdog] FATAL: main event loop silent for \" + fmt(gap) + \" (hard threshold \" + fmt(hardTimeoutMs) + \") — exiting so the spawner can respawn onto the freed port (#4762)\");",
-    "    try { parentPort.postMessage({ type: \"trip\", gapMs: gap }); } catch (e) {}",
+    "    try { parentPort.postMessage({ type: \"trip\", gapMs: gap, reason: \"loop-wedge\" }); } catch (e) {}",
     "    if (fatalMode === \"exit\") killWholeProcess();",
+    "  }",
+    // Owner axis (#5449), independent of the loop-gap verdict above: fires only
+    // when ALL of dead-streak / loop-silence / no-other-watchers hold, so a
+    // still-yielding loop always reaches its own graceful shutdown first.
+    "  if (!parentTripped && parentPid > 0) {",
+    "    if (ownerAlive()) { parentDeadStreak = 0; } else { parentDeadStreak++; }",
+    "    if (parentDeadStreak >= parentConfirmTicks && gap >= softWarnMs && watcherCount <= 0) {",
+    "      parentTripped = true;",
+    "      line(\"error\", \"[event-loop-watchdog] FATAL: owner pid \" + parentPid + \" gone (kill-0 x\" + parentConfirmTicks + \" off-loop, last probe code=\" + (lastOwnerProbeErr || \"?\") + \") with loop silent for \" + fmt(gap) + \" and no other watchers — exiting so the spawner can respawn onto the freed port (#5449)\");",
+    "      try { parentPort.postMessage({ type: \"trip\", gapMs: gap, reason: \"parent-gone\" }); } catch (e) {}",
+    "      if (fatalMode === \"exit\") killWholeProcess();",
+    "    }",
     "  }",
     "}",
     "",
@@ -172,14 +267,19 @@ const WORKER_CODE = [
     "    softWarnMs = Number(m.softWarnMs) || 0;",
     "    hardTimeoutMs = Number(m.hardTimeoutMs) || 0;",
     "    fatalMode = m.fatalMode === \"report\" ? \"report\" : \"exit\";",
+    "    checkIntervalMs = Math.max(10, Number(m.checkIntervalMs) || 5000);",
     "    lastBeat = Date.now();",
+    "    lastWorkerTick = Date.now();",
     "    warned = false;",
     "    tripped = false;",
-    "    if (timer === null) timer = setInterval(tick, Math.max(10, Number(m.checkIntervalMs) || 5000));",
+    "    if (timer === null) timer = setInterval(tick, checkIntervalMs);",
     "  } else if (m.type === \"beat\") {",
     "    lastBeat = Date.now();",
     "    warned = false;",
     "    tripped = false;",
+    // count rides every beat; a wedged loop freezes the last known value —
+    // sound, because attaching a new owner during a wedge needs an HTTP answer.
+    "    watcherCount = Number.isInteger(m.count) && m.count >= 0 ? m.count : watcherCount;",
     "  }",
     "});",
 ].join("\n");
@@ -190,6 +290,17 @@ export function armEventLoopWatchdog(opts: ArmEventLoopWatchdogOptions = {}): Ev
     const hardTimeoutMs = opts.hardTimeoutMs ?? WATCHDOG_HARD_TIMEOUT_MS;
     const checkIntervalMs = opts.checkIntervalMs ?? WATCHDOG_CHECK_INTERVAL_MS;
     const fatalMode: "exit" | "report" = opts.fatalMode ?? "exit";
+    // #5449 axis off-switch: non-positive / non-integer pids disable the owner
+    // probe entirely (manual `bili start` passes nothing — zero behavior change).
+    const parentPid = typeof opts.parentPid === "number" && Number.isInteger(opts.parentPid) && opts.parentPid > 0 ? opts.parentPid : 0;
+    const readWatcherCount = (): number => {
+        try {
+            const n = opts.getWatcherCount?.();
+            return typeof n === "number" && Number.isFinite(n) && n >= 0 ? n : 0;
+        } catch {
+            return 0;
+        }
+    };
 
     let worker: Worker;
     try {
@@ -204,7 +315,9 @@ export function armEventLoopWatchdog(opts: ArmEventLoopWatchdogOptions = {}): Ev
     const beatTimer = setInterval(() => {
         if (stopped) return;
         try {
-            worker.postMessage({ type: "beat" } satisfies WatchdogToWorker);
+            // count rides every beat so the worker's last-owner guard sees live
+            // watcher-set changes even between trips (#7 semantics, #5449).
+            worker.postMessage({ type: "beat", count: readWatcherCount() } satisfies WatchdogToWorker);
         } catch {
             // worker already gone — nothing left to heartbeat to.
         }
@@ -217,7 +330,7 @@ export function armEventLoopWatchdog(opts: ArmEventLoopWatchdogOptions = {}): Ev
 
     worker.on("message", (msg: unknown) => {
         const m = msg as Partial<WatchdogTripMsg>;
-        if (m && m.type === "trip" && typeof m.gapMs === "number") opts.onTrip?.(m.gapMs);
+        if (m && m.type === "trip" && typeof m.gapMs === "number") opts.onTrip?.(m.gapMs, m.reason);
     });
     // An unhandled 'error' on a Worker THROWS — swallow it: a dead watchdog
     // worker degrades to "unwatched", never crashes the proxy.
@@ -237,6 +350,9 @@ export function armEventLoopWatchdog(opts: ArmEventLoopWatchdogOptions = {}): Ev
             hardTimeoutMs,
             checkIntervalMs,
             fatalMode,
+            parentPid,
+            parentConfirmTicks: WATCHDOG_OWNER_DEAD_CONFIRM_TICKS,
+            watcherCount: readWatcherCount(),
             stderrTty: opts.stderrTty ?? process.stderr.isTTY === true,
         } satisfies WatchdogInitMsg);
     } catch (err) {
@@ -260,4 +376,23 @@ export function armEventLoopWatchdog(opts: ArmEventLoopWatchdogOptions = {}): Ev
             void worker.terminate().catch(() => {});
         },
     };
+}
+
+/** #7 shared-proxy semantics: live watchers other than the probed owner.
+ *  An absent registry means no host has attached yet — report 0 so the
+ *  off-loop reaper still runs for a single owner. */
+export function otherOwnerCount(
+  watchers: Set<number> | undefined,
+  ownerPid: number | undefined,
+): number {
+  if (!watchers) return 0;
+  let count = 0;
+  for (const pid of watchers) if (pid !== ownerPid) count += 1;
+  return count;
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function ownerReapVerdict(deadStreak: number, confirmTicks: number, gapMs: number, softWarnMs: number, watcherCount: number): boolean {
+    return deadStreak >= confirmTicks && gapMs >= softWarnMs && watcherCount <= 0;
 }

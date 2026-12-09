@@ -1,13 +1,13 @@
 # 模块：请求管道（`src/server` + `src/loop`）
 
-> [架构总览](../architecture.zh-CN.md) 的一个模块 · English: [pipeline.md](./pipeline.md) · 截至 2026-11-10，master
+> [架构总览](../architecture.zh-CN.md) 的一个模块 · English: [pipeline.md](./pipeline.md) · 截至 2026-11-15，candidate
 
 ![请求管道模块](./assets/pipeline.zh-CN.svg)
 （位图备选：[pipeline.zh-CN.png](./assets/pipeline.zh-CN.png)）
 
 ## 职责
 
-到达代理的每个模型流量请求都走这个模块：入站字节被剥标签、分诊，转成宿主无关的核形态，过内核的折叠判定，重序列化回客户端的 wire，再做响应侧改写后流式返回。管理流量（`/__bili/*`、`/__acp/*`）在最前面被分走，进 [webui 模块](./webui.zh-CN.md)。
+到达代理的每个模型流量请求都走这个模块：入站字节被剥标签、分诊，转成宿主无关的核形态，过内核的折叠判定，重序列化回客户端的 wire，经响应侧改写后，以流或 JSON 返回。管理流量（`/__bili/*`、`/__acp/*`）在最前面被分走，进 [webui 模块](./webui.zh-CN.md)。
 
 ## 基本原理
 
@@ -19,15 +19,21 @@
 
 **入站。** marker strip（`src/marker/`）是有序管道，按 wire 识别并剥掉 ACP 渲染标签。`handle.ts` 分诊路由、检测 wire、交给对应的 `prepare-*`。
 
-**准备（按 wire）。** `prepare-anthropic` / `prepare-openai` / `prepare-responses` / `prepare-google` 把请求转成 canonical cores（宿主 msgid 等 in-flight 信封字段在此剥掉——见 [identity](./identity.zh-CN.md)），跑折叠→重建→注入，把 system 与 nudge 落到该 wire 要求的位置。
+**准备（按 wire）。** `prepare-anthropic` / `prepare-openai` / `prepare-responses` / `prepare-google` 把请求转成 canonical cores（宿主 msgid 等 in-flight 信封字段在此剥掉——见 [identity](./identity.zh-CN.md)），跑折叠→重建→注入，把 system 与 nudge 落到该 wire 要求的位置。交接前，`handle.ts` 只解析一次 `x-bili-msg-provenance`，把按 id 键控的原始 `source.kind` 映射用于 durable-message 分类；同一批条目仅在 `pluginMessages` 快照被接受时才加入该瞬态快照。
+
+**Codex Responses 重放。** 对非插件 Codex HTTP 和 WebSocket 请求，`src/codex-ws-replay.ts` 在出站时保守统一符合条件的 assistant 和空内容加密 reasoning 信封，内部 loop 重建使用相同规则；WebSocket 续接比较也使用相同等价判断。reasoning 入站身份、密文、摘要、实际内容、未知结构、其他客户端和插件流量保持原有处理。
 
 **内核。** canonical cores 加会话的 `CompressionState` 进 acp-kernel，判定与产物回来——见 [kernel 模块](./kernel.zh-CN.md)。
 
 **统一 loop（`src/loop`）。** 协议中立核心 + 4 个 wire 适配器，做工具裁决与散文 tag-echo 过滤（`tag-echo-filter.ts`——只滤散文、参数不动）。两种压缩模式在这里共用同一条代码路径（KDD #7）：plugin 模式抑制 tool + nudge 注入（agent 自己压）；proxy 模式发 `acp_summary` 载体、改口为 user 消息，让严格后端保持前缀稳定。
 
+**Google 非流式工具调用。** 单个 `generateContent` 候选只调用代理工具时，`src/compress-loop-google.ts` 在会话锁内执行工具，释放锁后将模型原有的签名 part 和带配对 `functionResponse` 的 user 回合发给 Google。一次客户端请求因此可以完成搜索、解压和最终作答。混合调用会把客户端工具交回客户端执行。达到轮数上限时，只有工具回执的回合会返回错误。
+
 **出站。** `stream-*` 按 wire 改写上游 SSE（块框架、cache-control 断点 #1637、`wire-body` 尾 user 回合补位）。请求侧另有用户可注册的 `egressTransforms[]` 管道（`src/egress-transforms.ts`，#6003）：ESM 插件在所有会话处理之后、re-sign/v1Wrap 之前改写每个出站模型请求体——逐插件 fail-open，可经 `/__bili/config/reload` 热重载，未配置时严格 no-op。协议头（pf-*/信封）永不出代理——上游 hop 头白名单剥掉它们。
 
 **闸门与恢复。** `preflight.ts`（hold 宽限、死路冷却）、`reasoning-guard`（签名载荷永不进折叠输入）、`request-body-budget`（收/解/发字节预算，可用性大于性能 #3128）、`content-encoding`（解压炸弹守卫，413）。错误形态：`stream-error`（最小 SSE 错误+收尾）、`fake-completion`（可选重试提示）、`degenerate-turn` / `degenerate-retry`、`exit-matrix`（wire 出口 × 关注点，#588）。
+
+**明确的内容拒绝。** HTTP 400 的 error code 为 `content-blocked` 或 type 为 `agent_router_content_blocked` 时，停止通用重发、缓存键探测、去掉 thinking 重试和溢出恢复。恢复分支结算原轮已报告的 usage 后传递拒绝，不输出空的成功结束；Anthropic EOF 保留部分 usage，但不宣称完成。原生错误帧保留诊断及正文或 `x-request-id` / `request-id` 响应头中可用的请求 ID；Responses 将标识放入 `error.code`，Google 使用 400 / `INVALID_ARGUMENT`。已有显式 `streamErrorShape="completion"` 兼容渲染保持原语义。未知 400、真正的 schema／缓存／上下文错误和暂时性故障继续各自恢复路径。`WC-026` 登记已观察到的错误封装；fake 只模拟判决，不臆造内容检测规则。
 
 ## 关键入口
 

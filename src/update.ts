@@ -33,8 +33,9 @@ import { cacheDir } from "./paths.js";
 import { log as loggerLog, type Logger } from "./logger.js";
 import { refreshDshProfileBundles, isDshProfileCopy, dshProfileDirs, dshProfileDependsOnBili, dshProfileDepSpec, isRegistryDepSpec, DSH_PACKAGE, DSH_DESKTOP_PROFILE } from "./dsh-channel.js";
 import { convergeDshLedger } from "./dsh-ledger.js";
+import { checkReleaseMaturity } from "./release-maturity.js";
 import { isPiNpmCopy, piNpmEntrySpec, runPiAsync, PI_NPM_SPEC } from "./pi-channel.js";
-import { resolveDshHome, resolveKimiHome, resolveOmpHome, resolvePiHome } from "./client-config.js";
+import { resolveDshHome, resolveHermesHome, resolveKimiHome, resolveOmpHome, resolvePiHome } from "./client-config.js";
 import { proxyDispatcher } from "./upstream-proxy.js";
 import type { FetchOptions } from "./fetch-util.js";
 import { updateRegistryBase as knobUpdateRegistryBase, updateCheckIntervalMs as knobUpdateCheckIntervalMs, updatePolicyUrl as knobUpdatePolicyUrl, updateStaggerMinDelayMs as knobUpdateStaggerMinDelayMs, updateStaggerMaxDelayMs as knobUpdateStaggerMaxDelayMs } from "./knobs.js";
@@ -1189,6 +1190,7 @@ export async function fetchRegistryVersion(opts: Pick<UpdateOptions, "resolvePro
  *  exhausts its strikes — each names that lane's manual fix instead of the
  *  generic global-install advice. */
 const DESKTOP_LANE_HINT = "the dsh desktop profile layout is likely broken \u2014 recreate the desktop profile from dsh (or move DSH_HOME to a shorter path if pnpm virtual-store path limits are hit); retries resume automatically";
+const MATURITY_LANE_HINT = "the dsh desktop profile's pnpm maturity policy (minimumReleaseAge) is deferring this release, or its publish time could not be established \u2014 this usually clears itself once the release matures; if it persists, check the profile's pnpm config and the registry's time data";
 const PROFILE_LANE_HINT = "run `dsh plugin --profile <name> add billion-context@<version>` from a shell where `dsh` resolves (or point BILI_DSH_BIN at dsh's executable)";
 const PI_LANE_HINT = `run \`pi update --extension ${PI_NPM_SPEC}\` from a shell where \`pi\` resolves (or point BILI_PI_BIN at pi's executable)`;
 
@@ -1232,6 +1234,24 @@ export async function refreshDshProfileCopy(
         log("info", `[update] dsh profile bundle up to date (current=${currentVersion} latest=${latest} tag=${normalizeUpdateTag(opts.updateTag)})`);
         return;
     }
+    // #2456: post-restart, the advisory watcher may not have completed its
+    // first feed consultation yet — the blocks gate below is blind until it
+    // lands. Defer one cycle instead of pulling a possibly-affected version
+    // through the host channel (which the watcher cannot roll back).
+    if (opts.advisoryAwaitingFirstCheck?.()) {
+        log("info", "[update] dsh profile bundle: deferring this cycle — the advisory's first check has not landed yet (#2456)");
+        return;
+    }
+    // #1588-A: the registry latest may sit inside a freshly parsed advisory's
+    // affected range (rollback form). The global lane skips such candidates
+    // before an in-place install; the host channel must honor the same
+    // blocklist — a defect pulled in via `dsh plugin add` sits outside the
+    // watcher's rollback reach, so this gate is the profile copy's only
+    // defense. Absent predicate = no-op (auto-update-only installs never defer).
+    if (opts.advisoryBlocksVersion?.(latest)) {
+        log("info", `[update] dsh profile bundle: skipping ${latest} — covered by a critical-bug advisory's affected range (#1588); retrying next cycle`);
+        return;
+    }
     // #3619: the periodic self-check obeys the same policy gate as the global
     // lane (hold / pin / block / stagger). The post-global-install convergence
     // paths deliberately bypass it: that version already passed the gate.
@@ -1262,7 +1282,15 @@ export async function refreshDshProfileCopy(
  *  update lock. Silent while the copy is missing, in step, or ahead; failures
  *  log and back off through the owner-lane InstallBackoff (#2192 — this lane
  *  re-downloads the tarball per attempt, so an unbacked retry loop burned
- *  bandwidth every check cycle); never throws. */
+ *  bandwidth every check cycle); never throws.
+ *
+ *  #7139: before the swap, the profile's effective pnpm maturity policy
+ *  (minimumReleaseAge / minimumReleaseAgeExclude, resolved with pnpm's own
+ *  precedence) is checked against the registry publish time of the target
+ *  release (src/release-maturity.ts). An immature release defers the refresh
+ *  without a strike (it matures on its own); an undatable policy or publish
+ *  time FAILS CLOSED — the refresh is deferred and a strike is recorded, the
+ *  host policy is never bypassed or silently excluded. */
 export async function refreshDshDesktopCopy(
     targetVersion: string,
     log: Logger = loggerLog,
@@ -1288,6 +1316,22 @@ export async function refreshDshDesktopCopy(
     }
     if (await backoffInCooldown(bkey)) return; // #2192: inside the backoff window — no registry call, no download
     try {
+        // #7139: the desktop profile is a pnpm project whose host can pin a
+        // package-maturity policy (minimumReleaseAge + exclusions). This lane
+        // installs the tarball directly, bypassing pnpm's resolver, so the
+        // policy is enforced HERE before the swap — an immature release would
+        // leave the manifest requesting a version the lockfile cannot resolve,
+        // breaking every pnpm operation on the profile until it matures.
+        const maturity = await checkReleaseMaturity({ projectDir: path.join(resolveDshHome(env), "profiles", DSH_DESKTOP_PROFILE), packageName: DSH_PACKAGE, version: targetVersion, registryBase: REGISTRY_BASE, env, resolveProxy });
+        if (maturity.kind === "undatable") {
+            log("warn", `[update] dsh ${DSH_DESKTOP_PROFILE}: cannot establish the pnpm maturity policy or the publish time for ${targetVersion} (${maturity.reason}) — deferring the in-place refresh (fail closed; the host policy is never bypassed)`);
+            await recordInstallFailure(bkey, `dsh ${DSH_DESKTOP_PROFILE} in-place refresh to ${targetVersion} deferred: ${maturity.reason}`, undefined, MATURITY_LANE_HINT);
+            return;
+        }
+        if (maturity.kind === "immature") {
+            log("info", `[update] dsh ${DSH_DESKTOP_PROFILE}: ${targetVersion} was published ${maturity.publishedAt}, inside the profile's ${maturity.minAgeMinutes}-minute pnpm minimumReleaseAge window (${maturity.source}) — deferring the in-place refresh until it matures`);
+            return; // not a failure — the version matures on its own; retry every cycle
+        }
         const doc = await fetchVersionDoc({ resolveProxy }, DSH_PACKAGE, targetVersion);
         if (!doc?.tarball) {
             log("warn", `[update] dsh ${DSH_DESKTOP_PROFILE}: in-place refresh to ${targetVersion} failed \u2014 no dist.tarball for that version on the registry; retrying next cycle`);
@@ -1347,6 +1391,21 @@ export async function refreshPiNpmCopy(
         log("info", `[update] pi npm copy up to date (current=${currentVersion} latest=${latest} tag=${normalizeUpdateTag(opts.updateTag)})`);
         return;
     }
+    // #2456: the advisory watcher's first feed consultation may not have
+    // landed yet (post-restart) — the blocks gate below is blind until it
+    // does. Defer one cycle rather than driving `pi update` at a possibly-
+    // affected latest (pi's channel sits outside the watcher's rollback).
+    if (opts.advisoryAwaitingFirstCheck?.()) {
+        log("info", "[update] pi npm copy: deferring this cycle — the advisory's first check has not landed yet (#2456)");
+        return;
+    }
+    // #1588-A: same blocklist as the global lane — a rollback-form advisory's
+    // affected range must keep the host channel from pulling the defect in.
+    // Absent predicate = no-op (auto-update-only installs never defer).
+    if (opts.advisoryBlocksVersion?.(latest)) {
+        log("info", `[update] pi npm copy: skipping ${latest} — covered by a critical-bug advisory's affected range (#1588); retrying next cycle`);
+        return;
+    }
     // #3619: same policy gate as the other lanes. pi's owner channel
     // (`pi update --extension <spec>`) installs whatever LATEST resolves to —
     // it cannot express a stepped target, so a pin/block that moves the
@@ -1388,6 +1447,76 @@ async function refreshOwnerManagedCopies(
 ): Promise<void> {
     await refreshDshProfileCopy(installDir, opts, env, log);
     await refreshPiNpmCopy(installDir, opts, env, log);
+}
+
+/** Plugin dir name under <hermes home>/plugins — twin of HERMES_PLUGIN_ID in
+ *  src/plugin-install.ts (kept local to avoid an update→plugin-install import
+ *  cycle; that module already imports this one). */
+const HERMES_PLUGIN_DIR = "billion-context";
+
+/** Best-effort atomic text write (tmp+rename), same convention as the
+ *  backoff/last-install state files. */
+async function atomicWriteText(file: string, text: string): Promise<void> {
+    const tmp = `${file}.${process.pid}.tmp`;
+    await writeFile(tmp, text, "utf-8");
+    await rename(tmp, file);
+}
+
+/** #4282: converge the hermes plugin's Python shell onto THIS install's
+ *  `hermes-plugin/` sources. The shell (`__init__.py` + `plugin.yaml`) has no
+ *  owner channel of its own — its only writers were `bili plugin install|update
+ *  hermes` (src/plugin-install.ts) — so every other update path (global
+ *  self-update, advisory install, manual `npm i -g`) left it frozen at install
+ *  time while dist/ moved on. Byte-compare each file against the on-disk copy
+ *  and atomically rewrite only what differs; plugin.yaml's version line is
+ *  rewritten from <installDir>/package.json exactly as hermesInstallCore does.
+ *  Never touches bili.json (nodePath/proxyScript belong to the install
+ *  environment) and never creates the plugin dir — an absent __init__.py means
+ *  "hermes was never installed" and stays untouched. Best-effort: any failure
+ *  only warns and never fails the update; a failed refresh retries on the next
+ *  check cycle via the periodic call site in checkForUpdate. */
+export async function refreshHermesPluginCopy(
+    installDir: string | undefined,
+    env: NodeJS.ProcessEnv,
+    log: Logger,
+): Promise<void> {
+    if (!installDir) return;
+    try {
+        const dir = path.join(resolveHermesHome(env), "plugins", HERMES_PLUGIN_DIR);
+        const installedInit = path.join(dir, "__init__.py");
+        let initExists = true;
+        try {
+            await access(installedInit);
+        } catch {
+            initExists = false;
+        }
+        if (!initExists) return; // not installed — never create the plugin
+        const srcInit = await readFile(path.join(installDir, "hermes-plugin", "__init__.py"));
+        const srcYaml = (await readFile(path.join(installDir, "hermes-plugin", "plugin.yaml"))).toString("utf-8");
+        const version = (await readDiskVersion(installDir)) ?? "0.0.0";
+        const expectedYaml = srcYaml.replace(/^version:.*/m, `version: "${version}"`);
+        let changed = false;
+        const installedInitBuf = await readFile(installedInit);
+        if (!installedInitBuf.equals(srcInit)) {
+            await atomicWriteText(installedInit, srcInit.toString("utf-8"));
+            changed = true;
+        }
+        const targetYaml = path.join(dir, "plugin.yaml");
+        let yamlDrifts = true;
+        try {
+            yamlDrifts = (await readFile(targetYaml)).toString("utf-8") !== expectedYaml;
+        } catch {
+            yamlDrifts = true; // missing or unreadable — rewrite it
+        }
+        if (yamlDrifts) {
+            await atomicWriteText(targetYaml, expectedYaml);
+            changed = true;
+        }
+        if (changed) log("info", `[update] hermes plugin refreshed to ${version} — restart hermes to load it`);
+    } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        log("warn", `[update] hermes plugin refresh failed: ${detail} — manual fix: run \`bili plugin update hermes\`; retries next check cycle`);
+    }
 }
 /** Registry-pinned dsh profile copies whose installed version is older
  *  than the global one ("name@version" per entry). Dev pins (link:/file:)
@@ -1692,6 +1821,10 @@ export async function checkForUpdate(opts: UpdateOptions, force = false, checkOn
             // version — dsh reads the yml from here but the entry module from
             // each profile, so a stale copy hard-crashes dsh at boot.
             await convergeDshProfileBundles(installDir, diskVersion, process.env);
+            // #4282: same periodic convergence for the hermes Python shell —
+            // a manual `npm i -g` leaves no install event for the post-install
+            // hook to see, so only this cycle-by-cycle byte compare catches it.
+            await refreshHermesPluginCopy(installDir, process.env, loggerLog);
             return;
         }
 
@@ -1834,6 +1967,9 @@ export async function checkForUpdate(opts: UpdateOptions, force = false, checkOn
                 // never fails the update itself.
                 await runProfileBundlesRefresh(target, loggerLog);
                 await refreshDshDesktopCopy(target, loggerLog, process.env, opts.resolveProxy);
+                // #4282: the hermes Python shell has no owner channel — without
+                // this it stays frozen at `bili plugin install` time.
+                await refreshHermesPluginCopy(installDir, process.env, loggerLog);
                 notifyStaleInstall(opts, target);
             } else {
                 await recordInstallFailure(bkey, result.error ?? "unknown error", installDir);
@@ -2235,16 +2371,12 @@ export async function installViaTarball(
         }
     }
 
-    // Success: the backup is no longer needed, and neither is the displaced
-    // pnpm link (the store copy underneath it was left byte-identical).
+    // Success: the backup is no longer needed. The displaced pnpm link is the
+    // copy's only rollback source, so its removal waits for the ledger
+    // convergence below — a failed convergence leaves the ledgers on the old
+    // version while the copy stands at the new one, and destroying the old
+    // link would leave no way back (#7125).
     if (!pnpmOldLink) await rm(backupDir, { recursive: true, force: true });
-    if (pnpmOldLink) {
-        try {
-            await unlink(pnpmOldLink);
-        } catch {
-            // inert once installDir holds the fresh real directory
-        }
-    }
     await rm(workDir, { recursive: true, force: true });
 
     // #2894/#3496: the dsh desktop lane is the only one bili overwrites in
@@ -2257,13 +2389,22 @@ export async function installViaTarball(
     // lockfile record — to the version just installed, as one transaction.
     // Local pins stay respected; a ledger-sync failure logs but never fails
     // the install (the copy itself is verified and standing).
+    let keptPnpmLink: string | null = null;
     if (isDshDesktopBiliCopy(installDir, real, env)) {
         const profileDir = path.join(resolveDshHome(env), "profiles", DSH_DESKTOP_PROFILE);
-        const conv = convergeDshLedger(profileDir, version);
+        const conv = convergeDshLedger(profileDir, version, { integrity });
         if (conv.error !== undefined) {
-            loggerLog("warn", `[update] dsh ${DSH_DESKTOP_PROFILE} profile copy replaced at ${version} but its ledgers were not converged (${conv.error}) — dsh may revert the copy on its next plugin install; rerun 'bili doctor --fix'`);
+            if (pnpmOldLink !== null && conv.divergent === true) keptPnpmLink = pnpmOldLink;
+            loggerLog("warn", `[update] dsh ${DSH_DESKTOP_PROFILE} profile copy replaced at ${version} but its ledgers were not converged (${conv.error}) — dsh may revert the copy on its next plugin install; rerun 'bili doctor --fix'${keptPnpmLink !== null ? `; the previous copy is kept at ${keptPnpmLink} as the rollback source` : ""}`);
         } else if (conv.changed.length > 0) {
             loggerLog("info", `[update] dsh ${DSH_DESKTOP_PROFILE} profile ledgers converged to ${version}: ${conv.details.map((d) => `${d.file} ${d.field} ${d.before} → ${d.after}`).join("; ")}`);
+        }
+    }
+    if (pnpmOldLink !== null && keptPnpmLink === null) {
+        try {
+            await unlink(pnpmOldLink);
+        } catch {
+            // inert once installDir holds the fresh real directory
         }
     }
 
@@ -2296,8 +2437,10 @@ export async function detectStaleInstall(
 
 /** Fetch one published version's registry doc (#1481): tarball URL plus
  *  integrity/shasum for verification. Returns undefined when the version does
- *  not exist or the fetch fails — callers treat that as "do nothing". */
-async function fetchVersionDoc(
+ *  not exist or the fetch fails — callers treat that as "do nothing". Also
+ *  used by `bili doctor --fix` (#7125) to source the SRI hash a pnpm store
+ *  entry needs when converging a dsh profile lockfile. */
+export async function fetchVersionDoc(
     opts: Pick<UpdateOptions, "resolveProxy">,
     packageName: string,
     version: string,
@@ -2396,6 +2539,9 @@ export async function forceInstallVersion(
             loggerLog("info", `[update] ${logLabel}: installed ${diskUnderLock ?? opts.currentVersion} → ${targetVersion}. Restart to finish.`);
             await runProfileBundlesRefresh(targetVersion, loggerLog);
             await refreshDshDesktopCopy(targetVersion, loggerLog, process.env, opts.resolveProxy);
+            // #4282: advisory installs are update events too — converge the
+            // hermes Python shell alongside the dsh copies.
+            await refreshHermesPluginCopy(installDir, process.env, loggerLog);
             notifyStaleInstall(opts, targetVersion);
             return { ok: true };
         }

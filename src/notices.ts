@@ -4,15 +4,14 @@
 // other file touches per-notice code again. Display semantics (tone color,
 // action words) come from the web layer; activity predicates live HERE so the
 // server-side judgment never scatters back into route handlers.
-import fs from "node:fs";
-import path from "node:path";
 import { effectivePromptCacheRouting, loadConfigFile } from "./config.js";
-import { fileStorageBackend, fileStorageJsonWriter, fileStorageUnified, persistEnabled, resolveJsonWriterChoice, resolveStorageMode, unifiedSelectionIsSqlite } from "./knobs.js";
-import { resolveDshHome } from "./client-config.js";
-import { dshProfileDirs } from "./dsh-channel.js";
+import { dshAutoReviewBlockEnabled, fileStorageBackend, fileStorageJsonWriter, fileStorageUnified, persistEnabled, resolveJsonWriterChoice, resolveStorageMode, unifiedSelectionIsSqlite } from "./knobs.js";
+import { dshIotThinkingActive } from "./dsh-channel.js";
 import { featureOverrideAbsent } from "./rollout.js";
 import { resolveBackendName } from "./storage/backend.js";
-import { IOT_INCOMPAT_NOTICE_ID, PCK_NOTICE_ID, SQLITE_DEFAULT_NOTICE_ID, WM_FASTPATH_INTRO_ID, dismissedUpgradeNotices, pckNoticeActive } from "./pck-notice.js";
+import { getBlindTunnelStats } from "./mitm.js";
+import { AUTO_REVIEW_NOTICE_ID, BLIND_TUNNEL_NOTICE_ID, IOT_INCOMPAT_NOTICE_ID, PCK_NOTICE_ID, SQLITE_DEFAULT_NOTICE_ID, WM_FASTPATH_INTRO_ID, dismissedUpgradeNotices, pckNoticeActive } from "./pck-notice.js";
+import { autoReviewBlockStats } from "./server/dsh-auto-review-block.js";
 export { SQLITE_DEFAULT_NOTICE_ID };
 
 interface NoticeEntry {
@@ -23,6 +22,13 @@ interface NoticeEntry {
 }
 
 export const NOTICES: readonly NoticeEntry[] = [
+    {
+        id: AUTO_REVIEW_NOTICE_ID,
+        tone: "warn",
+        keys: { on: "autoreview.on", desc: "autoreview.desc", hint: "autoreview.hint", dismiss: "autoreview.dismiss_btn" },
+        active: () => dshAutoReviewBlockEnabled() && autoReviewBlockStats().blockedCount > 0
+            && !dismissedUpgradeNotices(process.env).has(AUTO_REVIEW_NOTICE_ID),
+    },
     // #5079: prompt_cache.routing default flip (auto → disabled). Visible while
     // the effective routing is still "disabled" and not dismissed — users who
     // re-enabled auto made their call and are not nagged.
@@ -74,6 +80,17 @@ export const NOTICES: readonly NoticeEntry[] = [
             !dismissedUpgradeNotices(process.env).has(SQLITE_DEFAULT_NOTICE_ID) &&
             sqliteDefaultNoticeActive(process.env),
     },
+    // #8270: blind-tunnel coverage gap — CONNECT traffic to hosts outside the
+    // MITM whitelist is relayed undecrypted, so it never enters any session
+    // (no compression, no metering, no ledger). The per-host warn log landed
+    // in #897; this banner is the web-panel surface. Instance-level: the
+    // counters reset on restart, and dismissal silences it for this install.
+    {
+        id: BLIND_TUNNEL_NOTICE_ID,
+        tone: "warn",
+        keys: { on: "blindtunnel.on", desc: "blindtunnel.desc", hint: "blindtunnel.hint", dismiss: "blindtunnel.dismiss_btn" },
+        active: () => blindTunnelNoticeActive(process.env),
+    },
 ];
 
 /** Is the NEW default posture actually in effect? Pure-sqlite selection
@@ -95,38 +112,15 @@ export function sqliteDefaultNoticeActive(env: NodeJS.ProcessEnv = process.env):
     }
 }
 
-/** Uncached: does ANY dsh profile carry the iot-thinking plugin? Never throws
- *  (no profiles / unreadable home ⇒ false — an advisory must not fail a page). */
-export function probeDshIotThinking(env: NodeJS.ProcessEnv = process.env): boolean {
-    let dirs: string[];
+/** #8270: any blind tunnel recorded for this instance AND not dismissed.
+ *  Never throws (an advisory must not fail a page). */
+function blindTunnelNoticeActive(env: NodeJS.ProcessEnv = process.env): boolean {
     try {
-        dirs = dshProfileDirs(env);
+        if (getBlindTunnelStats().total === 0) return false;
+        return !dismissedUpgradeNotices(env).has(BLIND_TUNNEL_NOTICE_ID);
     } catch {
         return false;
     }
-    for (const dir of dirs) {
-        try {
-            if (fs.existsSync(path.join(dir, "node_modules", "dsh-plugin-iot-thinking", "package.json"))) return true;
-        } catch {
-            // unreadable profile: keep scanning the rest
-        }
-    }
-    return false;
-}
-
-/** Installed AND effective-enabled. The plugin's own default is enabled
- *  (its config-store seeds enabled: true), so a missing/unreadable config
- *  keeps the warning; only an explicit enabled: false silences it. */
-export function dshIotThinkingActive(env: NodeJS.ProcessEnv = process.env): boolean {
-    if (!probeDshIotThinking(env)) return false;
-    try {
-        const raw = fs.readFileSync(path.join(resolveDshHome(env), "plugin-data", "iot-thinking", "config.json"), "utf8");
-        const doc: unknown = JSON.parse(raw);
-        if (doc !== null && typeof doc === "object" && (doc as { enabled?: unknown }).enabled === false) return false;
-    } catch {
-        // absent/broken config ⇒ plugin runs on its default (enabled)
-    }
-    return true;
 }
 
 /** Currently-visible notices, in registry order. Never throws. */

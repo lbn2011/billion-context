@@ -10,10 +10,12 @@
 // Why it exists: when bili carries a dsh conversation it owns compression
 // (#1729); a dsh compaction checkpoint landing outside bili's knowledge
 // durably shadows the raw history and destroys the compression substrate.
-// Non-web profiles already stand down the host-plane row via the bundle patch
-// (auto:false); web profiles run their instance INSIDE an agent preset whose
-// nested rows no patch layer can address by id (#1772/#2360) — this module is
-// what reaches them.
+// Non-web profiles stand down the host-plane row via the bundle patch
+// (auto:false) WHILE bili owns the lane — and since #5245 the transform below
+// undoes exactly that line when bili-native never declares itself active, so a
+// market disable fully reverses to stock. Web profiles run their instance
+// INSIDE an agent preset whose nested rows no patch layer can address by id
+// (#1772/#2360) — this module is what reaches them.
 // #3662: the overlay lives in its OWN always-on entry (dsh-compaction-gate.ts)
 // rather than in bili-native — disabling or kill-switching bili-native must
 // leave the gate service alive so the presets fall back to STOCK dsh
@@ -88,13 +90,49 @@ export function compactionDisablePatchRows(): string {
 // refusal guard (#1729) as backstop.
 const DSH_COMPACTION_VERDICT_KEY = "__BILI_DSH_COMPACTION_VERDICT__";
 
+const DSH_COMPACTION_DECLARED_CALLBACKS_KEY = "__BILI_DSH_COMPACTION_DECLARED_CALLBACKS__";
+
+type DeclaredCallback = () => void;
+
+function declaredCallbacks(): Set<DeclaredCallback> {
+    const store = globalThis as Record<string, unknown>;
+    let callbacks = store[DSH_COMPACTION_DECLARED_CALLBACKS_KEY] as Set<DeclaredCallback> | undefined;
+    if (callbacks === undefined) {
+        callbacks = new Set();
+        store[DSH_COMPACTION_DECLARED_CALLBACKS_KEY] = callbacks;
+    }
+    return callbacks;
+}
+
 /** bili-native calls this from apply() when its plan keeps the lane owned. */
 export function declareDshCompactionActive(): void {
     (globalThis as Record<string, unknown>)[DSH_COMPACTION_VERDICT_KEY] = "active";
+    for (const callback of [...declaredCallbacks()]) {
+        try {
+            callback();
+        } catch {
+            // A failing consumer must never break the declaration.
+        }
+    }
 }
 
 export function isDshCompactionActive(): boolean {
     return (globalThis as Record<string, unknown>)[DSH_COMPACTION_VERDICT_KEY] === "active";
+}
+
+/** #7117: register a callback that runs the moment the verdict lands — or
+ *  immediately, if the declaration already happened (the host's entry order is
+ *  not guaranteed). An absent declaration never fires it: stock stays stock. */
+export function onDshCompactionDeclared(callback: DeclaredCallback): void {
+    const callbacks = declaredCallbacks();
+    callbacks.add(callback);
+    if (!isDshCompactionActive()) return;
+    callbacks.delete(callback);
+    try {
+        callback();
+    } catch {
+        // A failing consumer must never break the registration.
+    }
 }
 
 /** Test hook: forget any declaration (back to "bili-native never ran"). */
@@ -265,6 +303,32 @@ function presetRegistryOf(ctx: CompactionDisableHost): PresetRegistry | undefine
  * registry's own validation and mount see exactly what they would without the
  * wrap.
  */
+/** #7111: re-submit the already-mounted presets once the verdict lands. Only
+ *  entries whose config carries at least one compaction row are touched; hosts
+ *  whose entries expose no `update` are left alone. Returns how many entries
+ *  were re-submitted (0 = nothing to do). */
+export function reconcileLoadedPresets(entries: Iterable<unknown>): number {
+    if (!isDshCompactionActive()) return 0;
+    let touched = 0;
+    for (const raw of entries) {
+        if (raw === null || typeof raw !== "object") continue;
+        const entry = raw as { options?: { config?: unknown }; update?: (arg: { config: Record<string, unknown> }) => void };
+        const config = entry.options?.config;
+        if (config === null || typeof config !== "object" || Array.isArray(config)) continue;
+        const plugins = (config as { plugins?: unknown }).plugins;
+        if (!Array.isArray(plugins) || countCompactionRows(plugins) === 0) continue;
+        if (typeof entry.update !== "function") continue;
+        const next = { ...(config as Record<string, unknown>), plugins: disableBasicCompaction(plugins) };
+        try {
+            entry.update({ config: next });
+            touched += 1;
+        } catch {
+            // A failing reconcile must never take the gate entry down with it.
+        }
+    }
+    return touched;
+}
+
 export function disableRuntimePresetCompaction(definition: unknown): unknown {
     if (definition === null || typeof definition !== "object") return definition;
     const def = definition as { id?: unknown; plugins?: unknown };
@@ -331,7 +395,23 @@ export function registerCompactionDisable(ctx: CompactionDisableHost): void {
             const resolved = next();
             // #3662: honor the process verdict — without an active declaration
             // from bili-native every row passes through stock.
-            if (!isDshCompactionActive()) return resolved;
+            if (!isDshCompactionActive()) {
+                // #5245: the bundle patch's static `compaction-basic → auto:false`
+                // line applies whenever the bundle is mounted — including while
+                // bili-native is disabled or dead — which left non-web profiles'
+                // native auto-compaction permanently off after a market disable.
+                // Undo exactly that line: only the host-plane compaction-basic
+                // entry, only when the patch armed it (auto === false). A user's
+                // own manual auto:false is indistinguishable at this layer and is
+                // restored too (documented edge); if a build never fires this
+                // hook for that entry, this degrades to the old behavior.
+                const rawName = (fiber as MiddlewareSelf | null | undefined)?.entry?.options?.name;
+                if (rawName === DSH_COMPACTION_BASIC_PACKAGE && resolved !== null && typeof resolved === "object" && !Array.isArray(resolved)) {
+                    const cfg = resolved as Record<string, unknown>;
+                    if (cfg.auto === false) return { ...cfg, auto: true };
+                }
+                return resolved;
+            }
             // #4147: match STRUCTURALLY, not by entry name — custom presets run
             // their compaction inside nested rows under their own entry, and a
             // name filter leaves exactly those armed. Rewrite only when the
@@ -403,4 +483,36 @@ export function hostPlaneRowsMissingAutoFalse(entries: Iterable<unknown>): strin
 export function hostPlaneOverrideLostWarning(entryIds: readonly string[]): string {
     const rows = entryIds.map((id) => JSON.stringify(id)).join(", ");
     return `bili: the host-plane compaction-basic override is GONE (entry ${rows}): a later patch layer replaced that row's whole config, so "auto" fell back to its default true and dsh native auto-compaction is ARMED again. Restate "auto: false" in the LAST patch row that touches id compaction-basic, or remove that override (a landed checkpoint destroys the fold base).`;
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function selectiveBasicCompaction(rows: readonly unknown[]): unknown[] {
+    const adapter = "billion-context/dsh-native-compaction";
+    let attached = false;
+    function visit(group: readonly unknown[]): unknown[] {
+        let backendHere = false;
+        let adapterHere = false;
+        const result = group.map(row => {
+            if (!row || typeof row !== "object") return row;
+            const r = row as PresetRow & { disabled?: boolean };
+            if (r.disabled) return row;
+            if (r.name === adapter) adapterHere = true;
+            if (r.name === DSH_COMPACTION_BASIC_PACKAGE) backendHere = true;
+            if (r.group && Array.isArray(r.config)) return { ...r, config: visit(r.config) };
+            return row;
+        });
+        if (backendHere && !adapterHere) result.push({ name: adapter });
+        attached ||= backendHere || adapterHere;
+        return result;
+    }
+    const result = visit(rows);
+    if (!attached) result.push({ name: adapter, config: { noBackend: true } });
+    return result;
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function dshCompactionKeepCommandCompact(): boolean {
+    return readDshCompactionVerdict()?.keepCommandCompact === true;
 }

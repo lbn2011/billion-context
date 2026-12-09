@@ -5,20 +5,27 @@
 //   1. spawn the package's own proxy (`dist/index.js start`, ephemeral port,
 //      parent-pid watchdog = this opencode process) via ensureProxyRunning —
 //      a healthy compatible instance is ATTACHED, not doubled;
-//   2. register an http.request hook that rewrites model-API URLs to
-//      `<proxy>/bili/<full-upstream-url>` and stamps nothing else — header
+//   2. register an http.request hook that DISCOVERS the proxy per request
+//      (liveness gate below) and marks routing via state.proxyBase — header
 //      stamping / tools / compaction reporting all reuse the shared V2 setup
-//      (opencode-v2.ts), which detects the proxy through the env var set in
-//      step 1;
+//      (opencode-v2.ts); the actual URL rewrite to
+//      `<proxy>/bili/<full-upstream-url>` happens at FETCH time in the shared
+//      native intercept chain installed by setup() (#4276: opencode hands the
+//      same request object to every later hook — provider plugins included —
+//      so it must keep seeing the original upstream URL);
 //   3. set BILLION_CONTEXT_PROXY after bootstrap so tool execute() and the
 //      compaction reporter find the proxy through their existing env path.
 //
-// Why URL rewrite instead of pi's global fetch patch: opencode's plugins have
-// no fetch seam they can patch — the only observed egress hook is http.request
-// with the outgoing fetch Request at e.request. WHATWG Request.url is
-// read-only at runtime (verified live on 2.0.x, #810), so the request REFERENCE
-// is replaced with a new Request to `<proxy>/bili/<url>` carrying the same
-// method/headers/body.
+// #4276: this lane USED to rewrite the request REFERENCE in the http.request
+// hook (opencode plugins have no other egress seam; WHATWG Request.url is
+// read-only, verified live on 2.0.x, #810) — but opencode hands that same
+// mutated Request to EVERY later hook, including provider-ID-scoped hooks of
+// other plugins that validate the upstream URL (Kiro's response bridge,
+// Antigravity's base-URL guard), breaking them silently. setup() now installs
+// the shared fetch chain for V2 as well: the hook keeps discovery/stamping/
+// refusal, the chain owns the rewrite. Hosts that cache fetch before setup
+// can bypass the chain (#5931), so lane-only envelope bytes still require
+// chainEgressSeen proof and the hook never bakes an inline pseudo-origin.
 //
 // Liveness gate (differs from pi by design): an http.request hook CANNOT
 // observe send failures (the host swallows them; #809 verification list), so
@@ -73,21 +80,21 @@
 //     owner-switch; no compaction-prompt surgery needed.
 
 import { ACP_TOOLS_OPENAI } from "../compress-tool.js";
-import { ensureProxyRunning, LAUNCHER_DEFAULT_HOST, unwrapUpstream, wrapUpstream } from "../launcher.js";
+import { ensureProxyRunning, LAUNCHER_DEFAULT_HOST, SPAWN_BUDGET_MS, unwrapUpstream, wrapUpstream } from "../launcher.js";
 import { createAcpCommandHooks, showAcpText } from "./opencode-acp-command.js";
 import { markNativeHost, nativeAttachOrigin, nativeBootstrapGate, nativeProxyScriptPath, proxyEnvOrigin, setNativeOriginWaiter, singleFlight } from "./native-bootstrap.js";
-import { createLiveOriginResolver, installNativeFetchIntercept, isModelApiUrl, noteRoutedOrigin, observeRoutedOrigin, readyOrigin, replaceRequestPayload, replaceRequestTarget, routedBiliModelUrl, setDeclaredModelEndpoints, type LiveOriginResolverDeps, type NativeInterceptState, type UnavailableReason } from "./native-intercept.js";
+import { createLiveOriginResolver, installNativeFetchIntercept, isModelApiUrl, noteRoutedOrigin, observeRoutedOrigin, readyOrigin, replaceRequestPayload, routedBiliModelUrl, setDeclaredModelEndpoints, type LiveOriginResolverDeps, type NativeInterceptState, type UnavailableReason } from "./native-intercept.js";
 import { loadDeclaredModelEndpoints } from "../model-endpoints.js";
 import { clearIncrementalProbe, createPrepareDirectSend, incrementalCacheRetouchEnabled, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_ID_HEADER, newIncrementalTurnId, noteIncrementalAck, noteIncrementalRejection, planIncrementalTurn, probeIncrementalTurns, rememberOriginalBody, sweepStale, wireMessagesLookAnthropic, type IncrementalWireMessage } from "./incremental-client.js";
 import * as pfChannel from "./pf-channel.js";
-import { createOpencodeV2Setup, type V2HttpRequestEvent, type V2State } from "./opencode-v2.js";
+import { createOpencodeV2Setup, type V2HttpRequestEvent, type V2PluginContext, type V2State } from "./opencode-v2.js";
 import { alignedMsgIdsForWire, harvestOpencodeMsgIds } from "./opencode-msgids.js";
 import { createEnvelopeAttach, envelopeWireEntries } from "./envelope-attach.js";
 import { asciiHeaderValue, fetchProxyVersion, postIdentityRegister, reportRuntimeInfoOnChange, waitForProxyVersion, type ForwardedToolResult } from "./shared.js";
 import { callLegacyAcpConfig, isLegacyAcpSession, loadLegacyAcp, type LegacyAcpModule } from "./opencode-legacy.js";
 import { logHostEvent } from "./host-log.js";
 import { mediaBytesOfWireBody } from "./media-bytes.js";
-import { loadConfigFile } from "../config.js";
+import { loadConfigFile, zcodeDirectPrefixes } from "../config.js";
 import { getInlineEngine } from "./inline-engine-ref.js";
 import { INLINE_ORIGIN } from "./inline-origin.js";
 // installInlineTransport is defined in pi-inline.ts but host-agnostic: any
@@ -263,8 +270,11 @@ export function createNativeRoute(state: NativeInterceptState, deps: OpencodeNat
             return;
         }
         warned = false;
+        // #4276: discovery only — the fetch-time chain (installed in setup)
+        // rewrites this URL to `<target>/bili/<url>` when the host sends it.
+        // Mutating e.request here leaked the proxy URL into every later hook
+        // (provider plugins pattern-match upstream URLs and broke on it).
         s.proxyBase = target;
-        replaceRequestTarget(e, `${target}/bili/${url}`);
     };
 }
 
@@ -396,6 +406,9 @@ const state: NativeInterceptState = { origin: undefined, ready: Promise.resolve(
 // #3304: the opencode swap stamps the turn id atomically with the body, so the
 // strict shared guard applies — mutated + unrestorable ⇒ refuse locally.
 state.prepareDirectSend = createPrepareDirectSend();
+// #4276: providers.<url>.direct client-side exemptions apply to BOTH fetch
+// chains sharing this state (V1 server() + V2 setup) and to the V2 hook.
+state.directPrefixes = zcodeDirectPrefixes(process.env);
 // #5032: arm the guard's second window source — the V1 header stamp never runs
 // on the no-proxy path, so without this arm the reader was always empty there.
 state.declaredWindowForDirect = opencodeDeclaredWindowForDirect;
@@ -484,6 +497,9 @@ export async function verifyAttachAndRecover(attachOrigin: string): Promise<stri
     state.origin = undefined;
     const start = singleFlight(_spawnForTest ?? bootstrap);
     state.respawn = start;
+    // #5507: requests racing THIS in-flight launcher spawn hold under the
+    // launcher's own bring-up budget too (rationale at the plan-time arm below).
+    state.spawnWaitMs = SPAWN_BUDGET_MS + 10_000;
     // Publish whatever origin lands on BOTH the shared state and the env —
     // env readers (compaction reporter, /acp status) must never disagree with
     // what the route resolves, whoever produced the origin.
@@ -572,6 +588,13 @@ export function armNativeOpencode(p: typeof plan): void {
     } else if (process.env.NODE_TEST_CONTEXT === undefined) {
         const start = singleFlight(bootstrap);
         state.respawn = start;
+        // #5507: a request may hold out for an IN-FLIGHT spawn under the
+        // launcher's own bring-up budget (+margin for health settle) instead of
+        // degrading at the generic 15s readiness cap — same seam pi carries since
+        // #4516 (its #4515 report); this lane previously held only the 15s cap
+        // while its spawn budget was 60s. The attach-mode fallback above arms
+        // the same hold.
+        state.spawnWaitMs = SPAWN_BUDGET_MS + 10_000;
         state.onGiveUp = () => {
             delete process.env.BILLION_CONTEXT_PROXY;
         };
@@ -601,6 +624,18 @@ export function _declaredWindowHookForTest(): (() => number | undefined) | undef
     return state.declaredWindowForDirect;
 }
 
+/** Test hook (#5507): expose the in-flight-respawn hold budget armed by the
+ *  launcher-spawn transitions (undefined = generic readiness cap applies). */
+export function _spawnWaitMsForTest(): number | undefined {
+    return state.spawnWaitMs;
+}
+
+/** Test hook (#5507): expose the shared intercept state so a suite can await
+ *  readiness and observe which origin attached. */
+export function _nativeStateForTest(): NativeInterceptState {
+    return state;
+}
+
 /** Test hook (#1365): record routed-channel evidence without the fetch patch. */
 export function _noteRoutedForTest(url: string): void {
     noteRoutedOrigin(state, url);
@@ -612,9 +647,11 @@ export function _resetNativeStateForTest(): void {
     state.attach = undefined;
     state.origin = undefined;
     state.routedOrigin = undefined;
+    state.chainEgressSeen = undefined;
     state.onRoutedOriginObserved = undefined;
     state.respawn = undefined;
     state.onGiveUp = undefined;
+    state.spawnWaitMs = undefined;
     state.ready = Promise.resolve(undefined);
     _spawnForTest = undefined;
     opencodeDeclaredWindow = undefined;
@@ -1120,7 +1157,21 @@ const server = async (ctx: V1PluginContext): Promise<V1Hooks> => {
     return createV1ServerHooks(() => state.origin, ctx, { z, legacy });
 };
 
-export default { id: "billion-context-opencode-native", setup: createOpencodeV2Setup({ route: createNativeRoute(state), incremental: maybeIncrementalOpencode, onResponse: opencodeIncrementalOnHttpResponse }), server };
+const v2Setup = createOpencodeV2Setup({ route: createNativeRoute(state), incremental: maybeIncrementalOpencode, directPrefixes: state.directPrefixes, onResponse: opencodeIncrementalOnHttpResponse });
+
+// #4276: V2 processes install the shared fetch chain too — routing happens at
+// fetch time so every later hook (provider plugins included) sees the original
+// upstream URL. Same guards as the V1 install in server(); skipped under
+// NODE_TEST_CONTEXT so test processes keep a pristine globalThis.fetch (tests
+// drive the chain explicitly through _resetForTest).
+async function setup(ctx: V2PluginContext): Promise<() => void> {
+    if (plan.mode !== "off" && process.env.NODE_TEST_CONTEXT === undefined && installNativeFetchIntercept(state)) {
+        logHostEvent("info", "[native-client]", "[bili-opencode-native] v2: fetch patch installed (routes model traffic at fetch time; provider plugins see original URLs)");
+    }
+    return v2Setup(ctx);
+}
+
+export default { id: "billion-context-opencode-native", setup, server };
 
 /** #3248 phase 2: incremental-turn divert for opencode. Runs LAST in the
  *  http.request hook (routing + header stamping already happened, so the
@@ -1143,6 +1194,15 @@ export async function maybeIncrementalOpencode(e: V2HttpRequestEvent, s: V2State
         const base = s.proxyBase;
         const req = e.request as Request | undefined;
         if (!sid || !base || req === undefined || typeof req.clone !== "function") return;
+        // #5931: the swap produces lane-only bytes (the incremental envelope)
+        // that ONLY bili understands. A host whose egress bypasses the
+        // patched fetch would deliver them to the raw upstream — a guaranteed
+        // 400 retry loop. Gate on observed chain egress: a working host's
+        // first chain-carried response sets the flag before its next turn's
+        // hook runs (cost: one deferred seed turn per session), and a
+        // bypassing host stays on safe full resends. Spawn/attach bases are
+        // reachable without the chain, so they never consult the flag.
+        if (base === INLINE_ORIGIN && state.chainEgressSeen !== true) return;
         const url = req.url;
         sweepStale(incPendingOpencode, INC_PENDING_TTL_MS);
         // #3304: keep the ORIGINAL body string — stashed under the turn id

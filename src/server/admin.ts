@@ -13,9 +13,10 @@ import { cannotResolveTarget, getAdvisoryState } from "../advisory.js";
 import { getResolverWedgeState } from "../resolver-wedge.js";
 import { detectCostAdvisories } from "../plugin-advisory.js";
 import { fetchWithTimeout } from "../fetch-util.js";
+import { throttle429Enabled, throttle429Source } from "../knobs.js";
 import { log as loggerLog, getLogPath, logRetentionStatus } from "../logger.js";
 import { logGenerations } from "../log-retention.js";
-import { getBlindTunnelStats } from "../mitm.js";
+import { getBlindTunnelStats, getMitmHandshakeRejectStats } from "../mitm.js";
 import { handlePluginAttribution, handlePluginCompact, handlePluginFork, handlePluginManifest, handlePluginRegister, handlePluginRuntimeInfo, handlePluginSessionName, handlePluginSnapshot, handlePluginStatus, handlePluginTool } from "../plugin.js";
 import { parseAgentProviderReport, recordAgentProviders, agentProviderRecipes, sanitizeAgentProviderField } from "../agent-providers.js";
 import { configDir, defaultLogFile } from "../paths.js";
@@ -29,7 +30,7 @@ import { dismissHostPlugin, visibleHostPluginNotices } from "../host-plugin-noti
 import { dismissUpgradeNotice } from "../pck-notice.js";
 import { mergedNotices, localDismissKey, localDismissMode, markInstanceDismissal } from "../announcements.js";
 import { remoteAnnouncementPayloads, remoteDismissKey, remoteDismissMode } from "../remote-notices.js";
-import { listSessions, memoryReport, peekSession, splitSessionWarnings, totalInFlight } from "../session.js";
+import { anonymousIdentitySummary, listSessions, memoryReport, peekSession, splitSessionWarnings, totalInFlight } from "../session.js";
 import { BILI_TUNNEL_HEADER } from "../tunnel-guard.js";
 import { isLoopbackAddress } from "../util.js";
 import { clearUpstreamAlertsForHost, getUpstreamAlerts, getUpstreamHealthReport } from "../upstream-alerts.js";
@@ -52,6 +53,7 @@ import { attributionStatusWire } from "./attribution-status.js";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { readLogFileLines, readLogLines } from "../log-file-lines.js";
+import { revealInFileManager, writeHandoffExport } from "../handoff-export.js";
 
 interface AdminCtx {
     opts: ProxyOptions;
@@ -121,7 +123,7 @@ function isTrustedAdminOrigin(origin: string | undefined, host: string | undefin
         // rebinding attacks arrive with http/https attacker hostnames and
         // still fail the hostname check below. Any other custom scheme or a
         // different dsh-app hostname stays rejected.
-        if (parsed.protocol === "dsh-app:") {
+        if (parsed.protocol === "dsh-app:" || parsed.protocol === "dsh-desktop:") {
             return normalizeAdminHostname(parsed.hostname) === "app";
         }
         if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
@@ -312,7 +314,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         // operators can see whether this proxy dies with its sessions (armed)
         // or outlives them all (daemon squatting a stable port).
         const aux = auxProxyShot(opts);
-        res.end(JSON.stringify({ ok: true, upstream: opts.upstream, version: VERSION, commit: BUILD_COMMIT, instanceId, pid: process.pid, startedAt: instanceStartedAt, blindTunnels: getBlindTunnelStats(), auxProxy: aux.proxy, auxProxySource: aux.source, watchdog: { armed: initialWatcherPid !== null, parentPid: initialWatcherPid ?? undefined, watchers: [...proxyWatchers] } }));
+        res.end(JSON.stringify({ ok: true, upstream: opts.upstream, version: VERSION, commit: BUILD_COMMIT, instanceId, pid: process.pid, startedAt: instanceStartedAt, blindTunnels: getBlindTunnelStats(), mitmHandshakeRejects: getMitmHandshakeRejectStats(), auxProxy: aux.proxy, auxProxySource: aux.source, watchdog: { armed: initialWatcherPid !== null, parentPid: initialWatcherPid ?? undefined, watchers: [...proxyWatchers] } }));
         return;
     }
     // Web config UI (served as HTML, separate from the JSON health check above).
@@ -530,7 +532,8 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         return handlePluginManifest(res, applyCompressSettings(config, opts.modelContextLimit, opts.compress, { ...agentProviderRecipes(), ...opts.namedProviders ?? {} }), packSurface.surface.toolPrompts);
     }
     if (req.method === "GET" && req.url?.split("?")[0] === "/__bili/plugin/snapshot") {
-        return await handlePluginSnapshot(new URL(req.url, "http://localhost").searchParams.get("conversationId") ?? "", res);
+        const query = new URL(req.url, "http://localhost").searchParams;
+        return await handlePluginSnapshot(query.get("conversationId") ?? "", res, query.get("mode") === "raw" ? "raw" : undefined);
     }
     if (req.method === "POST" && req.url === "/__bili/plugin/fork") {
         try {
@@ -662,7 +665,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
                 return;
             }
             const dst = typeof parsed.dst === "string" && parsed.dst.length > 0 ? parsed.dst : undefined;
-            const result = store.unifiedBackup(dst);
+            const result = await store.unifiedBackup(dst);
             log("info", `[admin] POST /__bili/storage/backup — ok=${result.ok} path=${result.path ?? "-"} bytes=${result.bytes ?? 0}`);
             res.writeHead(result.ok ? 200 : 409, { "content-type": "application/json" });
             res.end(JSON.stringify(result));
@@ -1068,7 +1071,10 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         } catch {
             // fs hiccup: report the running version only, never fail the 404
         }
-        res.writeHead(404, { "content-type": "application/json" });
+        const notFoundHeaders: Record<string, string> = { "content-type": "application/json" };
+        const probeOrigin = req.headers.origin;
+        if (typeof probeOrigin === "string" && probeOrigin.length > 0) notFoundHeaders["access-control-allow-origin"] = probeOrigin;
+        res.writeHead(404, notFoundHeaders);
         res.end(JSON.stringify({ error: { type: "not_found", message: "no such management endpoint", version: VERSION, commit: BUILD_COMMIT, diskVersion, stale } }));
         return;
     }
@@ -1448,7 +1454,7 @@ function sendStats(res: http.ServerResponse): void {
         };
     });
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ sessions, blindTunnels: getBlindTunnelStats(), unrecognizedPaths: getUnrecognizedPathStats(), conflicts: summarizeConflicts(all) }, null, 2));
+    res.end(JSON.stringify({ sessions, blindTunnels: getBlindTunnelStats(), mitmHandshakeRejects: getMitmHandshakeRejectStats(), unrecognizedPaths: getUnrecognizedPathStats(), conflicts: summarizeConflicts(all) }, null, 2));
 }
 
 /** #2152: the `advisory` field exposed by BOTH /__bili/status and /__bili/overview —
@@ -1512,14 +1518,17 @@ async function sendStatus(res: http.ServerResponse, opts: ProxyOptions, laneHost
         // fs hiccup: report running state only, never fail the status endpoint
     }
     res.writeHead(200, { "content-type": "application/json" });
-    const splitWarnings = splitSessionWarnings(listSessions());
+    const statusSessions = listSessions();
+    const splitWarnings = splitSessionWarnings(statusSessions);
     for (const w of splitWarnings) {
         if (!splitWarnedBases.has(w.base)) {
             splitWarnedBases.add(w.base);
             loggerLog("warn", `split-session canary (#2170): conversation ${w.base} has live traffic under multiple session keys (design persona forks are excluded): ${w.sessions.map((s) => `${s.id} (requests=${s.requests})`).join("; ")}. For a non-persona host this is the #2165 failure shape (stolen anchor / never-compressing split) — investigate if unexpected.`);
         }
     }
-    res.end(JSON.stringify({ version: VERSION, commit: BUILD_COMMIT, origin: laneHost ?? null, diskVersion, stale, lastInstall, updateReady: updateReadyPayload(), autoRestartOnUpdate: opts.autoRestartOnUpdate, advisory: currentAdvisoryPayload(), resolverWedge: getResolverWedgeState(), updatePolicy: updatePolicyPayload(), pluginAdvisories: detectCostAdvisories(process.env), inFlight: totalInFlight(), splitSessions: splitWarnings, conflicts: summarizeConflicts(listSessions()), storage: storageStatusWire(), snapshotShadow: snapshotShadowStatusWire(), attribution: attributionStatusWire() }, null, 2));
+    // #4776: count anonymous births separately from the shared-base split canary.
+    const anonymousIdentity = anonymousIdentitySummary(statusSessions);
+    res.end(JSON.stringify({ version: VERSION, commit: BUILD_COMMIT, origin: laneHost ?? null, diskVersion, stale, lastInstall, updateReady: updateReadyPayload(), autoRestartOnUpdate: opts.autoRestartOnUpdate, advisory: currentAdvisoryPayload(), resolverWedge: getResolverWedgeState(), updatePolicy: updatePolicyPayload(), pluginAdvisories: detectCostAdvisories(process.env), inFlight: totalInFlight(), splitSessions: splitWarnings, anonymousIdentity, conflicts: summarizeConflicts(statusSessions), storage: storageStatusWire(), snapshotShadow: snapshotShadowStatusWire(), attribution: attributionStatusWire(), throttle429: { enabled: throttle429Enabled(), source: throttle429Source() } }, null, 2));
 }
 
 // #2090 plan A — read-only view backing the web UI's "Signed upstreams" card:
@@ -1582,6 +1591,7 @@ async function sendOverview(res: http.ServerResponse, opts: ProxyOptions, laneHo
         notices: mergedNotices(process.env, remoteAnnouncementPayloads()),
         inFlight: totalInFlight(),
         blindTunnels: getBlindTunnelStats(),
+        mitmHandshakeRejects: getMitmHandshakeRejectStats(),
         conflicts: summarizeConflicts(listSessions()),
         passthrough: { enabled: !!opts.passthrough, source: opts.passthroughSource },
         alerts: getUpstreamAlerts(),

@@ -2,9 +2,9 @@ import type { CoreMessage } from "acp-kernel";
 import { coreToAnthropic, healAnthropicSystemPositions, insertBeforeTrailingSystemRun, type AnthropicRequestBody } from "acp-kernel/wire";
 import { dedupeAdjacentOutputConfig } from "../dedupe-adjacent-output-config.js";
 import { appendSystemText, declaredInclusiveFromUsage, lastIterationContext } from "../util.js";
-import { stampAnthropicSystemCacheControl } from "./cache-control.js";
+import { stampSystemWithinAnthropicBudget } from "./cache-control.js";
 import { buildVisibilityMarker } from "./core.js";
-import { composeStreamFilters, createBiliArtifactFilter, createMarkerLineFilter, createTagEchoFilter } from "./tag-echo-filter.js";
+import { composeStreamFilters, createBareRefHeadFilter, createBiliArtifactFilter, createMarkerLineFilter, createTagEchoFilter } from "./tag-echo-filter.js";
 import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
 import { createSseFramer, sseEventData, replaceSseEventData } from "../sse-util.js";
@@ -131,7 +131,7 @@ function buildTextDeltaEvent(index: number, text: string): Buffer {
     );
 }
 
-export function createAnthropicAdapter(requestBody: Record<string, unknown>, originalSystem?: AnthropicRequestBody["system"], notes?: string[], errorShape: "protocol" | "completion" = "protocol", cacheMarks?: Map<string, { type: "ephemeral" }>, clientCacheControls?: Map<string, unknown>, absorbArmed?: boolean): CompressLoopAdapter {
+export function createAnthropicAdapter(requestBody: Record<string, unknown>, originalSystem?: AnthropicRequestBody["system"], notes?: string[], errorShape: "protocol" | "completion" = "protocol", cacheMarks?: Map<string, unknown>, clientCacheControls?: Map<string, unknown>, absorbArmed?: boolean): CompressLoopAdapter {
     const model = (requestBody.model as string) ?? undefined;
     let messageId: string | undefined;
     let stopSequence: string | null = null;
@@ -204,10 +204,15 @@ export function createAnthropicAdapter(requestBody: Record<string, unknown>, ori
     // completion below (see EmitCompletionOpts.terminalExtra), not vanish.
     const MESSAGE_DELTA_KNOWN_KEYS = new Set(["type", "delta", "usage", "request_id"]);
     const MESSAGE_STOP_KNOWN_KEYS = new Set(["type", "request_id"]);
+    // #5529: fat relays pad every terminal frame with schema-shaped keys set to
+    // null (content_block / delta / error / index / message). A null carries no
+    // data worth preserving (#1766 is about real unmodeled VALUES), so drop
+    // null/undefined here — forwarding them is exactly what let `delta:null`
+    // ride into the synthetic terminal below and clobber the synthesized delta.
     const terminalExtrasOf = (data: Record<string, unknown>, known: ReadonlySet<string>): Record<string, unknown> | undefined => {
         const out: Record<string, unknown> = {};
         for (const [key, value] of Object.entries(data)) {
-            if (!known.has(key)) out[key] = value;
+            if (!known.has(key) && value !== null && value !== undefined) out[key] = value;
         }
         return Object.keys(out).length > 0 ? out : undefined;
     };
@@ -252,9 +257,14 @@ export function createAnthropicAdapter(requestBody: Record<string, unknown>, ori
         // threads turn the client's next continue must target it, not round 1's id.
         if (threadTailId ?? messageId) extra.id = threadTailId ?? messageId;
         if (model) extra.model = model;
+        // #5529: spread the upstream extras BEFORE the authoritative fields so a
+        // stray envelope key can never clobber the synthesized type/delta/usage
+        // (the fat-relay `delta:null` client crash). extras still ride verbatim —
+        // they simply lose to the adapter's own reconstruction on any collision,
+        // matching how message_start already outranks a stray zero-echo usage (#660/#790).
         return Buffer.from(
             `event: message_delta\n` +
-            `data: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: stopReason, stop_sequence: stopReason === "stop_sequence" ? stopSequence : null }, usage, ...extras, ...extra })}\n\n` +
+            `data: ${JSON.stringify({ ...extras, ...extra, type: "message_delta", delta: { stop_reason: stopReason, stop_sequence: stopReason === "stop_sequence" ? stopSequence : null }, usage })}\n\n` +
             `event: message_stop\n` +
             `data: ${JSON.stringify({ type: "message_stop" })}\n\n`,
             "utf8",
@@ -274,11 +284,12 @@ export function createAnthropicAdapter(requestBody: Record<string, unknown>, ori
             // [#5688] round-2 re-renders from the core view fold reconstruction
             // can leave adjacent effort directives in — collapse like the
             // steady egress or the rebuild 400s where the main request passed.
-            const messages = dedupeAdjacentOutputConfig(coreToAnthropic(coreMessages, cacheMarks ?? clientCacheControls));
+            const effectiveMarks = cacheMarks ?? clientCacheControls;
+            const messages = dedupeAdjacentOutputConfig(coreToAnthropic(coreMessages, effectiveMarks));
             // #1876: same append-not-merge rebuild as the steady path's
             // injectSystem — both must emit byte-identical system (F2 seam).
             const system = originalSystem !== undefined ? appendSystemText(systemPrompt, originalSystem) : systemPrompt;
-            const stamped = cacheMarks ? stampAnthropicSystemCacheControl(system) : system;
+            const stamped = stampSystemWithinAnthropicBudget(system, body.tools, originalSystem, effectiveMarks, cacheMarks !== undefined);
             // #5432: notes go BEFORE a trailing client system run; the #4570
             // backstop heals whatever still arrives illegal (fold orphans).
             const withNotes = notes && notes.length > 0
@@ -324,6 +335,7 @@ export function createAnthropicAdapter(requestBody: Record<string, unknown>, ori
             // m00885: the shipped request text lets the filter keep an
             // emission-shaped span the user asked to be output verbatim.
             const requestText = JSON.stringify(requestBody);
+            // #5259: outermost — the bare-ref head guard acts on final outgoing bytes.
             const makeFilter = () => composeStreamFilters(
                 composeStreamFilters(
                     createTagEchoFilter((snippet, duringDrain) => {
@@ -337,9 +349,14 @@ export function createAnthropicAdapter(requestBody: Record<string, unknown>, ori
                         loggerLog("warn", `[marker-echo] stripped model-emitted ACP confirmation marker: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
                     }),
                 ),
-                createBiliArtifactFilter((snippet) => {
-                    loggerLog("warn", `[bili-artifact] stripped model-emitted internal artifact: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
-                }),
+                composeStreamFilters(
+                    createBiliArtifactFilter((snippet) => {
+                        loggerLog("warn", `[bili-artifact] stripped model-emitted internal artifact: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
+                    }),
+                    createBareRefHeadFilter((snippet) => {
+                        loggerLog("warn", `[bare-ref-head] stripped model-emitted bare ref head (#5259): ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
+                    }),
+                ),
             );
             const tagFilter = makeFilter();
             let lastTextIndex: number | null = null;
@@ -430,6 +447,7 @@ export function createAnthropicAdapter(requestBody: Record<string, unknown>, ori
                     }
                     const u = (msg.usage ?? {}) as Record<string, unknown>;
                     if (typeof u.input_tokens === "number") roundInput = u.input_tokens;
+                    if (typeof u.output_tokens === "number") roundOutput = u.output_tokens;
                     if (typeof u.cache_read_input_tokens === "number") roundCached = u.cache_read_input_tokens;
                     if (typeof u.cache_creation_input_tokens === "number") roundCreation = u.cache_creation_input_tokens;
                     // #4128: an anthropic-wire relay stamps billing_usage on the start frame.
@@ -775,6 +793,20 @@ export function createAnthropicAdapter(requestBody: Record<string, unknown>, ori
                     yield { kind: "meta", chunk: rawBuf, firstRoundOnly: true } as ParsedStreamEvent;
                 }
             }
+            // EOF can precede the terminal frames. Preserve any usage already reported
+            // by message_start so a failed continuation still settles the original
+            // attempt. This is a partial measurement, not a successful completion.
+            if (!usageYielded && (roundInput !== undefined || roundCached !== undefined || roundCreation !== undefined || roundOutput !== undefined)) {
+                yield {
+                    kind: "usage",
+                    inputTokens: roundInput,
+                    outputTokens: roundOutput,
+                    cachedTokens: roundCached,
+                    creationTokens: roundCreation,
+                    declaredInclusive: roundDeclaredInclusive,
+                    cacheCreation: roundCacheCreation,
+                } as ParsedStreamEvent;
+            }
         },
 
         emitText(delta) {
@@ -798,8 +830,8 @@ export function createAnthropicAdapter(requestBody: Record<string, unknown>, ori
             return buildToolUseBlock(clientIndex++, call);
         },
 
-        emitMarker(toolName, result) {
-            return buildTextBlock(clientIndex++, buildVisibilityMarker(toolName, result));
+        emitMarker(toolName, result, failed) {
+            return buildTextBlock(clientIndex++, buildVisibilityMarker(toolName, result, failed));
         },
 
         emitCompletion(opts?: EmitCompletionOpts) {
@@ -824,7 +856,7 @@ export function createAnthropicAdapter(requestBody: Record<string, unknown>, ori
             return [...threadResponseIds];
         },
 
-        emitError(message) {
+        emitError(message, rejection) {
             const parts: Buffer[] = [];
             if (!messageStartForwarded) {
                 parts.push(buildSyntheticMessageStart());
@@ -846,7 +878,7 @@ export function createAnthropicAdapter(requestBody: Record<string, unknown>, ori
                 parts.push(buildTerminal("end_turn", 0, 0, 0));
             } else {
                 parts.push(Buffer.from(
-                    `event: error\ndata: ${JSON.stringify({ type: "error", error: { type: "server_error", code: "upstream_error", message: `[acp-proxy: ${message}]` } })}\n\n`,
+                    `event: error\ndata: ${JSON.stringify({ type: "error", error: { type: rejection?.type ?? rejection?.code ?? "server_error", code: rejection?.code ?? rejection?.type ?? "upstream_error", message: rejection ? message : `[acp-proxy: ${message}]` } })}\n\n`,
                     "utf8",
                 ));
             }

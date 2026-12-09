@@ -27,26 +27,26 @@ guess. Opt-out envs: `BILI_NATIVE_PI=0`, `BILI_NATIVE_OMP=0`, `BILI_NATIVE_OPENC
 
 ## Proxy reuse and the attach gate (#1225, #1335, #1232, #1660)
 
-A native hook may attach to an already-running proxy instead of spawning its own — only when it passes the lifecycle gate below. Reuse is identity-based (#1225): an existing proxy is attached only when it runs the **same code** (sha256 of the entry script, recorded in the instance file), its **lane is compatible** — each launcher declares its client's lane, two *different declared* lanes never share, and an instance without a declared lane is a manually started user-zone daemon, wildcard-compatible on that axis — **and it passes the lifecycle gate** (§below): an armed parent-pid watchdog (`watchdog.armed == true`), i.e. it was spawned by a launcher with a parent pid and dies when the last attached session dies, **or** it is a user-zone instance (no lane, no launch token), which is exempt by definition (#1660). Instances written before #1225 carry no code fingerprint and are therefore never attached: a rebuilt or updated install always starts a fresh proxy on the next launch, so fixes take effect immediately instead of silently serving stale code.
+A native hook may attach to an already-running proxy instead of spawning its own — only when it passes the lifecycle gate below. Reuse is identity-based (#1225): an existing proxy is attached only when it runs the **same code** (sha256 of the entry script, recorded in the instance file), its **lane is compatible** — each launcher declares its client's lane, two *different declared* lanes never share, and an instance without a declared lane is a manually started user-zone daemon, wildcard-compatible on that axis — **and it passes the lifecycle gate** (§below): an armed parent-pid watchdog (`watchdog.armed == true`), i.e. it was spawned by a launcher with a parent pid and dies when the last attached session dies, **or** it is a user-zone instance (no launch token — a manual `bili start`, with or without a declared lane), which is exempt by definition (#1660/#4368). Instances written before #1225 carry no code fingerprint and are therefore never attached: a rebuilt or updated install always starts a fresh proxy on the next launch, so fixes take effect immediately instead of silently serving stale code.
 
 | Listener | Attaches? | Why |
 |---|---|---|
 | Proxy spawned by this session | ✅ | armed at birth |
 | Another session's armed shared proxy (watcher set, #1186) | ✅ | sharing is by design |
-| Manually started `bili start` daemon (user zone, #1660) | 🔶 conditional | **user-zone** instance (no lane, no launch token): an **armed** one (a managed shared proxy, #1225) is ridden by any compatible client lane; an **unarmed** manual one is, by default (`attachPolicy: own-lane`, #2877), NOT ridden by a LANEd hook — it spawns its own instead. Ridden instead under `attachPolicy: global-fallback` (pre-#2877) or `attachExternal=1`. You own its lifetime and version either way |
+| Manually started `bili start` daemon (user zone, #1660) | 🔶 conditional | **user-zone** instance (no launch token — with or without a declared lane, #4368): an **armed** one (a managed shared proxy, #1225) is ridden by any compatible client lane; an **unarmed** one declaring ITS OWN lane is ridden by that lane's hook (its designated target, #4368); an **unarmed** one without a matching lane is, by default (`attachPolicy: own-lane`, #2877), NOT ridden by a LANEd hook — it spawns its own instead. Ridden instead under `attachPolicy: global-fallback` (pre-#2877) or `attachExternal=1`. You own its lifetime and version either way |
 | Unarmed **lane'd** proxy (crashed-session orphan; pre-#1330 unverifiable) | ❌ loudly refused | lifecycle-drift symptom (#1335): riding it would silently reuse a proxy no live session owns |
 
-The hook probes each candidate's `/__bili/health` before attaching: armed → attach and register a watcher (unchanged); an **armed user-zone** candidate attaches regardless of the lane-affinity policy (a managed shared proxy, #1225); an **unarmed user-zone** (manual) candidate attaches only under `attachPolicy: global-fallback` (pre-#2877) or `attachExternal=1` — by default (`own-lane`) a LANEd hook spawns its own (#2877); an unarmed **lane'd** candidate (a crashed session's orphan, or a pre-#1330 build that reports no `watchdog` field at all — unverifiable, treated as unarmed) is refused **loudly**, and the session spawns its own proxy in the self-managed port zone (base `18787`, or the lane's sticky drift record; armed at birth, dies with the last session, #1186 watcher semantics). Version skew stays fixed: the code-fingerprint check runs first, so a rebuilt or updated install never rides a stale daemon even through the user-zone exemption. Cost: one extra short-lived proxy process per session when nothing attachable exists (session state is shared on disk, so compression continuity is unaffected); the multi-instance warning (#394) becomes correspondingly more common. **Escape hatch:** `native.attachExternal: true` in the config file or `BILI_NATIVE_ATTACH_EXTERNAL=1` extends attaching to *lane'd* listeners regardless of watchdog state (including pre-#1330 builds) — you then own those daemons' lifetimes and versions; **attach-only (#8002):** when no attachable instance exists at all, the lane degrades to direct (uncompressed) traffic and keeps retrying its attach — it never spawns a session-owned proxy, because on hosts without real child processes (e.g. the iOS dsh runtime's child_process simulation layer) the shim's simulated stdin write throws asynchronously inside its own stream internals and kills the host engine; default (unset) behavior is unchanged; `attachExternal` governs only the *lifecycle gate* for **lane'd** daemons (it does not open or close user-zone attachment — that axis is `attachPolicy`); `attachUrl` (env `BILI_MCP_PROXY` / `--origin`) pins an explicit target origin. Explicit user-directed attaches (`BILLION_CONTEXT_ATTACH` / preset `BILLION_CONTEXT_PROXY` for kimi/dsh) bypass discovery entirely and are exempt by construction.
+The hook probes each candidate's `/__bili/health` before attaching: armed → attach and register a watcher (unchanged); an **armed user-zone** candidate attaches regardless of the lane-affinity policy (a managed shared proxy, #1225); an **unarmed user-zone** (manual) candidate declaring the hook's own lane attaches directly (its designated target, #4368; watcher registration is refused and the host warns per #1322), while one WITHOUT a matching lane attaches only under `attachPolicy: global-fallback` (pre-#2877) or `attachExternal=1` — by default (`own-lane`) a LANEd hook spawns its own (#2877); an unarmed **lane'd** candidate (a crashed session's orphan, or a pre-#1330 build that reports no `watchdog` field at all — unverifiable, treated as unarmed) is refused **loudly**, and the session spawns its own proxy in the self-managed port zone (base `18787`, or the lane's sticky drift record; armed at birth, dies with the last session, #1186 watcher semantics). Version skew stays fixed: the code-fingerprint check runs first, so a rebuilt or updated install never rides a stale daemon even through the user-zone exemption. Cost: one extra short-lived proxy process per session when nothing attachable exists (session state is shared on disk, so compression continuity is unaffected); the multi-instance warning (#394) becomes correspondingly more common. **Escape hatch:** `native.attachExternal: true` in the config file or `BILI_NATIVE_ATTACH_EXTERNAL=1` extends attaching to *lane'd* listeners regardless of watchdog state (including pre-#1330 builds) — you then own those daemons' lifetimes and versions; **attach-only (#8002):** when no attachable instance exists at all, the lane degrades to direct (uncompressed) traffic and keeps retrying its attach — it never spawns a session-owned proxy, because on hosts without real child processes (e.g. the iOS dsh runtime's child_process simulation layer) the shim's simulated stdin write throws asynchronously inside its own stream internals and kills the host engine; default (unset) behavior is unchanged; `attachExternal` governs only the *lifecycle gate* for **lane'd** daemons (it does not open or close user-zone attachment — that axis is `attachPolicy`); `attachUrl` (env `BILI_MCP_PROXY` / `--origin`) pins an explicit target origin. Explicit user-directed attaches (`BILLION_CONTEXT_ATTACH` / preset `BILLION_CONTEXT_PROXY` for kimi/dsh) bypass discovery entirely and are exempt by construction.
 
-Attach discovery is lane-aware across **all** live instances (#1232): the launcher probes every live entry in the instance registry, not just the single instance file (last-writer-wins — under concurrent multi-client use it can point at another client's proxy), and applies the gate above to every candidate. Among compatible candidates the newest instance with the launcher's own declared lane wins; an instance without a lane (a user-zone daemon) is wildcard-compatible on the lane axis and gate-exempt by default (#1660) — but whether a LANEd hook actually falls back onto it is governed by `attachPolicy`: `own-lane` (default) does not ride an *unarmed* manual daemon (#2877), while `global-fallback` restores the pre-#2877 wildcard ride. The `another bili instance is running` warning (#394) is lane-aware too: it fires for same-lane or lane-less coexistence, but stays silent between two *different* declared lanes, whose session files are disjoint.
+Attach discovery is lane-aware across **all** live instances (#1232): the launcher probes every live entry in the instance registry, not just the single instance file (last-writer-wins — under concurrent multi-client use it can point at another client's proxy), and applies the gate above to every candidate. Among compatible candidates the newest instance with the launcher's own declared lane wins; an instance without a lane (a user-zone daemon) is wildcard-compatible on the lane axis and gate-exempt by default (#1660); a lane-TAGGED manual daemon (`bili start --lane`, #4368) is likewise gate-exempt (token-less) but lane-restricted — only its own lane (or an explicit target / listed foreign lane) may ride it; whether a LANEd hook falls back onto a *lane-less* manual daemon is governed by `attachPolicy`: `own-lane` (default) does not ride an *unarmed* manual daemon (#2877), while `global-fallback` restores the pre-#2877 wildcard ride. The `another bili instance is running` warning (#394) is lane-aware too: it fires for same-lane or lane-less coexistence, but stays silent between two *different* declared lanes, whose session files are disjoint.
 
-**A reused proxy keeps its own process-local resolver state (#5222).** Attach/reuse hands the session to a *long-lived* process; after an OS-level network change (WSL/VPN switch, MagicDNS takeover) that process's libuv thread pool — the one shared by `dns.lookup` AND undici's default connector for outbound connects — can wedge so every lookup times out inside it while other processes on the same machine resolve fine. Restarting the *host* (e.g. DSH web) does NOT refresh it: the instance registry silently re-adopts the same pid. Remedies: restart the PROXY process (kill the pid recorded in `~/.local/state/billion-context/instances/`), or route egress through an upstream proxy (`-F` / `BILI_UPSTREAM_PROXY`, which skips local-DNS admission entirely). Since #5222 tunnel admission also self-defends: when the main-pool lookups exhaust their retries, ONE probe on a fresh worker-thread pool runs before the `unresolvable` verdict, so a wedged proxy stops false-denying healthy destinations (admitted via the worker result, with a loud warn log telling the operator to restart the proxy for full recovery — outbound connects still share the wedged pool until then). Phase 2 (owner decision 2026-10-31: detect + surface, never self-restart) adds a persistent-wedge detector fed by the admission MAIN-pool outcomes only (the worker probe mitigates admission but does not heal the pool): only THROWING lookups count as failures (an authoritative empty answer proves the resolver reachable), and the gate — at least two distinct hosts this process previously resolved OK, each now failing continuously for ≥5 min (`WEDGE_MIN_HOSTS` / `WEDGE_SUSTAIN_MS` in `src/resolver-wedge.ts`; tracker FIFO-capped at 256 user-supplied hosts) — drives the web panel banner, the additive `resolverWedge` field on `/__bili/status` + `/__bili/overview` (null while healthy), an `acp_status` alarm line, and a warn log line re-logged every 10 min while the episode persists; process behavior is unchanged.
+**A reused proxy keeps its own process-local resolver state (#5222).** Attach/reuse hands the session to a *long-lived* process; after an OS-level network change (WSL/VPN switch, MagicDNS takeover) that process's libuv thread pool — the one shared by `dns.lookup` AND undici's default connector for outbound connects — can wedge so every lookup times out inside it while other processes on the same machine resolve fine. Restarting the *host* (e.g. DSH web) does NOT refresh it: the instance registry silently re-adopts the same pid. Remedies: restart the PROXY process (kill the pid recorded in `~/.local/state/billion-context/instances/`), or route egress through an upstream proxy (`-F` / `BILI_UPSTREAM_PROXY`, which skips local-DNS admission entirely). Since #5222 tunnel admission also self-defends: when the main-pool lookups exhaust their retries, ONE probe on a fresh worker-thread pool runs before the `unresolvable` verdict, so a wedged proxy stops false-denying healthy destinations (admitted via the worker result, with a loud warn log telling the operator to restart the proxy for full recovery — outbound connects still share the wedged pool until then). Phase 2 (owner decision 2026-10-31: detect + surface, never self-restart) adds a persistent-wedge detector fed by the admission MAIN-pool outcomes only (the worker probe mitigates admission but does not heal the pool): only THROWING lookups count as failures (an authoritative empty answer proves the resolver reachable), and the gate — at least two distinct hosts each now failing every lookup continuously for ≥5 min (`WEDGE_MIN_HOSTS` / `WEDGE_SUSTAIN_MS` in `src/resolver-wedge.ts`; tracker FIFO-capped at 256 user-supplied hosts) — whether this process ever resolved them or not: a process BORN wedged (DNS takeover before first launch, or a machine where direct egress is structurally impossible) never records a green, so the old "must have resolved OK before" gate kept the alarm silent in exactly the case it exists for (#7747); the never-resolved hosts are labelled `coldStartHosts` on the wire + in the alarm/banner/per-request message so the advice routes egress through a proxy instead of promising a restart that cannot help — drives the web panel banner, the additive `resolverWedge` field on `/__bili/status` + `/__bili/overview` (null while healthy), an `acp_status` alarm line, and a warn log line re-logged every 10 min while the episode persists; process behavior is unchanged.
 
 ## Shared state dir and multi-instance security boundary (#394, #1724)
 
 Every bili instance on a host reads and writes the **same** per-host
 storage: the XDG data dir (`~/.local/share/billion-context/` — session
-records, CCR content-store, prefix-affinity) plus the state dir
+records, prefix-affinity) plus the state dir
 (`~/.local/state/billion-context/` — log, instance registry). The control
 plane is lane-aware (#1232:
 attach discovery and the #394 coexistence warning both respect declared
@@ -56,7 +56,7 @@ owner and no per-lane isolation on disk. Two consequences follow:
 - **Cross-instance session visibility.** Each instance's Web UI
   (`__bili/sessions` list / detail / logs) re-scans the whole shared store, so
   any instance reachable over loopback can enumerate and read *any* session —
-  raw messages, content-store payloads, compressed blocks — created by any
+  raw messages, compressed blocks — created by any
   other instance/lane on that host.
 - **Restart drain race.** On a restart the new process hydrates the store
   before the old one finishes flushing, so last-writer-wins can drop the old
@@ -164,6 +164,19 @@ restores exactly. `bili claude` still works on a machine with the native
 block installed — it overrides the static URL with its own proxy and the
 hook stays dormant.
 
+**Unattended / suspending devices** (phones, NAS, deep-sleep laptops): the
+lane's event-loop watchdog now detects an OS-level freeze (the whole process
+suspended — main thread AND worker) by watching its OWN tick interval, and
+resets its baseline instead of self-exiting (#7482). So a lane that was alive
+when the device slept is still alive when it wakes — the next session attaches
+to it instead of racing a cold spawn. The lane's self-heal still depends on a
+session being present to trigger a respawn after a *genuine* wedge (a real
+deadlock, not a freeze); on an unattended device with no session, a wedged
+lane leaves its port dead until the next session starts. For maximum
+robustness on such devices, the **daemon posture** (`bili start --port N` +
+an external supervisor that health-checks and restarts) is still the safest
+choice — it does not depend on any session being present.
+
 ## Injection priority — no files unless unavoidable (#535)
 
 bili never owns user data: every launched client runs on its **real home**, so
@@ -195,13 +208,14 @@ The proxy runs in one of two modes, and **the mode decides who executes
 | System messages on the wire | always exactly 1 (client + prompt) | always exactly 1 (client + prompt) — summaries ride on user messages |
 | SGLang "single system" 400 (#377) | cannot happen | cannot happen (summaries are user messages, not system) |
 | Proxy-injected `compress` tools | none — the agent registers the 4 ACP tools natively | the 4 context tools (when enabled) |
-| Proxy-injected nudge | **yes** — the agent has no nudge channel of its own, so the proxy-side nudge is the proactive compression trigger (preflight alone only fires at the hard limit; #451) | yes (when enabled) |
+| Proxy-injected nudge | **yes** — the agent has no nudge channel of its own, so the proxy-side nudge is the proactive compression trigger (preflight alone only fires at the hard limit; #451); OpenAI-chat and Responses carry it as a trailing `developer` instruction (#7011) | yes (when enabled); OpenAI-chat and Responses use trailing `developer`, Anthropic and Google retain trailing `user` pending a separate compatibility decision |
 
 **Why the carriers differ.** In plugin mode the agent owns compression: the
 `compress` call + result live in the agent's own history and are re-sent every
 turn, so the summary rides on the tool call and the agent's view never renders
-the kernel's `acp_summary` fallback (`billion-context-pi` `src/messages.ts`
-skips `acp_summary_*`). In proxy mode the client is not ACP-native, so the
+the kernel's `acp_summary` fallback (the vendored
+`src/agent/pi-inprocess/messages.ts`, originally `billion-context-pi`, skips
+`acp_summary_*`). In proxy mode the client is not ACP-native, so the
 proxy executes `compress` server-side; the tool call never enters the client's
 history, and preflight blocks have no tool call at all — so the kernel's
 `acp_summary` message is the only carrier. The kernel renders it as role
@@ -324,6 +338,53 @@ bili's compression/prefix-cache accounting cannot see it. The real fix
 (materialize lineage before compression) is tracked as feature #1973. Official
 migration guide: https://developers.openai.com/api/docs/guides/migrate-to-responses
 
+## GPT-6.2 drops reasoning after prefix edits — bili folds live with it (#7144)
+
+Starting with GPT-6.2, OpenAI's Responses API **voids (deletes) reasoning items**
+after any edit to the conversation's earlier turns — the model re-derives its
+thinking from whatever visible text remains. Only OpenAI's own server-side
+compaction (`/responses/compact`, `context_management`) preserves reasoning,
+because it runs where the reasoning lives. bili's fold is exactly the kind of
+client-side prefix edit this mechanism targets: folded turns are replaced by
+the in-place block summary at the fold anchor (kernel `acp_summary`; see
+tests/responses-fold-cache-seam.test.ts, #1548), and newly forged summaries
+ride in the developer message (`devParts = [...systemParts, ...forgedSummaries, prompt]`
+in src/server/prepare-responses.ts) — a prefix rewrite in OpenAI's own
+documentation's terms. #651's reasoning drop (src/reasoning-drop.ts, default
+on, threshold 2048 chars) is the same kind of edit: the first closed-turn
+drop on a GPT-6.2 session voids the live reasoning after it, even if no fold
+ever happens.
+
+Consequence, precisely scoped: on responses-wire sessions with GPT-6.2 or
+later, every bili fold (and every #651 drop) invalidates the *live* reasoning
+items after the edit point; the model continues from summaries + visible tail
+messages and may re-derive earlier thinking (OpenAI's documented failure
+mode: answer quality can decline and the model burns tokens repeating earlier
+work). Closed/older turns were already subject to the same loss for **every**
+model under bili's design — this is not a new damage axis. The retention tail
+is a dial, not a contract: `compress.preserveRecentMessages: 0` (the initial
+version's posture) folds the whole history and runs the model on summaries
+alone, so GPT-6.2's worst case sits inside a configuration the tool already
+legitimately supports. It only moves the dial down, server-side, for the
+reasoning portion.
+
+**Decision (owner, 2026-11-19, #7144): accept the status quo — document,
+do not gate.** Impact is bounded, and for strong models losing a segment of
+thinking is cheap: the next tool result re-anchors the derivation. If a
+measurable symptom appears (long chained-reasoning tasks re-deriving deep
+thinking between folds, visible token blowup), the cheap levers exist in order:
+(1) a quiet-moment fold gate — defer folds while the tail is a consecutive
+pure-thinking run, emergency fallback unchanged; (2) `compress.reasoning.drop:
+false` for gpt-6.2+ sessions to stop the #651 edits; (3) delegating
+compaction to the official `/responses/compact` — the only lossless path, but
+it requires server-held state (`previous_response_id`), which contradicts the
+stateless replay design above (#1954) and is a separate, larger feature.
+(Note: bili's existing `/responses/compact` handling in src/codex-compact.ts
+*fakes* the compact response for codex; it never calls OpenAI's endpoint.)
+
+Official docs: https://developers.openai.com/api/docs/guides/keep-prefix-unchanged.md
+and https://developers.openai.com/api/docs/guides/latest-model#gpt-6.2-astra-whats-new
+
 ## Single-writer: who owns which copy (#991)
 
 Every bili presence on a machine has exactly **one writer** — the thing
@@ -362,7 +423,7 @@ bypass and side lanes never earn credit):
   header, declared **no** bili tools on the wire, and produced **no**
   compression reduction. Remedy: **degrade to proxy mode** — the single
   `pluginMode` flip (`pluginAgent !== undefined && !pluginLaneDegraded(session)`)
-  re-injects the ACP tools wire-side, re-arms the compress rewriter, CCR
+  re-injects the ACP tools wire-side, re-arms the compress rewriter
   stamping and absorb, and **keeps the nudge** (the tools are back). When wire
   injection is unavailable (`compress.injectTool=false` → `degradeAvailable`
   false) the remedy falls back to **suppress-nudge**. Recovery: the live
@@ -401,6 +462,68 @@ transition logs one `[self-heal]` line (detect + recovery). `bili plugin
 remove <client>` best-effort queries the live proxy (instance file →
 `GET /__bili/sessions`, 2.5 s timeout, silent on failure) and prints a note
 when sessions of that client were active within the last **10 minutes**.
+
+## Net-progress guard — stop compressing when folding stops shrinking (#5058)
+
+D1 above only arms when reductions STOP landing — it is blind to the opposite
+failure: folds keep committing while the session keeps GROWING. That is the
+companion-session spiral (#5058): every nudge round ends in a successful
+compress whose own action cost (tool-call args, receipts, reasoning — all
+re-sent next round) outweighs what the fold removed, so the flat-50K growth
+gate re-arms forever and the session walks past its window with no guard
+firing. The net-benefit gate (#2748/#3322) checks each commit in isolation;
+it cannot see the cross-round trajectory.
+
+`src/net-progress-guard.ts` adds the trajectory view:
+
+- **Lane scope** — plugin lanes only (`session.metadata.pluginAgent` bound).
+  Only a plugin host persists and re-sends the compression action itself, so
+  only there does the resent payload shrink when a fold works. Proxy-mode
+  clients keep their full local history and re-send it verbatim every turn —
+  once folded coverage exceeds the margin the raw resend structurally never
+  drops below pre-fold-minus-margin, so an unscoped latch would arm on every
+  mature proxy session and silence the flat-50K cadence without defending
+  anything.
+- **Baseline** — recorded at every successful fold commit in `src/stream.ts`:
+  `recordNetProgressBaseline(session, rawViewTokens, postCtx)`. The baseline
+  is the INBOUND RESEND total (same array class as the round check's
+  observation, #1911 same-space discipline); postCtx stays the rendered
+  post-fold estimate (diagnostic only). The rendered live view must not feed
+  this pair — mixing spaces would distort the bar by the reasoning-drop delta
+  on heavy-reasoning hosts. Each new fold opens a fresh evidence window;
+  strikes reset.
+- **Round check** — once per request on nudge-carrying lanes (inside the same
+  `!selfHealRoundDone && prepared.nudge !== undefined` block as D1/D2),
+  `evaluateNetProgressRound(session, observedTokens, log)` compares the
+  inbound resend size (`countMessageTokens` over `prepared.originalMessages`)
+  against the baseline: `observed < baseline − NET_PROGRESS_MARGIN_TOKENS`
+  (25_000 — half the flat step; large enough to absorb estimator noise and
+  the one-round materialization lag where the post-compress re-request still
+  carries the unfolded history, #252) counts as progress and resets;
+  otherwise it is a strike. `NET_PROGRESS_STRIKE_LIMIT` (2) consecutive
+  non-progress rounds arm the latch.
+- **Remedy** — suppress the nudge at all four `willInjectNudge` gates via
+  `nudgeInjectionBlocked(session)` (the D1 predicate OR'd with this one); the
+  decide ladder's fallback escape still punches through ONE legacy advisory
+  while suppressed (same #3004 deadlock guard as D1). Latch state
+  `{ baseline, expectedFloor, strikes, armedAt }` lives PROCESS-LOCAL in a
+  WeakMap keyed by the session object — persist serializes session.metadata
+  into the state file, and this guard fires on every successful fold commit,
+  so a persisted latch would drift the byte-for-byte storage goldens on every
+  long session (#4790 precedent); an evicted-and-reloaded session re-seeds
+  silently, which is harmless because wall expiry reuses
+  `SELF_HEAL_SUPPRESS_CAP_MS` (10 min) so a latched session is never silent
+  past that without fresh evidence; any real reduction lifts it early; and a
+  fresh arm needs one more successful fold commit followed by at most
+  `NET_PROGRESS_STRIKE_LIMIT` non-progress rounds. Evaluate MUST run while
+  suppressed or recovery could never be observed (the #3004 circular-wait trap).
+
+Observability: armed state is exposed in `/__bili/sessions` (`netProgress`,
+live sessions only) and badged in the web UI ("swelling"); arm/recovery/
+expiry each log one `[net-progress]` line with the observed vs baseline
+numbers and the rotate-to-fresh-session advice. No config surface — constants
+by design (same precedent as #2155); operators who want a lazier cadence set
+`compress.nudgeGrowthTokens`.
 
 ## Degraded direct fallback — refuse, self-heal, announce (#4516, #3304, #2924, #4079)
 
@@ -554,9 +677,9 @@ Design (`src/uncovered.ts`, host-side only, no kernel change):
 - `uncoveredHistoryRuns()`: walk the message array for entries outside every active block's coverage (the `collectVisible` predicate), group contiguous runs, then classify each run: skip if any current offer covers part of it (the model can act on it now); otherwise diff TWO `core.processTurn` passes over a `structuredClone(state)` — normal config vs relaxed `{preserveRecentMessages: 0, preserveRecentTokens: 0}` — and treat refs offered only in the relaxed pass as zone-hidden (inside the protected recent window). The empirical zone diff deliberately re-uses the kernel's own protected-zone rules instead of copying them, so it self-maintains as those rules evolve (over-approximation errs toward under-reporting). Runs below `VIABLE_RANGE_MIN_TOKENS` (200) stay silent. A caller that already ran the normal offer pass may pass it via `normalRanges` (array = trust-and-reuse, even empty; undefined = no caller data, audit runs its own pass) so acp_status pays ONE extra `processTurn`, not two. Whole function is advisory: any throw degrades to "no runs found" and never breaks receipts or status.
 - **acp_status** gains an additive `UNCOVERED HISTORY` section (top-5 runs by tokens, rest counted) listing mass that sits outside every active block AND is absent from the live Compressible-ranges list above — including isolated sub-gate runs between covered blocks that no merge will ever fold (the permanent-hole class of #4331 / #847). Named for visibility, explicitly not as fold suggestions; rows drill down via `scope:"uncompressed"` unchanged.
 - **Tier-2 coverage invariant (reviewed, pinned by P4)**: the audit's covered-set is `coveredMessageIds` = the union of ACTIVE blocks' `effectiveMessageIds` with NO child recursion (kernel/src/state.ts:57-64). That is safe because every block-creation path unions consumed children's `effectiveMessageIds` into the new parent (kernel/src/unit-projection.ts:178-183) and deactivates the children (kernel/src/compress.ts:1578-1581) — a T2/T3 parent therefore carries its full distilled span in the state model, and hydration preserves it (whole state JSON). DB-side walks of `blocks.payload_json` do NOT have that property and need `directBlockIds` recursion (the reason an earlier independent attempt carried one); the state model does not.
-- **postCompressTail**: on clean whole-offer exhaustion with no tier distillation, the audit runs before the verdict. Runs found AND totalling ≥ `UNCOVERED_RECEIPT_FLOOR_TOKENS` (10K, receipt-only) → honest text naming them ("not at its minimum", pointer to acp_status). Below the floor — or with no runs — the verbatim #1387 contract string fires byte-stable, exactly as on master: small declined leftovers must not re-nag on every fold (pi #521 rule), while material leaks override it. The floor is deliberately NOT applied to the acp_status section: an explicit inspection surface is not a nag surface, and option 1 of #4331 specified no size gate there. The 10K total is a product value pending owner ack (matches the reviewer's independent pick).
+- **postCompressTail**: on clean whole-offer exhaustion with no tier distillation, the audit runs before the verdict. Runs found AND totalling ≥ `UNCOVERED_RECEIPT_FLOOR_TOKENS` (10K, receipt-only) → honest text naming them ("not at its minimum", pointer to acp_status) — UNLESS every reported run sits below `compress.minCompressRange` in chars (each run's `chars` mirrors the kernel gate sum exactly, Σ `msg.text.length`; a solo submission of any such run fails the gate by construction — only a multi-range batch summing across runs could clear it, which the receipt does not offer handles for): then no single run can be folded right now, so the receipt keeps the honest mass report but drops the refs, the minimum claim, and the inspection pointer, ending on the contract stop phrase (#5872: the work-order wording with copyable handles was what drove 187 single-message compress retries after a successful fold). With ANY foldable run present the legacy wording stays byte-stable (#4331 pin). Below the floor — or with no runs — the verbatim #1387 contract string fires byte-stable, exactly as on master: small declined leftovers must not re-nag on every fold (pi #521 rule), while material leaks override it. The floor is deliberately NOT applied to the acp_status section: an explicit inspection surface is not a nag surface, and option 1 of #4331 specified no size gate there. The 10K total is a product value pending owner ack (matches the reviewer's independent pick).
 
-Behavior change (disclosed): old = unconditional "already at its minimum" on offer exhaustion; new = that claim only when the global audit verifies it AND the uncovered mass clears the 10K receipt floor — below the floor the receipt is byte-identical to master (so `tests/compress-success-tail.test.ts` stays at master bytes, zero diff), and its #2404/#1387 sub-floor residue fixtures now double as the floor's pins. Sub-gate residue became visible in acp_status (previously invisible on every surface). No config/env surface added; nudge prompt text untouched (kernel-owned). Known limitation left as a separate observation: the receipt's remaining-calc removes a WHOLE offered batch when any submitted span overlaps it, so a partially-folded merged batch can under-report rather than over-report.
+Behavior change (disclosed): old = unconditional "already at its minimum" on offer exhaustion; new = that claim only when the global audit verifies it AND the uncovered mass clears the 10K receipt floor — below the floor the receipt is byte-identical to master (so `tests/compress-success-tail.test.ts` stays at master bytes, zero diff), and its #2404/#1387 sub-floor residue fixtures now double as the floor's pins. Sub-gate residue became visible in acp_status (previously invisible on every surface). #5872 adds a second behavior change to this same surface: when EVERY reported run is below the fold-size gate, the success-tail receipt no longer claims "not at its minimum", names refs, or points at acp_status — it reports the mass, states the gate, and ends with "Continue the task without compressing"; receipts where any run is foldable are byte-identical to pre-#5872. No config/env surface added; nudge prompt text untouched (kernel-owned). Known limitation left as a separate observation: the receipt's remaining-calc removes a WHOLE offered batch when any submitted span overlaps it, so a partially-folded merged batch can under-report rather than over-report.
 
 Tests: `tests/issue4331-uncovered-history.test.ts` (hole session → honest verdict + named span; drained session → verbatim contract string; sub-floor silence; tier precedence; **tier-2 distillation coverage pin** — three T1s distilled into one T2 parent via the real host path must not leak child spans into the audit; both acp_status directions; formatter caps) + `tests/compress-success-tail.test.ts` UNCHANGED from master (its < 10K-residue fixtures pin the floor), `tests/issue2029-status-baseline-provenance.test.ts` (every status-reader kernel call feeds the provenance baseline), `tests/issue847-compress-failure-guards.test.ts` (sub-gate residue visible in the diagnostic, still never offered).
 
@@ -600,9 +723,42 @@ Fail-soft discipline (anti-deviation lock): the legacy pipeline code is UNTOUCHE
 
 Declared trust boundary (§7.4 — human review required, no auto-merge): a client that edits PREFIX BYTES while keeping the element count constant is NOT detected — except at the anchor, where v2 compares the carried prevId against the stored one and a re-minted id costs one uncredited miss plus self-heal. That trade is the entire price of skipping byte-level re-verification; it cleared the §7.4 human review and therefore ships as an EXPERIMENTAL grey rollout — ON by default for roughly 5% of installs (owner ruling 2026-11-02: small cohort before GA, one-time web intro notice visible to every install until closed, plus a tri-state quick switch) — with the A/B golden pinning outbound byte-equality and a per-install opt-in/opt-out (`rollout.features.pluginFullResendWatermark: true|false` / `BILI_ROLLOUT_PLUGIN_FULL_RESEND_WATERMARK=1|0`). Destructive rewrites (announced compaction, truncation, reorders) change the count and are caught before any stale core could feed the kernel — under v4 the catch moves from the client echo to the width arithmetic itself: a shrunken prefix demands a non-positive width no id list can satisfy, so the credited `ahead` / `seed-stale` verdicts fire exactly as pre-v4.
 
+**v6 canonical-ledger unification (owner rulings 2026-11-03, contract R1–R8):** the hit decision now derives from the CANONICAL transcript alignment instead of the fastpath's own parallel byte gates. Mechanically, the alignment's id fast-path is exactly what the shim's tail-ids encode — host msgids are unique forever, so a list that is a pure append to the session's cumulative host-id ledger (`pf:state.lg`, FIFO-capped at 2048 real ids; `?` slots never recorded) is equivalent to the backward id-chain anchored on the transcript succeeding. Consuming snapshot-render's full walk on the hit path would pay the very O(N) parse this fastpath exists to avoid (guidance item 2), so the set-diff fronts the SAME semantic contract as the primary cheap gate, and snapshot-render serves as the confirmation layer where it is free: on a watermark MISS turn the full parse is already paid, so a light identity-row-only probe (`probeTranscriptAlignment`, identity rows only, no content bytes) cross-checks the ledger view against the unified transcript and logs the verdict once per session (dormant unless `snapshotRender` rollout is also on). What remains of the old stack, and why: width arithmetic is kept as SHIM PROTOCOL shape validity (it locates the window origin K server-side); the origin pin (`tail-ids-prev`) is kept because gap-tolerant alignment would ride a re-minted origin slot the client no longer claims; the head SYSTEM-text gate stays gating in both modes (a prompt has no msgid — flagged deviation, serving a stale prompt beats saving one parse); model switching keeps its physical projection partition (R6: one derived projection per (model × wire format) sharing ONE logical ledger — the first request for a new model pays one full legacy pass building that projection, subsequent turns are pure incremental appends; the `m` field demotes from world-partition to projection-cache key). NEW in v6: (a) a mid-history unknown-real id inside the verified range — a structural rewrite whose shape survived the width+origin gates (client compaction/insertion) — takes ONE conservative credited legacy pass and rides passthrough-as-new-message from the next turn (`watermarkCompactionPassthrough` knob, default ON; OFF restores pre-v6 ride-with-diagnostic for those turns): the summary block carries fresh ids, the set-diff appends them naturally, NO suppression logic (R4/O3); (b) an UNIDENTIFIABLE increment (body grew but the increment carries no host id at all) hits normally but logs a structured diagnostic and appends nothing to the ledger — never speculative rebuilds (R5); (c) a client session-header digest swap (cs gate, R7) now ALSO holds ledger growth for the swap turn itself — the turn goes legacy and re-seeds, and identity follows the traffic (cs converges to the incoming conversation on the same turn), so from the next turn the incoming conversation's ids grow the ledger as usual (a mixed ledger is inert bloat under host-msgid uniqueness, bounded by the FIFO cap). Count-only turns are byte-identical to pre-v6 in every branch.
+
 Honest limits: (1) once a multimodal tail (content array containing `image_url`) lands in the stash, the lane degrades to full legacy turns for the remainder of that history — the kernel renders user content-array images differently when the message is the LAST element versus mid-history, so a frozen stash cannot reproduce legacy bytes position-independently; text workloads (the #5403 reporter's shape) are unaffected. (2) The head fragment is re-parsed (8 elements) each hit solely for the system-run check. (3) Both `x-bili-pf-*` headers are stripped upstream (`UPSTREAM_HOP_HEADERS`) — protocol headers never leak into model traffic.
 
 Measured (provenance: `tests/issue5403-watermark-fastpath.test.ts`, hermetic dual-proxy A/B on the same corpus): hit turns skip the full parse/conversion/pin entirely; resident `lastMessages` 8684 B → 1210 B (7.2×) on an 8-turn corpus including a multipart image landing turn; outbound bytes byte-identical to legacy modulo kernel `time="…"` attributes across all turns; `x-bili-pf-*` absent from every captured upstream request, both phases. Unit coverage: `tests/fastpath.test.ts` (full verdict ladder incl. breaker TTL re-arm), `tests/fastpath-scanner.test.ts` (adversarial JSON table, depth cap, surrogate pairs, 50k-element scale), `tests/lane-decisions-matrix.test.ts` (gate row matrix, both directions).
+
+## Full-resend watermark fastpath v6 — composite identity + render-snapshot plane (#5643 / #5664)
+
+v6 is a **full rework** of the v5 watermark line above (owner ruling 2026-11-04; the PR #5576 lineage is void) and splits into two planes sharing one hard-gated entry: the identity lane (`src/server/fastpath-v6.ts`) and the render-snapshot plane (`src/server/fastpath-v6-render.ts`, nested inside the identity cohort).
+
+**Why v6.** A bare count pins the boundary only by POSITION — a client that rewrites elements while keeping the count constant stays invisible. v6 makes the (client sessionid, msgid) composite pair THE identity marker (P1, contract locked): hit turns transform ONLY the NEW element spans (set difference, ANY positions in the body), and the frozen prefix is materialized from stored cores — raw request bytes leave memory at end of turn (P2). Every client-side structural change (compaction, in-family model switch, reorder, in-place rewrite, renumbering) is IGNORED; the view grows forward only, no single client event triggers a global rebase (P3 — client-compaction "B version", owner ruling 2026-11-04: when the dual channels reconcile, compaction is ignored entirely and a compaction summary arriving as an ordinary element is admitted with ZERO special treatment; explicitly accepted trade that the token bill does not follow the client's `/compact` down). The leading system run is freshly decoded from each turn's own bytes every round (`FRONT_REREAD_ELEMENTS` head fragment — nothing front-segment ever gets frozen, P4); there are NO full re-parses except the cold-start arm turn and a fresh `pf_sid` mint, which coincide (P5 hard red line). The data plane is metadata-derived: current state = fold(ckpt, log-after-ckpt); in-memory mirrors are caches, losing one costs a DB re-read (P7); raw host ids travel and are stored verbatim — digests only in warn-level diagnostics (P9).
+
+**Wire form.** Every v6-engaged response carries `x-bili-pf-session` = the server-minted `pf_<hex12>` sid — an O(1) echo channel that ACCELERATES matching (rule ① ambiguity skip) but whose claim is still spot-checked against the plane. Requests carry `x-bili-pf-tail-ids` = a FIXED tail window of the LAST `PF_TAIL_WINDOW` element ids (body order, per-segment percent-encoded), NEVER the full history — header bytes stay bounded by construction (F1 ruling in the #5652 review, 2026-11-04), so stock Node maxHeaderSize needs no tuning and the old "list grows with history" 431 class cannot exist. `x-bili-pf-count` RETIRES from this lane (v6 never reads it); v5 lanes keep their count logic untouched — two worlds, no cross-contamination. HONEST COVERAGE BOUNDARY (contract §3): judgement covers exactly the tail-window identities plus the ledger chain; prefix content older than the window that the client rewrote/compacted away is NOT promised detectable — same boundary tier as "mid-history change at stable total"; it rides the forward-append view instead of being faked.
+
+**Identity hard gate.** Lane entry requires BOTH channels complete and sound — a request-level carrier id AND a tail-window list of exactly min(PF_TAIL_WINDOW, T) members, every one a real unique id. The four fault classes (channel missing / width mismatch / malformed member / consistency break) REJECT the request with HTTP 400 structured body and ZERO data-plane side effects. Three prohibitions: no silent legacy fallback, no counting-based attribution, no content-signature guessing. The ONE sanctioned relief valve: five CONSECUTIVE faults park v6 for 60 minutes — parked traffic rides the baseline v5/legacy lanes (SERVED, not refused) so a stable client-unfixable fault cannot become a 400 loop; parking and recovery are loudly logged. Configuration-level cohort exclusion (non-shim carriers, plane-down nodes, parked sessions) is NOT a fault: it passes silently to the baseline lanes.
+
+**Data-plane lifecycle.** The identity tables `pf_rows` / `pf_log` / `pf_ckpt` (plus the render family `pf_render` / `pf_render_log` / `pf_render_ckpt`, schema v13) live in the unified-storage sidecar and cascade-delete with their session: `deleteSession`'s in-txn sweep always covered them; `archiveSession`'s sweep covers them since the #5652 review BUG-2 fix (commit 4aa85c8a); `pfDeleteForSession` is the standalone MAINTENANCE-ONLY facade (no production call site today). Two review-fixed invariants ride on top of that lifecycle: (a) log-continuation numbering must clear BOTH the surviving `pf_log` tail AND the checkpoint watermark (#5652 review BUG-1 fix, commit 6f3baa64): a fold (`pfCompact`) absorbs its own log entries in the same transaction, so after ANY compaction `MAX(pf_log.ls_seq)` sits BEHIND `ckpt_ls_seq` — `pfCommitTurn` therefore numbers fresh entries from `MAX(MAX(log), ckpt_ls_seq)` (store.ts `pfCommitTurn`), and an entry can never be re-issued ≤ the watermark, which would make it invisible to `pfMeta` forever; post-restart that desync rehydrated the world at the stale folded maxPos and put every later progress turn into a PK-collision commit fail-loop; (b) MySQL/network backends degrade soft — plane unavailable ⇒ baseline lanes, never a reject.
+
+**Render-snapshot plane (#5664).** Three-station model (owner ruling 2026-11-04): station 1 inbound/identity finalize (the identity lane above); station 2 snapshot — steady engaged rounds APPEND one captured row per new element; full-path rounds (arm / scheduled audit / fallback) DIFF against the stored rows and APPEND the tail on growth; station 3 outbound emit — prefix rows pass through verbatim from disk, only the bounded window tail runs a kernel pass per request. Governing guarantees: **G0** byte-equivalence is VERIFIED, not assumed — every fast round re-runs a BOUNDED kernel pass (last W frozen cores + this turn's new cores; W = `BILI_PF_RENDER_WINDOW`, default 8, cap 64) under a scratch state clone and compares its mapped first-F elements against the last F stored rows byte-for-byte; any mismatch falls back to the full legacy path for THIS turn only (disk is the source of truth). **G1** conservative conjunction gate — ANY red condition falls back for that one turn to the untouched full-view legacy pass and re-captures: structurally identical to "this feature does not exist" when red. The red-reason vocabulary (`renderPlaneGate`: not-engaged / arm-turn / title-gen / plane-unavailable / pressure ≥ 90% of model limit / snapshot-lane / fold-pending / absorb-active / ccr-on / markers / lane-dead / hydrate-failed / caps-mismatch / structural-pending / blocks-changed / audit-due / no-rows / no-plane-geometry / rows-misaligned — exhaustive, matches `renderPlaneGate` one-to-one) is pinned one-per-condition in `tests/issue5664-render-snapshot.test.ts`. **G2** capture point = the exact array the baseline emits (`rebuiltMessages` before system/ephemeral injection); steady capture stores raw strings + parsed caches so the prefix never gets re-parsed or re-stringified. **G3** death verdict — a checksum-corrupt checkpoint, a structurally diverged capture, or any unverifiable pre-existing snapshot KILLS the plane for that sid PERMANENTLY (persisted as a `kind='dead'` log entry, survives restart). **No recast under any circumstance** (owner ruling 2026-11-05): any divergence requiring rewrite/deletion of stored rows — or rebuild after death — is judged dead, not repaired; byte-safety comes from stopping, not from guessing at bad bytes. Scheduled audit: every `PF_RENDER_AUDIT_EVERY` (default 8) hit turns forces one full legacy pass, whose capture diff re-verifies the stored rows end-to-end; emergency pressure (tokenCount ≥ 90% of model limit) also forces legacy, because fold/expand machinery must see the full view near the ceiling. Mirror LRU budget: 256 MiB bytewise, oldest world evicted first (P7).
+
+**Rollout & status.** `rollout.features.watermarkV6MsgId` (env `BILI_ROLLOUT_WATERMARK_V6_MSG_ID`) nests inside `pluginFullResendWatermark` for percent buckets (cohort ⊆ the v5 grey population) and requires the unified-storage sidecar; the force tiers (env override / explicit `enabled`) bypass the base check by pinned design (src/rollout.ts header, #5652 review F10 owner-confirm pending); `rollout.features.watermarkV6Render` (`BILI_ROLLOUT_WATERMARK_V6_RENDER`) nests inside `watermarkV6MsgId` the same way. Both are EXPERIMENTAL and DEFAULT OFF — they open only by explicit rollout. Test inventory: `tests/fastpath-v6-msgid.test.ts` (hermetic dual-proxy A/B: BUG-1/BUG-2 regressions, four fault classes, multi-world), `tests/fastpath-v6-tail-window.test.ts` (window arithmetic), `tests/issue5664-render-snapshot.test.ts` (render red-reason pins + hydration/death paths), `tests/pf-channel.test.ts` (client learn/echo/stale-retention), `tests/lane-decisions-matrix.test.ts` (gate rows, both directions).
+
+## Native identity observation layer (#5571 M1)
+
+Every model-API request passing bili carries its client's NATIVE identity surface — session ids, per-message host ids, compaction markers — as plain headers/body fields, visible at the relay before any rewrite. The observation layer turns that static forensics (issue #5571 collection table) into live per-session data so the M2 binding table and M3 re-baseline work start from measured facts instead of binary strings.
+
+**One call site, one profile table.** `observeNativeIdentity()` is invoked exactly once per request, at `src/server/handle.ts` right after session-id binding (`enterSessionContext`). Client families are pinned in `src/server/native-identity-profiles.ts` (WorkBuddy / codex / Claude Code / opencode / Gemini rows: session/message/request headers, dual-channel body paths, compaction prefixes, shape assertions). Compaction wording is a client-version surface — when it drifts upstream, fix the row + tests there, never hard-code literals elsewhere.
+
+**Invariants (the red lines):**
+- Zero forwarded-byte changes — the module only READS; nothing downstream may gate on this data until M2/M3 decide otherwise.
+- Privacy: session ext (`nidv:obs`) stores sha1-8 DIGESTS of id values only; raw values live in request memory for microseconds; logs print digests/truncations.
+- Unknown clients write NOTHING (privacy redline: we do not fingerprint arbitrary strangers' traffic into storage).
+- Default OFF: `rollout.features.nativeIdentityObservation`, percent 0 (env `BILI_ROLLOUT_NATIVE_IDENTITY_OBSERVATION=1|0`, config `true/false`). Off ⇒ zero ext writes, byte-identical pipeline — pinned by golden-suite neutrality (feature absent for existing cohorts) plus explicit off-test in `tests/issue5571-native-identity-obs.test.ts`.
+- Fail-open by construction: the whole collection sits in one try/catch inside the function; any broken profile row degrades to "no observation", never to a failed or slowed request (constant-cost lookups + bounded body walks only — `USER_TEXT_SCAN_CAP=3`, `TOOL_ANCHOR_CAP=4096`).
+
+**State shape** (`nidv:obs`, JSON ≤4KB hard cap via FIFO-trimmed events): `{v:1, client, firstSeen, lastSeen, reqs, sessH?, sessStable, msgN?, msgLastH?, events:[{t,k,e≤64}]}`. Event kinds: `compaction` (three signal classes — explicit header > dedicated `/responses/compact` endpoint > summary-turn PREFIX anchored at text START, mid-text copies must not fire), `id_change`, `profile_flip`, `dual_mismatch` (cc header vs metadata channel disagree), `shape_assert_fail` (opencode wire shape drift). Consecutive identical events dedupe; max 32 kept.
 
 ## Delta resend — the tail-slice form of the watermark lane
 
@@ -619,3 +775,22 @@ Editing or deleting the LAST message of the previous turn breaks the anchor chai
 Rollout: `rollout.features.pluginDeltaResend` (default 0 — OFF). Delta bodies are unprocessable by servers that do not ship this arm, so the key stays at 0 until client send-sides exist; env override `BILI_ROLLOUT_PLUGIN_DELTA_RESEND`. A `x-bili-pf-delta` request hitting a rollout-off server gets the same 400 re-anchor (rollout-off gate) — never a silent misparse. All pf-* headers remain upstream-hop (stripped before model traffic).
 
 Measured (100k-message raw session, loopback): full resend 15.9s/turn → 12.7s/turn (inbound 155MB → KB-scale; the remaining cost is the egress rebuild of the full rendered view — see the compressed-shape numbers for the realistic case). Compressed steady state (context ≈ 100k tokens ≈ 400KB body): 36ms/turn full → 21ms/turn delta; ≈ 300k tokens ≈ 1.2MB body: 128ms → 53ms. 10k-message raw session: 880ms → 550ms.
+
+## Memory & render stack — three mechanisms on three layers (#4788 boundedness · #3756 snapshot render · #5418 watermark fastpath)
+
+Long-session OOM-class defects (#3050/#4788/#4967/#5403) have three INDEPENDENT cost contributors on three layers, and the three mechanisms below attack different layers. Confusing them keeps misdirecting triage (see the #5403 thread), so they are recorded together here once. The persistence substrate underneath all of them is unified storage (`storage.unified`, defaulted to `full` since v0.1.203 — the #3818 flip, shipped via #3819): raw bytes live in sqlite CAS + row pointers and reloads are windowed — it decides WHERE data lives, not which layer saves cost.
+
+|  | Memory boundedness #4788 | Snapshot render #3756 | Watermark fastpath #5418 |
+|---|---|---|---|
+| Layer | in-process resident memory ("exhale") | outbound assembly (what bytes go to the model) | inbound processing (per-turn CPU + per-turn allocation) |
+| Acts when | between requests, after a proven landed save | every turn, when building the outbound prefix | each turn, before parsing the resent body |
+| Saves | steady-state RSS: raw tail / block originals / metadata ledger / content store discharged to disk (rebuildable by narrow reads) | prefix-bytes disk loads + identity re-derivation (covered rows contribute summary lines only) | the O(full-bytes) `JSON.parse` peak + this turn's full-AST residency pin |
+| Lanes | every session, every lane | non-plugin lanes with readable unified storage (plugin lanes are bypassed BY DESIGN, `src/server/snapshot-render.ts` `buildAnchoredView`, #3812 client-authoritative decision) | plugin-lane chat-completions full resends (dsh today; any other lane adopting the ~30-line echo qualifies) |
+| Fails how | gate closed ⇒ nothing drops while the cap warning still fires (silent defect, tracked in #5474) | any step desynced ⇒ whole turn degrades to legacy, never guesses | uncredited miss = zero-cost legacy; ×5 credited mismatches ⇒ 1 h breaker, re-teaching truth per turn meanwhile |
+| Trust-model change | none | server-rendered prefix overwrites client bytes (why #3812 deliberately leaves plugin lanes alone) | element-count-preserving prefix byte edits become undetectable (§7.4 human review required) |
+
+- **#4788 memory boundedness** (shipped v0.1.210): D1-A per-session hard cap `sessions.hardMaxBytes`; D2 between-turns discharge (`src/persist.ts` `runIdleSpill`); phase 2 discharges the content store (escape hatch `sessions.contentStorePin`). **Known defect**: D2's four droppable fields share ONE global gate — `durableRevision === revisionEpoch`. While saves keep lagging/failing (slow disk, EPERM-class failures, evict→cold-load churn) the equality never holds ⇒ zero discharge even though the cap warning prints "discharging droppable fields". Tracked separately in #5474; candidate direction there is per-field durability proof instead of the global equality.
+- **#3756 snapshot render** (v0.1.210, rollout `snapshotRender` defaults 0%): the outbound prefix is assembled from the server-side unified transcript instead of being re-derived from client-resent bytes. Full doctrine and honest boundaries: message-identity.md「Snapshot Render Engine」section.
+- **#5418 watermark fastpath** (shipped v0.1.212 via PR #5469): on a verified count-watermark hit the server decodes ONLY the new tail window; prefix cores are reused from what the proxy itself accepted last turn; `lastMessages` pins the tail only. Trust boundary and the multimodal-tail degradation boundary (#5468): AGENTS.md KDD #15 and PR #5469's body.
+
+Relationship: additive, not alternative — the fastpath kills PRODUCTION (per-turn parse peak + fresh residency), #4788 owns EXHALE (steady-state discharge; door-gate fix pending in #5474), snapshot render owns ASSEMBLY on non-plugin lanes. Closing #5403 fully needs BOTH the fastpath shipped+rolled out AND #5474 fixed.

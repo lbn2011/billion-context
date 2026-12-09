@@ -32,7 +32,7 @@ function makeSession(): Session {
     return {
         id: "issue539-loop-test",
         meta: {},
-        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 100, compressCreditTokens: 0, contextTokens: 100, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+        stats: { retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 100, compressCreditTokens: 0, contextTokens: 100, rangeRestores: 0 },
         metadata: {},
         state: createInitialState(),
         createdAt: Date.now(),
@@ -76,7 +76,7 @@ function findToolCallAssistant(rb: { messages: WireMessage[] }, toolName: string
 // Mirror of server.prepareOpenai: openaiToCore → processTurn.
 function prepare(body: Record<string, unknown>, session: Session) {
     const core = createCore();
-    const config = defaultConfig(200000);
+    const config = { ...defaultConfig(200000), minFoldBenefitTokens: 0 };
     const { msgs, systemText } = openaiToCore(body as OpenAIRequestBody) as { msgs: CoreMessage[]; systemText: string };
     const turn = core.processTurn({ messages: msgs, state: session.state, config, tokenCount: 100, renderTags: "text-only" });
     session.state = turn.state;

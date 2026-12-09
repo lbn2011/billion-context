@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import http from "node:http";
 import vm from "node:vm";
-import { apply, _resetRegisterForTest } from "../src/agent/dsh-native.ts";
+import { apply, _resetRegisterForTest, _setBootstrapFailureForTest } from "../src/agent/dsh-native.ts";
 import { rmrf } from "./tmp-rm.ts";
 
 // The node:test runner sets NODE_TEST_CONTEXT itself (see tests/e2e/README.md);
@@ -112,6 +112,36 @@ test("#1590/#4846: index-inject still publishes __BILI__ when no origin is known
             assert.deepEqual(table, [{ kind: "global", name: "__BILI__", value: { origin: null, contextTab: true } }]);
         });
     } finally {
+        rmrf(home);
+    }
+});
+
+// owner 2026-10-31: while no proxy is bound, the snapshot names WHY, so the
+// DSH page can tell the user to upgrade Node.js (v22+) instead of the generic
+// "/acp first" degraded hint.
+test("owner 2026-10-31: index-inject publishes bootstrapFailure while origin-less (node<22 page)", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-ui-"));
+    try {
+        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: undefined, BILI_CONFIG_FILE: emptyConfigFile(home) }, async () => {
+            _resetRegisterForTest(undefined);
+            const listeners: InjectListener[] = [];
+            apply(uiCtx(listeners) as Parameters<typeof apply>[0]);
+            // no failure recorded yet ⇒ payload byte-identical to today
+            let table: InjectRow[] = [];
+            listeners[0](table);
+            assert.deepEqual(table, [{ kind: "global", name: "__BILI__", value: { origin: null, contextTab: true } }]);
+            // a no-engine refusal recorded by the host half rides the same row
+            _setBootstrapFailureForTest({ kind: "no-engine", detail: "no SQLite engine available (node:sqlite missing, better-sqlite3 not installed)" });
+            table = [];
+            listeners[0](table);
+            assert.deepEqual(table[0].value, {
+                origin: null,
+                contextTab: true,
+                bootstrapFailure: { kind: "no-engine", detail: "no SQLite engine available (node:sqlite missing, better-sqlite3 not installed)" },
+            });
+        });
+    } finally {
+        _setBootstrapFailureForTest(undefined);
         rmrf(home);
     }
 });
@@ -789,6 +819,28 @@ test("#1590/#2125: client bundle registers the settings.section entry bili AND t
         collectText(dtree, dt);
         assert.ok(dt.some((x) => x.includes("/acp")), `${slot}: degraded hint points at /acp: ${JSON.stringify(dt)}`);
         dm.runCleanups();
+    }
+});
+
+test("owner 2026-10-31: degraded page names the Node.js upgrade for a no-engine bootstrap failure and keeps the generic hint for any other kind (both slots)", async () => {
+    for (const slot of ["settings.section", "plugins.bundle.config"]) {
+        const nm = await mountClient({ open: (_url: string) => {}, fetch: async () => { throw new Error("no route"); }, setTimeout, clearTimeout, __BILI__: { origin: null, bootstrapFailure: { kind: "no-engine", detail: "no SQLite engine available" } } }, slot);
+        nm.resetHooks();
+        const ntree = nm.component() as ElementNode;
+        const nt: string[] = [];
+        collectText(ntree, nt);
+        assert.ok(nt.some((x) => x.includes("Node.js")), `${slot}: no-engine failure renders the Node.js upgrade hint: ${JSON.stringify(nt)}`);
+        assert.ok(!nt.some((x) => x.includes("/acp")), `${slot}: no-engine failure must not suggest the generic /acp remedy: ${JSON.stringify(nt)}`);
+        nm.runCleanups();
+
+        const lm = await mountClient({ open: (_url: string) => {}, fetch: async () => { throw new Error("no route"); }, setTimeout, clearTimeout, __BILI__: { origin: null, bootstrapFailure: { kind: "launch-failed", detail: "ECONNREFUSED" } } }, slot);
+        lm.resetHooks();
+        const ltree = lm.component() as ElementNode;
+        const lt: string[] = [];
+        collectText(ltree, lt);
+        assert.ok(lt.some((x) => x.includes("/acp")), `${slot}: launch-failed keeps the generic /acp hint: ${JSON.stringify(lt)}`);
+        assert.ok(!lt.some((x) => x.includes("Node.js")), `${slot}: launch-failed must not claim a Node.js problem: ${JSON.stringify(lt)}`);
+        lm.runCleanups();
     }
 });
 
@@ -2010,8 +2062,10 @@ test("#4237: contextTab=false hides the Context tab; absent field fails open to 
         clearTimeout,
     });
     const hidden = await mountClient({ ...baseExtra(), __BILI__: { origin: "http://127.0.0.1:8787", contextTab: false } });
-    // #4254: the shell.overlay availability pill is NOT user-hidable — it rides along
-    // even when the Context tab is hidden (it is an error surface, not a preference).
+    // #4254/#5701: the shell.overlay pill's REGISTRATION is NOT user-hidable — it rides
+    // along even when the Context tab is hidden (it is an error surface, not a
+    // preference). #5701 makes the rendered banner dismissible via ✕ until the failing
+    // set changes; the slot itself stays registered either way.
     assert.deepEqual(hidden.slotsOrder, ["settings.section", "plugins.bundle.config", "shell.overlay"]);
     assert.equal(hidden.optionsBySlot.size, 3);
     assert.ok(!hidden.optionsBySlot.has("conversation.view"), "hidden tab registers nothing");
@@ -2185,6 +2239,88 @@ test("#4254: shell.overlay upstream-unavailable pill polls /__bili/upstreams, re
     g.runCleanups();
 });
 
+test("#5701: shell.overlay upstream pill — softened chrome; ✕ dismisses until the failing set changes", async () => {
+    const ORIGIN = "http://127.0.0.1:8787";
+    const intervals: Array<{ id: number; delay: number; fn: () => void }> = [];
+    let nextId = 1;
+    const fakeSetInterval = ((fn: () => void, delay?: number): unknown => {
+        const id = nextId++;
+        intervals.push({ id, delay: delay ?? 0, fn });
+        return id;
+    }) as unknown as typeof setInterval;
+    const fakeClearInterval = ((id: unknown): void => {
+        const i = intervals.findIndex((p) => p.id === id);
+        if (i >= 0) intervals.splice(i, 1);
+    }) as unknown as typeof clearInterval;
+    const textOf = (node: unknown): string => {
+        const out: string[] = [];
+        collectText(node, out);
+        return out.join(" ");
+    };
+    let served: unknown = [{ host: "127.0.0.1:7864", kind: "connect-refused", code: "ECONNREFUSED", count: 9, circuit: { state: "open", nextProbeInMs: 60000 } }];
+    const m = await mountClient({
+        __BILI__: { origin: ORIGIN },
+        fetch: async (url: string) => {
+            const u = String(url);
+            if (u.endsWith("/bili/origin")) return { ok: true, json: async () => ({ origin: ORIGIN }) };
+            if (u.endsWith("/__bili/upstreams")) return { ok: true, json: async () => ({ upstreams: served }) };
+            throw new Error(`unexpected fetch: ${u}`);
+        },
+        setTimeout,
+        clearTimeout,
+        setInterval: fakeSetInterval,
+        clearInterval: fakeClearInterval,
+    }, "shell.overlay");
+    m.resetHooks();
+    m.component();
+    await tick();
+    const tree = m.component() as ElementNode;
+    assert.ok(textOf(tree).includes("127.0.0.1:7864"), "banner renders before dismissal");
+    // The old hard-saturation chrome is gone (#5701): softer border/background,
+    // larger radius and padding, a subtle shadow — text color stays inherited.
+    assert.ok(tree.props !== null, "banner root carries props");
+    const st = tree.props.style as Record<string, unknown>;
+    assert.equal(st.borderRadius, 10, "radius raised to 10px");
+    assert.equal(st.padding, "10px 14px", "padding per #5701");
+    assert.ok(String(st.border).includes("rgba(217,63,11,0.35)"), "border saturation lowered from 0.5");
+    assert.ok(String(st.background).includes("rgba(217,63,11,0.08)"), "background saturation lowered from 0.1");
+    assert.ok(st.boxShadow !== undefined, "subtle shadow present");
+    // The overlay slot floats above host chrome: the banner body must stay
+    // click-through so it never blocks the controls underneath it.
+    assert.equal(st.pointerEvents, "none", "banner body is click-through (overlap report #5701)");
+    // #5701 positioning: the shell.overlay layer is position:absolute;inset:0 with no
+    // layout, so an in-flow child lands at the layer's (0,0) — top-left, over the
+    // sidebar. The banner pins itself fixed and top-center (mirroring the host Toast)
+    // so it clears the sidebar chrome without a host-side slot move.
+    assert.equal(st.position, "fixed", "banner positions itself fixed, not in-flow at the slot's (0,0)");
+    assert.equal(st.top, 40, "top offset mirrors the host Toast");
+    assert.equal(st.left, "50%", "horizontally centered");
+    assert.equal(st.transform, "translateX(-50%)", "centered via translateX(-50%)");
+    // ✕ dismisses ...
+    const btn = findButton(tree);
+    assert.ok(btn !== undefined, "the dismiss control exists");
+    assert.ok(btn.props !== null, "dismiss control carries props");
+    const bst = btn.props.style as Record<string, unknown>;
+    assert.equal(bst.pointerEvents, "auto", "the ✕ button re-enables its own pointer events");
+    (btn.props.onClick as () => void)();
+    assert.equal(m.component(), null, "...the identical failing set renders null");
+    // ...and count/ETA churn of that same set never re-shows it.
+    served = [{ host: "127.0.0.1:7864", kind: "connect-refused", code: "ECONNREFUSED", count: 10, circuit: { state: "open", nextProbeInMs: 30000 } }];
+    intervals[0].fn();
+    await tick();
+    assert.equal(m.component(), null, "count/ETA churn of the dismissed set stays hidden");
+    // A CHANGED failing set re-surfaces the banner.
+    served = [
+        { host: "127.0.0.1:7864", kind: "connect-refused", code: "ECONNREFUSED", count: 10, circuit: null },
+        { host: "10.0.0.5:9000", kind: "connect-timeout", count: 1, circuit: null },
+    ];
+    intervals[0].fn();
+    await tick();
+    const t2 = textOf(m.component());
+    assert.ok(t2.includes("10.0.0.5:9000") && t2.includes("2 个上游不可用"), "changed failing set re-opens the banner");
+    m.runCleanups();
+    assert.deepEqual(intervals, [], "unmount cancels the poll loop");
+});
 
 // #4406: the Context tab is a read-only report face, yet the host renders its
 // whole composer stack (input bar + todo/goal/queue docks) under EVERY

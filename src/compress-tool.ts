@@ -56,13 +56,15 @@ import {
     buildCompressHybridSystemPrompt,
     defaultPrompts,
     WHEN_NOT_TO_COMPRESS,
+    renderNudgeText,
     ACP_TOOL_NAMES,
     COMPRESS_TOOL_NAME,
 } from "acp-kernel";
-import type { CompressPromptSections, Prompts, SectionOverride, ToolPrompts } from "acp-kernel";
+import type { CompressPromptSections, NudgeDecision, NudgePromptSections, Prompts, RenderedNudge, SectionOverride, ToolPrompts } from "acp-kernel";
 import { log as loggerLog } from "./logger.js";
 import { maxShrinkPerCompress } from "./fetch-util.js";
 import { EXTERNAL_SUMMARY_NOTE } from "./external-summary-surface.js";
+import { tryBareContentWrap } from "./plugin-compress-salvage.js";
 
 export {
     COMPRESS_TOOL_NAME,
@@ -606,6 +608,25 @@ function decodeDoubleEscapedContent(input: unknown): Record<string, unknown> | u
     return { ...input, content: decoded };
 }
 
+// #6071: rejected line-form entries were logged without their payload, so an
+// unrecognized separator seen in the field had to be guessed from the model's
+// next retry. A bounded preview of the offending content (a bare string or
+// the string entries of a content array) pins the exact shape on first sight.
+// Server log only — never echoed into the model-facing receipt (#1454).
+function rejectedContentPreview(normalized: unknown): string | undefined {
+    const pieces: string[] = [];
+    if (typeof normalized === "string") pieces.push(normalized);
+    else if (isPlainObject(normalized)) {
+        const content = normalized["content"];
+        if (typeof content === "string") pieces.push(content);
+        else if (Array.isArray(content)) {
+            for (const item of content) if (typeof item === "string") pieces.push(item);
+        }
+    }
+    if (pieces.length === 0) return undefined;
+    return JSON.stringify(pieces.map((p) => p.slice(0, 150)).join(" // ").slice(0, 300));
+}
+
 // #5161: options.quiet suppresses every diagnostic log of this parse. The
 // internal #2749 scan (visibleSummaryStubs) re-parses ALL visible past compress
 // calls on every fold, and in external-summary mode a summary-less entry is
@@ -616,21 +637,47 @@ export function parseCompressInput(input: unknown, callId?: string, options: { q
     const normalized = normalizeCompressInput(input);
     let parsed = parseCompressArgs(normalized, { callId });
     const note = (message: string): void => { if (!options.quiet) loggerLog("warn", message); };
-    // #3780: retry the double-escaped line form once. Adopt the result only if
-    // it parses strictly MORE ranges than the undecoded attempt — a no-real-
-    // newline string always yields zero ranges undecoded, so this can never
-    // degrade a working parse. #1494 precedent: host-side pre-normalization of
-    // compress-arg drift before the kernel. The ultimate shared home for this
-    // decode is the kernel's parseLineEntry (kernel/src/parse-compress-input.ts);
-    // it stays there pending a kernel change — this salvage covers every lane now.
-    if (!parsed.diagnostics.ok && parsed.diagnostics.kind !== "ok") {
+    // #3780: retry the double-escaped line form once. The decode applies to a
+    // no-real-newline string carrying a literal backslash-n. Pre-#7821 such a
+    // string ALWAYS yielded zero ranges undecoded (missing summary), so the
+    // salvage gated on a failed parse and adopted on strictly MORE ranges.
+    // #7821's one-line acceptance (text after the refs IS the summary) broke
+    // that invariant: the undecoded double-escaped string now "parses" with
+    // the literal backslash-n glued into the summary, so the gate must also
+    // fire on a SUCCESSFUL parse of that shape, and adoption must accept the
+    // same range count — the decoded parse carries the real header/summary
+    // split, the undecoded one cannot. #1494 precedent: host-side
+    // pre-normalization of compress-arg drift before the kernel. The ultimate
+    // shared home for this decode is the kernel's parseLineEntry
+    // (kernel/src/parse-compress-input.ts); it stays there pending a kernel
+    // change — this salvage covers every lane now.
+    const content0 = isPlainObject(normalized) ? normalized["content"] : undefined;
+    const doubleEscapedShape = typeof content0 === "string" && !content0.includes("\n") && content0.includes("\\n");
+    if ((!parsed.diagnostics.ok && parsed.diagnostics.kind !== "ok") || (doubleEscapedShape && parsed.diagnostics.kind === "ok")) {
         const decoded = decodeDoubleEscapedContent(normalized);
         if (decoded !== undefined) {
             const retry = parseCompressArgs(decoded, { callId });
-            if (retry.ranges.length > parsed.ranges.length) {
+            const adopt = retry.ranges.length > parsed.ranges.length
+                || (doubleEscapedShape && retry.ranges.length === parsed.ranges.length && retry.ranges.length > 0);
+            if (adopt) {
                 note(`[acp-compress-input] double-escape salvage: recovered ${retry.ranges.length} range(s) after decoding literal backslash-n separators once (kind was ${parsed.diagnostics.kind}) (#3780)`);
                 parsed = retry;
             }
+        }
+    }
+    // #4889: bad shape A (#2580/#2579) reaching lanes without the plugin relay's
+    // wire rewrite — `{"content": <bare line-form text>` with no opening quote.
+    // The kernel ladder recovers nothing here (its truncated-entry salvage
+    // requires the literal `"content": [`), so wrap the bare value as a JSON
+    // string and re-parse; adopt only if strictly more ranges, same discipline
+    // as #3780 — a payload that parses today is never touched. Regex/candidates
+    // shared with the plugin-lane rewrite (plugin-compress-salvage.ts); the
+    // ultimate home for this step is the kernel's parse path pending a change.
+    if (!parsed.diagnostics.ok && parsed.diagnostics.kind !== "ok" && typeof normalized === "string") {
+        const wrapped = tryBareContentWrap(normalized, callId);
+        if (wrapped !== undefined && wrapped.parsed.ranges.length > parsed.ranges.length) {
+            loggerLog("warn", `[acp-compress-input] bare-content salvage: recovered ${wrapped.parsed.ranges.length} range(s) by wrapping the unquoted content value as a JSON string (kind was ${parsed.diagnostics.kind}) (#4889)`);
+            parsed = wrapped.parsed;
         }
     }
     if (parsed.diagnostics.quoteSalvage === true) {
@@ -642,7 +689,8 @@ export function parseCompressInput(input: unknown, callId?: string, options: { q
         note(`[acp-compress-input] flat-summary salvage: recovered ${parsed.ranges.length} range(s); summary text arrived in content alongside top-level refs`);
     }
     if (!parsed.diagnostics.ok && parsed.diagnostics.kind !== "ok") {
-        note(`[acp-compress-input] rejected: kind=${parsed.diagnostics.kind} invalidItems=${parsed.diagnostics.invalidItems}${parsed.diagnostics.keys ? ` keys=[${parsed.diagnostics.keys.join(",")}]` : ""}${parsed.diagnostics.length !== undefined ? ` len=${parsed.diagnostics.length}` : ""}${parsed.diagnostics.invalidReasons && parsed.diagnostics.invalidReasons.length > 0 ? ` reasons=[${parsed.diagnostics.invalidReasons.join(" | ")}]` : ""}`);
+        const preview = rejectedContentPreview(normalized);
+        note(`[acp-compress-input] rejected: kind=${parsed.diagnostics.kind} invalidItems=${parsed.diagnostics.invalidItems}${parsed.diagnostics.keys ? ` keys=[${parsed.diagnostics.keys.join(",")}]` : ""}${parsed.diagnostics.length !== undefined ? ` len=${parsed.diagnostics.length}` : ""}${preview !== undefined ? ` preview=${preview}` : ""}${parsed.diagnostics.invalidReasons && parsed.diagnostics.invalidReasons.length > 0 ? ` reasons=[${parsed.diagnostics.invalidReasons.join(" | ")}]` : ""}`);
     } else if (parsed.diagnostics.invalidItems > 0 || parsed.diagnostics.kind === "truncated") {
         // #1494: partial drop — at least one range survived, so the old
         // condition above never fired and the rejection was invisible on both
@@ -766,7 +814,7 @@ export function withFirstSightDrain(text: string, reason: string | undefined, ex
 // chain carriers and panel wrappers. Kept exported here for compatibility
 // with existing importers.
 export { MARKER_INTEGRITY_NOTE, MARKER_SILENCE_CLAUSE } from "./marker/anchors.js";
-import { MARKER_INTEGRITY_NOTE, MARKER_SILENCE_CLAUSE } from "./marker/anchors.js";
+import { MARKER_INTEGRITY_NOTE, MARKER_SILENCE_CLAUSE, NUDGE_STANDING_REMINDER } from "./marker/anchors.js";
 
 /** Append the marker-integrity rule to a nudge or system-prompt text.
  *  The anti-forgery segment is unconditional (unlike withStagedCompressGuidance):
@@ -801,4 +849,32 @@ const SUMMARY_BUDGET_NOTE =
  *  budget rule cannot apply (#4460). */
 export function withSummaryBudgetNote(text: string, external: boolean): string {
     return text + (external ? EXTERNAL_SUMMARY_NOTE : SUMMARY_BUDGET_NOTE);
+}
+
+/** Append only host notes absent from the emitted standing text. The short
+ *  reminder is guidance, not proof that echoed user content may be deleted. */
+export function withNudgeNotes(text: string, standingText: string, external: boolean, visibilityMarkers = true): string {
+    const budgetNote = external ? EXTERNAL_SUMMARY_NOTE : SUMMARY_BUDGET_NOTE;
+    const budgeted = standingText.includes(budgetNote) ? text : text + budgetNote;
+    const markerCovered = standingText.includes(MARKER_INTEGRITY_NOTE)
+        && (!visibilityMarkers || standingText.includes(MARKER_SILENCE_CLAUSE));
+    return markerCovered ? budgeted + NUDGE_STANDING_REMINDER : withMarkerIntegrityNote(budgeted, visibilityMarkers);
+}
+
+/** Reuse only complete rules present in the host's actual outbound standing
+ *  text. Missing, disabled, or differently worded pack sections keep the kernel
+ *  fallback intact. Supply renderer inputs rather than trimming its output, so
+ *  ranges, tier guidance, custom sections, and protocol advice stay kernel-owned. */
+export function renderHostNudgeText(
+    decision: NudgeDecision,
+    standingText: string,
+    prompts: Prompts = defaultPrompts,
+    sections?: NudgePromptSections,
+    protocol?: Parameters<typeof renderNudgeText>[3],
+): RenderedNudge {
+    const nudgePrompts = { ...prompts };
+    for (const key of ["compressPhilosophy", "howToCompressRules"] as const) {
+        if (prompts[key].trim() && standingText.includes(prompts[key])) nudgePrompts[key] = "";
+    }
+    return renderNudgeText(decision, nudgePrompts, sections, protocol);
 }

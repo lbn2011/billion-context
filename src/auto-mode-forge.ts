@@ -116,7 +116,7 @@ const TRANSCRIPT_CLOSE = "</transcript>";
  *  the safe direction (see the Detection block above). */
 const MIN_TRANSCRIPT_SPAN = 512;
 
-function messageTextOf(m: { role?: string; content?: unknown }): string {
+function messageTextOf(m: { role?: string; content?: unknown }, skipToolResults: boolean): string {
     const c = m.content;
     if (typeof c === "string") return c;
     if (!Array.isArray(c)) return "";
@@ -124,6 +124,7 @@ function messageTextOf(m: { role?: string; content?: unknown }): string {
     for (const b of c) {
         if (b === null || typeof b !== "object") continue;
         const rec = b as Record<string, unknown>;
+        if (skipToolResults && rec.type === "tool_result") continue;
         if (typeof rec.text === "string") out += rec.text;
         // tool_result blocks carry their payload under `content`
         if (rec.content !== undefined) {
@@ -142,7 +143,7 @@ function messageTextOf(m: { role?: string; content?: unknown }): string {
 
 export function requestText(parsed: AnthropicRequestBody): string {
     const parts: string[] = [extractSystem(parsed.system)];
-    for (const m of parsed.messages ?? []) parts.push(messageTextOf(m));
+    for (const m of parsed.messages ?? []) parts.push(messageTextOf(m, false));
     if (parsed.tools !== undefined) parts.push(JSON.stringify(parsed.tools));
     return parts.join("\n");
 }
@@ -185,6 +186,14 @@ function maxTranscriptSpan(text: string): number {
     return best;
 }
 
+/** Classifier evidence is authored system/user frame text only (#4003).
+ *  Reuse the strict frame extractor so tool-result and assistant echoes cannot
+ *  decide the forged response flavor either. */
+function classifierScanText(parsed: AnthropicRequestBody): { scan: string; user: string } {
+    const user = (parsed.messages ?? []).map(frameTextOf).join("\n");
+    return { scan: extractSystem(parsed.system) + "\n" + user, user };
+}
+
 /** True for BOTH stages and BOTH flavors — see the module header's Detection
  *  block for why each gate exists. Order matters: the substantial wrapper is
  *  checked FIRST because it is the load-bearing structural signal (every stage,
@@ -213,9 +222,9 @@ export function classifierForgeVariant(parsed: AnthropicRequestBody): "severity"
     const stops = Array.isArray(parsed.stop_sequences) ? parsed.stop_sequences : [];
     if (stops.includes("</severity>")) return "severity";
     if (stops.includes("</block>")) return "block";
-    const text = requestText(parsed);
-    const sev = SEVERITY_FLAVOR_MARKERS.some((m) => text.includes(m));
-    const blk = BLOCK_FLAVOR_MARKERS.some((m) => text.includes(m));
+    const { scan } = classifierScanText(parsed);
+    const sev = SEVERITY_FLAVOR_MARKERS.some((m) => scan.includes(m));
+    const blk = BLOCK_FLAVOR_MARKERS.some((m) => scan.includes(m));
     if (sev && !blk) return "severity";
     if (blk && !sev) return "block";
     return null;
@@ -253,7 +262,7 @@ export function estimateCjkTokens(text: string): number {
 export function summarizeAction(parsed: AnthropicRequestBody): string {
     const msgs = parsed.messages ?? [];
     for (let i = msgs.length - 1; i >= 0; i--) {
-        const t = messageTextOf(msgs[i]!).trim();
+        const t = messageTextOf(msgs[i]!, false).trim();
         if (!t) continue;
         const tail = safeSuffix(t, 320).replace(/\s+/g, " ");
         return tail.length > 240 ? "…" + tail.slice(tail.length - 240) : tail;

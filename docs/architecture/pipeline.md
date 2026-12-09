@@ -1,13 +1,13 @@
 # Module: request pipeline (`src/server` + `src/loop`)
 
-> Part of the [architecture hub](../architecture.md) · 中文: [pipeline.zh-CN.md](./pipeline.zh-CN.md) · as of 2026-11-10, master
+> Part of the [architecture hub](../architecture.md) · 中文: [pipeline.zh-CN.md](./pipeline.zh-CN.md) · as of 2026-11-15, candidate
 
 ![Request pipeline module](./assets/pipeline.en.svg)
 (bitmap fallback: [pipeline.en.png](./assets/pipeline.en.png))
 
 ## Responsibility
 
-Every model-traffic request that reaches the proxy passes through this module: inbound bytes are stripped and triaged, converted to the host-agnostic core form, sent through the kernel's fold decision, re-serialized to the client's wire, and streamed back with response-side rewrites. Admin traffic (`/__bili/*`, `/__acp/*`) is triaged out up front and goes to the [webui module](./webui.md).
+Every model-traffic request that reaches the proxy passes through this module: inbound bytes are stripped and triaged, converted to the host-agnostic core form, sent through the kernel's fold decision, re-serialized to the client's wire, and returned as a stream or JSON response after rewriting. Admin traffic (`/__bili/*`, `/__acp/*`) is triaged out up front and goes to the [webui module](./webui.md).
 
 ## Principles
 
@@ -19,15 +19,21 @@ Every model-traffic request that reaches the proxy passes through this module: i
 
 **Inbound.** The marker strip (`src/marker/`) is an ordered pipeline that recognizes and removes ACP render tags, per wire. `handle.ts` triages the route, detects the wire, and hands off to the matching `prepare-*`.
 
-**Prepare (per-wire).** `prepare-anthropic` / `prepare-openai` / `prepare-responses` / `prepare-google` convert the request to canonical cores (in-flight envelope fields such as host msgids are stripped here — see [identity](./identity.md)), run the fold→rebuild→injection sequence, and place the system message and the nudge where that wire requires it.
+**Prepare (per-wire).** `prepare-anthropic` / `prepare-openai` / `prepare-responses` / `prepare-google` convert the request to canonical cores (in-flight envelope fields such as host msgids are stripped here — see [identity](./identity.md)), run the fold→rebuild→injection sequence, and place the system message and the nudge where that wire requires it. Before that handoff, `handle.ts` parses `x-bili-msg-provenance` once and applies the id-keyed raw `source.kind` map to durable-message classification; the same entries join the transient `pluginMessages` snapshot only when that snapshot is accepted.
+
+**Codex Responses replay.** On non-plugin Codex HTTP and WebSocket requests, `src/codex-ws-replay.ts` conservatively normalizes recognized assistant and empty encrypted-reasoning envelopes at egress, including internal loop rebuilds. The WS continuation comparison uses the same equivalence. Reasoning ingress identities, encrypted content, summaries, substantive content, unknown shapes, other clients, and plugin traffic retain their original handling.
 
 **Kernel.** The canonical cores plus the session's `CompressionState` go to acp-kernel; the decision and its artifacts come back — see the [kernel module](./kernel.md).
 
 **Unified loop (`src/loop`).** A protocol-neutral core with four wire adapters performs tool adjudication and the prose tag-echo filter (`tag-echo-filter.ts` — prose only, arguments untouched). This is where the two compression modes keep the same code path (KDD #7): plugin mode suppresses tool + nudge injection because the agent owns compression; proxy mode emits the `acp_summary` carrier, re-voiced as a user message so strict backends keep a stable prefix.
 
+**Google non-streaming tool calls.** For a single `generateContent` candidate containing only proxy-owned calls, `src/compress-loop-google.ts` executes the tools under the session lock. It releases the lock before sending the model’s signed parts and a user turn with matching `functionResponse` parts back to Google. Search can therefore lead to decompression and a final model answer in one client request. A mixed turn returns the client’s tools for execution. At the round limit, a tool receipt alone produces an error.
+
 **Egress.** `stream-*` rewrites the upstream SSE per wire (chunk framing, cache-control breakpoints #1637, `wire-body` trailing-user-turn append). On the request side, a user-registerable `egressTransforms[]` pipeline (`src/egress-transforms.ts`, #6003) runs ESM plugins over every outbound model-request body after session processing and before re-sign/v1Wrap — fail-open per plugin, hot-reloadable via `/__bili/config/reload`, an exact no-op when unconfigured. Protocol headers (pf-*/envelope) never leave the proxy — the upstream hop-header list strips them.
 
 **Gates & recovery.** `preflight.ts` (hold grace, dead-end cooldown), `reasoning-guard` (signed payloads are never fold inputs), `request-body-budget` (receive/decode/send byte caps, availability over performance #3128), `content-encoding` (decompression-bomb guard, 413). Error shapes: `stream-error` (minimal SSE error + finish), `fake-completion` (opt-in retry hint), `degenerate-turn` / `degenerate-retry`, and `exit-matrix` (wire-exit × concerns, #588).
+
+**Explicit content rejection.** HTTP 400 with error code `content-blocked` or type `agent_router_content_blocked` stops generic replay, cache-key probes, thinking removal and overflow recovery. Recovery loops forward the rejection instead of an empty successful completion, after settling the original attempt's reported usage. Anthropic EOF retains partial usage without claiming completion. Native error frames retain diagnostics and available request IDs from the body or `x-request-id` / `request-id` headers. Responses maps the identity to `error.code`; Google uses 400 / `INVALID_ARGUMENT`. Existing explicit `streamErrorShape="completion"` compatibility rendering remains. Unknown 400, genuine schema/cache/context errors and transient failures keep their recovery paths. `WC-026` records the observed envelope; its fake scripts a verdict without inventing a content policy.
 
 ## Key entries
 

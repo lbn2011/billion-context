@@ -68,6 +68,7 @@ export function defaultConfig(
     absorb: overrides.absorb
       ? { ...base.absorb, ...overrides.absorb }
       : base.absorb,
+    crush: overrides.crush ? { ...base.crush, ...overrides.crush } : base.crush,
     ccr: overrides.ccr ? { ...base.ccr, ...overrides.ccr } : base.ccr,
   };
 }
@@ -181,6 +182,23 @@ export function validateConfig(config: Config): string[] {
         config.rules.maxRuleChars < 1)
     ) {
       errors.push("rules.maxRuleChars must be >= 1");
+    }
+  }
+  if (config.ccr) {
+    if (config.ccr.enabled && !config.ccr.toolName) {
+      errors.push("ccr.toolName must be a non-empty string when enabled");
+    }
+    if (
+      !Number.isFinite(config.ccr.minToolTokens) ||
+      config.ccr.minToolTokens < 0
+    ) {
+      errors.push("ccr.minToolTokens must be >= 0");
+    }
+    if (
+      !Number.isFinite(config.ccr.maxHeadChars) ||
+      config.ccr.maxHeadChars < 0
+    ) {
+      errors.push("ccr.maxHeadChars must be >= 0");
     }
   }
   if (config.ccr) {

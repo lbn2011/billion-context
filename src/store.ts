@@ -19,8 +19,9 @@ import { stateDir } from "./paths.js";
 import { getStore } from "./persist.js";
 import type { CompressSettings } from "./config.js";
 import { ccrRetrievalTtlMs as knobCcrRetrievalTtlMs } from "./knobs.js";
-import type { PendingRetrieval, Session } from "./session.js";
+import { blockContentSnapshot, historicalBlockCitations, mayHaveHistoricalCitations, type PendingRetrieval, type Session } from "./session.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
+import { findArchivedRef } from "./history-generations.js";
 
 export type CcrSettings = NonNullable<CompressSettings["ccr"]>;
 
@@ -58,23 +59,27 @@ export function ccrEnabled(session: Session | undefined): boolean {
     return effectiveCcr(session)?.enabled === true;
 }
 
-// #3400: per-request stamp of the acp_read_original_image TOOL registration gate.
-// The rescale PASS itself runs on every lane (governed by the BILI_IMAGE_RESCALE
-// knob); only the manifest registration and the annotation's invocation entry
-// follow this stamp — codex/plugin lanes get size-only notes.
+// #3400: the acp_read_original_image TOOL registration gate. The rescale PASS
+// itself runs on every lane (governed by the BILI_IMAGE_RESCALE knob); only the
+// manifest registration and the annotation's invocation entry follow this stamp —
+// codex/plugin lanes get size-only notes.
 const EFFECTIVE_IMAGE_RESCALE_KEY = "effectiveImageRescale";
 
-/** Stamp whether acp_read_original_image may be registered for this session's
- *  lane (per-request; mirrors the storeEffectiveCcr site). */
+/** Decide whether acp_read_original_image is registered for this session — ONCE,
+ *  on the first request — and pin it for the session's life (#4789). Tool
+ *  definitions render ahead of system + messages, so a mid-session flip of this
+ *  flag re-prices the whole prefix cache; the first request's decision is
+ *  authoritative and no later request may change it (a mid-session feature toggle
+ *  used to rewrite it per request and drop/re-add the tool). Stored in
+ *  session.metadata on purpose: the pin must survive LRU eviction+reload and the
+ *  post-save lazy swap. Shape note (#4789): a decided-not-armed session now stores
+ *  an explicit `false` (previously omitted); storage-render goldens regenerated. */
 export function storeEffectiveImageRescale(session: Session, armed: boolean | undefined): void {
-    // Absent == not armed (imageRescaleToolArmed reads === true). Writing only the
-    // armed state keeps non-armed lanes' metadata byte-identical to pre-#3400
-    // (storage-render digests pin that shape).
-    if (armed === true) session.metadata[EFFECTIVE_IMAGE_RESCALE_KEY] = true;
-    else delete session.metadata[EFFECTIVE_IMAGE_RESCALE_KEY];
+    if (EFFECTIVE_IMAGE_RESCALE_KEY in session.metadata) return;
+    session.metadata[EFFECTIVE_IMAGE_RESCALE_KEY] = armed === true;
 }
 
-/** Read back the #3400 tool-registration stamp. */
+/** Read back the #3400 tool-registration stamp (pinned per session, #4789). */
 export function imageRescaleToolArmed(session: Session | undefined): boolean {
     return session?.metadata[EFFECTIVE_IMAGE_RESCALE_KEY] === true;
 }
@@ -189,6 +194,42 @@ export function cloneStoreForRefs(store: MessageContentStore, refs: Iterable<str
     return Object.keys(byRef).length > 0 ? { version: 1, byHash, byRef } : null;
 }
 
+/** A bare CCR ref has no block to narrow its meaning. Check every frozen
+ *  block that contains that label on pre-fix sessions, on explicit lookup
+ *  only. A vacant number can still have a unique archived owner. */
+function resolveStoredCitation(session: Session, requested: string): { ref: string; raw?: string } | { error: string } {
+    const { byRaw, byRef } = session.state.messageRefs;
+    if (requested.startsWith("current:")) {
+        const ref = requested.slice("current:".length).trim();
+        const raw = byRef[ref];
+        return /^m\d+$/.test(ref) && raw && byRaw[raw] === ref ? { ref, raw } : { error: "no current message owns " + requested };
+    }
+    const current = byRef[requested];
+    if (!mayHaveHistoricalCitations(session) || !/^m\d+$/.test(requested)) return { ref: requested, raw: current };
+
+    let owner = current;
+    const tagEnd = "\x3e" + requested + "\x3c/acp\x3e\n";
+    for (const block of session.state.blocks) {
+        const view = blockContentSnapshot(session.blockContents, block)?.full;
+        if (!view?.text.includes(tagEnd)) continue;
+        const citations = historicalBlockCitations(session, block, view, true);
+        if (!citations) return { error: "the original owner of " + requested + " in " + block.blockId + " cannot be verified. Open the full block or use current: with a verified current number." };
+        for (const c of citations) {
+            if (c.ref !== requested) continue;
+            if (owner !== undefined && owner !== c.raw) {
+                const choices = [owner, c.raw].flatMap(raw => {
+                    const ref = byRaw[raw];
+                    return ref && /^m\d+$/.test(ref) && byRef[ref] === raw ? ["current:" + ref] : [];
+                });
+                return { error: requested + " has different historical and current owners. Open " + block.blockId + " to identify the original, then choose a current number" + (choices.length ? " (" + choices.join(", ") + ")" : "") + "." };
+            }
+            owner = c.raw;
+        }
+    }
+    const live = owner !== undefined ? byRaw[owner] : undefined;
+    return { ref: live && byRef[live] === owner ? live : requested, raw: owner };
+}
+
 /** Execute a retrieve-tool call against the kernel store: resolve the ref,
  *  count hit/miss, and return the framed original IN THE TOOL RESULT ITSELF
  *  (GHSA jc6g v2: untrusted data rides back at the trust tier it came from,
@@ -199,12 +240,24 @@ export function cloneStoreForRefs(store: MessageContentStore, refs: Iterable<str
 export function executeRetrieve(args: Record<string, unknown>, session: Session): ProxyToolResult {
     session.stats.retrieveCalls = (session.stats.retrieveCalls ?? 0) + 1;
     const rawRef = args.ref;
-    const ref = typeof rawRef === "string" ? rawRef.trim() : "";
-    if (!ref) {
+    const requested = typeof rawRef === "string" ? rawRef.trim() : "";
+    if (!requested) {
         session.stats.retrieveMisses = (session.stats.retrieveMisses ?? 0) + 1;
         return toolFail(`[${retrieveToolName(session)} FAILED: ref (an mNNNNN id) is required]`);
     }
-    const result = applyRetrieve({ store: contentStoreOf(session), ref, exportDir: retrievalExportDir() });
+    const citation = resolveStoredCitation(session, requested);
+    if ("error" in citation) {
+        session.stats.retrieveMisses = (session.stats.retrieveMisses ?? 0) + 1;
+        return toolFail("[" + retrieveToolName(session) + " FAILED: " + citation.error + "]");
+    }
+    const { ref, raw } = citation;
+    const store = contentStoreOf(session);
+    const entry = store.byRef[ref];
+    if (raw !== undefined && entry && entry.rawId !== raw) {
+        session.stats.retrieveMisses = (session.stats.retrieveMisses ?? 0) + 1;
+        return toolFail("[" + retrieveToolName(session) + " FAILED: stored content for " + ref + " belongs to a different message. Open the whole block for its original text.]");
+    }
+    const result = applyRetrieve({ store, ref, exportDir: retrievalExportDir() });
     if (!result.ok) {
         session.stats.retrieveMisses = (session.stats.retrieveMisses ?? 0) + 1;
         loggerLog("info", `[ccr] retrieve ${ref}: miss (${result.reason})`);
@@ -223,7 +276,9 @@ export function executeRetrieve(args: Record<string, unknown>, session: Session)
     // returns, so it counts as delivered now — nothing left to queue.
     session.stats.retrieveDelivered = (session.stats.retrieveDelivered ?? 0) + 1;
     loggerLog("info", `[ccr] retrieve ${ref} (${result.entry.tokens} tok, ${result.entry.chars} chars${result.export ? `, exported ${result.export.path}` : ""})`);
-    return toolOk(result.toolResultText);
+    const receipt = toolOk(result.toolResultText);
+    if (result.export && ref !== requested) receipt.retrievalRef = ref;
+    return receipt;
 }
 
 /** Host side of the kernel RetrievalExport effect: exports land under
@@ -421,7 +476,7 @@ export function drainPendingRetrievals(session: Session): CoreMessage[] {
 // distinct ref across a long session. Map insertion order gives FIFO trim.
 const RETRIEVE_COUNT_CAP = 512;
 
-export function recordRetrieveHit(session: Session, ref: string): void {
+function recordRetrieveHit(session: Session, ref: string): void {
     const counts = session.retrieveCountsByRef ?? new Map<string, number>();
     counts.set(ref, (counts.get(ref) ?? 0) + 1);
     while (counts.size > RETRIEVE_COUNT_CAP) {

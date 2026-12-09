@@ -19,14 +19,24 @@
 // backstop against compression starvation — over-limit tier-1 arms DO route
 // through the decision, by design).
 
-import type { CompressibleRange } from "acp-kernel";
+import { orderedRefPair, type CompressibleRange } from "acp-kernel";
 
-/** Output budget for the decision call. Matches the SIDE_REQUEST_MAX_TOKENS=200
- *  system (title-gen side requests use the same ceiling class). */
-export const DEFAULT_DECIDE_MAX_TOKENS = 200;
+/** Output budget for the decision call. #5030: default raised 200 → 1024 —
+ *  hybrid-thinking models (glm-5.3 via z.ai) spend their hidden reasoning
+ *  BEFORE the visible answer within the same output budget; at 200 the
+ *  budget is exhausted by reasoning and message.content comes back empty
+ *  (finish_reason "length", reasoning_tokens 140–199), which parseDecision
+ *  reads as a hard "empty response" failure feeding the ladder. 1024 leaves
+ *  room for short reasoning plus the one-line JSON verdict while staying a
+ *  tiny fraction of a normal output budget. */
+export const DEFAULT_DECIDE_MAX_TOKENS = 1024;
 /** Idle timeout for the decision call. Cache-hit input + ~50 output tokens
- *  normally lands in 1–3 s; 15 s bounds the worst case before we veto. */
-export const DECIDE_TIMEOUT_MS = 15_000;
+ *  normally lands in 1–3 s; 15 s bounds the worst case before we veto.
+ *  #5030: the wire call consumes DecideConfig.timeoutMs when provided (the
+ *  three-level cascade can raise it for providers whose full-context side
+ *  calls routinely prefill >15 s — measured 25–60 s at 200–450k cached
+ *  tokens); this constant is the default and the fallback. */
+const DEFAULT_DECIDE_TIMEOUT_MS = 15_000;
 /** Consecutive hard failures before the next arm falls back to the advisory
  *  nudge once and resets the counter. */
 export const DECIDE_FALLBACK_THRESHOLD = 3;
@@ -38,9 +48,17 @@ const TOPIC_MAX_CHARS = 80;
 
 /** Presence = enabled. Resolved by runPrepare from the three-level compress
  *  cascade (global → provider → model); undefined means the feature is off
- *  and the prepare* paths take the byte-identical legacy branch. */
+ *  and the prepare* paths take the byte-identical legacy branch.
+ *  #5030: timeoutMs overrides the 15 s default for the side call — set it
+ *  when the provider's full-context prefill routinely exceeds the default
+ *  (the side call rides the cached prefix, but cache-hit time still scales
+ *  with absolute context size on several providers). reasoning selects the
+ *  policy for host-stamped reasoning knobs on the side call (see
+ *  stripDecisionReasoningFields). */
 export interface DecideConfig {
     maxTokens: number;
+    timeoutMs?: number;
+    reasoning?: NudgeDecisionReasoning;
 }
 
 export type DecisionOutcome =
@@ -53,15 +71,20 @@ function formatK(n: number): string {
     return `${n}`;
 }
 
-/** The neutral question appended as the trailing user message of the decision
+/** The neutral question appended at the end of the decision
  *  call. Host-owned wording (the kernel owns the ADVISORY nudge text; this is
  *  a different artifact). Deliberately non-imperative: the whole point of the
  *  feature is that the model gets a real veto instead of an instruction with
  *  a checklist attached. */
 export function buildDecisionPrompt(ranges: CompressibleRange[]): string {
-    const spans = ranges.slice(0, SPANS_SHOWN).map(
-        (r) => `  ${r.startRef}\u2013${r.endRef}  ${r.count} msgs  ${formatK(r.tokens)} [tool ${r.toolPct}% | text ${r.textPct}%]`,
-    );
+    // #5680: canonicalize endpoint labels to ascending order — after a
+    // generation reset a positional span's stored endpoints can be numerically
+    // descending, and the model must copy the span back verbatim into its
+    // answer (RANGE_RE + the containment check below both assume lo-hi order).
+    const spans = ranges.slice(0, SPANS_SHOWN).map((r) => {
+        const [lo, hi] = orderedRefPair(r.startRef, r.endRef);
+        return `  ${lo}\u2013${hi}  ${r.count} msgs  ${formatK(r.tokens)} [tool ${r.toolPct}% | text ${r.textPct}%]`;
+    });
     return [
         "[bili-compress-decision] Side-channel question \u2014 answer ONLY this. Do not continue your task, do not call any tools.",
         "Given the conversation above exactly as it stands now, is compressing older consumed context NOW net-beneficial for the current task?",
@@ -125,20 +148,25 @@ export function parseDecision(raw: string): DecisionOutcome {
     return { kind: "yes", range, topic };
 }
 
-function refNum(ref: string): number {
-    const m = ref.match(/\d+/);
-    return m ? parseInt(m[0], 10) : 0;
+function mRefNum(ref: string): number | null {
+    const m = ref.match(/^m(\d+)$/i);
+    return m ? parseInt(m[1]!, 10) : null;
 }
 
 /** Finalize the executable span from the model's answer against the LIVE
  *  compressible view (turn.nudge.compressibleRanges, already filtered by
  *  viableRanges at the call site). A proposed span is honored only when it is
  *  fully contained in one live range; the returned span is that live range's
- *  endpoints (the program finalizes boundaries \u2014 sub-span granularity is
- *  out of scope for v1). No proposal, an out-of-view proposal, or an empty
- *  live view falls back to the LARGEST live range by tokens; no live range at
- *  all yields undefined (the caller skips injection \u2014 never invent a
- *  target). */
+ *  endpoints in ascending label order (the program finalizes boundaries
+ *  \u2014 sub-span granularity is out of scope for v1). No proposal, an
+ *  out-of-view proposal, or an empty live view falls back to the LARGEST live
+ *  range by tokens; no live range at all yields undefined (the caller skips
+ *  injection \u2014 never invent a target). #5680: after a generation reset a
+ *  positional span's stored endpoints can be numerically descending, so both
+ *  the containment test and the returned labels are direction-canonicalized
+ *  (min/max + orderedRefPair) \u2014 previously the containment test was
+ *  unsatisfiable for such a range and the model's choice silently fell back to
+ *  the largest range. */
 export function resolveDecisionRange(
     decision: { range?: string },
     ranges: CompressibleRange[],
@@ -151,8 +179,14 @@ export function resolveDecisionRange(
             const b = parseInt(m[2]!, 10);
             if (a <= b) {
                 for (const r of ranges) {
-                    if (a >= refNum(r.startRef) && b <= refNum(r.endRef)) {
-                        return { startRef: r.startRef, endRef: r.endRef };
+                    const start = mRefNum(r.startRef);
+                    const end = mRefNum(r.endRef);
+                    if (start === null || end === null) continue;
+                    const lo = Math.min(start, end);
+                    const hi = Math.max(start, end);
+                    if (a >= lo && b <= hi) {
+                        const [loRef, hiRef] = orderedRefPair(r.startRef, r.endRef);
+                        return { startRef: loRef, endRef: hiRef };
                     }
                 }
             }
@@ -162,7 +196,9 @@ export function resolveDecisionRange(
     for (const r of ranges) {
         if (!best || r.tokens > best.tokens) best = r;
     }
-    return best ? { startRef: best.startRef, endRef: best.endRef } : undefined;
+    if (!best) return undefined;
+    const [loRef, hiRef] = orderedRefPair(best.startRef, best.endRef);
+    return { startRef: loRef, endRef: hiRef };
 }
 
 export function ladderMode(metadata: Record<string, unknown>): "try" | "fallback" {
@@ -181,6 +217,43 @@ export function recordDecision(metadata: Record<string, unknown>, ok: boolean): 
  *  the counter so the next failures start a fresh streak. */
 export function consumeFallback(metadata: Record<string, unknown>): void {
     metadata[LADDER_KEY] = 0;
+}
+
+/** #5030: policy for reasoning knobs on the decision side call.
+ *  - "strip" (default): delete host-stamped reasoning fields (#3004
+ *    behavior, byte-identical when unset).
+ *  - "follow": KEEP the host's fields — the side call obeys the thinking
+ *    effort the host already configured for the model (e.g. pi's per-model
+ *    thinking effort). Use when the host deliberately tuned effort low/off.
+ *  - "off": strip, then explicitly write the protocol-native disable
+ *    (reasoning_effort:"none" / thinking:{type:"disabled"} /
+ *    thinkingConfig.includeThoughts:false+thinkingBudget:0 /
+ *    reasoning:{effort:"none"}) so default-thinking models (glm-5.3)
+ *    cannot burn the output budget on hidden reasoning. Verified against
+ *    z.ai: "none" yields reasoning_tokens 0 and a normal short answer. */
+type NudgeDecisionReasoning = "strip" | "follow" | "off";
+
+export function applyDecisionReasoningPolicy(
+    protocol: "anthropic" | "openai" | "google" | "responses",
+    body: Record<string, unknown>,
+    policy: NudgeDecisionReasoning,
+): void {
+    // "follow": keep the host's knobs verbatim — the side call obeys the
+    // thinking effort the host configured for the model (#5030).
+    if (policy === "follow") return;
+    stripDecisionReasoningFields(protocol, body);
+    if (policy !== "off") return;
+    if (protocol === "openai") {
+        body["reasoning_effort"] = "none";
+    } else if (protocol === "anthropic") {
+        body["thinking"] = { type: "disabled" };
+    } else if (protocol === "google") {
+        const gc = (body["generationConfig"] as Record<string, unknown> | undefined) ?? {};
+        gc["thinkingConfig"] = { includeThoughts: false, thinkingBudget: 0 };
+        body["generationConfig"] = gc;
+    } else {
+        body["reasoning"] = { effort: "none" };
+    }
 }
 
 /** #3004: reasoning-family fields a host stamps on its MAIN request and that
@@ -267,3 +340,6 @@ export function extractDecisionText(
     }
     return parts.join("");
 }
+
+
+export const DECIDE_TIMEOUT_MS = 15_000;

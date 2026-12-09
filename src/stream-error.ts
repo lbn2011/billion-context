@@ -30,7 +30,11 @@ import type http from "node:http";
  * still attempt res.end(). Never throws.
  */
 
-type Protocol = "anthropic" | "openai" | "responses" | "google" | "commandcode";
+type Protocol = "anthropic" | "openai" | "responses" | "google" | "commandcode" | "trae";
+
+function traeFrame(event: string, payload: Record<string, unknown>): string {
+    return `event:${event}\ndata:${JSON.stringify(payload)}\n\n`;
+}
 
 function safeWrite(res: http.ServerResponse, chunk: string): void {
     try {
@@ -60,6 +64,11 @@ function nativeErrorChunk(protocol: Protocol, message: string): string {
         // #1295: bare-JSONL error line — the CLI wire's own error event.
         return `${JSON.stringify({ type: "error", error: "acp_proxy_error", message })}\n`;
     }
+    if (protocol === "trae") {
+        // #1295: Trae's SSE dialect (WC-12c) — own event name, no space after
+        // the colon. Not in the captured turn set; unverified client tolerance.
+        return traeFrame("error", { message });
+    }
     return `event: error\ndata: ${JSON.stringify({ type: "error", error: { type: "server_error", code: "stream_error", message } })}\n\n`;
 }
 
@@ -77,7 +86,14 @@ interface LegacyAnthropicState {
 // SDK cannot surface an in-band error event.
 function legacyCompletionChunk(protocol: Protocol, visible: string, state?: LegacyAnthropicState): string {
     if (protocol === "openai") {
-        return `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: visible }, finish_reason: null }] })}\n\n` +
+        // #7461: open with the assistant role — when the upstream dies before
+        // sending any bytes this completion is the client's first frame, and the
+        // official OpenAI SDK rejects a stream whose choice 0 never carries a
+        // role ("missing role for choice 0"), the same class as #7401. A
+        // duplicate role (upstream already sent one) is harmless: the SDK just
+        // re-sets the already-"assistant" role.
+        return `data: ${JSON.stringify({ choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }] })}\n\n` +
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: visible }, finish_reason: null }] })}\n\n` +
             `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n` +
             `data: [DONE]\n\n`;
     }
@@ -103,6 +119,10 @@ function legacyCompletionChunk(protocol: Protocol, visible: string, state?: Lega
     if (protocol === "commandcode") {
         // #1295: the CLI wire has no "completion" disguise — always the native error line.
         return `${JSON.stringify({ type: "error", error: "acp_proxy_error", message: visible })}\n`;
+    }
+    if (protocol === "trae") {
+        // #1295: same rule on the Trae wire — no completion disguise.
+        return traeFrame("error", { message: visible });
     }
     // #2689: strict clients validate the full Anthropic SSE lifecycle — the old
     // bare delta had no numeric index and no owning block (orphan), so
@@ -191,6 +211,11 @@ export interface TruncationDiag {
     unparseableForwarded: number;
     /** Sum of decoded upstream bytes across the whole stream. */
     bytes: number;
+    /** #4634: calibrated local estimate of the truncated request's billed input
+     *  tokens — present when the usage chunk never arrived, so the prepare-phase
+     *  estimate is still pending: exactly the case where the provider bills the
+     *  request but bili records no usage for it. */
+    outboundEstimateTokens?: number;
     /** Last ≤5 parsed event labels, oldest first (wire-native `type`, or a
      *  synthesized `chunk`/`chunk:finish=<r>` for wires without one). */
     lastEventTypes: string[];
@@ -219,6 +244,11 @@ export interface TruncationDiag {
     readError?: string;
     /** Sanitized `Error.cause` chain; names and codes only, never error text. */
     readErrorCause?: Array<{ name: string; code?: string }>;
+    /** #8075: an in-band upstream error frame was observed inside the 200
+     *  stream (e.g. a gateway size refusal riding `data: {"error":...}`) — the
+     *  classification stays no-terminal-seen (accurate: no terminal arrived),
+     *  but the log line must name what the upstream actually said. */
+    replyError?: { code?: string; message?: string };
     /** Safe upstream trace identifiers captured from response headers. */
     upstreamRequestId?: string;
     upstreamLogId?: string;
@@ -276,6 +306,10 @@ export function emitUpstreamTruncation(res: http.ServerResponse, protocol: Proto
             // object would read as a second answer. Only the mid-flight cut
             // needs the error frame (503/UNAVAILABLE — an upstream-cut stream).
             if (!finished) safeWrite(res, `data: ${JSON.stringify({ error: { code: 503, message, status: "UNAVAILABLE" } })}\n\n`);
+        } else if (protocol === "trae") {
+            // WC-12c: the done frame IS this wire's terminator; only a
+            // mid-flight cut needs an error frame.
+            if (!finished) safeWrite(res, traeFrame("error", { code: "upstream_stream_truncated", message }));
         } else if (protocol === "commandcode") {
             // The finish event IS this wire's terminator: when delivered there
             // is nothing to synthesize; only a mid-flight cut gets an error line.
@@ -324,6 +358,8 @@ export function emitPreflightError(res: http.ServerResponse, protocol: Protocol,
             safeWrite(res, `event: error\ndata: ${JSON.stringify({ type: "error", code: err.code, message: err.message })}\n\n`);
         } else if (protocol === "google") {
             safeWrite(res, `data: ${JSON.stringify({ error: { code: error.retryable ? 503 : 500, message: error.message, status: error.retryable ? "UNAVAILABLE" : "INTERNAL" } })}\n\n`);
+        } else if (protocol === "trae") {
+            safeWrite(res, traeFrame("error", { code: err.code, message: err.message }));
         } else if (protocol === "commandcode") {
             safeWrite(res, `${JSON.stringify({ type: "error", error: err.code, message: err.message })}\n`);
         } else {
@@ -338,4 +374,11 @@ export function emitPreflightError(res: http.ServerResponse, protocol: Protocol,
             /* already closed */
         }
     }
+}
+
+/** The non-streaming preflight fail-fast JSON body — one source of truth
+ *  shared by the status-code responses (handle.ts) and the committed in-band
+ *  terminal frame appended after the #568 whitespace padding (#3978). */
+export function preflightFailFastBody(message: string, retryable: boolean): string {
+    return JSON.stringify({ error: { type: "server_error", code: "preflight_compress_failed", message, retryable } });
 }

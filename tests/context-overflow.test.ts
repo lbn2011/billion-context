@@ -288,6 +288,82 @@ test("CJK overflow phrasings in both word orders → overflow (#3787)", () => {
     assert.equal(inspectContextOverflow(400, '{"error":{"message":"输入 token 数超出最大上下文限制"}}').isOverflow, true);
 });
 
+test("#7709: 'channel max limit' 400 (self-hosted OpenAI-compatible gateway) → overflow, window undefined", () => {
+    // The reported shape (new-api/one-api family): the per-channel INPUT ceiling
+    // rejection, no window number in the body — the emergency shrink must arm
+    // at the rejected payload's own estimate (the #3787 path).
+    const info = inspectContextOverflow(
+        400,
+        '{"error":{"message":"The input length exceeds the channel max limit, please reduce the input","type":"invalid_request_error","code":"channel_max_limit"}}',
+    );
+    assert.equal(info.isOverflow, true);
+    assert.equal(info.window, undefined);
+    assert.equal(info.requestedTotal, undefined);
+    assert.equal(info.requestedMessages, undefined);
+});
+
+test("#7709: 'channel max limit (N)' states the ceiling → window N + payload counts", () => {
+    const info = inspectContextOverflow(
+        400,
+        '{"error":{"message":"The input tokens (123456) exceeds the channel max limit (1000000). Please reduce the input.","type":"invalid_request_error"}}',
+    );
+    assert.equal(info.isOverflow, true);
+    assert.equal(info.window, 1000000);
+    assert.equal(info.requestedTotal, 123456);
+    assert.equal(info.requestedMessages, 123456);
+    assert.equal(info.requestedCompletion, undefined);
+});
+
+test("#7709: channel-max variants (bare number / channel's / maximum / of N)", () => {
+    // "prompt tokens 123456 exceeds channel max input tokens 1000000" — the
+    // number attached to the ceiling word is the window, the payload count sits
+    // before the exceed verb.
+    const a = inspectContextOverflow(400, '{"error":{"message":"prompt tokens 123456 exceeds channel max input tokens 1000000"}}');
+    assert.equal(a.isOverflow, true);
+    assert.equal(a.window, 1000000);
+    assert.equal(a.requestedTotal, 123456);
+    assert.equal(a.requestedMessages, 123456);
+    const b = inspectContextOverflow(400, '{"error":{"message":"input exceeds the channel\'s max limit of 200000"}}');
+    assert.equal(b.isOverflow, true);
+    assert.equal(b.window, 200000);
+    const c = inspectContextOverflow(400, '{"error":{"message":"the request length is above the channel maximum input limit 500000"}}');
+    assert.equal(c.isOverflow, true);
+    assert.equal(c.window, 500000);
+});
+
+test("#7709: a request id after the ceiling word is NOT captured as the window", () => {
+    const info = inspectContextOverflow(
+        400,
+        '{"error":{"message":"input exceeds the channel max limit, request id 123456","code":"channel_max_limit"}}',
+    );
+    assert.equal(info.isOverflow, true);
+    assert.equal(info.window, undefined);
+    assert.equal(info.requestedTotal, undefined);
+});
+
+test("#7709: channel throttle phrasings stay dark (not an overflow)", () => {
+    // "max" must sit between the channel subject and the limit word: rate /
+    // frequency throttle phrasings name no input size and must not arm the
+    // token-space shrink.
+    assert.equal(
+        inspectContextOverflow(400, '{"error":{"message":"This channel rate limit exceeded, please try again later"}}').isOverflow,
+        false,
+    );
+    assert.equal(inspectContextOverflow(400, '{"error":{"message":"channel frequency limit reached"}}').isOverflow, false);
+    assert.equal(inspectContextOverflow(400, '{"error":{"message":"channel max limit (200) reached for channel 7, please retry later"}}').isOverflow, false);
+    assert.equal(
+        inspectContextOverflow(429, '{"error":{"message":"channel max limit exceeded, please retry after 60s"}}').isOverflow,
+        false,
+    );
+});
+
+test("#7709: 5xx-relayed channel overflow still counts (#2484 parity)", () => {
+    const info = inspectContextOverflow(502, '{"error":{"message":"upstream: input tokens (234567) exceeds the channel max limit (200000)"}}');
+    assert.equal(info.isOverflow, true);
+    assert.equal(info.window, 200000);
+    assert.equal(info.requestedTotal, 234567);
+});
+
 test("CJK text mentioning 上下文 without an overflow verb is NOT an overflow", () => {
     assert.equal(inspectContextOverflow(400, '{"error":{"message":"无效的请求体：messages 字段格式错误（上下文历史解析失败）"}}').isOverflow, false);
 });
@@ -328,6 +404,45 @@ test("a bare 5xx without an overflow marker is NOT an overflow", () => {
 
 test("empty body is NOT an overflow", () => {
     assert.equal(inspectContextOverflow(400, "").isOverflow, false);
+});
+
+test("#6122: bili's own oversize-gate refusal (bili_gate_oversize_refusal*) is an overflow, window undefined", () => {
+    // Field case: the native-intercept gate refused an unattributed oversized
+    // body; the relay saw that refusal come back through the client as a 400
+    // and — with no parseable marker — logged the #4452 CANNOT-engage warning
+    // while the oversized history was re-sent every turn. bili's own refusal
+    // code IS the definitive over-window proof: it must read as an overflow so
+    // self-heal (same-request refold / emergency shrink) arms.
+    const body = JSON.stringify({
+        error: {
+            type: "server_error",
+            code: "bili_gate_oversize_refusal_unattributed",
+            message:
+                "billion-context refused this request locally: it is not attributed to any bili-managed session, and its core text is priced over the model's context window (conservative text pricing — every declared byte counts as text, and the bar is never assumed below the larger of the client-declared window and 1,000,000 tokens) — sending it directly to the provider can only be rejected (every retry re-sends the same oversized history, #4068). ",
+            retryable: false,
+        },
+    });
+    const info = inspectContextOverflow(400, body);
+    assert.equal(info.isOverflow, true, "the gate's own refusal must read as an overflow");
+    assert.equal(
+        info.window,
+        undefined,
+        "the 1,000,000 in the prose is a pricing FLOOR, not the model's window — the no-window arm (min of judging window and payload estimate) must fire",
+    );
+    // Every oversize variant shares the code prefix.
+    for (const code of [
+        "bili_gate_oversize_refusal",
+        "bili_gate_oversize_refusal_fallback",
+        "bili_gate_oversize_refusal_no_live_state",
+        "bili_gate_oversize_refusal_unattributed_bytes",
+    ]) {
+        const v = inspectContextOverflow(400, JSON.stringify({ error: { type: "server_error", code } }));
+        assert.equal(v.isOverflow, true, `${code} must be recognized`);
+    }
+    // The compaction refusal is a different class (no proxy available, body
+    // fits fine) — it must stay dark.
+    const compaction = inspectContextOverflow(400, JSON.stringify({ error: { type: "server_error", code: "bili_gate_dsh_compaction_refused" } }));
+    assert.equal(compaction.isOverflow, false, "compaction refusal is not an over-window proof");
 });
 
 // reserveOutputHeadroom: the effective window handed to the kernel after

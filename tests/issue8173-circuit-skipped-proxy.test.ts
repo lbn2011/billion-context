@@ -13,7 +13,7 @@ import assert from "node:assert/strict";
 import {
     UPSTREAM_FAIL_HINTS,
     hintWithSkippedProxy,
-    isFailFastUpstreamKind,
+    isTransparentReplayableKind,
     skippedProxySuffix,
     type SkippedProxyInfo,
 } from "../src/upstream-fail.ts";
@@ -49,7 +49,7 @@ test("#8173: skippedProxySuffix pins the #2809 wording byte-for-byte", () => {
     assert.equal(hintWithSkippedProxy("connect-timeout", SKIPPED), `${UPSTREAM_FAIL_HINTS["connect-timeout"]}${SUFFIX}`);
     // Only fail-fast kinds qualify: a post-connect failure may have run on a
     // working path, where "skipped proxy" would mislead.
-    assert.equal(isFailFastUpstreamKind("connect-timeout"), true);
+    assert.equal(isTransparentReplayableKind("connect-timeout"), true);
     assert.equal(hintWithSkippedProxy("upstream-timeout", SKIPPED), UPSTREAM_FAIL_HINTS["upstream-timeout"]);
     assert.equal(hintWithSkippedProxy("connect-timeout", undefined), UPSTREAM_FAIL_HINTS["connect-timeout"]);
 });

@@ -503,7 +503,7 @@ bili --bin /path/to/client   # launcher: spawn this exact client binary instead 
 
 ### 로그 파일
 
-모든 로그는 기본적으로 `~/.local/state/billion-context/bili.log`(XDG state 디렉터리)에도 기록되며 stderr에도 계속 출력됩니다. 설정의 `"logFile"` 또는 `ACP_LOG_FILE`로 재정의할 수 있습니다(`off`면 파일 비활성화). 10 MB에서 자동 로테이션됩니다(`bili.log.old`). 요청별 캐시 적중 통계가 `[acp-usage] round N input=X cached=Y (cache hit Z%)` 형식으로 기록되므로 로그에서 직접 프리픽스 캐시 상태를 측정할 수 있습니다.
+모든 로그는 기본적으로 `~/.local/state/billion-context/bili.log`(XDG state 디렉터리)에도 기록되며 stderr에도 계속 출력됩니다. 설정의 `"logFile"` 또는 `ACP_LOG_FILE`로 재정의할 수 있습니다(`off`면 파일 비활성화). 10 MB에서 자동 로테이션됩니다(오래된 줄은 파일과 같은 디렉터리의 `bili.log.archive/`에 보관됩니다). 요청별 캐시 적중 통계가 `[acp-usage] round N input=X cached=Y (cache hit Z%)` 형식으로 기록되므로 로그에서 직접 프리픽스 캐시 상태를 측정할 수 있습니다.
 
 ### 연결 수명 주기 튜닝 (#1982)
 
@@ -516,6 +516,8 @@ bili --bin /path/to/client   # launcher: spawn this exact client binary instead 
 **단계적 롤아웃(#3619):** 발견된 버전은 자동 업데이트에서 즉시 적용되지 않습니다. 각 인스턴스는 지연 구간(내장 기본값 **15분 – 48시간**) 안에서 무작위 시점 하나를 뽑아 그 시점이 되면 업그레이드합니다. 뽑힌 시점은 저장되므로 재시작해도 다시 뽑지 않습니다. 따라서 전체 업그레이드가 릴리스 후 몇 분 안에 끝나지 않고 구간에 걸쳐 분산되어, 롤아웃 도중에 나쁜 릴리스를 잡아낼 시간이 생깁니다(#3401/#3600/#3394). 구간과 긴급 제어는 공개 정책 파일(이 저장소의 `auto-update-policy.json`, ETag 캐싱으로 익명 조회)에 있습니다: `hold`는 전체 자동 업그레이드를 동결하고, `blocked`는 나열된 버전을 건너뛰며, `pinned`는 업그레이드 상한을 정합니다. 설계상 fail-open입니다 — 파일에 접근할 수 없거나 형식이 잘못되면 로컬 기본값으로 대체되며, 이 파일은 시점/건너뛰기/고정만 조정할 뿐 무엇을 설치할지는 결코 정하지 못합니다. 머신별 탈출구: 수동 `bili update`는 `hold`/단계적 지연을 우회하고(`blocked`/`pinned`는 여전히 따름), `"staggerMinDelayMs": 0` + `"staggerMaxDelayMs": 0`(또는 `BILI_UPDATE_STAGGER_MIN_MS`/`BILI_UPDATE_STAGGER_MAX_MS`)은 예전의 즉시 업그레이드를 되살리며, `ACP_AUTO_UPDATE=0`은 자동 업데이트를 완전히 끕니다. 전체 형식과 의미: [docs/configuration.md → `update`](docs/configuration.md#update).
 
 실행 중인 프로세스가 디스크의 설치본보다 뒤처져 있으면("stale"), 웹 UI에 배너(실행 중 버전 vs 설치된 버전, 자동 재시작 상태)가 표시되고 `GET /__bili/status`가 스크립트용으로 `{version, diskVersion, stale, autoRestartOnUpdate, advisory, updatePolicy, inFlight}`를 반환합니다(`advisory`는 활성 치명적 결함 항목 또는 `null` — 아래 참고. `updatePolicy`는 #3619 롤아웃 상태 — 정책 출처, `hold`/`pinned`/`blocked`, 예정 시각이 있는 대기 중인 단계적 업그레이드 — 를 보고). 영구적으로 끄려면 설정에 `"autoUpdate": false` 또는 `ACP_AUTO_UPDATE=0`.
+
+무인 설치를 전혀 하지 않고 운영하려면(`autoUpdate`, `advisoryCheck`, `storage.sqliteAutoDownload`를 함께 설정) [Controlled updates](docs/configuration.md#controlled-updates-no-unattended-installs)를 참고하세요.
 
 **플러그인 모드**(`bili opencode` / `bili pi` / `bili dsh` — 프록시가 오래 실행되는 호스트 안에 내장되어 실행)에서 "bili 재시작"은 **호스트**를 재시작하는 것을 뜻합니다. 내장 프로세스는 스스로 종료할 수 없으므로, 호스트를 열어 둔 채로 두면 시작할 때의 코드를 계속 사용하며, 자동 업데이트가 설치했다고 보고하는 모든 수정을 조용히 놓칩니다(#1603). `--auto-restart-on-update`를 켜서 안전한 시점에 자체 재시작하게 하거나, `/acp`를 실행하세요(현재 OpenCode 호스트 — pi/dsh 지원은 #2084에서 추적). 디스크 설치본이 라이브 프로세스보다 앞서 있으면 상태 패널에 한 줄짜리 stale 경고(실행 중 버전 vs 설치된 버전)가 붙습니다. 자동 업데이트는 디스크 파일과 (선택적으로) 프록시 프로세스만 교체합니다. **호스트 프로세스 안에 주입된 코드는 호스트 자체가 재시작된 뒤에야 적용됩니다** — 따라서 세션 도중 런타임에 주입이 깨지면(폐기된 에이전트 스코프, 비활성화된 플러그인), 그때까지 모델 트래픽은 압축 없이 직결됩니다. #3581부터 이 상태는 조용히 지나가지 않고 보입니다: 라이브 세션이 없는 동안 플러그인이 귀속 게이트 저하를 보고하면 웹 UI에 "takeover broken" 배너(에이전트 + 거부 횟수)가 표시되고, `GET /__bili/status` / `/__bili/overview`가 에이전트별 `attribution` 상태(`ok`/`none`/`threw`, 거부 횟수, 첫 거부 타임스탬프)를 노출합니다. **설계상** 에이전트가 없는 백그라운드 레인(예: dsh의 제목 생성 사이드카)은 initiator를 갖지 않으므로, 그 작은 일회성 호출은 정의상 직결됩니다. #3651 계약에 따라 이런 정상적인 가로채기는 절대 보고되지 않으며 따라서 배너를 띄울 수 없습니다. 배너는 귀속 조회 자체가 예외를 던질 때(내부 호스트 오류, 예: 폐기된 에이전트 스코프)만 뜨며, 무엇이 실패했는지 — 던져진 오류 텍스트, 마스킹된 엔드포인트, 에피소드 시작 시각, 압축 없이 나간 요청 수, 해결책(호스트 프로세스 재시작) — 와 함께 GitHub 이슈를 미리 채워 주는 진단 복사/제출 버튼을 보여 줍니다.
 
@@ -535,6 +537,8 @@ bili --bin /path/to/client   # launcher: spawn this exact client binary instead 
 
 자동 업데이트와 독립적으로(#1481), `autoUpdate`가 꺼져 있어도 프록시는 같은 3분 주기로 작은 동반 npm 패키지(`billion-context-advisories`, 이 저장소의 [`advisories/`](advisories/) 디렉터리에서 CI가 게시)를 확인합니다. 각 권고는 결함 있는 버전의 semver 범위(`affected`), 설치할 정확한 버전(`target` — 현재보다 *오래된* 버전, 즉 롤백일 수도 있음), 사용자에게 보여 줄 `reason`을 명시합니다. 로컬 버전이 `affected`에 속하면, bili는 자체 업데이터의 전체 안전 체인(프로세스 간 잠금, 백업 + 검증 + 롤백. 소스 체크아웃과 호스트 관리 설치는 거부하고 대신 수동 지침 제공)을 통해 `target`을 강제 설치하고 눈에 띄게 경고합니다: 프로세스당 권고 id당 한 번의 `[advisory] ⚠️ …` 로그 줄, 이유와 정확한 수동 업그레이드 명령을 보여 주는 웹 UI 배너, `/__bili/status`의 `advisory` 아래 활성 항목. 확인은 설계상 fail-open입니다 — 권고 출처에 접근할 수 없거나 형식이 잘못되면 경고만 남기며, 모델 트래픽은 이로 인해 절대 차단되지 않습니다. 설정(`"advisoryCheck": false`)이나 환경 변수(`BILI_ADVISORY_CHECK=0`)로 끌 수 있고, `"advisoryUrl"` / `BILI_ADVISORY_URL`로 커스텀 문서를 지정할 수 있습니다.
 
+`advisoryCheck`를 끄면 긴급 롤백도 사라집니다. 그때 직접 맡아야 할 일은 [Controlled updates](docs/configuration.md#controlled-updates-no-unattended-installs)에 설명되어 있습니다.
+
 **공지**(#5548) — 위의 결함 권고와는 별개로, 세 가지 출처가 웹 UI 배너를 공급하며, 같은 id는 **로컬 파일 > 원격 피드 > 내장** 순서로 가려집니다: (1) *내장* — UI i18n 문자열로 렌더링되는 일회성 안내. (2) *로컬* — `<config dir>/announcements/*.json`(기본값 `~/.config/billion-context/announcements/`)에 JSON 파일을 넣으면 자동으로 렌더링됩니다: 종류에 따른 색상이 붙는 2개 국어 레코드, npm 스타일 `versions` 대상 지정(`>=a.b.c`, `^`, `~`, `[lo hi]`, `||` 목록), `percent` 점진 롤아웃, 시간 구간, 종류별 우선순위 — 잘못된 파일 하나는 자기 자신만 비활성화합니다. (3) *원격* — 이 저장소 master 브랜치의 [`announcements/remote.json`](announcements/remote.json)(PR마다 CI 린트), 약 3분 감시 주기로 가져오며, 마지막으로 정상이었던 스냅샷은 재시작과 장애를 넘어 유지되고 형식이 잘못된 푸시는 거부됩니다. 접근이 막힌 설치(방화벽)는 `"remoteAnnouncementsUrl"` / `BILI_ANNOUNCEMENTS_URL`을 같은 문서의 릴레이 미러로 지정하세요. 닫기는 각 레코드가 선언한 모드를 따릅니다: `persistent`(기본값, 내용 기반 주소 — 안내를 수정하면 다시 표시됨), `instance`(이번 프로세스 실행에만), `always`(닫기 버튼 없이 표시). 내장 소개 안내를 닫은 기록은 bili의 통합 저장소(기본값 SQLite. MySQL 백엔드도 동작)에 설치별로 기록되므로 재시작 후에도 유지됩니다 — 예전 `upgrade-notices.json` 상태 파일은 통합 사이드카가 없는 레거시 전용 설치를 위한 대체 수단으로만 남아 있습니다. 공식 피드는 현재 빈 항목 목록을 제공합니다.
 
 ## 설정
@@ -553,7 +557,7 @@ bili --bin /path/to/client   # launcher: spawn this exact client binary instead 
 
 - `providers` — 프로바이더별 라우팅 테이블: 업스트림 재정의, 모델 컨텍스트 윈도, 프로바이더/모델별 압축 튜닝, 와이어 프로토콜 선언, compaction 옵트인.
 - `compress` — 3단계 압축 튜닝(전역 → 프로바이더 → 모델): 임계값, 넛지 주기, 보존 규칙, 프롬프트, 계층.
-- 서버 수준 블록 — 프로세스 전체 동작. #2030 추가분 포함: `network`(타임아웃 / 재시도 / keep-alive / preflight 주기), `persist`(세션 영속화 형식 + tail), `sessions`(상한 + GC 정책), `update`(레지스트리 미러 + 확인 간격), `diagnostics`(덤프, 렌더 태그 모드, 주입 스위치), `fakeCompletion`, 그리고 스칼라 `codexCompact` / `ccrRetrievalTtlMs` / `decompressTmpCap`, 확장 `mitm.handshakeTimeoutMs`, `compat.noCacheControl`, `compat.keepResponseId`.
+- 서버 수준 블록 — 프로세스 전체 동작. #2030 추가분 포함: `network`(타임아웃 / 재시도 / keep-alive / preflight 주기), `persist`(세션 영속화 형식 + tail), `sessions`(상한 + GC 정책), `update`(레지스트리 미러 + 확인 간격), `diagnostics`(덤프, 렌더 태그 모드, 주입 스위치), `fakeCompletion`, 그리고 스칼라 `codexCompact` / `decompressTmpCap`, 확장 `mitm.handshakeTimeoutMs`, `compat.noCacheControl`, `compat.keepResponseId`.
 
 최소 예시:
 
@@ -651,7 +655,7 @@ Responses/OpenAI/Anthropic 와이어에서 콘텐츠 지문 대체보다 우선 
   잠금이 제대로 동작하려면 절대 공유되지 않는 RWO 볼륨이 필요합니다. 두 인스턴스를
   같은 RWX/NFS 경로에 두면 공유 저장소가 생기는 것이 아니라 — 타임아웃 뒤에 숨은
   조용한 손상이 생깁니다. 인스턴스당 RWO 볼륨 하나, `storage.unified`도 마찬가지입니다:
-  "unified"는 *그 인스턴스의* 저장소 하나(세션 + CCR + CAS를 하나의 `index.db`에)를
+  "unified"는 *그 인스턴스의* 저장소 하나(세션 + CAS를 하나의 `index.db`에)를
   뜻하지, 전체 플릿의 저장소 하나를 뜻하지 않습니다.
 - **실제로 확장되는 워크로드**는 *서로 독립적인 수많은 단기 대화* — 클라이언트당
   또는 레인당 프록시 하나 — 이지, *여러 프록시에 부하 분산된 하나의 긴 대화*가
@@ -682,7 +686,7 @@ SQLite WAL은 로컬 파일 시스템에서 다중 프로세스에 안전합니�
 
 ### 세션 파일 정리 (#1082)
 
-수명이 짧은 세션은 다시 재개되지 않는 작은 상태 파일을 남깁니다. 정리는 **옵트인**입니다(`BILI_SESSION_GC=1`. 기본값 꺼짐 — 세션 파일은 사용자 데이터이므로 조용히 삭제하는 정책은 없습니다). 켜면 bili는 부팅 시와 매시간 세션 디렉터리를 훑어, 두 조건을 모두 만족할 때만 파일을 삭제합니다 — `BILI_SESSION_GC_MAX_AGE_DAYS`(기본값 7일)보다 오래되었고, 한 번도 압축되지 않았으며 최신 요청 본문이 `BILI_SESSION_GC_MAX_TOKENS` 토큰(기본값 1M) 이하일 것 — 그래서 삭제로 잃는 것은 바이트뿐입니다. CCR 콘텐츠 저장소는 세션 파일의 수명 주기를 따르고, 압축된 세션은 절대 삭제되지 않으며, 모든 삭제는 감사 로그로 남습니다. 전체 정책: [docs/configuration.md](docs/configuration.md#environment-variables).
+수명이 짧은 세션은 다시 재개되지 않는 작은 상태 파일을 남깁니다. 정리는 **옵트인**입니다(`BILI_SESSION_GC=1`. 기본값 꺼짐 — 세션 파일은 사용자 데이터이므로 조용히 삭제하는 정책은 없습니다). 켜면 bili는 부팅 시와 매시간 세션 디렉터리를 훑어, 두 조건을 모두 만족할 때만 파일을 삭제합니다 — `BILI_SESSION_GC_MAX_AGE_DAYS`(기본값 7일)보다 오래되었고, 한 번도 압축되지 않았으며 최신 요청 본문이 `BILI_SESSION_GC_MAX_TOKENS` 토큰(기본값 1M) 이하일 것 — 그래서 삭제로 잃는 것은 바이트뿐입니다. 압축된 세션은 절대 삭제되지 않으며, 모든 삭제는 감사 로그로 남습니다. 전체 정책: [docs/configuration.md](docs/configuration.md#environment-variables).
 
 ### 저장소 유지 관리 CLI (#3928)
 

@@ -9,7 +9,7 @@ import test from "node:test";
 process.env.NODE_ENV = "test";
 
 import biliOpencodePlugin from "../src/agent/opencode.ts";
-import { ACP_TOOLS_OPENAI, ABSORB_TOOL_OPENAI, RETRIEVE_TOOL_NAME, retrieveToolsFor } from "../src/compress-tool.ts";
+import { ACP_TOOLS_OPENAI, ABSORB_TOOL_OPENAI } from "../src/compress-tool.ts";
 import { fetchManifest, fitNoticeDescription } from "../src/agent/shared.ts";
 
 const EXPECTED_TOOLS = [...ACP_TOOLS_OPENAI.map((t) => t.function.name), ABSORB_TOOL_OPENAI.function.name];
@@ -19,7 +19,7 @@ const LONG_PANEL = Array.from({ length: 400 }, (_, i) => `panel line ${String(i 
 const MID_PANEL = Array.from({ length: 30 }, (_, i) => `panel line ${String(i + 1).padStart(2, "0")}: ${"x".repeat(38)}`).join("\n");
 const LONG_REPORT = Array.from({ length: 200 }, (_, i) => `report line ${String(i + 1).padStart(3, "0")}: ${"y".repeat(38)}`).join("\n");
 
-function startFakeProxyV2(manifestOpenaiTools?: Array<{ name?: string; description?: string; parameters?: unknown; type?: string; function?: { name?: string; description?: string; parameters?: unknown } }>): Promise<{ origin: string; toolCalls: Array<{ conversationId?: string; tool?: string; args?: unknown; toolCallId?: string; nativeCaller?: boolean }>; compacts: string[]; close: () => Promise<void> }> {
+function startFakeProxyV2(manifestOpenaiTools?: Array<{ name?: string; description?: string; parameters?: unknown; type?: string; function?: { name?: string; description?: string; parameters?: unknown } }>, acpRuleResult?: string, statusBody?: object): Promise<{ origin: string; toolCalls: Array<{ conversationId?: string; tool?: string; args?: unknown; toolCallId?: string; nativeCaller?: boolean }>; compacts: string[]; close: () => Promise<void> }> {
     const toolCalls: Array<{ conversationId?: string; tool?: string; args?: unknown; toolCallId?: string; nativeCaller?: boolean }> = [];
     const compacts: string[] = [];
     const server = http.createServer((req, res) => {
@@ -36,6 +36,8 @@ function startFakeProxyV2(manifestOpenaiTools?: Array<{ name?: string; descripti
                 } else if (data.tool === "acp_cache") {
                     const body = data.conversationId === "ses_cache_long" ? LONG_REPORT : "CACHE-REPORT-OK";
                     res.end(JSON.stringify({ ok: true, result: `Web UI: http://127.0.0.1:9/__bili/#/session/${data.conversationId}\n\n${body}` }));
+                } else if (data.tool === "acp_rule" && acpRuleResult !== undefined) {
+                    res.end(JSON.stringify({ ok: true, result: acpRuleResult }));
                 } else {
                     res.end(JSON.stringify({ ok: false, error: `boom-${data.tool}` }));
                 }
@@ -79,6 +81,16 @@ function startFakeProxyV2(manifestOpenaiTools?: Array<{ name?: string; descripti
             res.end(JSON.stringify(manifest));
             return;
         }
+        if ((req.url ?? "") === "/__bili/status") {
+            if (statusBody === undefined) {
+                res.writeHead(404);
+                res.end("{}");
+                return;
+            }
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify(statusBody));
+            return;
+        }
         res.writeHead(404);
         res.end("{}");
     });
@@ -87,6 +99,71 @@ function startFakeProxyV2(manifestOpenaiTools?: Array<{ name?: string; descripti
         origin: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
         toolCalls,
         compacts,
+        close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    }));
+}
+
+// #7582: the built-in claude-agent provider stores the session under the Claude Code
+// subprocess UUID, not the OpenCode ses_… id. This fake proxy models the two lookups:
+// `unknownId` (the ses_… id) 404s, `panelId` (the UUID) serves a panel — or, when
+// `redirectPanelId` is set, 302s to /redirect-target so a redirect:"manual" read can be
+// proven NOT to follow it.
+interface ClaudeAgentFakeProxyOptions {
+    unknownId?: string;
+    panelId?: string;
+    panel?: string;
+    redirectPanelId?: boolean;
+}
+
+function startClaudeAgentFakeProxy(options: ClaudeAgentFakeProxyOptions): Promise<{ origin: string; statusQueries: string[]; toolCalls: Array<{ conversationId?: string; tool?: string }>; redirectTargetHits: number; close: () => Promise<void> }> {
+    const statusQueries: string[] = [];
+    const toolCalls: Array<{ conversationId?: string; tool?: string }> = [];
+    let redirectTargetHits = 0;
+    const server = http.createServer((req, res) => {
+        const url = req.url ?? "";
+        if (url === "/redirect-target") {
+            redirectTargetHits++;
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: true, panel: "REDIRECT-TARGET-PANEL" }));
+            return;
+        }
+        if (url.startsWith("/__bili/plugin/status")) {
+            const sid = decodeURIComponent(url.match(/conversationId=([^&]*)/)?.[1] ?? "");
+            statusQueries.push(sid);
+            if (options.redirectPanelId && sid === options.panelId) {
+                res.writeHead(302, { location: "/redirect-target" });
+                res.end();
+                return;
+            }
+            if (sid === options.panelId) {
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(JSON.stringify({ ok: true, panel: options.panel ?? "CLAUDE-PANEL-OK", webUrl: null }));
+                return;
+            }
+            res.writeHead(404, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: false, error: "unknown plugin conversation" }));
+            return;
+        }
+        if (url === "/__bili/plugin/tool" && req.method === "POST") {
+            let body = "";
+            req.on("data", (c) => (body += c));
+            req.on("end", () => {
+                const data = JSON.parse(body) as { conversationId?: string; tool?: string };
+                toolCalls.push(data);
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(JSON.stringify({ ok: true, result: "STATUS-RESULT" }));
+            });
+            return;
+        }
+        res.writeHead(404);
+        res.end("{}");
+    });
+    server.listen(0, "127.0.0.1");
+    return once(server, "listening").then(() => ({
+        origin: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+        statusQueries,
+        toolCalls,
+        get redirectTargetHits() { return redirectTargetHits; },
         close: () => new Promise<void>((resolve) => server.close(() => resolve())),
     }));
 }
@@ -105,7 +182,7 @@ interface FakeAddedCommand {
     execute: (input: Record<string, unknown>) => Promise<void>;
 }
 
-function makeFakeCtx() {
+function makeFakeCtx(context?: unknown) {
     const eventQueue: Array<{ type?: unknown; data?: Record<string, unknown> }> = [];
     let wake: (() => void) | undefined;
     let closed = false;
@@ -117,6 +194,10 @@ function makeFakeCtx() {
     let modelRequestCb: ((e: Record<string, unknown>) => void | Promise<void>) | undefined;
     let wsHandshakeCb: ((e: Record<string, unknown>) => void | Promise<void>) | undefined;
     const disposed: number[] = [];
+    const contextCalls: Array<{ sessionID: string }> = [];
+    const contextFn = context === undefined ? undefined
+        : (typeof context === "function" ? (context as (input: { sessionID: string }) => Promise<unknown> | unknown)
+            : ((_input: { sessionID: string }) => context));
 
     const ctx = {
         session: {
@@ -131,6 +212,12 @@ function makeFakeCtx() {
                 syntheticCalls.push(input);
                 return {};
             },
+            ...(contextFn ? {
+                context: async (input: { sessionID: string }) => {
+                    contextCalls.push(input);
+                    return contextFn(input);
+                },
+            } : {}),
         },
         tool: {
             transform: async (cb: (editor: { add: (t: FakeAddedTool) => void }) => void) => {
@@ -192,6 +279,7 @@ function makeFakeCtx() {
         get addedTools() { return addedTools; },
         get addedCommands() { return addedCommands; },
         get syntheticCalls() { return syntheticCalls; },
+        get contextCalls() { return contextCalls; },
         get disposed() { return disposed; },
     };
 }
@@ -308,7 +396,7 @@ test("v2 setup: registers the bundled bili tools synchronously with exact schema
             assert.deepEqual(fake.addedTools.map((t) => t.name), EXPECTED_TOOLS);
             for (const t of fake.addedTools) {
                 assert.equal(t.options?.codemode, false);
-                assert.equal(t.options?.permission, "allow");
+                assert.equal(t.options?.permission, undefined);
             }
             const compressSrc = [...ACP_TOOLS_OPENAI, ABSORB_TOOL_OPENAI].find((t) => t.function.name === "compress")!;
             assert.deepEqual(fake.addedTools.find((t) => t.name === "compress")!.input, compressSrc.function.parameters);
@@ -445,6 +533,108 @@ test("v2 setup: env-based activation without /bili/ URL", async () => {
                 const res = await fake.fireModelRequest({ sessionID: "s2", baseURL: "http://real-upstream.example/v1" });
                 assert.equal(res.headers["x-bili-plugin"], "opencode");
                 assert.equal(res.headers["x-bili-plugin-conversation"], "s2");
+            } finally {
+                cleanup();
+            }
+        });
+    } finally {
+        await proxy.close();
+    }
+});
+
+test("#7582: acp_status resolves the claude-agent subprocess UUID for the panel read", async () => {
+    const proxy = await startClaudeAgentFakeProxy({ unknownId: "ses_claude", panelId: "claude-uuid-123" });
+    const fake = makeFakeCtx([
+        { id: "msg_1", type: "assistant", content: [
+            { type: "text", text: "hello" },
+            { type: "text", text: "world", native: { sessionID: "claude-uuid-123", messageID: "msg-uuid-1" } },
+        ] },
+    ]);
+    try {
+        await withEnv({ BILLION_CONTEXT_PROXY: proxy.origin, BILLION_CONTEXT_PLUGIN: undefined }, async () => {
+            const cleanup = await biliOpencodePlugin.setup(fake.ctx as never);
+            try {
+                const out = await fake.addedTools.find((t) => t.name === "acp_status")!.execute({}, { sessionID: "ses_claude" });
+                assert.equal(out.content, "CLAUDE-PANEL-OK");
+                // the ses_… lookup 404s first, then the UUID lookup serves the panel
+                assert.deepEqual(proxy.statusQueries, ["ses_claude", "claude-uuid-123"]);
+                // the panel succeeded — no forwardTool fallback
+                assert.equal(proxy.toolCalls.length, 0);
+                // the context API was consulted exactly once, for the OpenCode id
+                assert.deepEqual(fake.contextCalls, [{ sessionID: "ses_claude" }]);
+            } finally {
+                cleanup();
+            }
+        });
+    } finally {
+        await proxy.close();
+    }
+});
+
+test("#7582: acp_status degrades to the forwardTool fallback when no part carries the UUID", async () => {
+    const proxy = await startClaudeAgentFakeProxy({ unknownId: "ses_claude", panelId: "claude-uuid-123" });
+    const fake = makeFakeCtx([
+        { id: "msg_1", type: "assistant", content: [
+            { type: "text", text: "hello" },
+        ] },
+    ]);
+    try {
+        await withEnv({ BILLION_CONTEXT_PROXY: proxy.origin, BILLION_CONTEXT_PLUGIN: undefined }, async () => {
+            const cleanup = await biliOpencodePlugin.setup(fake.ctx as never);
+            try {
+                const out = await fake.addedTools.find((t) => t.name === "acp_status")!.execute({}, { sessionID: "ses_claude" });
+                // no UUID resolved → the forwardTool fallback runs (the fake proxy serves STATUS-RESULT)
+                assert.equal(out.content, "STATUS-RESULT");
+                // only the ses_… lookup happened — no UUID query
+                assert.deepEqual(proxy.statusQueries, ["ses_claude"]);
+                assert.equal(proxy.toolCalls.at(-1)?.conversationId, "ses_claude");
+                assert.equal(proxy.toolCalls.at(-1)?.tool, "acp_status");
+            } finally {
+                cleanup();
+            }
+        });
+    } finally {
+        await proxy.close();
+    }
+});
+
+test("#7582: acp_status does not resolve the UUID against a non-loopback proxy", async () => {
+    // .invalid is RFC 2606-reserved (never resolves) — the fetch fails fast; the point
+    // is that the context API is never consulted when the proxy base is not loopback.
+    const fake = makeFakeCtx([
+        { id: "msg_1", type: "assistant", content: [
+            { type: "text", text: "hello", native: { sessionID: "claude-uuid-123", messageID: "msg-uuid-1" } },
+        ] },
+    ]);
+    await withEnv({ BILLION_CONTEXT_PROXY: "http://nonloopback.invalid:8787", BILLION_CONTEXT_PLUGIN: undefined }, async () => {
+        const cleanup = await biliOpencodePlugin.setup(fake.ctx as never);
+        try {
+            await fake.addedTools.find((t) => t.name === "acp_status")!.execute({}, { sessionID: "ses_claude" });
+        } finally {
+            cleanup();
+        }
+    });
+    assert.equal(fake.contextCalls.length, 0, "the UUID resolution is loopback-gated");
+});
+
+test("#7582: acp_status UUID lookup does not follow redirects (redirect: manual)", async () => {
+    const proxy = await startClaudeAgentFakeProxy({ unknownId: "ses_claude", panelId: "claude-uuid-123", redirectPanelId: true });
+    const fake = makeFakeCtx([
+        { id: "msg_1", type: "assistant", content: [
+            { type: "text", text: "hello", native: { sessionID: "claude-uuid-123", messageID: "msg-uuid-1" } },
+        ] },
+    ]);
+    try {
+        await withEnv({ BILLION_CONTEXT_PROXY: proxy.origin, BILLION_CONTEXT_PLUGIN: undefined }, async () => {
+            const cleanup = await biliOpencodePlugin.setup(fake.ctx as never);
+            try {
+                const out = await fake.addedTools.find((t) => t.name === "acp_status")!.execute({}, { sessionID: "ses_claude" });
+                // the UUID lookup 302s; redirect:"manual" does not follow it, so the panel
+                // read yields nothing and the fix falls through to the forwardTool fallback.
+                assert.equal(out.content, "STATUS-RESULT");
+                assert.equal(proxy.redirectTargetHits, 0, "the redirect target must never be hit");
+                assert.deepEqual(proxy.statusQueries, ["ses_claude", "claude-uuid-123"]);
+                assert.equal(proxy.toolCalls.at(-1)?.tool, "acp_status");
             } finally {
                 cleanup();
             }
@@ -907,43 +1097,6 @@ test("fetchManifest openai format parses nested (served) and flat entries", asyn
     }
 });
 
-test("#2443: a manifest-advertised conditional tool (acp_retrieve) is registered on first routed request", async () => {
-    const rt = retrieveToolsFor(RETRIEVE_TOOL_NAME).openai.function;
-    // Serve the REAL proxy shape — nested {type:"function", function:{…}} — not a
-    // hand-flattened copy. The old flat fixture masked #2656 (fetchManifest dropped
-    // every nested entry), so a faithful fixture is what makes this test bite.
-    const proxy = await startFakeProxyV2([retrieveToolsFor(RETRIEVE_TOOL_NAME).openai]);
-    try {
-        const fake = makeFakeCtx();
-        const cleanup = await biliOpencodePlugin.setup(fake.ctx as never);
-        try {
-            // Before any traffic: only the static base set is registered (unchanged parity).
-            assert.deepEqual(fake.addedTools.map((t) => t.name), EXPECTED_TOOLS);
-            assert.ok(!fake.addedTools.some((t) => t.name === "acp_retrieve"), "no retrieve tool before first request");
-            // First routed request discovers the proxy base and triggers the manifest delta.
-            await fake.fireModelRequest({ sessionID: "ses_ccr", baseURL: `${proxy.origin}/bili/http://upstream.example/v1` });
-            await until(() => fake.addedTools.some((t) => t.name === "acp_retrieve"));
-            const names = fake.addedTools.map((t) => t.name);
-            // Base set intact, each present exactly once; retrieve added exactly once (no duplicate).
-            for (const expected of EXPECTED_TOOLS) {
-                assert.equal(names.filter((n) => n === expected).length, 1, `${expected} present exactly once`);
-            }
-            assert.equal(names.filter((n) => n === "acp_retrieve").length, 1, "acp_retrieve present exactly once");
-            const retrieve = fake.addedTools.find((t) => t.name === "acp_retrieve")!;
-            assert.deepEqual(retrieve.input, rt.parameters);
-            assert.equal(retrieve.options?.["codemode"], false);
-            assert.equal(retrieve.options?.["permission"], "allow");
-            // The registered executor forwards to the live proxy dispatcher (reachable, not a dead pointer).
-            const out = await retrieve.execute({ ref: "m00001" }, { sessionID: "ses_ccr" });
-            assert.ok(typeof out.content === "string" && out.content.length > 0, "retrieve executes against the proxy");
-        } finally {
-            await cleanup();
-        }
-    } finally {
-        await proxy.close();
-    }
-});
-
 import { createOpencodeV2Setup } from "../src/agent/opencode-v2.ts";
 
 function startRegisterProxy(failFirst = 0): Promise<{ origin: string; registers: Array<{ conversationId?: string; agent?: string; identity?: boolean; parentConversationId?: string }>; close: () => Promise<void> }> {
@@ -990,7 +1143,7 @@ test("#1362: V2 child session links its parent via session.created + first reque
                 const r1 = await fake.fireModelRequest({ sessionID: "ses_c", baseURL: "http://upstream.example/v1" });
                 assert.equal(r1.headers["x-bili-plugin-conversation"], "ses_c");
                 await until(() => reg.registers.length >= 1);
-                assert.deepEqual(reg.registers[0], { conversationId: "ses_c", agent: "opencode", identity: true, parentConversationId: "ses_p" });
+                assert.deepEqual(reg.registers[0], { conversationId: "ses_c", agent: "opencode", identity: true, parentConversationId: "ses_p", cwd: process.cwd() });
                 await fake.fireModelRequest({ sessionID: "ses_c", baseURL: "http://upstream.example/v1" });
                 await new Promise((r) => setTimeout(r, 50));
                 assert.equal(reg.registers.length, 1, "derived sid registered exactly once");
@@ -1061,7 +1214,7 @@ test("#1362: V2 parent announced after the child's first request links late", as
                 await new Promise((r) => setTimeout(r, 20));
                 await fake.fireModelRequest({ sessionID: "ses_l", baseURL: "http://upstream.example/v1" });
                 await until(() => reg.registers.length >= 1);
-                assert.deepEqual(reg.registers[0], { conversationId: "ses_l", agent: "opencode", identity: true, parentConversationId: "ses_lp" });
+                assert.deepEqual(reg.registers[0], { conversationId: "ses_l", agent: "opencode", identity: true, parentConversationId: "ses_lp", cwd: process.cwd() });
             } finally {
                 cleanup();
             }
@@ -1087,7 +1240,7 @@ test("#1362: failed V2 derive register retries after the cooldown window", async
                 await new Promise((r) => setTimeout(r, 100));
                 await fake.fireModelRequest({ sessionID: "ses_f", baseURL: "http://upstream.example/v1" });
                 await until(() => reg.registers.length >= 2);
-                assert.deepEqual(reg.registers[1], { conversationId: "ses_f", agent: "opencode", identity: true, parentConversationId: "ses_fp" });
+                assert.deepEqual(reg.registers[1], { conversationId: "ses_f", agent: "opencode", identity: true, parentConversationId: "ses_fp", cwd: process.cwd() });
             } finally {
                 cleanup();
             }
@@ -1148,4 +1301,171 @@ test("fitNoticeDescription: under-cap verbatim; overflow keeps whole lines, hois
     assert.equal(hoisted.match(/^Web UI: .+$/gm)!.length, 1, "embedded link deduped, single occurrence");
     assert.ok(!hoisted.includes("http://old.example"), "stale embedded link removed");
     assert.ok(hoisted.length <= 500, `hoisted result fits (${hoisted.length})`);
+});
+
+// #3594: /acp-rule gives the opencode V2 lane the same rule ops as the pi lane.
+
+test("v2 setup: /acp-rule registered with the pi-lane description (#3594)", async () => {
+    const fake = makeFakeCtx();
+    await withEnv({ BILLION_CONTEXT_PROXY: undefined, BILLION_CONTEXT_PLUGIN: undefined }, async () => {
+        const cleanup = await biliOpencodePlugin.setup(fake.ctx as never);
+        try {
+            const rule = fake.addedCommands.find((c) => c.name === "acp-rule");
+            assert.ok(rule, "/acp-rule command registered");
+            assert.equal(
+                rule!.description,
+                "Persistent rules for this session (same ops as the acp_rule tool). Usage: /acp-rule [text to record] | /acp-rule remove <id> | /acp-rule clear",
+            );
+        } finally {
+            cleanup();
+        }
+    });
+});
+
+test("v2 setup: /acp-rule forwards acp_rule and renders the report via inert synthetic (#3594)", async () => {
+    const proxy = await startFakeProxyV2(undefined, "RULE-REPORT-V2");
+    const fake = makeFakeCtx();
+    try {
+        await withEnv({ BILLION_CONTEXT_PROXY: proxy.origin, BILLION_CONTEXT_PLUGIN: undefined }, async () => {
+            const cleanup = await biliOpencodePlugin.setup(fake.ctx as never);
+            try {
+                const rule = fake.addedCommands.find((c) => c.name === "acp-rule")!;
+                await rule.execute({ sessionID: "ses_rule_1", arguments: "remember X" });
+                await until(() => fake.syntheticCalls.length === 1);
+                // #2072: host-native callers stamp their machine-minted id — the wire body carries the flag.
+                assert.deepEqual(proxy.toolCalls, [{ conversationId: "ses_rule_1", tool: "acp_rule", args: { rule: "remember X" }, nativeCaller: true }]);
+                assert.equal(fake.syntheticCalls[0].sessionID, "ses_rule_1");
+                // Report bodies are excluded from outgoing requests by their dedicated id.
+                assert.equal(fake.syntheticCalls[0].text, "```text\nRULE-REPORT-V2\n```");
+                assert.match(fake.syntheticCalls[0].id!, /^msg_bili_report_[0-9a-f]{32}$/);
+                assert.match(fake.syntheticCalls[0].description!, /RULE-REPORT-V2/);
+                assert.equal(fake.syntheticCalls[0].resume, false);
+            } finally {
+                cleanup();
+            }
+        });
+    } finally {
+        await proxy.close();
+    }
+});
+
+test("v2 setup: /acp-rule maps argument forms pi-identically onto acp_rule args (#3594)", async () => {
+    const proxy = await startFakeProxyV2(undefined, "R");
+    const fake = makeFakeCtx();
+    try {
+        await withEnv({ BILLION_CONTEXT_PROXY: proxy.origin, BILLION_CONTEXT_PLUGIN: undefined }, async () => {
+            const cleanup = await biliOpencodePlugin.setup(fake.ctx as never);
+            try {
+                const rule = fake.addedCommands.find((c) => c.name === "acp-rule")!;
+                const cases: Array<[string, unknown]> = [
+                    ["", {}],
+                    ["clear", { clear: true }],
+                    ["remove 3", { delete: "3" }],
+                    ["always cite sources", { rule: "always cite sources" }],
+                ];
+                for (const [args, expected] of cases) {
+                    const before = proxy.toolCalls.length;
+                    await rule.execute({ sessionID: "s", arguments: args });
+                    await until(() => proxy.toolCalls.length === before + 1);
+                    assert.equal(proxy.toolCalls[before].tool, "acp_rule", `arguments=${JSON.stringify(args)}`);
+                    assert.deepEqual(proxy.toolCalls[before].args, expected, `arguments=${JSON.stringify(args)}`);
+                }
+                const before = proxy.toolCalls.length;
+                await rule.execute({ sessionID: "s", arguments: "remove" });
+                await until(() => fake.syntheticCalls.length >= 1);
+                assert.equal(proxy.toolCalls.length, before, "bare remove must not call the proxy");
+                assert.match(fake.syntheticCalls[fake.syntheticCalls.length - 1].description!, /Usage: \/acp-rule remove <rule-id>/);
+            } finally {
+                cleanup();
+            }
+        });
+    } finally {
+        await proxy.close();
+    }
+});
+
+test("v2 setup: /acp-rule surfaces the enablement hint when rules are off (#3594)", async () => {
+    const proxy = await startFakeProxyV2(undefined, "acp_rule is not enabled in this session's effective config");
+    const fake = makeFakeCtx();
+    try {
+        await withEnv({ BILLION_CONTEXT_PROXY: proxy.origin, BILLION_CONTEXT_PLUGIN: undefined }, async () => {
+            const cleanup = await biliOpencodePlugin.setup(fake.ctx as never);
+            try {
+                const rule = fake.addedCommands.find((c) => c.name === "acp-rule")!;
+                await rule.execute({ sessionID: "s" });
+                await until(() => fake.syntheticCalls.length === 1);
+                assert.match(fake.syntheticCalls[0].description!, /compress\.rules\.enabled: true/);
+                assert.match(fake.syntheticCalls[0].id!, /^msg_bili_report_[0-9a-f]{32}$/);
+            } finally {
+                cleanup();
+            }
+        });
+    } finally {
+        await proxy.close();
+    }
+});
+
+test("v2 setup: /acp-rule renders diagnostics without a proxy or under the kill switch (#3594)", async () => {
+    for (const [vars, expected] of [
+        [{ BILLION_CONTEXT_PROXY: undefined, BILLION_CONTEXT_PLUGIN: undefined }, /no proxy detected/],
+        [{ BILLION_CONTEXT_PROXY: undefined, BILLION_CONTEXT_PLUGIN: "0" }, /disabled \(BILLION_CONTEXT_PLUGIN=0\)/],
+    ] as Array<[Record<string, string | undefined>, RegExp]>) {
+        const fake = makeFakeCtx();
+        await withEnv(vars, async () => {
+            const cleanup = await biliOpencodePlugin.setup(fake.ctx as never);
+            try {
+                const rule = fake.addedCommands.find((c) => c.name === "acp-rule")!;
+                await rule.execute({ sessionID: "s_diag" });
+                await until(() => fake.syntheticCalls.length === 1);
+                assert.match(fake.syntheticCalls[0].description!, expected);
+            } finally {
+                cleanup();
+            }
+        });
+    }
+});
+
+test("v2 setup: /acp appends the staleness notice when the on-disk install is newer (#3594)", async () => {
+    const proxy = await startFakeProxyV2(undefined, undefined, { version: "1.0.0", diskVersion: "2.0.0", stale: true, autoRestartOnUpdate: false });
+    const fake = makeFakeCtx();
+    try {
+        await withEnv({ BILLION_CONTEXT_PROXY: proxy.origin, BILLION_CONTEXT_PLUGIN: undefined }, async () => {
+            const cleanup = await biliOpencodePlugin.setup(fake.ctx as never);
+            try {
+                const acp = fake.addedCommands.find((c) => c.name === "acp")!;
+                await acp.execute({ sessionID: "ses_stale" });
+                await until(() => fake.syntheticCalls.length === 1);
+                const desc = fake.syntheticCalls[0].description ?? "";
+                assert.ok(desc.includes("ACP-PANEL-OK"), "panel is preserved");
+                assert.match(desc, /is stale/);
+                assert.match(desc, /v1\.0\.0/);
+                assert.match(desc, /v2\.0\.0/);
+                assert.match(desc, /restart the host/i);
+            } finally {
+                cleanup();
+            }
+        });
+    } finally {
+        await proxy.close();
+    }
+});
+
+test("v2 setup: /acp omits the staleness notice when the running install matches disk (#3594)", async () => {
+    const proxy = await startFakeProxyV2(undefined, undefined, { version: "2.0.0", diskVersion: "2.0.0", stale: false });
+    const fake = makeFakeCtx();
+    try {
+        await withEnv({ BILLION_CONTEXT_PROXY: proxy.origin, BILLION_CONTEXT_PLUGIN: undefined }, async () => {
+            const cleanup = await biliOpencodePlugin.setup(fake.ctx as never);
+            try {
+                const acp = fake.addedCommands.find((c) => c.name === "acp")!;
+                await acp.execute({ sessionID: "ses_fresh" });
+                await until(() => fake.syntheticCalls.length === 1);
+                assert.equal(fake.syntheticCalls[0].description, "ACP-PANEL-OK");
+            } finally {
+                cleanup();
+            }
+        });
+    } finally {
+        await proxy.close();
+    }
 });

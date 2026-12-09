@@ -31,6 +31,7 @@ const GROUPS = [
   ["process", "Process & persistence", "进程级配置块", "プロセス & 永続化"],
   ["updates", "Updates & advisories", "更新与公告", "更新 & アドバイズリー"],
   ["diagnostics", "Diagnostics & tuning", "诊断与调优", "診断 & チューニング"],
+  ["audit", "Audit (offline accounting)", "审计（离线记账）", "監査（オフライン集計）"],
   ["compress", "Compression (global level)", "压缩（全局层级）", "圧縮（グローバルレベル）"],
   ["providers", "Provider route fields", "路由表字段", "プロバイダールートフィールド"],
   ["envonly", "Environment-only variables", "仅环境变量（无配置文件键）", "環境変数のみ（設定ファイルキーなし）"],

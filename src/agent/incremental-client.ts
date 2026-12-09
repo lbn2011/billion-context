@@ -16,7 +16,7 @@
 // messages ({role, content: string | blocks[]}) — the lane derives stable
 // content ids server-side, so hosts without their own message ids work.
 
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { DirectSendPrep } from "./native-intercept.js";
 
 /** Marker header the lane's divert recognizes. Client-side copy of
@@ -140,7 +140,7 @@ const REQUEST_PARAM_KEY_SET = new Set<string>(REQUEST_PARAM_KEYS);
 
 /** Keys the lane assembles from the wire's top level — hosts pass the full
  *  anthropic body as `request`, so these are by-design, not dropped. */
-const LANE_OWNED_REQUEST_KEYS = new Set(["messages", "system"]);
+const LANE_OWNED_REQUEST_KEYS = new Set(["messages", "system", "biliOmpSessionId", "biliOmpSyntheticPck"]);
 
 /** #3406 item 6: params dropped here never reach the lane (its own warn
  *  cannot fire for helper-planned turns), so surface them once per
@@ -218,6 +218,21 @@ interface ConvState {
 
 const convs = new Map<string, ConvState>();
 
+/** #4868: per-process identity stamped on EVERY incremental envelope. Two
+ * hosts sharing one conversation id flip each other's canonical with their
+ * resyncs until both burn REJECTION_CIRCUIT strikes into the sticky full-
+ * resend degradation — without a source fingerprint on the wire that race is
+ * indistinguishable in server logs from ordinary drift. One value per process
+ * lifetime (a restart is exactly when the stickiness clears); older servers
+ * ignore unknown envelope fields, older clients omit it (the lane then cannot
+ * fingerprint — no false alarm). */
+const INSTANCE_ID = randomUUID();
+
+/** Test seam for the stamped per-process fingerprint (stable within a process). */
+export function __incrementalInstanceIdForTests(): string {
+    return INSTANCE_ID;
+}
+
 // #4491 host msgids: ids this client has already put on an envelope for the
 // conversation — the client-side mirror of the lane's canonical id set. The
 // lane HARD-FAILS a non-resync turn (400) whose msgIds reuse a live canonical
@@ -270,13 +285,27 @@ function claimableDeltaMsgIds(conversationId: string, ids: string[]): string[] |
 }
 
 const PROBE_TTL_MS = 30_000;
-const probeCache = new Map<string, { ok: boolean; cacheControlRetouch: boolean; at: number }>();
+const probeCache = new Map<string, { ok: boolean; cacheControlRetouch: boolean; responsesInput: boolean; compactRetouch: boolean; at: number }>();
+
+function incrementalResponsesInputEnabled(proxyBase: string): boolean {
+    const cached = probeCache.get(proxyBase);
+    return cached !== undefined && cached.ok && cached.responsesInput && Date.now() - cached.at < PROBE_TTL_MS;
+}
+
 
 /** The optional envelope extension must be positively advertised by the server.
  * Older servers ignore unknown fields, so sending retouches to them is unsafe. */
 export function incrementalCacheRetouchEnabled(proxyBase: string): boolean {
     const cached = probeCache.get(proxyBase);
     return cached !== undefined && cached.ok && cached.cacheControlRetouch && Date.now() - cached.at < PROBE_TTL_MS;
+}
+
+/** #6776: the server advertised compact retouch ({index, hash, marks} instead
+ * of {index, message}). Older servers do not advertise it, so the client
+ * keeps the full-message retouch. */
+function incrementalCompactRetouchEnabled(proxyBase: string): boolean {
+    const cached = probeCache.get(proxyBase);
+    return cached !== undefined && cached.ok && cached.compactRetouch && Date.now() - cached.at < PROBE_TTL_MS;
 }
 
 /** Probe the lane's incremental support. Cached per proxy base for 30s; any
@@ -287,17 +316,21 @@ export async function probeIncrementalTurns(proxyBase: string, fetchImpl: typeof
     if (cached && now - cached.at < PROBE_TTL_MS) return cached.ok;
     let ok = false;
     let cacheControlRetouch = false;
+    let responsesInput = false;
+    let compactRetouch = false;
     try {
         const res = await fetchImpl(`${proxyBase}/__bili/plugin/turn`, { method: "GET", signal: AbortSignal.timeout(3000) });
         if (res.ok) {
-            const body = await res.json() as { enabled?: unknown; cacheControlRetouch?: unknown };
+            const body = await res.json() as { enabled?: unknown; cacheControlRetouch?: unknown; responsesInput?: unknown; compactRetouch?: unknown };
             ok = body.enabled === true;
             cacheControlRetouch = body.cacheControlRetouch === true;
+            responsesInput = body.responsesInput === true;
+            compactRetouch = body.compactRetouch === true;
         }
     } catch {
         ok = false;
     }
-    probeCache.set(proxyBase, { ok, cacheControlRetouch, at: now });
+    probeCache.set(proxyBase, { ok, cacheControlRetouch, responsesInput, compactRetouch, at: now });
     return ok;
 }
 
@@ -352,6 +385,18 @@ function wireHashPair(m: IncrementalWireMessage): { raw: string; align: string }
     return { raw, align: createHash("sha256").update(`${m.role}\u0000${JSON.stringify(stripped)}`).digest("hex").slice(0, 16) };
 }
 
+/** #6776: per-block cache_control mark list for a wire message. String
+ *  content → [null] (one logical block, no mark). Block array → one entry
+ *  per block (the block's cache_control or null). The server maps the list
+ *  1:1 onto the wire span (core ids per block, in block order). */
+function marksForMessage(m: IncrementalWireMessage): unknown[] {
+    if (!Array.isArray(m.content)) return [null];
+    return m.content.map((b: unknown) => {
+        if (b === null || typeof b !== "object" || !("cache_control" in b)) return null;
+        return (b as Record<string, unknown>).cache_control;
+    });
+}
+
 /** Public twin of the internal wire hash for boundary comparisons. The
  *  server-side hashWireBoundary (src/incremental-lane.ts) must stay
  *  byte-identical to this formula. */
@@ -402,6 +447,9 @@ type IncrementalPlan =
 interface PlanArgs {
     /** Only true after the server's capability probe advertised support. */
     cacheControlRetouch?: boolean;
+    /** #6776: only true after the server's capability probe advertised
+     * compact retouch ({index, hash, marks} instead of {index, message}). */
+    compactRetouch?: boolean;
     conversationId: string;
     /** Forward path of the ORIGINAL request (the marker divert uses it);
      * optional — the lane defaults a bare `path` to /v1/messages. */
@@ -423,7 +471,7 @@ interface PlanArgs {
     msgIds?: string[];
 }
 
-function buildBody(args: PlanArgs, sinceSeq: number, messages: IncrementalWireMessage[], resync: boolean, includeSystem: boolean, msgIds?: string[], retouch?: { index: number; message: IncrementalWireMessage }[]): string {
+function buildBody(args: PlanArgs, sinceSeq: number, messages: IncrementalWireMessage[], resync: boolean, includeSystem: boolean, msgIds?: string[], retouch?: { index: number; message?: IncrementalWireMessage; hash?: string; marks?: unknown[] }[]): string {
     // `request` is optional at the call sites (a host may plan with only
     // messages+system); missing params simply ride their lane defaults.
     const src = args.request ?? {};
@@ -436,7 +484,9 @@ function buildBody(args: PlanArgs, sinceSeq: number, messages: IncrementalWireMe
         path: args.path ?? "/v1/messages",
         request,
         messages,
+        instanceId: INSTANCE_ID,
     };
+    if (src.biliOmpSessionId !== undefined) body.biliOmpSessionId = src.biliOmpSessionId;
     if (resync) body.resync = true;
     if (includeSystem) body.system = args.system === undefined ? null : args.system;
     // #4491: only a provably-parallel, non-empty array rides the envelope —
@@ -479,10 +529,16 @@ export function planIncrementalTurn(args: PlanArgs, forceResync = false): Increm
         if (fullIds !== undefined) msgidClaims.set(args.conversationId, new Set(fullIds));
         return { mode: "resync", body: buildBody(args, 0, args.messages, true, systemJson !== state.systemJson, fullIds) };
     }
-    const retouch: { index: number; message: IncrementalWireMessage }[] = [];
+    const retouch: { index: number; message?: IncrementalWireMessage; hash?: string; marks?: unknown[] }[] = [];
     if (state.sentRaw !== undefined && state.sentRaw.length === state.sent.length) {
         for (let i = 0; i < state.sent.length; i++) {
-            if (state.sentRaw[i] !== pairs[i]!.raw) retouch.push({ index: i, message: args.messages[i] });
+            if (state.sentRaw[i] !== pairs[i]!.raw) {
+                if (args.compactRetouch === true) {
+                    retouch.push({ index: i, hash: pairs[i]!.align, marks: marksForMessage(args.messages[i]) });
+                } else {
+                    retouch.push({ index: i, message: args.messages[i] });
+                }
+            }
         }
     } else {
         for (let i = 0; i < state.sent.length; i++) retouch.push({ index: i, message: args.messages[i] });

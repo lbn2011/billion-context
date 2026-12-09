@@ -47,7 +47,7 @@
             },
             "imageRef": {
               "type": "string",
-              "description": "Optional mNNNNN message ref whose IMAGE payload you want restored (an image that was stripped or folded away). Pass \"list\" to enumerate every image currently restorable. Restored images are written to host-readable files and their paths returned — open them with the read tool. Independent of blockId/range and of CCR."
+              "description": "Optional mNNNNN message ref whose IMAGE payload you want restored (an image that was stripped or folded away). Pass \"list\" to enumerate every image currently restorable. Restored images are written to host-readable files and their paths returned — open them with the read tool. Independent of blockId."
             }
           },
           "required": [
@@ -185,7 +185,7 @@
               },
               "imageRef": {
                 "type": "string",
-                "description": "Optional mNNNNN message ref whose IMAGE payload you want restored (an image that was stripped or folded away). Pass \"list\" to enumerate every image currently restorable. Restored images are written to host-readable files and their paths returned — open them with the read tool. Independent of blockId/range and of CCR."
+                "description": "Optional mNNNNN message ref whose IMAGE payload you want restored (an image that was stripped or folded away). Pass \"list\" to enumerate every image currently restorable. Restored images are written to host-readable files and their paths returned — open them with the read tool. Independent of blockId."
               }
             },
             "required": [
@@ -333,7 +333,7 @@
             },
             "imageRef": {
               "type": "string",
-              "description": "Optional mNNNNN message ref whose IMAGE payload you want restored (an image that was stripped or folded away). Pass \"list\" to enumerate every image currently restorable. Restored images are written to host-readable files and their paths returned — open them with the read tool. Independent of blockId/range and of CCR."
+              "description": "Optional mNNNNN message ref whose IMAGE payload you want restored (an image that was stripped or folded away). Pass \"list\" to enumerate every image currently restorable. Restored images are written to host-readable files and their paths returned — open them with the read tool. Independent of blockId."
             }
           },
           "required": [
@@ -444,7 +444,8 @@
     "maxOutput": "x-bili-plugin-max-output",
     "model": "x-bili-plugin-model",
     "instructionsMutable": "x-bili-plugin-instructions-mutable",
-    "compression": "x-bili-plugin-compression"
+    "compression": "x-bili-plugin-compression",
+    "cwd": "x-bili-plugin-cwd"
   },
   "toolEndpoint": "/__bili/plugin/tool",
   "statusEndpoint": "/__bili/plugin/status",
@@ -456,8 +457,13 @@
         1,
         2
       ],
+      "durableFork": true,
       "endpoint": "/__bili/plugin/fork",
       "snapshotEndpoint": "/__bili/plugin/snapshot"
+    },
+    "hostIdChannel": {
+      "bodyField": "_bili_toolcall_ids",
+      "maxUnits": 10000
     }
   }
 }

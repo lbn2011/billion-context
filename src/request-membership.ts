@@ -51,6 +51,25 @@ export function isForeignMembership(m: RequestMembership | null | undefined): bo
     return m?.member === false;
 }
 
+/** #5925: settle-side admission for a request's scale samples. The anchor
+ *  family and the outbound estimate channel are ONE defense — both are the
+ *  session's "how big is this conversation" state, and effectiveTokenCount's
+ *  fallback reads min(localInputEstimate, raw), so poisoning either one pins
+ *  the meter. Proven members admit; proven foreigners refuse; an ABSENT
+ *  verdict (the request carried no ids at all) admits only while no needle is
+ *  planted — bootstrap, where nothing is known yet. Once the conversation's id
+ *  family is known, a sample that cannot prove membership must not read as a
+ *  member: a tiny side-lane request under a shared session id carries no ids
+ *  and used to fail open here, settling its billing over the main
+ *  conversation's anchor (#4805 residual). */
+export function membershipBlocksSettlement(session: Session): boolean {
+    const t = session.transient;
+    if (!t) return false;
+    const m = t.requestMembership;
+    if (m !== undefined && m !== null) return !m.member;
+    return t.latestKnownMsgId !== undefined && t.latestKnownMsgId !== null;
+}
+
 export function probeRequestMembership(session: Session, ids: string[], payloadUpper: number): RequestMembership | null {
     const t = session.transient;
     if (!t) return null;
@@ -67,7 +86,14 @@ export function probeRequestMembership(session: Session, ids: string[], payloadU
     // Needle discipline: only member / first-turn / main-scale requests may
     // move it — a tiny foreign payload must never own the needle, or the
     // next main turn would probe against the polluter's id and be gated.
-    const referenceScale = session.stats.lastInputTokens > 0 ? session.stats.lastInputTokens : (t.needlePayloadUpper ?? 0);
+    // #5500 family (kill-at-reader, #1839 discipline): an ESTIMATE-grade or
+    // unprovenanced scalar is an arming quantity, not a measurement — prefer
+    // the needle's own per-request scale over it. (The incoming payloadUpper
+    // rides the same char-bound caliber as a poisoned arm today, so the ratio
+    // self-normalizes; the gate makes the reference robust to any future
+    // caliber drift instead of silently skewing ~4x.)
+    const anchorGradeOk = session.stats.lastInputTokensSource === "usage" || session.stats.lastInputTokensSource === "overflow-arm";
+    const referenceScale = anchorGradeOk && session.stats.lastInputTokens > 0 ? session.stats.lastInputTokens : (t.needlePayloadUpper ?? 0);
     const mainScale = payloadUpper >= referenceScale * MEMBERSHIP_RECORD_SCALE_RATIO;
     if (member || mainScale) {
         t.latestKnownMsgId = ids[ids.length - 1];

@@ -2,8 +2,10 @@ import { createHash } from "node:crypto";
 import { SummaryCredentialStore } from "./external-summary-credentials.js";
 import { createSummaryHttpCandidate } from "./external-summary-http.js";
 import { parseExternalSummarySettings, SUMMARY_CONCURRENCY_DEFAULT, type ExternalSummarySettings } from "./external-summary-settings.js";
-import { ExternalSummaryExecutor, type ExternalSummaryBatchResult, type SummaryCandidate, type SummaryWork } from "./external-summary.js";
+import { ExternalSummaryExecutor, targetInputBudget, type ExternalSummaryBatchResult, type SummaryCandidate, type SummaryWork } from "./external-summary.js";
 import { log as loggerLog } from "./logger.js";
+import { isQuarantined } from "./external-summary-quarantine.js";
+import { quarantineKeyFor } from "./external-summary-quarantine.js";
 
 // One shared queue across all sessions and all compression entry points; its
 // base size is the config default — a chain's `concurrency` resizes it for
@@ -40,6 +42,14 @@ export class ConfiguredSummaryPlan {
         const proxyUrl = env.BILI_UPSTREAM_PROXY?.trim() || undefined;
         const fingerprint = createHash("sha256").update(JSON.stringify({ settings: this.settings, proxyUrl }));
         this.candidates = this.settings.targets.map((target) => {
+            // #8080: a target inside its quarantine cooldown (a deterministic
+            // upstream 4xx from a previous batch) is skipped — its candidate
+            // throws a bare "quarantined" error that the executor records
+            // without a warn line, so the batch moves on to the next target
+            // instead of re-sending the dead one on every compress.
+            if (isQuarantined(quarantineKeyFor(target.model, target.url))) {
+                return { async summarize(): Promise<string> { throw new Error("External summary candidate quarantined"); } };
+            }
             try {
                 const key = target.apiKey !== undefined ? target.apiKey : store.resolve(target.credentialRef ?? "", env);
                 fingerprint.update(JSON.stringify(key ?? null));
@@ -82,6 +92,21 @@ export class ConfiguredSummaryPlan {
         this.stats.calls += 1;
         for (const item of batch.results) this.stats.attempts += item.attempts.length;
         return batch;
+    }
+
+    /** #6945: the tightest per-target input budget across the chain — the
+     *  smallest (contextWindow - outputTokens - 256) — for the manual lane's
+     *  pre-validation of nominated ranges. A range whose input tokens exceed
+     *  this is rejected by the smallest target's guard before any fetch.
+     *  Undefined when the chain has no targets (a disabled/empty chain never
+     *  reaches the manual lane). */
+    get tightestInputBudget(): number | undefined {
+        let tightest: number | undefined;
+        for (const target of this.settings.targets) {
+            const room = targetInputBudget(target.contextWindow, target.outputTokens);
+            if (tightest === undefined || room < tightest) tightest = room;
+        }
+        return tightest;
     }
 }
 

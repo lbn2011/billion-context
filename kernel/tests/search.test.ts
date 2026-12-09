@@ -229,6 +229,35 @@ test("searchBlocks: preview centers on the matched term", () => {
   assert.ok(!r[0].preview.startsWith("padding padding"));
 });
 
+test("preview: length-expanding lowercase (İ) does not shift the window past the hit (billion-context#6493)", () => {
+  const text = "İ".repeat(400) + " needle-target original evidence";
+  const r = searchBlocks(
+    messageDocs([{ ref: "m1", role: "assistant", text, blockId: "b1" }]),
+    "needle-target",
+    { previewLength: 40 },
+  );
+  const preview = r[0].preview;
+  assert.ok(
+    preview.includes("needle-target"),
+    `400 expanding İ prefixes must not push the window past the hit: ${preview}`,
+  );
+});
+
+test("preview: expanding prefix before a mid-text hit keeps the hit in-window (billion-context#6493)", () => {
+  const text =
+    "İ".repeat(50) + "x".repeat(100) + " needle-target " + "y".repeat(100);
+  const r = searchBlocks(
+    messageDocs([{ ref: "m1", role: "assistant", text, blockId: "b1" }]),
+    "needle-target",
+    { previewLength: 60 },
+  );
+  const preview = r[0].preview;
+  assert.ok(
+    preview.includes("needle-target"),
+    `expanding prefix must not shift the window off the hit: ${preview}`,
+  );
+});
+
 // ─────────────────────────────────────────────────────────────────────────
 // Generic behavior + algorithm selection
 // ─────────────────────────────────────────────────────────────────────────
@@ -771,16 +800,51 @@ test("preview: anchored on FIRST hit term only, later terms ignored (pinned, def
   );
 });
 
+test("preview: a single-character hit anchors the window when no longer query term matches (#7950)", () => {
+  const padding = "记录一件普通样品。".repeat(17);
+  const text = padding + "蓝柜。" + padding + "采样标签写着锆砂。";
+  const docs = messageDocs([{ ref: "m1", role: "user", blockId: "b1", text }]);
+  const options = { algorithm: "substring", minScore: 1e-9, previewLength: 40 };
+
+  for (const query of ["锆", "absent 锆", "锆砂"]) {
+    const [hit] = searchBlocks(docs, query, options);
+    assert.equal(hit?.blockId, "b1");
+    assert.match(hit.preview, /采样标签写着锆砂/, query);
+  }
+  const [longer] = searchBlocks(docs, "锆 蓝柜", options);
+  assert.match(longer.preview, /蓝柜/);
+  assert.doesNotMatch(longer.preview, /锆/);
+  assert.deepEqual(searchBlocks(docs, "钨", options), []);
+  // Include the zero-score document to observe the no-literal-hit preview.
+  const [miss] = searchBlocks(docs, "钨", { ...options, minScore: 0 });
+  assert.equal(miss.preview, text.slice(0, options.previewLength));
+});
+
 test("tokenize: empty / punctuation / pure digits (edge)", async () => {
   const { tokenize } = await import("../src/search/tokenizer.js");
   assert.deepEqual(tokenize(""), []);
   assert.deepEqual(tokenize("!! ... "), []);
   assert.deepEqual(
     tokenize("4096"),
-    [],
-    "leading-digit run fails LATIN_WORD first alt, single digits filtered",
+    ["4096"],
+    "digit runs of length >= 2 are tokens (#7829)",
   );
-  assert.deepEqual(tokenize("value=4096"), ["value"]);
+  assert.deepEqual(tokenize("value=4096"), ["value", "4096"]);
+});
+
+test("tokenize: digit runs, decimals, single digits (#7829)", async () => {
+  const { tokenize } = await import("../src/search/tokenizer.js");
+  assert.deepEqual(tokenize("8080"), ["8080"]);
+  assert.deepEqual(tokenize("500"), ["500"]);
+  assert.deepEqual(tokenize("0.5"), ["0.5"], "decimal is ONE token");
+  assert.deepEqual(tokenize("7"), [], "single digit stays dropped (noise)");
+  assert.deepEqual(
+    tokenize("port 8080 and 443"),
+    ["port", "8080", "and", "443"],
+  );
+  assert.deepEqual(tokenize("v2"), ["v2"], "letter-starting word absorbs digits");
+  assert.deepEqual(tokenize("3.14.15"), ["3.14", "15"]);
+  assert.deepEqual(tokenize("4096", { stem: true }), ["4096"], "stem is a no-op on digits");
 });
 
 test("tokenize: digits inside CJK run dropped (edge)", async () => {
@@ -824,4 +888,28 @@ test("tfMap: counts per token, stems by flag", async () => {
   const m = tfMap("token token 身份", true);
   assert.equal(m.get("token"), 2);
   assert.equal(m.get("身份"), 1);
+});
+
+// ─────────────────────────────────────────────────────────────────────────
+// #7829: default (hybrid) must find literal numeric queries
+// ─────────────────────────────────────────────────────────────────────────
+
+test("searchBlocks: default hybrid hits every literal numeric query (regression #7829)", () => {
+  const summary =
+    "Service notes: HTTP status 200 means ok, 404 not found, 500 server error, 403 forbidden, 301 moved. " +
+    "Port 8080 and 443 and 3000. Limit 42 and 7 and 100. Version v2 encoding utf8 latency p95. " +
+    "Issue 7765 build 1234 zip 90210 day 21 ratio 0.5";
+  const docs = blockDocs(stateWithBlocks(makeBlock({ summary })));
+  for (const q of [
+    "200", "404", "500", "403", "301", "42", "443", "21", "100", "0.5",
+    "1234", "90210", "8080", "3000", "7765",
+  ]) {
+    assert.ok(
+      searchBlocks(docs, q, {}).length > 0,
+      `default hybrid must hit literal numeric query "${q}"`,
+    );
+  }
+  // Single digit stays a miss: a 1-char token would match every doc that
+  // contains that digit — noise by construction.
+  assert.equal(searchBlocks(docs, "7", {}).length, 0);
 });

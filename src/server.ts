@@ -5,7 +5,7 @@ import net from "node:net";
 import tls from "node:tls";
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
-import { createCore, type CompressionCore, type CompressionState, type Config, type CoreMessage, type NudgeDecision, type Prompts, type PackSurface, type RenderStrategy, defaultPrompts, deactivateBlock } from "acp-kernel";
+import { createCore, prune, type CompressionCore, type CompressionState, type Config, type CoreMessage, type NudgeDecision, type Prompts, type PackSurface, type RenderStrategy, defaultPrompts, deactivateBlock } from "acp-kernel";
 import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig, type ResolvedKernelConfig } from "./compress-settings.js";
 import { dropCompressReasoningIds, type CompressReasoningConfig } from "./reasoning-drop.js";
 import type { ProxyOptions, ResignSettings } from "./config.js";
@@ -79,7 +79,7 @@ import {
 import { ABSORB_TOOL_NAME, COMPRESS_TOOL, BILI_ACP_TOOLS_ANTHROPIC, BILI_ACP_TOOLS_ANTHROPIC_NO_RANGE, BILI_ACP_TOOLS_GOOGLE, BILI_ACP_TOOLS_GOOGLE_NO_RANGE, BILI_ACP_TOOLS_OPENAI, BILI_ACP_TOOLS_OPENAI_NO_RANGE, BILI_ACP_TOOLS_RESPONSES, BILI_ACP_TOOLS_RESPONSES_NO_RANGE, BILI_ACP_READONLY_TOOLS_RESPONSES, BILI_ACP_READONLY_TOOLS_RESPONSES_NO_RANGE, COMPRESS_TOOL_NAME, RULE_TOOL, RULE_TOOL_GOOGLE, RULE_TOOL_OPENAI, RULE_TOOL_RESPONSES, absorbToolsFor, retrieveToolsFor, buildAcpTagsOnlyPrompt } from "./compress-tool.js";
 import { absorbEnabled, storeEffectiveAbsorb } from "./absorb.js";
 import { ccrEnabled, ccrLoopConfig, ccrPluginWireOk, contentStoreOf, executeRetrieve, pruneExpiredRetrievals, reconcileReloadedRetrievals, renderRetrievalNotes, retrieveToolName, snapshotPendingRetrievals, snapshotRetrievalNotes, storeEffectiveCcr, type CcrSettings } from "./store.js";
-import { buildIncomingImageIndex, pruneRetrieveImgExports } from "./image-restore.js";
+import { buildIncomingImageIndex, messageImageBytes, pruneRetrieveImgExports } from "./image-restore.js";
 import { rulesEnabled, storeEffectiveRules } from "./rules-feature.js";
 import { storeEffectiveSearchPlanAware } from "./decompress-shared.js";
 import { armAutoFoldBackoff, autoFoldEngaged, autoFoldFloor, AUTO_FOLD_BACKOFF_MS, externalQueueDroppedAll, withExternalSummaryTools } from "./external-summary-surface.js";
@@ -92,7 +92,7 @@ import { extractBillingAttributionBlock, extractSummaryFromSse, preflightCompres
 import { epochConfirmPending } from "./fold-reconcile.js";
 import { buildDecisionPrompt, buildDirectiveText, consumeFallback, DEFAULT_DECIDE_MAX_TOKENS, DECIDE_TIMEOUT_MS, extractDecisionText, ladderMode, parseDecision, recordDecision, resolveDecisionRange, type DecideConfig, type DecisionOutcome } from "./nudge-decide.js";
 import { gcConfigFromEnv, gcSessionFiles } from "./session-gc.js";
-import { countImagesInParsedBody, countImagesInRawBody, imageTokensInRawBody, imageTokensInParsedBody, resolveImageBilling, upstreamHost, type ResolvedImageBilling } from "./image-tokens.js";
+import { base64ImageCost, countImagesInParsedBody, countImagesInRawBody, imageTokensInRawBody, imageTokensInParsedBody, resolveImageBilling, upstreamHost, type ResolvedImageBilling } from "./image-tokens.js";
 import { APIG_RESIGN_HEADER, APIG_RESIGN_CREDENTIAL_HEADER, APIG_RESIGN_SCHEME, KNOWN_SIGNATURE_SCHEMES, clearSignedRefusal, decodeApigCredential, flushResignPending, inboundSignedScheme, readPendingRefusals, recordSignedRefusal, resignApig, signedRefusal, unresolvedRefusals, type ApigCredential } from "./apig-resign.js";
 import { renderUI, handleConfigGet, handleConfigPut, handleSummaryCredentialPut, buildOverview, buildSessionList, buildSessionPage, buildSessionDetail, hiddenEmptyCount } from "./web/index.js";
 import { reapOrphanBlocks } from "./orphan-gc.js";
@@ -135,9 +135,12 @@ import { BILI_TUNNEL_HEADER, checkTunnelDestination, classifyIp, localMachineIps
 
 import { decodeRequestBody, DecompressedTooLargeError } from "./content-encoding.js";
 import { dropCompatFieldsJson } from "./compat-drop.js";
+import { applyCompatRoles, detectRoleRejection, detectSystemPlacementError, hasOffHeadSystem, resolveCompatRoles, type CompatRoles } from "./compat-roles.js";
+import { builtinCompatRoles } from "./kiro.js";
 import { handleAdminRoute } from "./server/admin.js";
 import { handle } from "./server/handle.js";
 import { bodyDumpEnabled, getUnrecognizedPathStats, isModelDiscoveryPath, logDumpFailure, logUnrecognizedPath } from "./server/observability.js";
+import { isQuietPollPath } from "./quiet-traffic.js";
 import {
     clientErrorBackstopMs as knobClientErrorBackstopMs,
     countTokensPassthrough as knobCountTokensPassthrough,
@@ -172,6 +175,9 @@ import { SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "./server/snap
 import { FoundationRejectError } from "./snapshot/plane.js";
 import { ENV_FAULT_HEADER, EnvelopeRejectError } from "./server/envelope.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError } from "./storage/egress-record.js";
+import { hotAdoptionProbe, setHotAdoptionProbe } from "./adoption-guard.js";
+import { runAuditOfflineScan } from "./audit-offline.js";
+import type { TraeEnvelopeMeta } from "./trae-wire.js";
 export { forward } from "./server/relay.js";
 
 // #1086/#1218: the per-session chain-verdict memory moved to plugin.ts
@@ -281,16 +287,23 @@ export function resolveUpstream(_opts: ProxyOptions, reqUrl: string, req?: http.
     // can detect it in their own baseUrl and self-disable, avoiding double
     // compression.
     const KNOWN_PROTOCOLS = ["responses", "anthropic", "openai", "google"] as const;
+    // Some clients collapse the double slash of an embedded base URL before
+    // sending (Antigravity CLI: GOOGLE_GEMINI_BASE_URL `…/bili/http://host`
+    // arrives as `/bili/http:/host`), which used to fall through to an opaque
+    // 403 "Request not allowed". Restore the scheme's slashes; well-formed
+    // `http://` / `https://` values are returned unchanged.
+    const restoreSchemeSlashes = (s: string) => s.replace(/^(https?):\/*/, "$1://");
     if (reqUrl.startsWith("/bili/")) {
-        let rest = reqUrl.slice(6);
+        let rest = restoreSchemeSlashes(reqUrl.slice(6));
         let explicitProtocol: WireProtocol | undefined;
         for (const p of KNOWN_PROTOCOLS) {
             const prefix = `${p}/`;
-            if (rest.startsWith(prefix + "http://") || rest.startsWith(prefix + "https://")) {
-                explicitProtocol = p;
-                rest = rest.slice(prefix.length);
-                break;
-            }
+            if (!rest.startsWith(prefix)) continue;
+            const after = restoreSchemeSlashes(rest.slice(prefix.length));
+            if (!after.startsWith("http://") && !after.startsWith("https://")) continue;
+            explicitProtocol = p;
+            rest = after;
+            break;
         }
         if (rest.startsWith("http://") || rest.startsWith("https://")) {
             try {
@@ -807,6 +820,8 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         const connRec = connRecords.get(req.socket);
         if (connRec) {
             connRec.requests++;
+            const quiet = isQuietPollPath(req.url ?? "");
+            connRec.quiet = connRec.requests === 1 ? quiet : connRec.quiet && quiet;
             res.on("finish", () => { connRec.lastResponseEndAt = Date.now(); });
         }
         try {
@@ -923,7 +938,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
     // Generic WebSocket bridge: protocol codecs claim upgrades here (#1467
     // phase-2 shell); the Responses codec is the first (and currently only)
     // entry. Unclaimed upgrades still fall through to the 426 contract below.
-    const wsUpgrade = installWebSocketBridge(server, dispatch, log, [responsesCodec, codexResponsesCodec], (url) => resolveProxyDecision(opts.routes, opts.proxy, url, opts.proxyFallback).proxy !== undefined, instanceId);
+    const wsUpgrade = installWebSocketBridge(server, dispatch, log, [responsesCodec, codexResponsesCodec], (url) => resolveProxyDecision(opts.routes, opts.proxy, url, opts.proxyFallback).proxy, instanceId);
     // Unclaimed upgrades retain the immediate HTTP fallback contract.
     // An explicit 'upgrade' listener is
     // required: without one Node's behavior is version-dependent (some
@@ -995,8 +1010,11 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         lingerBackstopAt: number | null;
         /** #2895: the self-restart force-close owns this socket — classify as intentional (never ABORTIVE) and bypass the post-response linger arm. */
         restartForced: boolean;
+        /** Every request on this connection was a Remote Control work poll: its info/debug lifecycle lines are skipped (warnings still log). */
+        quiet: boolean;
     }
     const connRecords = new Map<net.Socket, ConnRecord>();
+    const isQuietConn = (rec: ConnRecord): boolean => rec.quiet || rec.paired?.quiet === true;
     let connSeq = 0;
     // #1982: turn the proxy-initiated post-response close from abortive into
     // graceful. Node's destroySoon() — the Connection: close disposition in
@@ -1042,7 +1060,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             if (why === "backstop") {
                 rec.lingerBackstopAt = performance.now();
                 log("warn", `[conn#${rec.id}] ${rec.kind} linger backstop: no peer close signal ${knobPostResponseLingerMs()}ms after post-response close — destroying (peer may see RST/ECONNRESET)`);
-            } else if (why === "peer-fin") {
+            } else if (why === "peer-fin" && !isQuietConn(rec)) {
                 log("debug", `[conn#${rec.id}] ${rec.kind} linger complete: peer close signal received — closing cleanly`);
             }
             origDestroy();
@@ -1071,7 +1089,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                 return origDestroy();
             }
             armed = true;
-            log("info", `[conn#${rec.id}] ${rec.kind} post-response close: lingering for peer close signal (budget ${knobPostResponseLingerMs()}ms)`);
+            if (!isQuietConn(rec)) log("info", `[conn#${rec.id}] ${rec.kind} post-response close: lingering for peer close signal (budget ${knobPostResponseLingerMs()}ms)`);
             // http leaves the socket paused between requests; without resume()
             // the peer's EOF would never reach us and every linger would run
             // out on the backstop. Draining also removes unread recv residual
@@ -1102,6 +1120,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             paired: null,
             lingerBackstopAt: null,
             restartForced: false,
+            quiet: false,
         };
         connRecords.set(socket, rec);
         if (socket instanceof tls.TLSSocket) {
@@ -1173,7 +1192,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             // intentional path carries its own dedicated marker above.
             if (reason === "destroyed") {
                 log("warn", `[conn#${rec.id}] ${rec.kind} closed reason=destroyed age=${now - rec.openedAt}ms reqs=${rec.requests} [ABORTIVE — peer may see RST/ECONNRESET]`);
-            } else {
+            } else if (!isQuietConn(rec) || rec.errored) {
                 log("debug", `[conn#${rec.id}] ${rec.kind} closed reason=${reason} age=${now - rec.openedAt}ms reqs=${rec.requests}`);
             }
         });
@@ -1282,7 +1301,12 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         const exposureStartedAt = Date.now();
         const exposureTimer = setInterval(() => {
             const handles = process.getActiveResourcesInfo();
-            const tcpHandles = handles.reduce((n, h) => n + (h === "TCPWrap" || h === "TLSSocket" ? 1 : 0), 0);
+            // getActiveResourcesInfo() reports the handle type, which is
+            // "TCPSocketWrap" for BOTH plain-TCP and TLS sockets (the JS
+            // TLSSocket wraps a TCPSocketWrap handle) — not "TCPWrap"/"TLSSocket"
+            // (those names are never emitted, so the old match was always 0 and
+            // the #7597 blind-tunnel socket leak was invisible here).
+            const tcpHandles = handles.reduce((n, h) => n + (h === "TCPSocketWrap" ? 1 : 0), 0);
             log("info", `[exposure] uptime=${Math.round(((Date.now() - exposureStartedAt) / 3_600_000) * 10) / 10}h liveConns=${connRecords.size} tcpHandles=${tcpHandles} handles=${handles.length} sessions=${listSessions().length} blindTunnels=${liveBlindTunnels()} inFlight=${totalInFlight()}`);
         }, exposureIntervalMs);
         exposureTimer.unref?.();
@@ -2292,6 +2316,11 @@ export type Prepared = {
      *  for a fresh create) before the forward. Fail-open: an unsuccessful
      *  execution leaves `body` (the original continue) untouched. */
     threadsReforge?: import("./server/threads-lane.js").ThreadsReforgePlan;
+    /** [#3744] set when handle.ts swapped a continue for a reforged create.
+     *  If THAT create is rejected upstream, forward() rolls the mirror back
+     *  to `prevMeta` (the server-side thread never changed) and arms the
+     *  lane's retry cooldown instead of looping summarize→rebuild→400. */
+    threadsReforgeSwapped?: { prevMeta: import("./server/threads-lane.js").ThreadsMirrorMeta };
 };
 
 
@@ -2343,6 +2372,42 @@ export function inboundResignCredential(
     if (!resignSettingsFor(opts, upstreamUrl).enabled || marker !== APIG_RESIGN_SCHEME) return undefined;
     const encoded = Array.isArray(reqHeaders[APIG_RESIGN_CREDENTIAL_HEADER]) ? reqHeaders[APIG_RESIGN_CREDENTIAL_HEADER][0] : reqHeaders[APIG_RESIGN_CREDENTIAL_HEADER];
     return decodeApigCredential(encoded);
+}
+
+// #4060: the OUTBOUND image reserve — the same image mass imageReserveFor
+// charges, but measured on the messages that will actually ride the wire
+// instead of on the inbound request body. The client resends its whole history
+// every turn, folded images included, so an inbound-body reserve keeps charging
+// for pixels the egress prune already dropped: a long screenshot session
+// reserves hundreds of images that never leave the proxy, the window meter reads
+// several hundred percent, and the nudge emergency-suppresses the very folds
+// that would shrink the payload. Learning already measures the OUTBOUND body
+// (noteForwardedImageFacts on wireBody), so consuming the inbound one was an
+// asymmetry, not a design. Returns 0 when no image survives the prune — the
+// honest reserve for a text-only wire. Carrier-shape lockstep: messageImageBytes
+// (this reader) and the image-tokens.ts raw-body walkers (learning-side count +
+// inbound cost) are separate walkers — a NEW carrier shape must be added to both
+// or the reserve silently undercharges it (#3398 discipline).
+export function outboundImageReserve(
+    session: Session,
+    msgs: CoreMessage[],
+    opts: ProxyOptions,
+    upstreamUrl: string | undefined,
+): number {
+    const billing = imageBillingFor(opts, upstreamUrl);
+    const cap = imageTokenCapFor(opts, upstreamUrl);
+    let prior = 0;
+    let nImages = 0;
+    for (const m of prune(msgs, session.state)) {
+        for (const img of messageImageBytes(m)) {
+            if (img.b64.length === 0) continue;
+            prior += base64ImageCost(img.b64, billing, cap);
+            nImages += 1;
+        }
+    }
+    if (nImages === 0) return 0;
+    const learned = learnedImageReserve(session, upstreamHost(upstreamUrl), nImages, `${billing}:${cap}`, cap);
+    return learned === undefined ? prior : Math.min(learned, prior);
 }
 
 // #1843 L1: the IMAGE-channel reserve for a payload — the prior-based estimate
@@ -3460,6 +3525,27 @@ export function buildForwardTarget(
 // handle exists at prepare time): a hung decision degrades to "inject
 // nothing this round", and repeated hard failures fall back to the legacy
 // advisory nudge via the ladder in nudge-decide.ts.
+async function readDecisionError(response: Response): Promise<string> {
+    const reader = response.body?.getReader();
+    if (!reader) return "";
+    const decoder = new TextDecoder();
+    let text = "";
+    let remaining = 4096;
+    try {
+        while (remaining > 0) {
+            const { done, value } = await reader.read();
+            if (done) return text + decoder.decode();
+            const take = Math.min(value.byteLength, remaining);
+            text += decoder.decode(value.subarray(0, take), { stream: true });
+            remaining -= take;
+        }
+        void reader.cancel().catch(() => undefined);
+        return text;
+    } finally {
+        reader.releaseLock();
+    }
+}
+
 export async function runNudgeDecision(args: {
     req: http.IncomingMessage;
     opts: ProxyOptions;
@@ -3477,18 +3563,54 @@ export async function runNudgeDecision(args: {
         if (protocol === "google" && url.includes(":streamGenerateContent")) {
             url = url.replace(":streamGenerateContent", ":generateContent");
         }
-        const bodyStr = JSON.stringify(sideBody);
-        const headers: Record<string, string> = { "content-type": "application/json", ...target.headers };
+        const openaiWire = protocol === "openai" || protocol === "responses" ? protocol : undefined;
+        const sourceBody = JSON.stringify(sideBody);
+        // The side call bypasses the main relay. Use its route/session maps, and
+        // always rewrite the source bytes so a retry preserves genuine system items.
+        const roles: CompatRoles = openaiWire ? {
+            ...builtinCompatRoles(req.headers, target.upstreamUrl),
+            ...resolveCompatRoles(opts.routes, target.upstreamUrl, opts.compat?.roles),
+            ...(session.metadata.learnedCompatRoles as CompatRoles | undefined),
+        } : {};
+        let wireBody = openaiWire ? applyCompatRoles(sourceBody, openaiWire, roles).body : sourceBody;
         const resignCtx = inboundResignCredential(req.headers, opts, target.upstreamUrl);
-        if (resignCtx !== undefined) {
-            try {
-                resignApig(headers, resignCtx, "POST", target.upstreamUrl, bodyStr, findRoute(opts.routes, target.upstreamUrl));
-            } catch (err) {
-                log("warn", `[acp-decide] session=${session.id} re-sign failed; sending the previous signature: ${String(err)}`);
+        const deadline = openaiWire ? AbortSignal.timeout(DECIDE_TIMEOUT_MS) : undefined;
+        const send = (body: string) => {
+            const headers = { "content-type": "application/json", ...target.headers };
+            if (resignCtx !== undefined) {
+                try {
+                    resignApig(headers, resignCtx, "POST", target.upstreamUrl, body, findRoute(opts.routes, target.upstreamUrl));
+                } catch (err) {
+                    log("warn", `[acp-decide] session=${session.id} re-sign failed; sending the previous signature: ${String(err)}`);
+                }
             }
-        }
-        const { response, clearTimer } = await fetchWithTimeout(url, { method: "POST", headers, body: bodyStr, dispatcher: proxyDispatcher(target.proxyUrl) }, DECIDE_TIMEOUT_MS);
+            return fetchWithTimeout(url, { method: "POST", headers, body, dispatcher: proxyDispatcher(target.proxyUrl) }, DECIDE_TIMEOUT_MS, deadline);
+        };
+        let attempt = await send(wireBody);
         try {
+            // #552/#583: at most developer → system → user. The last hop is
+            // only for a gateway that explicitly rejects an off-head system.
+            while (openaiWire && (attempt.response.status === 400 || attempt.response.status === 422)) {
+                const status = attempt.response.status;
+                const error = await readDecisionError(attempt.response);
+                const role = roles.developer ?? "developer";
+                if (role === "developer" && detectRoleRejection(status, error)?.role === "developer") {
+                    roles.developer = "system";
+                } else if (role === "system" && detectSystemPlacementError(status, error) && hasOffHeadSystem(wireBody, openaiWire)) {
+                    roles.developer = "user";
+                } else {
+                    break;
+                }
+                const nextBody = applyCompatRoles(sourceBody, openaiWire, roles).body;
+                if (nextBody === wireBody || deadline?.aborted) break;
+                attempt.clearTimer();
+                wireBody = nextBody;
+                attempt = await send(wireBody);
+                if (attempt.response.ok) {
+                    session.metadata.learnedCompatRoles = { ...(session.metadata.learnedCompatRoles as CompatRoles | undefined), developer: roles.developer };
+                }
+            }
+            const { response } = attempt;
             if (!response.ok) {
                 outcome = { kind: "failed", detail: `HTTP ${response.status}` };
             } else {
@@ -3502,7 +3624,7 @@ export async function runNudgeDecision(args: {
                 outcome = parseDecision(json !== null ? extractDecisionText(protocol, json) : extractSummaryFromSse(protocol, text));
             }
         } finally {
-            clearTimer();
+            attempt.clearTimer();
         }
     } catch (e) {
         outcome = { kind: "failed", detail: String(e) };
@@ -3648,10 +3770,22 @@ function localRefusalCovers(metadata: Record<string, unknown>, origin: string | 
  *  compression. Returns a stop() ending the keep-alive, or undefined when
  *  nothing could be committed (headers already sent / socket gone — the
  *  existing res "close" abort then handles cancellation). */
+/** #8286: the SSE frame the #568 / #1647 holds write. An SSE comment is the
+ *  spec-level no-op every other wire accepts, but the Google wire has no
+ *  comment concept: Antigravity CLI's Gemini parser fails the turn on one
+ *  ("invalid stream chunk: : bili-keepalive"), and Google's own SDK pings are
+ *  empty payloads, not comments. An empty Gemini chunk is inert for a native
+ *  parser and still resets the client's inactivity timer, so the holds keep
+ *  working there instead of being dropped (silence past the client's body
+ *  timeout is exactly what they exist to prevent). */
+function keepaliveFrame(protocol: WireProtocol, name: string): string {
+    return protocol === "google" ? "data: {}\n\n" : `: bili-${name}\n\n`;
+}
+
 function beginPreflightHold(res: http.ServerResponse, prepared: Prepared, log: (level: string, msg: string) => void): (() => void) | undefined {
     if (res.headersSent || res.destroyed || res.writableEnded) return undefined;
     const sid = prepared.session.id;
-    const keepAlive = prepared.stream ? ": bili-preflight\n\n" : " ";
+    const keepAlive = prepared.stream ? keepaliveFrame(prepared.protocol, "preflight") : " ";
     try {
         if (prepared.stream) {
             res.writeHead(200, {
@@ -3699,7 +3833,7 @@ function streamKeepaliveMs(): number {
     return knobStreamKeepAliveMs();
 }
 
-export function beginStreamKeepalive(res: http.ServerResponse, sid: string, log: (level: string, msg: string) => void): void {
+export function beginStreamKeepalive(res: http.ServerResponse, sid: string, log: (level: string, msg: string) => void, protocol: WireProtocol = "anthropic"): void {
     const idleMs = streamKeepaliveMs();
     if (idleMs <= 0 || res.destroyed || res.writableEnded) return;
     const sock = res.socket;
@@ -3762,7 +3896,7 @@ export function beginStreamKeepalive(res: http.ServerResponse, sid: string, log:
             // skips — effective cadence ≈ 2×interval. Harmless vs the 300s
             // budget; noted here so the 2× isn't mistaken for a bug.)
             if (anyRes.__biliKeepaliveBoundary === false) return;
-            res.write(": bili-keepalive\n\n");
+            res.write(keepaliveFrame(protocol, "keepalive"));
             if (!warned) {
                 warned = true;
                 log("info", `[${sid}] stream silent ${idleMs}ms — holding client with SSE keep-alive comments past its undici body timeout (#1647)`);
@@ -4203,6 +4337,22 @@ export async function preflightCompressIfNeeded(
         log("info", `[${session.id}] preflight usage-baseline ~${baselineFloor} tok was measured on ${maskUrlForLog(baselineOrigin)}, request now routes to ${maskUrlForLog(currentOrigin)} — demoting to untrusted, judging by this payload's own estimate (#1933)`);
         baselineFloor = 0;
     }
+    // #6430: the baseline's MODEL provenance — a usage-grade baseline measured
+    // under a different model (same route) is not authoritative for this
+    // request's billing scale: tokenizers bill differently across models, so a
+    // cross-model baseline can sit far above (or below) the current model's true
+    // size (the incident: a 282K opus reading drove preflight on a fable payload
+    // that billed ~55K). The k̂ read gate (currentCalibrationFactor) already
+    // demotes on model mismatch; the baseline floor must match it, or a stale
+    // cross-model baseline keeps arming preflight on the same route. Mirrors the
+    // #1933 F2 origin demotion above. Absent model (legacy files / unprovenanced)
+    // keeps the legacy behavior — never invalidated by missing info.
+    const baselineModel = typeof session.stats.lastInputTokensModel === "string" && session.stats.lastInputTokensModel !== "" ? session.stats.lastInputTokensModel : undefined;
+    const currentModel = typeof session.metadata?.lastModel === "string" && session.metadata.lastModel !== "" ? session.metadata.lastModel : undefined;
+    if (baselineFloor > 0 && baselineModel !== undefined && currentModel !== undefined && baselineModel !== currentModel) {
+        log("info", `[${session.id}] preflight usage-baseline ~${baselineFloor} tok was measured under model ${baselineModel}, request now runs ${currentModel} — demoting to untrusted, judging by this payload's own estimate (#6430)`);
+        baselineFloor = 0;
+    }
     // Identity fast path (2026-11-22 opencode 413 incident): when the server
     // already knows this conversation (identified sid) AND has REAL upstream
     // reality on record for this exact origin+model — a successful usage bill
@@ -4258,7 +4408,23 @@ export async function preflightCompressIfNeeded(
     // with a cross-model billing scale (currentCalibrationFactor).
     const kFactor = currentCalibrationFactor(session.stats, session.metadata?.lastModel);
     const kOrigin = session.stats.calibratedEstimateOrigin;
-    const calibratedText = applyEstimateCalibration(textEstimate + overheadEstimate, kFactor, kOrigin, currentOrigin);
+    // #6430: a fresh same-route+same-model usage baseline (not demoted above) is
+    // the most recent MEASURED reading of this lane's real billed size. When the
+    // current payload's RAW estimate is not bigger than that reading, the payload
+    // has not genuinely grown past the last measurement — any excess of the k̂-
+    // scaled estimate over the baseline is calibration over-correction (a stale
+    // k̂>1 inflating a payload the provider just billed below the target), not
+    // real growth. Cap the calibrated text at the measured baseline so a stale k̂
+    // cannot fire preflight below a fresh measurement: the measurement wins over
+    // the inflated estimate. Genuine growth (raw > baseline) leaves the
+    // calibrated estimate untouched, so a payload that really has crossed the
+    // target still folds; a missed fold here self-heals via the overflow arm on
+    // the next 400. The cap only applies while the baseline is trusted (same
+    // route+model); a demoted baseline floors at 0 and the estimate decides.
+    const rawTextEstimate = textEstimate + overheadEstimate;
+    const calibratedText = rawTextEstimate <= baselineFloor
+        ? Math.min(applyEstimateCalibration(rawTextEstimate, kFactor, kOrigin, currentOrigin), baselineFloor)
+        : applyEstimateCalibration(rawTextEstimate, kFactor, kOrigin, currentOrigin);
     const calibratedPayload = calibratedText + imageTokens;
     const tokenCount = unknownBaseline
         ? estimateCoreMessagesUpper(prepared.processedMessages) + overheadEstimate + imageTokens
@@ -4325,10 +4491,10 @@ export async function preflightCompressIfNeeded(
     // One-shot fold gate: proxy-driven preflight folding gets exactly ONE
     // effective attempt per session lifecycle. Once the session has been
     // compressed by bili (a committed fold) or its fold attempt was aborted
-    // by a client disconnect, the trigger forwards as-is. (Fork children of a
-    // managed session inherit the committed count — src/plugin.ts
-    // fork-session — so they are born managed and never spend their own shot;
-    // their growth is covered by #1195 + the model-side compress tool.) Why: a slow
+    // by a client disconnect, the trigger forwards as-is. (Fork children are
+    // the one exception to the committed-count leg — see the #8127 note
+    // below: the inherited count is the parent's work, not the child's, so a
+    // child born over the window must still be able to fold.) Why: a slow
     // self-summarizer + a client stream watchdog (~300s) turn repeated
     // triggers into a never-shrinking abort loop (2026-11-22 incident:
     // nine preflight runs of the same ~77K payload, each a 3.5-4 min
@@ -4347,8 +4513,19 @@ export async function preflightCompressIfNeeded(
     // attempt: its spent state is re-armed at the latch site (fold-reconcile),
     // and once the new fold commits the latch clears on the first clean pass,
     // so this gate blocks again on the fresh committed count.
+    // #8127: a fork child that starts over the window can never fold — the
+    // inherited count blocks this gate AND the #1195 in-request refold (same
+    // gate), so the only remaining remedy (EMERGENCY T1 nudge) rides the very
+    // request upstream rejects. The child applied ZERO folds itself; the
+    // inherited count is the parent's work. Fork children are therefore
+    // exempt from the compressionCommitted leg so a child born over the
+    // window can still fold; the preflightSpent (abort) leg still bounds
+    // them — a child whose fold is ABORTED is blocked on the next trigger,
+    // while after a SUCCESSFUL fold the child is NOT blocked and may fold
+    // again if it grows over the window again (correct for a growing session).
+    const isForkChild = !!session.metadata?.derivedFromSessionId;
     const epochReplaced = epochConfirmPending(session);
-    const compressionCommitted = !epochReplaced && (session.state.stats?.compressionCount ?? 0) > 0;
+    const compressionCommitted = !epochReplaced && !isForkChild && (session.state.stats?.compressionCount ?? 0) > 0;
     const preflightSpent = (session.stats.preflightRuns ?? 0) > 0;
     if (compressionCommitted || preflightSpent) {
         if (!preflightGateBlockedLogged.has(session.id)) {
@@ -5229,9 +5406,27 @@ export function isAutoInjectedNotification(text: string): boolean {
     return AUTO_INJECTED_NOTIFICATION_PREFIXES.some((p) => asciiCI(t.slice(0, p.length), p));
 }
 
+// Host-injected XML-wrapped context fragments (WorkBuddy/CodeBuddy, #4776):
+// closed-source harnesses splice machine-generated wrappers into the
+// conversation as USER-role messages ahead of the first real question —
+// `<system-reminder data-role="compact-summary|user-context|memory">…`,
+// `<user_query>…`, `<task-notification>…`, `<cb_summary>…`, `<memory>…`. The
+// marker/prefix permitlists above are per-host and cannot keep up with
+// closed-source harnesses, so this one is a STRUCTURAL rule instead: a
+// tag-shaped opener identifies no human question on any host observed so far,
+// while real user text essentially never opens with a tag. A literal paste
+// that does (e.g. HTML being debugged) only DEFERS the title to the next
+// message — self-healing — whereas adopting it locks a garbage title behind
+// set-once semantics. That consequence asymmetry is what licenses deviating
+// from the evidence-permitlist discipline used by the two checks above.
+export function isTagShapedText(text: string): boolean {
+    const t = text.trim();
+    return /^<\/?[a-z_][\w:.-]*/i.test(t);
+}
+
 /** Derive a short human-readable title from the first real user text message.
  *  Used so the web UI can show "Fix auth bug" instead of an opaque hash.
- *  Contextual fragments (#2118) and host-injected notifications (#2286) are
+ *  Contextual fragments (#2118), host-injected notifications (#2286) and tag-shaped wrappers (#4776) are
  *  skipped — if no real question has arrived yet, no title is set and
  *  derivation retries on later requests. Agent-spawned subagent sessions get
  *  an identical machine-written dispatch prefix + the parent's task in ONE
@@ -5246,6 +5441,7 @@ export function deriveTitle(messages: CoreMessage[]): string | undefined {
         if (!raw.trim()) continue;
         if (isContextualUserFragment(raw)) continue;
         if (isAutoInjectedNotification(raw)) continue;
+        if (isTagShapedText(raw)) continue;
         const task = subagentPromptTask(raw);
         const clean = (task === undefined ? raw : task).replace(/\s+/g, " ").trim();
         if (!clean) continue;
@@ -5342,3 +5538,83 @@ export { getUnrecognizedPathStats, logDumpFailure, logUnrecognizedPath } from ".
 export { BILI_HOP_HEADER, parseLauncherModelWindows, anthropicBetaContextWindow, anthropicBetaMessageThreads, capRegistryWindowByStandard, expandedContextSuffixWindow } from "./server/context-window.js";
 export { BILI_TOOL_NAMES, isAudioOutputCall, isSideRequest, isStructuredOutputCall, outputBudgetField, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools, _resetNoOutputCeilingWarningsForTest, _resetDshMidBandWarningsForTest, OUTPUT_RESTORE_ABSOLUTE_FLOOR, type OutputBudgetField } from "./server/side-request.js";
 export { countSystemAndToolsTokens, estimateInputTokens, estimateWireOverhead, clampOutputBudget, emergencyNudge, projectThinkingMass, type ThinkingMassInput } from "./server/budget.js";
+
+
+// integration/final: restored from the merged branch that owned it.
+export function logUnroutedModelEndpoint(url: string): void {
+    const key = maskUrlsInText(url.split("?")[0]);
+    const n = (unroutedModelEndpointCounts.get(key) ?? 0) + 1;
+    unroutedModelEndpointCounts.set(key, n);
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function getUnroutedModelEndpointStats(): UnroutedModelEndpointStats {
+    const endpoints: Record<string, number> = {};
+    let total = 0;
+    for (const [ep, n] of unroutedModelEndpointCounts) {
+        endpoints[ep] = n;
+        total += n;
+    }
+    return { total, endpoints };
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function buildEffectiveWallClause(args: {
+    limit: number;
+    configuredLimit: number;
+    nativeWindow?: number;
+    shrinkReason: "operator" | "codex" | undefined;
+}): string {
+    const { limit, configuredLimit, nativeWindow, shrinkReason } = args;
+    const headroomShrunk = shrinkReason === undefined
+        && nativeWindow !== undefined
+        && limit === configuredLimit
+        && configuredLimit < nativeWindow;
+    return headroomShrunk
+        ? `the effective input budget ${limit} (model window ${nativeWindow}, ${nativeWindow - configuredLimit} tokens reserved for model output via compress.outputHeadroomMaxPct)`
+        : `the model window ${limit}`;
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function _disposeServedWriterForTest(): void { latestServedWriter?.dispose(); }
+
+
+
+// integration/final: restored from the merged branch that owned it.
+export function isModelTrafficOriginFormPath(path: string): boolean {
+    const p = path.split("?", 2)[0];
+    if (ORIGIN_FORM_MODEL_PATH.test(p)) return true;
+    // Anthropic /v1/messages/count_tokens: first-class model traffic per
+    // isCountTokensRequest; NOT covered by ORIGIN_FORM_MODEL_PATH above.
+    if (/^\/(?:v\d+\/)?messages\/count_tokens\/?$/.test(p)) return true;
+    if (/^\/(?:v\d+\/)?models\/?$/.test(p)) return true;
+    if (googlePathKind(p) !== null) return true;
+    return vertexAnthropicModelFromPath(p) !== undefined;
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function nudgeDiagLogLevel(tokenCount: number, n: { shouldInject: boolean; breakdown?: Record<string, number> } | null | undefined): "info" | "warn" {
+    if (tokenCount !== 0 || n === null || n === undefined || n.shouldInject) return "info";
+    const b = n.breakdown ?? {};
+    const interval = b["nudgeGrowthTokens"] ?? 0;
+    const pendingT1 = b["pendingT1"] ?? 0;
+    return interval > 0 && pendingT1 >= interval ? "warn" : "info";
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function kernelTokenCountSource(source: "usage" | "estimate" | "overflow-arm"): "usage" | "estimate" {
+    return source === "overflow-arm" ? "usage" : source;
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function measuredTopKeysClause(keys: RawBodyTopKey[]): string {
+    return keys
+        .map((k) => `${k.key} ~${k.tokens.toLocaleString("en-US")}tok/~${k.bytes.toLocaleString("en-US")}B`)
+        .join(" · ");
+}

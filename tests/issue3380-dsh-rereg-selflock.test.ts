@@ -274,15 +274,33 @@ test("#3380 P2 integration: failures escalate on the ladder, then heal clean", a
             _resetRegisterForTest(undefined);
             resetRootLayer();
             let failing = true;
-            const raw = mockCtx({ registerError: () => (failing ? new Error("manifest down (transient)") : undefined) });
+            const armTimes: number[] = [];
+            const raw = mockCtx({
+                registerError: () => {
+                    const err = failing ? new Error("manifest down (transient)") : undefined;
+                    if (err !== undefined) armTimes.push(Date.now());
+                    return err;
+                },
+            });
             const ctx = mockCtxTyped(raw);
             apply(ctx);
-            // Third consecutive failure arms the third ladder step (4×base).
+            // Consecutive failures arm the ladder; the recovery timer keeps
+            // driving failures while the manifest is down, so by the time we
+            // observe the streak it may have advanced past 3 and re-armed
+            // retryAt, and a loaded CI runner can stall the event loop between
+            // the arming and this read (2026-11-17: ~260ms), which made the old
+            // tight 30..95ms window flaky. Assert the stall-proof invariant for
+            // whatever streak we observe: the failure that set failStreak=S
+            // armed retryAt = T_S + backoff(S) with T_S <= now, so the arm is at
+            // most one full ladder step ahead of now — and it is armed at all.
+            // The exact ladder values are pinned by the unit test above.
             await waitFor(() => _registerStateForTest().failStreak >= 3, "three consecutive failures");
             const snap = _registerStateForTest();
             assert.equal(snap.lastRegistrationError, "manifest down (transient)", "last error recorded for status surfaces");
+            const step = _regBackoffForTest(snap.failStreak);
             const delta = snap.retryAt - Date.now();
-            assert.ok(delta >= 30 && delta <= 95, `retryAt sits on the 80ms ladder step (got ${delta}ms)`);
+            assert.ok(delta <= step, `retryAt armed within the current ladder step (streak ${snap.failStreak}, step ${step}ms, got ${delta}ms)`);
+            assert.ok(snap.retryAt > 0, "retryAt is armed (back-off applied, not left flat at 0)");
             // Heal: the transient fault clears, the next attempt succeeds, and
             // the bookkeeping resets.
             failing = false;
@@ -342,7 +360,7 @@ test("#3380 P2 notice: exactly one loud restart hint across a long failure strea
     }
 });
 
-test("#3380 P3 /acp: wire-mode identity loss is exposed, not silent", async () => {
+test("#3380 P3 /acp reports wire mode and both commands distinguish a lost proxy from a missing install (#7757)", async () => {
     const proxy = await startMockProxy(["compress"]);
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-3380-acp-"));
     const stateHome = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-3380-acp-state-"));
@@ -360,6 +378,8 @@ test("#3380 P3 /acp: wire-mode identity loss is exposed, not silent", async () =
             apply(ctx);
             const acp = raw.registeredCommands.find((c) => c.name === "acp");
             assert.ok(acp !== undefined, "acp command registered");
+            const cache = raw.registeredCommands.find((c) => c.name === "acp-cache");
+            assert.ok(cache, "acp-cache command registered");
             const invocation = { agent: { session: { id: "i3380-acp" } } };
 
             // (a) proxy answers but tools are down → wire-mode warning.
@@ -378,10 +398,19 @@ test("#3380 P3 /acp: wire-mode identity loss is exposed, not silent", async () =
             assert.ok(giveUp !== undefined);
             giveUp!();
             await _settleNativeForTest();
+            assert.equal(_registerStateForTest().base, undefined);
+            assert.equal(_registerStateForTest().toolsReady, true);
             const out = await acp!.handler(invocation);
             assert.equal(out.kind, "error");
             assert.ok(out.text.includes("proxy temporarily unreachable"), "a previously-serving proxy reads as an outage with recovery running");
             assert.ok(!out.text.includes("no proxy detected — install"), "not misread as a missing install");
+            assert.deepEqual(await cache.handler(invocation), out);
+
+            _resetRegisterForTest(undefined);
+            const cold = await cache.handler(invocation);
+            assert.equal(cold.kind, "error");
+            assert.match(cold.text, /install via `bili plugin install dsh`/);
+            assert.deepEqual(await acp.handler(invocation), cold);
         });
     } finally {
         for (const [k, v] of [["BILI_DSH_RECOVERY_INTERVAL_MS", savedInterval], ["BILI_DSH_RETRY_INTERVAL_MS", savedRetry]] as const) {

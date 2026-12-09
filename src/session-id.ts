@@ -10,6 +10,18 @@ export type ConversationIdentity = {
     clientProvided: boolean;
 };
 
+/** #6433: zcode's bootstrap-hook injects CLAUDE_CODE_SESSION_ID with a `sess_`
+ *  prefix (sess_<uuid>), but the proxy's plugin routing keys sessions by the
+ *  bare uuid (the model request header carries the bare form). Strip the prefix
+ *  so the shim's env binding and the proxy's session store agree on the id.
+ *  No other client uses this prefix (grep-verified), so a global strip is safe. */
+export function stripSessPrefix(v: string | undefined): string | undefined {
+    const t = v?.trim();
+    if (!t) return undefined;
+    const stripped = t.startsWith("sess_") ? t.slice("sess_".length) : t;
+    return stripped.length > 0 ? stripped : undefined;
+}
+
 /**
  * Session identity for the proxy's OWN compression state.
  *
@@ -104,7 +116,12 @@ export function conversationHeaderSource(headers: Record<string, string | string
     for (const name of names) {
         if (name === "x-bili-plugin-conversation" && !pluginMarker) continue;
         const v = headers[name];
-        if (typeof v === "string" && v.trim().length > 0) return { name, value: v.trim() };
+        // #6433: normalize the zcode `sess_` prefix so a header carrying the
+        // prefixed form still keys the same bare-uuid session the shim binds to.
+        if (typeof v === "string") {
+            const normalized = stripSessPrefix(v);
+            if (normalized) return { name, value: normalized };
+        }
     }
     return undefined;
 }
@@ -234,36 +251,73 @@ export function claudeAnthropicPersonaOrderApplies(headers: Record<string, strin
     return resolveWireClientProfile(wireClientSignals(headers)).personaOrderKeyed;
 }
 
-/** #5095 (D1-C): extract the bili SubagentStart lane token from an Anthropic
- *  request's messages. The hook injects the token into the dispatch's FIRST
- *  user message, so the scan stops at the first user message — a marker
- *  pasted by the user into a LATER message must never fork the main
- *  conversation off its raw key. Content shapes: bare string, or a block
- *  array where only `type:"text"` blocks are scanned (the hook context may
- *  sit inside a <system-reminder> wrapper; the marker is matched as a
- *  substring, so the wrapper shape does not matter). Returns undefined when
- *  absent — the overwhelmingly common case (main turns, other hosts,
- *  un-upgraded installs) keeps resolution byte-identical to before. */
-export function claudeSubagentLaneTokenOf(messages: unknown): string | undefined {
-    if (!Array.isArray(messages)) return undefined;
-    for (const msg of messages) {
-        if (msg === null || typeof msg !== "object") continue;
-        const m = msg as { role?: unknown; content?: unknown };
-        if (m.role !== "user") continue;
-        if (typeof m.content === "string") return claudeLaneTokenIn(m.content);
-        if (Array.isArray(m.content)) {
-            for (const block of m.content) {
-                if (block === null || typeof block !== "object") continue;
-                const b = block as { type?: unknown; text?: unknown };
-                if (b.type === "text" && typeof b.text === "string") {
-                    const tok = claudeLaneTokenIn(b.text);
-                    if (tok !== undefined) return tok;
-                }
+const SUBAGENT_START_CONTEXT_RE = /^\s*(?:\x3csystem-reminder\x3e\s*)?SubagentStart hook additional context:/;
+
+function extractClaudeLaneToken(content: unknown, requireSubagentStartPrefix: boolean): string | undefined {
+    if (typeof content === "string") {
+        if (requireSubagentStartPrefix && !SUBAGENT_START_CONTEXT_RE.test(content)) return undefined;
+        return claudeLaneTokenIn(content);
+    }
+    if (Array.isArray(content)) {
+        for (const block of content) {
+            if (block === null || typeof block !== "object") continue;
+            const b = block as { type?: unknown; text?: unknown };
+            if (b.type === "text" && typeof b.text === "string") {
+                if (requireSubagentStartPrefix && !SUBAGENT_START_CONTEXT_RE.test(b.text)) continue;
+                const tok = claudeLaneTokenIn(b.text);
+                if (tok !== undefined) return tok;
             }
         }
-        return undefined;
     }
     return undefined;
+}
+
+/** #5095 (D1-C): extract the bili SubagentStart lane token from an Anthropic
+ *  request's opening turn. Older Claude Code builds inject SubagentStart
+ *  additionalContext inside the first `user` message; Claude Code 2.1.330
+ *  delivers it in an immediately following `role:"system"` message (`messages[1]`)
+ *  whose text starts with `SubagentStart hook additional context:`.
+ *
+ *  Positional + carrier bounds:
+ *  - Only the first `user` message and (when no `assistant` message precedes
+ *    it) contiguous `role:"system"` messages immediately following it are
+ *    inspected; scanning stops at the first non-`system` entry after that
+ *    `user` message (e.g. `assistant` or a second `user` message), so later
+ *    turns can never fork a running session.
+ *  - `role:"system"` messages are matched ONLY on text blocks starting with
+ *    `SubagentStart hook additional context:`, so main-session `SessionStart`
+ *    hooks (e.g. memory plugins recalling prior text) cannot trigger a fork.
+ *  - When both the first `user` message and an immediately following
+ *    `SubagentStart` `role:"system"` carrier contain tokens, the `SubagentStart`
+ *    carrier wins so user-quoted markers cannot preempt the hook's token. */
+export function claudeSubagentLaneTokenOf(messages: unknown): string | undefined {
+    if (!Array.isArray(messages)) return undefined;
+    let firstUserIdx = -1;
+    let seenAssistant = false;
+    for (let i = 0; i < messages.length; i++) {
+        const msg = messages[i];
+        if (msg === null || typeof msg !== "object") continue;
+        const role = (msg as { role?: unknown }).role;
+        if (role === "user") {
+            firstUserIdx = i;
+            break;
+        }
+        if (role === "assistant") seenAssistant = true;
+    }
+    if (firstUserIdx === -1) return undefined;
+    const firstUser = messages[firstUserIdx] as { content?: unknown };
+    const userTok = extractClaudeLaneToken(firstUser.content, false);
+    if (!seenAssistant) {
+        for (let i = firstUserIdx + 1; i < messages.length; i++) {
+            const msg = messages[i];
+            if (msg === null || typeof msg !== "object") break;
+            const m = msg as { role?: unknown; content?: unknown };
+            if (m.role !== "system") break;
+            const sysTok = extractClaudeLaneToken(m.content, true);
+            if (sysTok !== undefined) return sysTok;
+        }
+    }
+    return userTok;
 }
 
 /** #1916/#1307/#1314: whether the persona fingerprint (session id + system
@@ -317,15 +371,23 @@ export function dshPersonaFingerprintApplies(headers: Record<string, string | st
 }
 
 /** Persona text for the openai chat wire: the concatenation of every
- *  system-role message's text (string content or text parts). Empty string
- *  when the request carries no system message — subagentNamespace treats
+ *  system/developer-role message's text (string content or text parts).
+ *  #6303: pi-ai emits the system prompt as `role: "developer"` (string
+ *  content) when the model declares reasoning and the upstream supports the
+ *  developer role (openai-completions instructionRole), so the carrier MUST
+ *  match openaiToCore (kernel/src/wire/openai.ts), which hoists BOTH — a
+ *  system-only read left dsh's developer-role lanes riding the verbatim raw
+ *  key and clobbering the main lane's fold state. Empty string when the
+ *  request carries no system/developer message — subagentNamespace treats
  *  that as non-anchoring (verbatim key, no anchor claim), so system-less
  *  auxiliary calls keep riding the main session. */
 export function openaiSystemTextForPersona(body: { messages?: unknown }): string {
     const msgs = Array.isArray(body.messages) ? body.messages : [];
     const texts: string[] = [];
     for (const m of msgs) {
-        if (m === null || typeof m !== "object" || (m as { role?: unknown }).role !== "system") continue;
+        if (m === null || typeof m !== "object") continue;
+        const role = (m as { role?: unknown }).role;
+        if (role !== "system" && role !== "developer") continue;
         const content = (m as { content?: unknown }).content;
         if (typeof content === "string") {
             if (content.length > 0) texts.push(content);
@@ -532,8 +594,9 @@ export function codexTurnIdentity(headers: Record<string, string | string[] | un
  * first request head-of-line-blocks the main turn (and vice versa) for the
  * full upstream latency.
  *
- * Discrimination is two-signal, both verified against live Claude Code
- * 2.1.274 traffic (`-p` mode AND custom agent types like Explore):
+ * Without a recognized channel declaration, discrimination is two-signal,
+ * verified against live Claude Code 2.1.274 traffic (`-p` mode AND custom
+ * agent types like Explore) and 2.1.308+ SDK captures (#5724):
  *
  * 1. HEADER: the request carries `x-claude-code-agent-id` and/or
  *    `x-claude-code-parent-agent-id`. Main-turn requests carry agent-id only
@@ -544,18 +607,28 @@ export function codexTurnIdentity(headers: Record<string, string | string[] | un
  *
  * 2. SYSTEM: the MAIN agent's system always contains a block starting with
  *    one of the MAIN_SYSTEM_PREFIXES ("You are Claude Code…" for interactive
- *    sessions, "You are an interactive agent…" for -p/SDK sessions), while a
- *    subagent's system blocks are its agent definition ("This session is a
- *    background job…", "You are a file search specialist for…", …) — no
- *    stable positive marker exists across agent types, so the check is
- *    negative: none of the main prefixes may match.
+ *    CLI sessions, "You are an interactive agent…" for -p sessions, "You are
+ *    an agent working with the user toward their goals…" for Claude Agent SDK
+ *    main sessions), while a subagent's system blocks are its agent
+ *    definition ("This session is a background job…", "You are an agent for
+ *    Claude Code…", "You are a file search specialist for…", …) — no stable
+ *    positive marker exists across agent types, so the check is negative:
+ *    none of the main prefixes may match. Since Claude Code 2.1.308+ every
+ *    Agent SDK turn (main AND subagent) leads with the shared harness banner
+ *    CLAUDE_SDK_HARNESS_BANNER (#5724); it carries no classification signal
+ *    and is skipped before the prefix scan. It is matched by exact prefix,
+ *    not substring: a reworded banner then counts as "You are Claude Code"
+ *    and subagents stop splitting (pre-SDK serial behavior) instead of a
+ *    main session whose text merely mentions the phrase being mis-split.
  *
- * A request splits only when BOTH signals say subagent (header present AND
- * no main prefix in system). Failure modes degrade in the safe direction:
- * if a future Claude Code rewords its main prompts, subagents stop being
- * split (back to today's serial behavior) — the main session can never be
- * mis-split, because its prefixes are the gate and its system legitimately
- * mutates turn to turn without ever losing the prefix block.
+ * Without the channel header, a request splits only when BOTH text-era
+ * signals say subagent (agent header present AND no main prefix in system).
+ * Failure modes degrade in the safe direction: if a future Claude Code
+ * rewords its main prompts, subagents on clients WITHOUT the channel header
+ * stop being split (back to the serial behavior) — the main session can
+ * never be mis-split, because its prefixes are the gate and its system
+ * legitimately mutates turn to turn without ever losing the prefix block;
+ * an explicit `main` channel header short-circuits before any text is read.
  *
  * Split sessions keep per-subagent compression state (a subagent is its own
  * conversation; isolation matches the codex #316/#150 semantics) and get
@@ -564,7 +637,10 @@ export function codexTurnIdentity(headers: Record<string, string | string[] | un
  * Responses branch. Clients without these headers (older Claude Code, other
  * agents, curl) are untouched.
  */
-const MAIN_SYSTEM_PREFIXES = ["You are Claude Code", "You are an interactive agent"] as const;
+// #5724: SDK main/subagent turns share this exact banner. It is not main
+// evidence; the SDK main turn has its own prefix in the list below.
+const CLAUDE_SDK_HARNESS_BANNER = "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.";
+const MAIN_SYSTEM_PREFIXES = ["You are Claude Code", "You are an interactive agent", "You are an agent working with the user toward their goals"] as const;
 
 /** #7439: claude-code ≥2.1.247 sends a per-task class header
  *  `x-claude-code-request-class` (main / subagent / workflow / compaction /
@@ -573,11 +649,13 @@ const MAIN_SYSTEM_PREFIXES = ["You are Claude Code", "You are an interactive age
  *  the `extras` on the claude preset in src/launcher.ts). Validated against the
  *  observed set; undefined when absent or unknown so callers keep the legacy
  *  agent-id/system-prefix path byte-for-byte. */
-const CLAUDE_REQUEST_CLASSES = ["main", "subagent", "workflow", "compaction", "auxiliary", "side_reply"] as const;
+const CLAUDE_REQUEST_CLASSES = ["main", "subagent", "blocking-subagent", "workflow", "compaction", "auxiliary", "side_reply"] as const;
 
 export function claudeRequestClassOf(headers: Record<string, string | string[] | undefined>): string | undefined {
     const raw = headers["x-claude-code-request-class"];
-    const v = typeof raw === "string" ? raw.trim() : "";
+    const raw1p = headers["x-claude-1p-request-class"];
+    const v = (typeof raw === "string" && raw.trim() !== "" ? raw.trim() : undefined)
+        ?? (typeof raw1p === "string" ? raw1p.trim() : "");
     return v !== "" && (CLAUDE_REQUEST_CLASSES as readonly string[]).includes(v) ? v : undefined;
 }
 
@@ -593,17 +671,22 @@ export function claudeSubagentAgentId(
     const agentId = typeof agent === "string" && agent.trim().length > 0 ? agent.trim() : undefined;
     const parentId = typeof parent === "string" && parent.trim().length > 0 ? parent.trim() : undefined;
     if (agentId === undefined && parentId === undefined) return undefined;
-    // #7439: an explicit client-side task label (x-claude-code-request-class,
-    // gated on CLAUDE_CODE_GATEWAY_HINT_HEADERS) overrides the system-prefix
-    // heuristic. Strictly additive: "subagent" forces the split even when the
-    // system text looks main-like; "main" suppresses it; an absent label keeps
-    // the legacy path below byte-for-byte. The unique id is still
-    // agentId ?? parentId (no lane-token threading).
+    // #7439/#5724: an explicit client-side task label (x-claude-code-request-class
+    // + x-claude-1p-request-class twin, gated on CLAUDE_CODE_GATEWAY_HINT_HEADERS)
+    // overrides the system-prefix heuristic. Strictly additive:
+    // "subagent"/"blocking-subagent" force the split even when the system text
+    // looks main-like; "main" suppresses it; an absent label keeps the legacy
+    // path below byte-for-byte. Client-controlled in proxy mode, but the key it
+    // shapes is namespaced by the sender's OWN session id: a spoofed class can
+    // only fragment the sender's own traffic — the same trust class as
+    // x-claude-code-session-id itself. The unique id is still agentId ??
+    // parentId (no lane-token threading).
     const reqClass = claudeRequestClassOf(headers);
-    if (reqClass === "subagent") return agentId ?? parentId;
+    if (reqClass === "subagent" || reqClass === "blocking-subagent") return agentId ?? parentId;
     if (reqClass === "main") return undefined;
     const isMain = systemBlocks.some((block) => {
         const t = block.trimStart();
+        if (t.startsWith(CLAUDE_SDK_HARNESS_BANNER)) return false;
         return MAIN_SYSTEM_PREFIXES.some((p) => t.startsWith(p));
     });
     if (isMain) return undefined;

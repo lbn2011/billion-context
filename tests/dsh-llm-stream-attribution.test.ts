@@ -38,8 +38,182 @@ import {
 import { __resetConversationRecallForTests } from "../src/agent/conversation-recall.ts";
 import { installNativeWebSocketIntercept, _resetForTest as resetWsIntercept } from "../src/agent/native-ws-intercept.ts";
 import { WebSocket, WebSocketServer } from "ws";
+import { apply as applyNativePolicy, configureNativeCompaction, nativeModel } from "../src/agent/dsh-native-compaction.ts";
+import { installNativeFetchIntercept, _resetForTest as resetFetchIntercept } from "../src/agent/native-intercept.ts";
+
+for (const nativeModelName of ["codex/gpt-test", "anthropic/claude-test"]) test(`DSH dispatch switches ${nativeModelName}/bili/native with unchanged native wire and a new bili generation`, async () => {
+    await withSetup(async (handle, proxy) => {
+        const savedFetch = globalThis.fetch;
+        resetFetchIntercept();
+        installNativeFetchIntercept(_nativeStateForTest());
+        const { createServer } = await import("node:http");
+        const direct: Array<{ headers: import("node:http").IncomingHttpHeaders; body: string }> = [];
+        const routed: Array<{ url: string; conversation: string | string[] | undefined; owner: string | string[] | undefined }> = [];
+        proxy.server.on("request", req => {
+            if (req.url?.startsWith("/bili/")) routed.push({ url: req.url, conversation: req.headers["x-bili-plugin-conversation"], owner:req.headers["x-bili-dsh-generation-owner"] });
+        });
+        const upstream = createServer(async (req, res) => {
+            const chunks: Buffer[] = [];
+            for await (const chunk of req) chunks.push(Buffer.from(chunk));
+            direct.push({ headers: req.headers, body: Buffer.concat(chunks).toString() });
+            res.end("native");
+        });
+        await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve));
+        const address = upstream.address();
+        assert.ok(address && typeof address === "object");
+        const url = `http://127.0.0.1:${address.port}/v1/responses`;
+        let model = nativeModelName;
+        const agent = { model: { current: () => ({ provider: "test", model }) }, session: { id: "native-switch-http", surface: { replaceGeneration: 0 } } };
+        handle.ctx.agents.get = sid => sid === agent.session.id ? agent : undefined;
+        configureNativeCompaction([{ model: "codex/gpt-*" }, { model: "anthropic/claude-*" }]);
+        applyNativePolicy({
+            on: (_event, callback) => callback({ agent }, () => undefined),
+        } as Parameters<typeof applyNativePolicy>[0], { noBackend: true });
+        const send = async (body: string) => {
+            const stream = runWaterfall(handle.events, { sessionId: agent.session.id, provider: "test", model, messages:[{id:"host-message-1"}] }, async function* () {
+                await Promise.resolve();
+                await fetch(url, { method: "POST", headers: { "content-type": "application/json", "x-test-signed": "verbatim" }, body });
+                yield 1;
+            });
+            for await (const _ of stream) { /* Drain the adapter inside its dispatch scope. */ }
+        };
+        try {
+            const firstBody = JSON.stringify({ model, input: "native one" });
+            await send(firstBody);
+            assert.equal(direct.length, 1);
+            assert.equal(routed.length, 0);
+            assert.equal(direct[0].headers["x-bili-plugin"], undefined);
+            assert.equal(direct[0].headers["x-test-signed"], "verbatim");
+            assert.equal(direct[0].body, firstBody);
+            agent.session.surface.replaceGeneration = 2;
+            model = "kimi";
+            await send('{"model":"kimi","input":"checkpoint plus tail"}');
+            assert.equal(routed.length, 1);
+            assert.equal(routed[0].conversation, "native-switch-http|dsh-generation:2");
+            assert.equal(routed[0].owner,agent.session.id);
+            assert.equal(direct[0].headers["x-bili-dsh-generation-owner"],undefined);
+            model = nativeModelName;
+            await send(JSON.stringify({ model, input: "native two" }));
+            assert.equal(direct.length, 2);
+            assert.equal(routed.length, 1);
+            assert.equal(direct[1].headers["x-bili-plugin"], undefined);
+        } finally {
+            configureNativeCompaction([]);
+            resetFetchIntercept({ anchor: savedFetch });
+            globalThis.fetch = savedFetch;
+            upstream.close();
+            upstream.closeAllConnections();
+        }
+    });
+});
 
 const MODEL_URL = "https://api.anthropic.com/v1/messages";
+
+// The kernel stamps wall-clock `yyyy-mm-dd hh:mm:ss` timestamps into the
+// payload in two places: the ACP tag's time="…" attribute (local time of
+// occurrence) and the compress tool-result's block time range "[start – end]".
+// The arms below fork separate proxies that run at different wall-clock times,
+// so those values legitimately differ across arms even when the payload is
+// otherwise byte-identical. Mask every wall-clock timestamp before the
+// cross-arm deepEqual so the comparison tests payload fidelity, not the clock
+// (same sanctioned normalization as issue5403-watermark-fastpath.test.ts). All
+// message content here is test-controlled, so no user timestamp can be masked.
+function maskWallClockTime(value: unknown): unknown {
+    if (typeof value === "string") return value.replace(/\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/g, "T");
+    if (Array.isArray(value)) return value.map(maskWallClockTime);
+    if (value !== null && typeof value === "object") {
+        return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([k, v]) => [k, maskWallClockTime(v)]));
+    }
+    return value;
+}
+
+test("bili-only and model-routed bili have identical real proxy folds and forwarded requests", { timeout: 30_000 }, async () => {
+    const { createServer } = await import("node:http");
+    const { fork } = await import("node:child_process");
+    const forwards: unknown[] = [];
+    const upstream = createServer(async (req, res) => {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) chunks.push(Buffer.from(chunk));
+        forwards.push(JSON.parse(Buffer.concat(chunks).toString()));
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ id: "fixed-response", object: "chat.completion", choices: [{ index: 0, message: { role: "assistant", content: "ACK" }, finish_reason: "stop" }], usage: { prompt_tokens: 30000, completion_tokens: 3, total_tokens: 30003 } }));
+    });
+    await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve));
+    const address = upstream.address(); assert.ok(address && typeof address === "object");
+    const url = `http://127.0.0.1:${address.port}/v1/chat/completions`;
+    const outcomes: unknown[] = [];
+    try {
+        for (const mode of ["bili-only", "routed-bili", "routed-after-native-checkpoint"]) {
+            let child: import("node:child_process").ChildProcess;
+            let diagnostics = "";
+            type Snapshot = { sessions: Array<{ id: string; refs: Record<string, string>; blocks: import("acp-kernel").CompressionBlock[] }> };
+            const snapshot = () => new Promise<Snapshot>(resolve => { child.once("message", data => resolve(data as Snapshot)); child.send("snapshot"); });
+            forwards.length = 0;
+            await withSetup(async (handle, proxy) => {
+                configureNativeCompaction(mode === "bili-only" ? undefined : [{ model: "gpt-*" }]);
+                assert.equal(nativeModel({ model: "gpt-test" }), mode !== "bili-only");
+                assert.equal(nativeModel({ model: "glm-test" }), false);
+                const savedFetch = globalThis.fetch;
+                const agent = { model: { current: () => ({ provider: "test", model: "glm-test" }) }, session: { id: "bili-parity", surface: { replaceGeneration: mode === "routed-after-native-checkpoint" ? 2 : 0 } } };
+                handle.ctx.agents.get = sid => sid === agent.session.id ? agent : undefined;
+                const manifest = await (await fetch(proxy.origin + "/__bili/plugin/manifest")).json() as { tools: { openai: unknown[] } };
+                const messages: Array<{ id: string; role: string; content: string | null; tool_calls?: unknown[]; tool_call_id?: string }> = Array.from({ length: 24 }, (_, i) => ({ id: `history-${i}`, role: i % 2 ? "assistant" : "user", content: `Archive ${i}: keep ROUTE-811 and never modify production. `.repeat(240) }));
+                resetFetchIntercept(); installNativeFetchIntercept(_nativeStateForTest());
+                const send = async () => {
+                    const body = JSON.stringify({ model: "glm-test", max_tokens: 64000, messages: messages.map(({ id, ...m }) => m), tools: [{ type: "function", function: { name: "read", description: "Read a test fixture", parameters: { type: "object", properties: {} } } }, ...manifest.tools.openai] });
+                    const stream = runWaterfall(handle.events, { sessionId: agent.session.id, provider: "test", model: "glm-test", messages }, async function* () {
+                        const response = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body });
+                        assert.equal(response.status, 200, await response.text());
+                        yield 1;
+                    });
+                    for await (const _ of stream) { /* Drain the actual attributed request. */ }
+                };
+                try {
+                    await send();
+                    const sessions = (await snapshot()).sessions; assert.equal(sessions.length, 1);
+                    const session = sessions[0];
+                    assert.equal(session.id, mode === "routed-after-native-checkpoint" ? "bili-parity|dsh-generation:2" : "bili-parity");
+                    const refs = session.refs;
+                    assert.equal(Object.keys(refs).length, 24);
+                    const startId = Object.values(refs)[0], endId = Object.values(refs)[9];
+                    const tool = handle.registered.find(t => t.name === "compress") as RegisteredToolLike & { execute: (args: unknown, context: unknown) => Promise<unknown> };
+                    assert.ok(tool);
+                    const args = { content: [{ startId, endId, summary: "ROUTE-811; never modify production; archive rows 0-9 received." }] };
+                    const result = await tool.execute(args, { agent });
+                    const compressed = (await snapshot()).sessions[0];
+                    assert.equal(compressed.blocks.length, 1, JSON.stringify(result));
+                    messages.push({ id: "compression-call", role: "assistant", content: null, tool_calls: [{ id: "compress-1", type: "function", function: { name: "compress", arguments: JSON.stringify(args) } }] }, { id: "compression-result", role: "tool", tool_call_id: "compress-1", content: String(result) }, { id: "current-task", role: "user", content: "Continue with the retained facts." });
+                    await send();
+                    const after = (await snapshot()).sessions[0];
+                    assert.equal(after.blocks.length, 1);
+                    assert.equal(after.blocks[0].active, true);
+                    assert.ok(JSON.stringify(forwards[1]).includes(args.content[0].summary));
+                    assert.ok(JSON.stringify(forwards[1]).length < JSON.stringify(forwards[0]).length);
+                    outcomes.push({ forwards: structuredClone(forwards).map(maskWallClockTime), blocks: after.blocks.map(({ createdAt, compressCallId, durationMs, ...b }) => b), tools: handle.registered.map(t => t.name) });
+                } finally { resetFetchIntercept({ anchor: savedFetch }); globalThis.fetch = savedFetch; }
+            }, undefined, async () => {
+                child = fork(new URL("./fixtures/dsh-compaction-parity-proxy.mjs", import.meta.url), [`http://127.0.0.1:${address.port}`], { execArgv: ["--import", "tsx"], stdio: ["ignore", "pipe", "pipe", "ipc"], env: { ...process.env, BILI_PERSIST: "0" } });
+                child.stderr?.on("data", data => { diagnostics += String(data); });
+                child.stdout?.on("data", data => { diagnostics += String(data); });
+                const origin = await new Promise<string>((resolve, reject) => {
+                    child.once("message", data => resolve((data as { origin: string }).origin));
+                    child.once("error", reject);
+                    child.once("exit", code => reject(new Error(`proxy child exited ${code}: ${diagnostics}`)));
+                });
+                return { server: createServer(), origin, dispose: async () => {
+                    const exited = new Promise<void>(resolve => child.once("exit", () => resolve()));
+                    child.disconnect(); await exited;
+                } };
+            });
+        }
+        assert.deepEqual(outcomes[1], outcomes[0], "routing must not change bili's tool surface, folding or provider payloads");
+        assert.deepEqual(outcomes[2], outcomes[0], "a fresh generation must use the same bili algorithm on the same visible history");
+    } finally {
+        configureNativeCompaction(undefined);
+        upstream.closeAllConnections();
+        await new Promise<void>(resolve => upstream.close(() => resolve()));
+    }
+});
 
 interface RegisteredToolLike {
     name: string;
@@ -52,16 +226,14 @@ interface CtxHandle {
     registered: RegisteredToolLike[];
 }
 
-function makeCtx(): CtxHandle {
+function makeCtx(sessions?: PluginContext["sessions"]): CtxHandle {
     const events = new Map<string, Array<(payload: unknown, next: () => unknown) => unknown>>();
     const registered: RegisteredToolLike[] = [];
     let currentSid: string | undefined;
     const ctx = {
         inject: (deps: readonly string[], cb: (sub: unknown) => void) => {
-            // Only the llm service matters here; other inject targets
-            // (webServer, agentDefaultModel, …) stay cold like the sibling
-            // test harness.
             if (deps.includes("llm")) cb({});
+            if (deps.length === 1 && deps[0] === "sessions" && sessions) cb({ sessions });
         },
         on: (name: string, listener: (payload: unknown, next: () => unknown) => unknown) => {
             const list = events.get(name) ?? [];
@@ -111,26 +283,27 @@ function runWaterfall(
     return composed(options, () => base()) as AsyncIterable<number>;
 }
 
-async function withSetup(fn: (handle: CtxHandle, proxy: MockProxy) => Promise<void>): Promise<void> {
+async function withSetup(fn: (handle: CtxHandle, proxy: MockProxy) => Promise<void>, sessions?: PluginContext["sessions"], factory = startMockProxy): Promise<void> {
     __resetConversationRecallForTests();
     const home = mkdtempSync(join(tmpdir(), "dsh-llm-stream-"));
     const saved: Record<string, string | undefined> = {};
     for (const key of ["BILLION_CONTEXT_PROXY", "DSH_HOME", "BILLION_CONTEXT_PLUGIN", "BILI_NATIVE_DSH", "BILI_PROVIDER_REWRITES"]) {
         saved[key] = process.env[key];
     }
-    const proxy = await startMockProxy();
+    const proxy = await factory();
     process.env.BILLION_CONTEXT_PROXY = proxy.origin;
     process.env.DSH_HOME = home;
     _resetRegisterForTest(proxy.origin);
-    const handle = makeCtx();
+    const handle = makeCtx(sessions);
     try {
         await apply(handle.ctx);
-        await waitFor(() => handle.registered.length === 1, "attach tool registration");
+        await waitFor(() => handle.registered.length >= 1, "attach tool registration");
         await fn(handle, proxy);
     } finally {
         await _settleNativeForTest();
         proxy.server.close();
         proxy.server.closeIdleConnections?.();
+        await proxy.dispose?.();
         for (const [key, value] of Object.entries(saved)) {
             if (value === undefined) delete process.env[key];
             else process.env[key] = value;
@@ -140,6 +313,7 @@ async function withSetup(fn: (handle: CtxHandle, proxy: MockProxy) => Promise<vo
 }
 
 interface MockProxy {
+    dispose?: () => Promise<void>;
     origin: string;
     server: import("node:http").Server;
 }
@@ -237,6 +411,61 @@ function headersOf(init: { headers?: unknown }): Record<string, string> {
     if (raw && typeof raw === "object") return { ...(raw as Record<string, string>) };
     return {};
 }
+
+test("#7744: a compaction dispatch carries only its own current start event through lazy iteration", async () => {
+    const origin = "x-bili-plugin-compaction-origin";
+    const reads: string[] = [];
+    let type = "compaction/start";
+    const sessions = {
+        get(sid: string) {
+            reads.push(sid);
+            return {
+                id: sid === "wrong-session" ? "another-session" : sid,
+                seq: 2000,
+                eventAt(seq: number) {
+                    reads.push(`${sid}/${seq}`);
+                    const data = sid === "auto" ? { turn: 1 } : { turn: null, sourceCommandId: "command-42" };
+                    return { seq, type, data: sid === "ambiguous" ? { turn: 1, sourceCommandId: "also-a-command" } : data };
+                },
+            };
+        },
+    };
+    await withSetup(async (h) => {
+        const headersFor = _stateHeadersForTest()!;
+        const stamps = new Map<string, Record<string, string>>();
+        const dispatch = (sid: string | undefined, label: string, purpose?: string) => runWaterfall(h.events, { sessionId: sid, purpose }, async function* () {
+            stamps.set(label, headersFor(MODEL_URL)!);
+            yield 1;
+        })[Symbol.asyncIterator]();
+        h.setInitiator("unrelated-ambient-session");
+        const automatic = dispatch("auto", "pressure", "compaction");
+        const manual = dispatch("manual", "command", "compaction");
+        type = "compaction/end";
+        await Promise.all([manual.next(), automatic.next()]);
+        assert.equal(stamps.get("pressure")?.[origin], "auto");
+        assert.equal(stamps.get("command")?.[origin], "manual");
+        assert.equal(stamps.get("pressure")?.["x-bili-plugin-conversation"], "auto");
+        assert.equal(stamps.get("command")?.["x-bili-plugin-conversation"], "manual");
+        await dispatch("auto", "ended", "compaction").next();
+        type = "compaction/start";
+        await dispatch("wrong-session", "mismatch", "compaction").next();
+        await dispatch("ambiguous", "ambiguous", "compaction").next();
+        await dispatch("auto", "ordinary").next();
+        await dispatch("manual", "title", "session-title").next();
+        for (const label of ["ended", "mismatch", "ambiguous", "ordinary", "title"]) {
+            assert.equal(stamps.get(label)?.[origin], undefined, label);
+        }
+        assert.deepEqual(reads, ["auto", "auto/1999", "manual", "manual/1999", "auto", "auto/1999", "wrong-session", "ambiguous", "ambiguous/1999"]);
+        const outer = runWaterfall(h.events, { sessionId: "auto", purpose: "compaction" }, async function* () {
+            await dispatch(undefined, "agentless", "compaction").next();
+            assert.equal(headersFor(MODEL_URL)?.[origin], "auto", "outer dispatch resumes with its own origin");
+            yield 1;
+        });
+        await outer[Symbol.asyncIterator]().next();
+        assert.equal(stamps.get("agentless")?.["x-bili-plugin-conversation"], "auto", "the existing session routing still applies");
+        assert.equal(stamps.get("agentless")?.[origin], undefined, "a nested sid-less operation has no verified start of its own");
+    }, sessions);
+});
 
 test("llm/stream sid survives a lost ambient initiator (retry shape)", async (t) => {
     await withSetup(async (handle) => {
@@ -403,6 +632,7 @@ test("agentless compaction dispatch (sessionId, no initiator) is attributed", as
         assert.equal(stamped["x-bili-plugin-conversation"], "sess-compaction");
         // #6880: the declared purpose rides its own header on the same dispatch.
         assert.equal(stamped["x-bili-plugin-purpose"], "compaction");
+        assert.equal(stamped["x-bili-plugin-compaction-origin"], undefined, "host without the sessions service");
     });
 });
 
@@ -573,5 +803,92 @@ test("side dispatches (declared purpose) never ride the envelope; the main turn 
             assert.equal(sideBody["biliMsgIds"], undefined, "side turn: no legacy id stamp either (nothing on that lane reads it)");
             assert.deepEqual(sideBody["messages"], [{ role: "user", content: "title me" }], "side turn: full vendor body rides verbatim");
         });
+    });
+});
+
+test("declared agentless auxiliary calls never look up a conversation generation or seed its recall", async () => {
+    await withSetup(async (handle) => {
+        configureNativeCompaction([{ model: "gpt-*" }]);
+        try {
+            for (const purpose of ["session-title", "session-tag"]) {
+                const stream = runWaterfall(handle.events, { sessionId: "side-only", model: "glm-test", purpose }, async function* () {
+                    const init: RequestInit = { body: JSON.stringify({ messages: [{ role: "user", content: "side only" }] }) };
+                    await _stateBeforeSendForTest()!(MODEL_URL, init);
+                    const headers = _stateHeadersForTest()!(MODEL_URL);
+                    assert.equal(headers?.["x-bili-plugin-purpose"], purpose);
+                    assert.equal(headers?.["x-bili-plugin-conversation"], "side-only");
+                    yield 1;
+                });
+                for await (const _ of stream) { /* drain */ }
+            }
+        } finally { configureNativeCompaction([]); }
+    });
+});
+
+// The host declares raw source kinds beside the ids the body is pinned to.
+// Withholding an ambiguous map keeps the server's legacy marker fallback.
+test("anchor provenance: raw source kinds ride x-bili-msg-provenance", async () => {
+    await withSetup(async (handle) => {
+        const headersFor = _stateHeadersForTest();
+        assert.ok(headersFor, "the header builder is installed after apply()");
+        handle.setInitiator(undefined);
+        const hostMsg = (id: string, kind?: string) => ({
+            id,
+            role: "user",
+            content: [{ type: "text", text: "x" }],
+            ...(kind === undefined ? {} : { source: { kind } }),
+        });
+        const stamp = async (messages: unknown): Promise<Record<string, string> | undefined> => {
+            let headers: Record<string, string> | undefined;
+            const base = async function* (): AsyncIterable<number> {
+                headers = headersFor(MODEL_URL);
+                yield 1;
+            };
+            const it = runWaterfall(handle.events, { sessionId: "sess-prov", messages }, base)[Symbol.asyncIterator]();
+            await it.next();
+            return headers;
+        };
+
+        const declared = await stamp([
+            hostMsg("u-1", "user"),
+            hostMsg("u-2", "user"),
+            hostMsg("p-1", "plugin:memory"),
+            hostMsg("d-1"),
+        ]);
+        assert.equal(declared?.["x-bili-msg-provenance"], "u-1:user,u-2:user,p-1:plugin%3Amemory,d-1:");
+        assert.equal(
+            (await stamp([hostMsg("a,b:c%", "user"), hostMsg("宿主:1", "工具,记忆")]))?.["x-bili-msg-provenance"],
+            "a%2Cb%3Ac%25:user,%E5%AE%BF%E4%B8%BB%3A1:%E5%B7%A5%E5%85%B7%2C%E8%AE%B0%E5%BF%86",
+        );
+
+        assert.equal((await stamp(undefined))?.["x-bili-msg-provenance"], undefined);
+        assert.equal((await stamp([{ role: "user", content: [] }]))?.["x-bili-msg-provenance"], undefined);
+        assert.equal((await stamp([hostMsg("dup", "user"), hostMsg("dup", "plugin:memory")]))?.["x-bili-msg-provenance"], undefined);
+        assert.equal((await stamp([hostMsg("bad id", "user"), hostMsg("u-1", "user")]))?.["x-bili-msg-provenance"], "u-1:user");
+        assert.equal((await stamp([hostMsg("bad\ud800", "user"), hostMsg("u-1", "user")]))?.["x-bili-msg-provenance"], "u-1:user");
+        assert.equal((await stamp([hostMsg("u-1", "bad\ud800")]))?.["x-bili-msg-provenance"], undefined);
+        assert.equal((await stamp([hostMsg("xreserved", "user")]))?.["x-bili-msg-provenance"], undefined);
+        assert.equal((await stamp([hostMsg("u-1", "k".repeat(257))]))?.["x-bili-msg-provenance"], "u-1:");
+        assert.equal(
+            (await stamp([hostMsg("old", "k".repeat(4096)), hostMsg("u-2", "user")]))?.["x-bili-msg-provenance"],
+            "old:,u-2:user",
+        );
+
+        const maxId = "i".repeat(512);
+        assert.equal((await stamp([hostMsg(maxId, "user")]))?.["x-bili-msg-provenance"], `${maxId}:user`);
+
+        const ids = Array.from({ length: 100 }, (_, i) => `m${String(i).padStart(3, "0")}`);
+        const tail = (await stamp(ids.map((id, i) => hostMsg(id, i === 99 ? "user" : "plugin:memory"))))?.["x-bili-msg-provenance"] ?? "";
+        assert.equal(tail.split(",").length, 64);
+        assert.ok(tail.startsWith(`${ids[36]}:plugin%3Amemory,`));
+        assert.ok(tail.endsWith(`${ids[99]}:user`));
+        assert.ok(/^[\x21-\x7e]+$/.test(tail));
+
+        const longIds = ids.map((id) => `${id}${"y".repeat(90)}`);
+        const truncated = (await stamp(longIds.map((id, i) => hostMsg(id, i === 99 ? "user" : "plugin:memory"))))?.["x-bili-msg-provenance"] ?? "";
+        assert.ok(truncated.length > 0 && truncated.length <= 4096);
+        assert.ok(truncated.split(",").length < 64, "the char budget trims below the pair cap");
+        assert.ok(truncated.endsWith(`${longIds[99]}:user`));
+        assert.ok(!truncated.includes(longIds[0]!));
     });
 });

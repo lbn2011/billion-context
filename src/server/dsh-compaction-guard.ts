@@ -281,7 +281,7 @@ export type Refusal = { status: number; body: unknown };
 const REFUSAL_MESSAGE =
     `dsh native compaction call refused by billion-context: bili owns compression on this lane (#1729, cf. #1772/#1206). ` +
     `A landed dsh compaction checkpoint durably shadows the raw conversation history, which destroys the proxy's compression substrate. ` +
-    `No action is needed: your conversation is intact and bili compresses automatically as turns grow too large — if the session is currently over its window, it starts folding on the next turn (#3453). ` +
+    `No action is needed: your conversation is intact and bili compresses automatically as turns grow too large — if the session is currently over its limit, it starts folding on the next turn (#3453). ` +
     `This refusal is unconditional and terminal (bili_final) — the same call will be refused every time, so stop retrying (#3013: one session burned 5069 refused retries); the former allowDshCompaction opt-in was removed (#3651, superseding #2028); ` +
     `to keep dsh-side checkpoints out entirely, apply host-side suppression instead (#3354/#2474).`;
 
@@ -331,3 +331,24 @@ export function dshCompactionRefusal(protocol: string): Refusal {
  * passthrough lane's per-refusal warn so an agentless storm cannot spam the
  * log either. Constant, not config (#2155 precedent). */
 export const DSH_REFUSAL_STORM_LOG_EVERY = 100;
+
+export const DSH_COMPACTION_ORIGIN_HEADER = "x-bili-plugin-compaction-origin";
+type DshCompactionOrigin = "auto" | "manual";
+
+/** Versions before the host origin header guessed both buckets from the
+ *  instruction. Their total survives, but their split cannot be recovered. */
+export function dshCompactionCounts(metadata: Record<string, unknown>) {
+    const auto = typeof metadata.dshCompactionCallsAuto === "number" ? metadata.dshCompactionCallsAuto : 0;
+    const manual = typeof metadata.dshCompactionCallsManual === "number" ? metadata.dshCompactionCallsManual : 0;
+    return typeof metadata.dshCompactionCallsUnknown === "number"
+        ? { auto, manual, unknown: metadata.dshCompactionCallsUnknown }
+        : { auto: 0, manual: 0, unknown: auto + manual };
+}
+
+/** #7744: cadence for the dsh compaction-observability line (source
+ * counters + max-inbound high-water + context-token state). Fires on the
+ * session's FIRST request (proves the sampler is live) and then every 50th
+ * main-lane request — a session that sends no compaction calls at all
+ * (the anthropic direct-lane case) still leaves a periodic log trail
+ * instead of a blank log. Constant, not config (#2155 precedent). */
+const DSH_COMPACTION_OBS_LOG_EVERY = 50;

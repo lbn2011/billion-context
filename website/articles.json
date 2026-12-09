@@ -3,12 +3,19 @@
     {
       "file": "website/blog/posts/2026-10-08_meet-bili.md",
       "zh_file": "website/blog/posts/2026-10-08_meet-bili.zh.md",
-      "slug": "meet-bili"
+      "slug": "meet-bili",
+      "discussion": 5550
     },
     {
       "file": "website/blog/posts/2026-11-01_frequent-compression.md",
       "zh_file": "website/blog/posts/2026-11-01_frequent-compression.zh.md",
-      "slug": "frequent-compression"
+      "slug": "frequent-compression",
+      "discussion": 5551
+    },
+    {
+      "file": "paper/model-driven-incremental-hierarchical-compression-training-free-multi-generational-context-management-for-long-lived-coding-agents.md",
+      "zh_file": "paper/模型驱动的分层增量压缩-免训练多代上下文管理.md",
+      "slug": "paper-preprint"
     }
   ]
 }

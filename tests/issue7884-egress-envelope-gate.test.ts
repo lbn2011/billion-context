@@ -10,8 +10,8 @@
 //   2. the server hard-rejects (400 + x-bili-env-fault, not a silent strip)
 //      an x_bili_env that arrives while its own gate is off, so a stale client
 //      re-anchors with a full body on its next turn instead of dying upstream;
-//   3. the egress_debug wire-evidence table (renamed from eg_debug in the same
-//      ruling) is created ONLY under the egress-plane gate.
+//   3. the eg_debug wire-evidence table (eg_* prefix per the 7896 egress-family
+//      rename) is created ONLY under the egress-plane gate.
 
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -84,9 +84,12 @@ test("issue 7884 client: x_bili_env attaches only under the server's two-gate", 
     // vendor body stays intact.
     assert.equal(_attachEnvelopeForTest(payload(), ctx), undefined);
 
-    // THE 7884 FIELD STATE: egress plane ON, pluginEnvelope absent — the
-    // client must NOT stamp (pre-fix it did, producing the 502).
+    // THE 7884 FIELD STATE: egress plane ON, pluginEnvelope OFF — the client
+    // must NOT stamp (pre-fix it did, producing the 502). (#8279 GA:
+    // pluginEnvelope ships percent 100, so "off" is now an EXPLICIT "0" —
+    // deleting the env no longer means off.)
     process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+    process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE = "0";
     assert.equal(_attachEnvelopeForTest(payload(), ctx), undefined);
 
     // Both gates on: a minimal envelope body (client ids, no vendor messages).
@@ -118,7 +121,7 @@ test("issue 7884 server: x_bili_env with the gate off → 400, then legacy conve
     for (const k of XDG_KEYS) process.env[k] = dir;
     process.env.BILI_STORAGE_UNIFIED = "full";
     process.env.BILI_ROLLOUT_EGRESS_PLANE = "1"; // the 7884 field state:
-    delete process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE; // …egress on, pluginEnvelope absent
+    process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE = "0"; // …egress on, pluginEnvelope explicitly OFF (#8279 GA: percent 100, so "absent"/deleted ≠ off — it must be set to "0")
 
     setLogCapture(() => undefined);
     setRegistryForTest({});
@@ -199,8 +202,8 @@ test("issue 7884 server: x_bili_env with the gate off → 400, then legacy conve
     }
 });
 
-// 3. STORAGE — the egress_debug evidence table is created only under the gate.
-test("issue 7884 storage: egress_debug table exists only with the gate on", async () => {
+// 3. STORAGE — the eg_debug evidence table is created only under the gate.
+test("issue 7884 storage: eg_debug table exists only with the gate on", async () => {
     const saved = saveEnv();
     test.after(() => restoreEnv(saved));
     process.env.BILI_STORAGE_UNIFIED = "full";
@@ -221,9 +224,9 @@ test("issue 7884 storage: egress_debug table exists only with the gate on", asyn
             const db = new DatabaseSync(dbPath, { readOnly: true });
             try {
                 const n = (db.prepare(
-                    "SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'egress_debug'",
+                    "SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'eg_debug'",
                 ).get() as { n: number }).n;
-                assert.equal(n, want, `gate=${gate}: egress_debug presence must be ${want} (got ${n})`);
+                assert.equal(n, want, `gate=${gate}: eg_debug presence must be ${want} (got ${n})`);
             } finally {
                 db.close();
             }

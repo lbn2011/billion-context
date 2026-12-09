@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
-import { planIngest, type LegacySessionLike } from "../src/storage/ingest.ts";
+import { appendBlockContents, mergeOrphanBlockContents, planIngest, type LegacySessionLike } from "../src/storage/ingest.ts";
 import { UnifiedStore } from "../src/storage/store.ts";
 
 const count = Number(process.argv[2] ?? 5000);
@@ -50,7 +50,17 @@ try {
             }
             return out;
         },
-        decoded_map: () => [...store.getBlockContents(input.id)!],
+        decoded_map: () => {
+            // Match resident-field reads: decode every page, then retain orphan originals.
+            const contents: LegacySessionLike["blockContents"] = new Map();
+            for (let offset = 0; ; offset += 128) {
+                const page = store.getBlockContents(input.id, { limit: 128, offset });
+                appendBlockContents(contents, page);
+                if (page.length < 128) break;
+            }
+            mergeOrphanBlockContents(contents, JSON.stringify(store.getOrphanViews(input.id) ?? {}));
+            return [...contents];
+        },
     };
     const results: Record<string, { elapsedMs: number; cpuMs: number; outputSha256: string; rows: number }> = {};
     for (const [method, read] of Object.entries(methods)) {

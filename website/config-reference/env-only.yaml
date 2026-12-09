@@ -17,18 +17,36 @@ entries:
     kind: env-only
     audience: user
     group: envonly
-    desc_en: "Env tier for dsh.contextTab (#4237): 0/false removes the DSH top-bar 「上下文」/「Context」 tab (everything else keeps working); any other value forces it on over the file tier; unset = file tier applies (default true). Takes effect on next page load / dsh restart."
-    desc_zh: "dsh.contextTab 的 env 层（#4237）：0/false 移除 DSH 顶栏「上下文」标签页（其余一切照常工作）；其他取值强制开启并覆盖文件层；缺省 = 按文件层取值（默认 true）。下次页面加载 / dsh 重启生效。"
-    desc_ja: "dsh.contextTab (#4237) の環境変数ティア: 0/false で DSH トップバーの「上下文」/「Context」タブを削除 (その他はすべて動作維持); その他の値はファイルティアを上書きして強制オン; 未設定 = ファイルティアが適用 (デフォルト true)。次のページ読み込み / dsh 再起動時に有効化。"
+    desc_en: "Env tier for dsh.contextTab (#4237): 0/false removes the DSH top-bar conversation tab (default name \"billion-context\") (everything else keeps working); any other value forces it on over the file tier; unset = file tier applies (default true). Takes effect on next page load / dsh restart."
+    desc_zh: "dsh.contextTab 的 env 层（#4237）：0/false 移除 DSH 顶栏会话标签页（默认名 \"billion-context\"，其余一切照常工作）；其他取值强制开启并覆盖文件层；缺省 = 按文件层取值（默认 true）。下次页面加载 / dsh 重启生效。"
+    desc_ja: "dsh.contextTab (#4237) の環境変数ティア: 0/false で DSH トップバーの会話タブ（デフォルト名 \"billion-context\"）を削除 (その他はすべて動作維持); その他の値はファイルティアを上書きして強制オン; 未設定 = ファイルティアが適用 (デフォルト true)。次のページ読み込み / dsh 再起動時に有効化。"
+  - key: BILI_DSH_KEEP_COMMAND_COMPACT
+    type: boolean
+    default: "false"
+    kind: env-only
+    audience: user
+    group: envonly
+    desc_en: "Env tier for dsh.keepCommandCompact (#4872): 1/true keeps @deepseek-ai/dsh-command-compact enabled under the #3354 load-time overlay (only auto-compaction compaction-basic stays disabled), restoring the explicit /compact command for third-party plugins bridging through ctx.commands.find(agent, \"compact\"); 0/false or unset = today's both-packages rule. Takes effect on the next dsh restart."
+    desc_zh: "dsh.keepCommandCompact 的 env 层（#4872）：1/true 在 #3354 加载期 overlay 下保留 @deepseek-ai/dsh-command-compact 启用（只禁自动压缩 compaction-basic），恢复显式 /compact 命令给通过 ctx.commands.find(agent, \"compact\") 桥接的第三方插件；0/false 或缺省 = 现状两包同禁。下次 dsh 重启生效。"
+    desc_ja: "dsh.keepCommandCompact の環境変数ティア (#4872): 1/true は #3354 のロード時オーバーレイの下で @deepseek-ai/dsh-command-compact を有効のままにします (自動コンパクションの compaction-basic のみ無効化)、ctx.commands.find(agent, \"compact\") でブリッジするサードパーティプラグイン向けに明示的な /compact コマンドを復元します; 0/false または未設定 = 現在の両パッケージ無効ルール。次の dsh リスタート時に有効化。"
+  - key: BILI_DSH_AUTOREVIEW_BLOCK
+    type: boolean
+    default: "true (on by default, #4634)"
+    kind: env-only
+    audience: user
+    group: envonly
+    desc_en: "Env tier for dsh.autoReviewBlock (#4634): 0/false restores forwarding of dsh auto-review traffic upstream; any other value forces the local block on over the file tier; unset = file tier applies (default on). Read per-request, no restart needed."
+    desc_zh: "dsh.autoReviewBlock 的 env 层（#4634）：0/false 恢复把 dsh auto-review 流量转发上游；其他值强制开启本地拦截并覆盖文件层；未设 = 文件层生效（默认开）。每请求读取，无需重启。"
+    desc_ja: "dsh.autoReviewBlock (#4634) の環境変数ティア: 0/false で dsh auto-review トラフィックの上流転送を復元 (ローカルブロックを解除); その他の値はファイルティアを上書きしてローカルブロックを強制オン; 未設定 = ファイルティアが適用 (デフォルトオン)。リクエストごとに読み取られ、再起動は不要。"
   - key: BILI_DSH_MAX_TESTED_VERSION
     type: string
     default: "0.2.0-rc.2 (CI e2e anchor)"
     kind: env-only
     audience: user
     group: envonly
-    desc_en: "Newest-tested @deepseek-ai/dsh build behind the dsh native lane's boot note (#4545): the running client build is resolved from the nearest node_modules/@deepseek-ai/dsh/package.json above the injected bundle; being STRICTLY NEWER than this cap earns ONE boot-time note (durable log record + banner) advising roll-back until support lands. One direction only — at-or-below-cap builds stay silent (known older-build break modes have their own overlay-latch detectors). Warns only — never gates or blocks traffic. Move the cap up as builds get verified; an EMPTY string turns the check off for this lane. Unresolvable/unparseable versions fail open to silence."
-    desc_zh: “dsh native lane 启动提示的“我们测过的最高版本”上限（#4545）：从注入包上方最近的 node_modules/@deepseek-ai/dsh/package.json 读出运行中的构建,**严格高于**上限才弹一条启动提示(持久日志 + 横幅),建议先回滚到上限版本。只覆盖"更新"一个方向:≤ 上限保持静默(旧版已知坏法有专门的失锁探测)。只提示、绝不拦截或阻断流量;新版本验证通过后抬高上限,空字符串 = 关闭本 lane 检查;读不到/解析不了的版本按静默处理。”
-    desc_ja: "dsh ネイティブレーンのブートノート (#4545) 背後にある最新テスト済み @deepseek-ai/dsh ビルド: 実行中のクライアントビルドは、注入バンドルより上位の最も近い node_modules/@deepseek-ai/dsh/package.json から解決される; この上限より厳密に新しい場合、サポートが実装されるまでロールバックを推奨するブート時のノート (永続ログ記録 + バナー) が 1 回発行される。片方向のみ — 上限以下または等しいビルドは沈黙する (既知の旧ビルド破損モードには独自のオーバーレイラッチ検出器がある)。警告のみ — トラフィックをゲートまたはブロックしない。ビルドが検証されるにつれて上限を引き上げる; 空文字列はこのレーンでのチェックをオフにする。解決不能/解析不能なバージョンは沈黙に向けてオープンに失敗する。"
+    desc_en: "Newest-tested @deepseek-ai/dsh build behind the dsh native lane's boot note (#4545): the running client build is resolved from the nearest node_modules/@deepseek-ai/dsh/package.json above the injected bundle; being STRICTLY NEWER than this cap earns ONE boot-time note (durable log record + banner) advising roll-back until support lands. One direction only — at-or-below-cap builds stay silent (known older-build break modes have their own overlay-latch detectors). Warns only — never gates or blocks traffic. Move the cap up as builds get verified; an EMPTY string turns the check off for this lane. Unparseable versions fail open to silence; an UNRESOLVED version (the layout hides the host — packaged desktop hosts bundle it inside app.asar, #5302) earns ONE explicit \"could not detect\" boot note instead of staying silent (the check-off switch silences it too)."
+    desc_zh: “dsh native lane 启动提示的“我们测过的最高版本”上限（#4545）：从注入包上方最近的 node_modules/@deepseek-ai/dsh/package.json 读出运行中的构建,**严格高于**上限才弹一条启动提示(持久日志 + 横幅),建议先回滚到上限版本。只覆盖"更新"一个方向:≤ 上限保持静默(旧版已知坏法有专门的失锁探测)。只提示、绝不拦截或阻断流量;新版本验证通过后抬高上限,空字符串 = 关闭本 lane 检查;解析不了的版本按静默处理;**读不到**(布局探测不可见,如桌面版把宿主包打进 app.asar,#5302)则弹一条「未能检测到」的显式提示而非保持沉默(关闭检查时同样闭嘴)。”
+    desc_ja: "dsh ネイティブレーンのブートノート (#4545) 背後にある最新テスト済み @deepseek-ai/dsh ビルド: 実行中のクライアントビルドは、注入バンドルより上位の最も近い node_modules/@deepseek-ai/dsh/package.json から解決される; この上限より厳密に新しい場合、サポートが実装されるまでロールバックを推奨するブート時のノート (永続ログ記録 + バナー) が 1 回発行される。片方向のみ — 上限以下または等しいビルドは沈黙する (既知の旧ビルド破損モードには独自のオーバーレイラッチ検出器がある)。警告のみ — トラフィックをゲートまたはブロックしない。ビルドが検証されるにつれて上限を引き上げる; 空文字列はこのレーンでのチェックをオフにする。解析不能なバージョンは沈黙に向けてオープンに失敗する; 解決不能なバージョン (レイアウトがホストを隠す — パッケージ化デスクトップホストは app.asar に同梱, #5302) は沈黙の代わりに「検出できない」明示ブートノート 1 件を発行 (チェック切替でこれも消音)。"
   - key: BILI_IDENTITY_HARVEST
     type: string
     default: "off"
@@ -92,6 +110,15 @@ entries:
     desc_en: "Snapshot-render shadow observability (#3756 follow-up): compute the outbound snapshot view on every armed turn WITHOUT using it, classify the diff against the legacy outbound, and surface per-session counters in the web panel + the snapshot-shadow diagnostics topic. 0/false/off disables; 1/true/on enables; otherwise the config-file snapshot.shadow boolean applies (default on). The render lane itself stays rollout-gated (BILI_ROLLOUT_SNAPSHOT_RENDER), so the shadow lane never changes outbound bytes - it is the dry-run evidence that flips the rollout later."
     desc_zh: "快照渲染影子对账（#3756 后续）：每轮已折叠会话都用引擎现算一次出站快照视图但不使用，与 legacy 实际出站比对分类，逐会话计数进 web 面板与 snapshot-shadow 诊断主题。0/false/off 关闭；1/true/on 开启；否则读配置文件 snapshot.shadow 布尔（默认开）。渲染车道本身仍受灰度开关控制（BILI_ROLLOUT_SNAPSHOT_RENDER），影子车道绝不改变出站字节 —— 它是后续翻转灰度的干跑证据。"
     desc_ja: "スナップショットレンダリングのシャドウ観測可能性（#3756 のフォローアップ）: アームされたターンごとに送信スナップショットビューを計算するが使用せず、レガシー送信との差分を分類し、セッションごとのカウンターを Web パネルおよびスナップショットシャドウ診断トピックに表示する。0/false/off で無効化、1/true/on で有効化、それ以外の場合は設定ファイルの snapshot.shadow ブール値が適用される（デフォルトは on）。レンダリングレーン自体はロールアウトゲート（BILI_ROLLOUT_SNAPSHOT_RENDER）で制御されるため、シャドウレーンは送信バイト列を変更しない - これは後日のロールアウトを切り替えるためのドライラン証拠である。"
+  - key: BILI_PERF_TELEMETRY
+    type: boolean-ish
+    default: "on"
+    kind: env-only
+    audience: user
+    group: envonly
+    desc_en: "Kill switch for #5460 realtime perf telemetry. On by default in DB-backed storage modes (sqlite/mysql): every handled request writes one row plus a 30 s memory-watermark sample into perf.sqlite next to index.db — a separate file, crash/size-isolated from the user's own store; pure-JSON storage mode is frozen and never collects. 0/false disables collection entirely. A telemetry open/insert failure degrades collection (one warn + dead flag) without ever affecting serving."
+    desc_zh: "#5460 实时性能采集总开关。DB 存储模式（sqlite/mysql）下默认开启：每处理一个请求落一行，外加每 30 秒一条内存水位采样，写入 index.db 旁边的独立小库 perf.sqlite —— 独立文件，与用户自己的库崩溃/体积隔离；纯 JSON 存储模式冻结、永不采集。0/false 整体关闭采集。任何打开/插入失败只降级采集（一次性告警 + 死标记），绝不影响服务。"
+    desc_ja: "リアルタイム性能テレメトリのキルスイッチ (#5460)。DB 系ストレージモード (sqlite/mysql) ではデフォルトでオン: 処理された各リクエストが index.db と同じディレクトリの perf.sqlite に 1 行 + 30 秒ごとのメモリウォーターマークサンプルを記録する — 独立したファイルで、ユーザー自身のストアからクラッシュ/サイズ両面で分離; 純 JSON ストレージモードは凍結され、決して収集しない。0/false で収集を完全に無効化。テレメトリのオープン/挿入失敗は収集をデグレードするのみ (1 件の warn + dead フラグ) で、サービングには決して影響しない。"
   - key: BILI_CONFIG_FILE
     type: string
     default: "unset (XDG config path)"
@@ -126,9 +153,9 @@ entries:
     kind: env-only
     audience: user
     group: envonly
-    desc_en: "Toggle for reclaiming the global fetch patch on shutdown."
-    desc_zh: "进程退出时回收全局 fetch 补丁的开关。"
-    desc_ja: "シャットダウン時にグローバル fetch パッチを回収するためのトグル。"
+    desc_en: "Toggle for the native-mode fetch self-heal guard (#1158): `0` keeps the classic direct install (no watchdog)."
+    desc_zh: "native 模式 fetch 自愈守卫（#1158）开关：`0` 保持经典直装（无看门狗）。"
+    desc_ja: "ネイティブモードの fetch 自己修復ガード (#1158) のトグル: `0` で従来の直接インストール (ウォッチドッグなし) を維持する。"
   - key: BILI_CONFLICT_SCAN
     type: boolean-ish
     default: "off"
@@ -351,9 +378,9 @@ entries:
     kind: env-only
     audience: internal
     group: envonly
-    desc_en: "Launcher channel: lane identity of the spawning bili process."
-    desc_zh: "启动器通道：派生方 bili 进程的车道身份。"
-    desc_ja: "ランチャーチャネル：生成元のbiliプロセスのレーンID。"
+    desc_en: "Launcher channel: lane identity of the spawning bili process; for manual instances, declared via bili start --lane <name> (flag > env, #4368)."
+    desc_zh: "启动器通道：派生方 bili 进程的车道身份；手动实例可用 bili start --lane <name> 声明（flag > env，#4368）。"
+    desc_ja: "ランチャーチャネル：生成元のbiliプロセスのレーンID。手動インスタンスは bili start --lane <name> で宣言（フラグ > 環境変数、#4368）。"
   - key: BILI_LAUNCHER_PLUGIN
     type: string
     default: "unset"
@@ -414,9 +441,9 @@ entries:
     kind: env-only
     audience: internal
     group: envonly
-    desc_en: "Host posture: marks a claude-native plugin process."
-    desc_zh: "宿主姿态：标记 claude 原生插件进程。"
-    desc_ja: "Host posture: claude ネイティブプラグインプロセスであることを示します。"
+    desc_en: "Host posture: marks a claude-native plugin process. `=0` opts the lane into **passthrough** mode (compression fully off) — the lane STILL starts and binds its port; it does NOT prevent the lane from starting (unlike the other `BILI_NATIVE_*` lanes, where `=0` turns the lane off entirely)."
+    desc_zh: "宿主姿态：标记 claude 原生插件进程。`=0` 让 lane 以**透传**模式运行（压缩完全关闭）——lane 仍会拉起并绑定端口，**不会**阻止 lane 拉起（与其他 `BILI_NATIVE_*` 车道不同，它们的 `=0` 是整体关闭车道）。"
+    desc_ja: "Host posture: claude ネイティブプラグインプロセスであることを示します。`=0` はレーンを**passthrough**モード（圧縮完全オフ）にします — レーンは依然として起動しポートをバインドします。レーンの起動を阻止しません（他の `BILI_NATIVE_*` レーンとは異なり、それらの `=0` はレーンを完全にオフにします）。"
   - key: BILI_NATIVE_DSH
     type: boolean-ish
     default: "off"
@@ -552,6 +579,15 @@ entries:
     desc_en: "TEST-ONLY escape hatch (KDD #25 / #7735): with egressPlane on, a FRESH database normally gets only the core trio (sessions/session_ext/kv_store) + the four egress tables (7-table shape); the 12 legacy tables are not created. Test suites that assert the pre-gate legacy table shapes (l1_world/conversations/messages rows) set this to 1 to force the full DDL and simulate a pre-gate DB. Production never sets it; unset = the egress-plane creation gate applies (read point src/storage/shadow.ts UnifiedShadow.maybeOpen)."
     desc_zh: "测试专用逃生口（KDD #25 / #7735）：egressPlane 开启时**新建**库默认只建核心三件套（sessions/session_ext/kv_store）+ 四张 egress 表（7 表形态），12 张 legacy 表不创建。断言门禁前 legacy 表形状（l1_world/conversations/messages 行）的测试套件设 `=1` 强制建全表、模拟门禁前的库。生产永不设置；缺省 = egress-plane 创建门生效（读点 src/storage/shadow.ts 的 UnifiedShadow.maybeOpen）。"
     desc_ja: "テスト専用エスケープハッチ (KDD #25 / #7735): egressPlane がオンでは、新規データベースは通常コア3点セット (sessions/session_ext/kv_store) + 4 つの egress テーブル (7 テーブル形状) のみを作成し、12 個の legacy テーブルは作成されない。ゲート前の legacy テーブル形状 (l1_world/conversations/messages 行) をアサートするテストスイートは、これを 1 に設定して完全な DDL を強制し、ゲート前の DB をシミュレートする。本番では決して設定しない; 未設定 = egress-plane 作成ゲートが適用される (読み取り点 src/storage/shadow.ts の UnifiedShadow.maybeOpen)。"
+  - key: BILI_CODEX_HOOK_ORIGIN
+    type: string
+    default: "unset (route origin, then lane discovery)"
+    kind: env-only
+    audience: test
+    group: envonly
+    desc_en: "Test hook: explicit proxy origin for the Codex SessionStart bootstrap hook to probe and report to; falls back to the route bili wrote into config.toml, then sticky lane-port discovery."
+    desc_zh: "测试钩子：Codex SessionStart 引导 hook 探测/上报的显式代理 origin；未设置时回退到 bili 写入 config.toml 的路由，再到粘性车道端口发现。"
+    desc_ja: "テスト用フック：Codex SessionStart ブートストラップフックがプローブおよび報告するプロキシ origin を明示する。未設定の場合は bili が config.toml に書き込んだルート、次に固定レーンポートの検出へフォールバックする。"
   - key: ACP_DUMP_DIR
     type: string
     default: "unset"
@@ -624,6 +660,15 @@ entries:
     desc_en: "Opt out of resumed-session orphan adoption when several host sessions share one proxy."
     desc_zh: "多个宿主会话共享一个代理时，退出恢复会话的孤儿收养。"
     desc_ja: "複数のホストセッションが 1 つのプロキシを共有する場合、再開セッションの孤児採用を無効にする。"
+  - key: BILI_MCP_NO_STALE_ADOPT
+    type: boolean-ish
+    default: "off (=1 disables stale-binding adoption)"
+    kind: env-only
+    audience: internal
+    group: envonly
+    desc_en: "Opt out of #4661's evidence-based stale-binding self-rebind: the MCP shim adopts the proxy-named live conversation only when the proxy proves the bound session has had no model traffic recently."
+    desc_zh: "退出 #4661 的证据型过期绑定自动换绑：仅当代理证明所绑会话近期无模型流量时，MCP shim 才会换绑到代理指名的活跃会话。"
+    desc_ja: "#4661 の証拠ベースの stale バインド自動再バインドを無効にする。プロキシがバインドされたセッションに最近モデルトラフィックがないことを証明した場合に限り、MCP シムはプロキシが指定したライブ会話に再バインドする。"
   - key: BILI_MITM_HOSTS
     type: "string[] (csv)"
     default: "unset"
@@ -651,6 +696,24 @@ entries:
     desc_en: "Longest-edge trigger threshold (px) for the egress image downscale pass (#3400); non-numeric or below 128 ignored (default applies). Env-only by design."
     desc_zh: "出站图片降采样 pass 的最长边触发阈值（像素，#3400）；非数字或低于 128 的取值按默认处理。设计上仅环境变量。"
     desc_ja: "エグレス画像のダウンスケールパスのトリガー閾値（px）（#3400）; 数値でない場合または 128 未満の場合は無視される（デフォルトが適用される）。設計上、環境変数のみ。"
+  - key: BILI_PF_RENDER_WINDOW
+    type: integer
+    default: "8"
+    kind: env-only
+    audience: user
+    group: envonly
+    desc_en: "Bounded render window W for the v6 render-snapshot plane (#5664): how many frozen cores ride the bounded kernel pass beside the new tail window on each steady turn. Probe evidence across three strategies showed a suffix-only W-pass reproduces every element's outbound bytes exactly, so 8 is plenty; values below 1 or non-numeric fall back to 8, capped at 64. Only meaningful while rollout.features.watermarkV6Render is on."
+    desc_zh: "v6 渲染快照平面（#5664）的有界渲染窗口 W：每个稳态轮送入内核的冻结核数量（与新增尾窗并列）。三种策略的探针证据表明后缀 W-pass 能逐字节复现每个元素的出站字节，8 已足够；低于 1 或非数字的取值回退为 8，上限 64。仅在 rollout.features.watermarkV6Render 开启时有意义。"
+    desc_ja: "v6 レンダースナップショットプレーンの有界レンダリングウィンドウ W（#5664）：各定常ターンにおいて、新しいテールウィンドウの隣で有界カーネルパスに乗る凍結コアの数を示す。3 つの戦略にわたるプローブ結果から、サフィックス専用の W パスでは各要素の送信バイト列を正確に再現できることが確認されたため、8 で十分である。1 未満の値や数値でない値は 8 にフォールバックし、上限は 64 である。rollout.features.watermarkV6Render が有効な場合のみ意味を持つ。"
+  - key: BILI_PF_RENDER_AUDIT_EVERY
+    type: integer
+    default: "8"
+    kind: env-only
+    audience: user
+    group: envonly
+    desc_en: "Scheduled audit cadence N for the v6 render-snapshot plane (#5664): every N engaged hit-turns force ONE full legacy pass whose capture diff re-verifies the stored outbound rows end-to-end (bounds messageRefs/rules merge lag to <= N rounds). Values below 2 or non-numeric fall back to 8, capped at 1024. Any legacy round (red-gate fallback included) resets the counter — it IS an audit. Only meaningful while rollout.features.watermarkV6Render is on."
+    desc_zh: "v6 渲染快照平面（#5664）的计划审计周期 N：每 N 个命中轮强制跑一次全量 legacy pass，其捕获 diff 对已存出站行做端到端复验（把 messageRefs/rules 合并滞后钉在 ≤ N 轮内）。低于 2 或非数字的取值回退为 8，上限 1024。任何 legacy 轮（含红色门控回退）都会清零计数——它本身就是一次审计。仅在 rollout.features.watermarkV6Render 开启时有意义。"
+    desc_ja: "定期監査間隔 N（v6 レンダースナップショットプレーン、#5664）：有効なヒットターン N 回ごとに、1 回の完全なレガシーパスを強制実行し、そのキャプチャ差分により保存された送信行をエンドツーエンドで再検証する（messageRefs/rules のマージ遅延を N ラウンド以下に制限）。2 未満または数値でない値は 8 にフォールバックし、上限は 1024。いかなるレガシーラウンド（レッドゲートフォールバックを含む）もカウンターをリセットする — それ自体が監査である。rollout.features.watermarkV6Render が有効な場合のみ意味を持つ。"
   - key: BILI_PLUGIN_BYPASS
     type: string
     default: "auto (unset = the inbound header decides)"
@@ -660,15 +723,6 @@ entries:
     desc_en: "Operator override of the `x-bili-plugin-bypass` passthrough decision (#6220), read per-request (no restart). Three-state: unset (or `auto`) = current behavior — the inbound header decides per request (legacy opencode-acp sessions bypass, everything else gets the full pipeline); `1`/`on`/`true` = force bypass — every inbound request is forwarded verbatim (no tool injection, no nudge, no session binding); `0`/`off`/`false` = never bypass — any inbound `x-bili-plugin-bypass` header is ignored, so even legacy opencode-acp sessions get the full pipeline. Unrecognized values are treated as `auto` (current behavior). Env-only per the owner-approved design in #6220 (the header is a wire contract stamped by hosts; the override is a per-process operator posture, not a per-route config field)."
     desc_zh: "x-bili-plugin-bypass 透传判定的运维覆盖开关（#6220），逐请求读取（无需重启）。三态：未设置（或 auto）= 现状——由入站头逐请求决定（legacy opencode-acp 会话绕过，其余走完整管线）；1/on/true = 强制 bypass——所有入站请求原样透传（不注入工具、不注入 nudge、不绑定会话）；0/off/false = 永不 bypass——忽略任何入站 x-bili-plugin-bypass 头，即使 legacy opencode-acp 会话也走完整管线。无法识别的取值按 auto 处理（= 现状）。按 #6220 owner 拍板仅环境变量（该头是宿主盖戳的线路契约，覆盖是逐进程运维姿态，而非逐路由配置项）。"
     desc_ja: "x-bili-plugin-bypass パススルー判定のオペレーターオーバーライド（#6220）、リクエストごとに読み取り（再起動不要）。3 状態：未設定（または auto）= 現状 — 受信ヘッダーがリクエストごとに判定（legacy opencode-acp セッションはバイパス、その他はフルパイプライン）；1/on/true = 強制バイパス — すべての受信リクエストをそのまま転送（ツール注入なし、nudge なし、セッションバインドなし）；0/off/false = 常にバイパスしない — 受信 x-bili-plugin-bypass ヘッダーをすべて無視し、legacy opencode-acp セッションもフルパイプラインを通過。識別できない値は auto（= 現状）として扱われます。#6220 の owner 承認デザインにより環境変数のみ（ヘッダーはホストがスタンプするワイヤー契約であり、オーバーライドはプロセス単位のオペレーター姿勢であり、ルート単位の設定フィールドではない）。"
-  - key: BILI_SESSION_CONTENT_STORE_PIN
-    type: "1/true"
-    default: "unset (fold after save)"
-    kind: env-only
-    audience: user
-    group: envonly
-    desc_en: "Keep each session's CCR content store ({byRef}/{byHash} originals) RESIDENT in memory instead of folding it away after its save lands (#4788 phase 2, discussion #3916-E); the store re-materializes on first touch from the unified ccr mirror or the .content-store.json sidecar. Unset, 0/false or any other value = fold (the default). Env-only by design."
-    desc_zh: "让每个会话的 CCR 内容存储（{byRef}/{byHash} 原文）常驻内存，而不是在落盘后折叠掉（#4788 二期，讨论 #3916-E）；存储会在首次触及时从统一 ccr 镜像或 .content-store.json 侧车重新物化。未设置、0/false 或其他值 = 折叠（默认）。设计上仅环境变量。"
-    desc_ja: "各セッションの CCR コンテンツストア（{byRef}/{byHash} の原文）を、保存完了後に折りたたむ代わりにメモリにレジデントのまま保持します（#4788 フェーズ 2、ディスカッション #3916-E）。ストアは初回アクセス時に統一 ccr ミラーまたは .content-store.json サイドカーから再マテリアライズされます。未設定、0/false、その他の値 = 折りたたみ（デフォルト）。設計上、環境変数のみ。"
   - key: BILI_REGISTRY_SNAPSHOT
     type: string
     default: "shipped dist/registry-snapshot.json"
@@ -678,3 +732,58 @@ entries:
     desc_en: "Override the path of the bundled model registry snapshot (the models.dev snapshot read at runtime since #8131/KDD#26 — it is no longer inlined into every entry bundle). Unset: resolved relative to the importing entry at dist/registry-snapshot.json or dist/agent/../registry-snapshot.json. Missing/unreadable file degrades to an empty bundled snapshot (same discipline as lazy zod/jimp) — the live registry sources still apply."
     desc_zh: "内置模型快照文件的路径覆盖（#8131/KDD#26 起快照在运行时读盘、不再内联进每个入口 bundle）。缺省：按导入方入口深度解析 dist/registry-snapshot.json（dist/agent/* 入口取其上一级）。文件缺失/不可读时降级为空内置快照（同 zod/jimp 纪律），实时 registry 来源不受影响。"
     desc_ja: "バンドル済みモデルレジストリスナップショットのファイルパスのオーバーライド（#8131/KDD#26 以降、スナップショットは起動時にディスクから読み込み、エントリー bundle へのインライン展開は廃止）。未設定時: 読み込む側のエントリーの深さに応じて dist/registry-snapshot.json（dist/agent/* エントリは 1 階層上）を解決。ファイル欠落/読み込み不能時は空のスナップショットにデグレード（zod/jimp と同じ規律）— ライブレジストリソースは引き続き有効。"
+  - key: ACP_UPDATE_THROTTLE_FILE
+    type: string
+    default: "unset (throttle state kept in memory)"
+    kind: env-only
+    audience: user
+    group: envonly
+    desc_en: "Path to the file that persists the update-check throttle across restarts; unset keeps the throttle in memory only."
+    desc_zh: "更新检查节流状态的持久化文件路径；不设则只保存在内存中。"
+    desc_ja: "更新チェックのスロットル状態を再起動後も保持するファイルのパス。未設定の場合はメモリ内のみに保持されます。"
+  - key: BILI_AUDIT_OFFLINE_ENABLED
+    type: boolean
+    default: "false"
+    kind: env-only
+    audience: user
+    group: envonly
+    desc_en: "Offline audit mode switch (#audit.offline): counts only, no alerts and no model calls; env wins over the config file."
+    desc_zh: "离线审计模式开关（audit.offline）：只计数，不告警、不调用模型；env 优先于配置文件。"
+    desc_ja: "オフライン監査モードのスイッチ (audit.offline): カウントのみで、アラートもモデル呼び出しも行いません。環境変数は設定ファイルより優先されます。"
+  - key: BILI_CCR_RETRIEVAL_TTL_MS
+    type: number
+    default: "600000"
+    kind: env-only
+    audience: user
+    group: envonly
+    desc_en: "TTL in milliseconds for CCR retrieval cache entries; env wins over ccrRetrievalTtlMs, invalid values fall back to 10 minutes."
+    desc_zh: "CCR 检索缓存条目的 TTL（毫秒）；env 优先于 ccrRetrievalTtlMs，非法值回退到 10 分钟。"
+    desc_ja: "CCR 検索キャッシュエントリの TTL (ミリ秒)。環境変数は ccrRetrievalTtlMs より優先され、不正な値は 10 分にフォールバックします。"
+  - key: BILI_HANDOFF
+    type: string
+    default: "on"
+    kind: env-only
+    audience: user
+    group: envonly
+    desc_en: "Handoff kill-switch read per request: BILI_HANDOFF=pass disables session handoff; any other value (or unset) keeps it enabled."
+    desc_zh: "会话交接的 kill-switch，按请求读取：BILI_HANDOFF=pass 关闭交接；其他值或缺省则保持开启。"
+    desc_ja: "セッションハンドオフの kill-switch (リクエストごとに読み取り): BILI_HANDOFF=pass でハンドオフを無効化。その他の値または未設定では有効のままです。"
+  - key: BILI_PI_INPROC
+    type: boolean
+    default: "true"
+    kind: env-only
+    audience: user
+    group: envonly
+    desc_en: "Kill-switch for the in-process pi runtime: 0/false/off/no falls back to the server-based native implementation; read once at extension load."
+    desc_zh: "pi in-process 运行时的 kill-switch：0/false/off/no 回退到基于 server 的 native 实现；扩展加载时读取一次。"
+    desc_ja: "pi の in-process ランタイム用 kill-switch: 0/false/off/no でサーバーベースの native 実装にフォールバックします。拡張のロード時に一度だけ読み取られます。"
+
+  - key: BILI_SESSION_CONTENT_STORE_PIN
+    type: string
+    default: "auto"
+    kind: env-only
+    audience: user
+    group: envonly
+    desc_en: "Pin the session content-store backend when more than one is available: sqlite (session column) or sidecar; unset/auto lets the proxy pick. Read at store creation."
+    desc_zh: "当多个会话内容库后端可用时固定其一：sqlite（会话列）或 sidecar；未设置/auto 由代理自动选择。存储创建时读取。"
+    desc_ja: "複数のセッションコンテンツストアバックエンドが利用可能な場合に固定します: sqlite（セッション列）または sidecar。未設定/auto はプロキシが自動選択します。ストア作成時に読み取られます。"

@@ -411,6 +411,10 @@ test("OMP recovery ownership marker is stripped before provider egress", () => {
     assert.equal(out["x-bili-host-recovery-owner"], undefined);
 });
 
+test("message provenance is registered for upstream stripping", () => {
+    assert.ok(UPSTREAM_HOP_HEADERS.has("x-bili-msg-provenance"));
+});
+
 test("buildForwardHeaders drops expect so undici fetch does not throw UND_ERR_NOT_SUPPORTED (#5369)", async () => {
     const server = http.createServer((req, res) => { res.writeHead(200, { "content-type": "application/json" }); res.end("{}"); });
     await new Promise<void>((resolve) => { server.listen(0, "127.0.0.1", resolve); });
@@ -700,22 +704,27 @@ test("chooseWatchdogParentPid: no host + transient sh parent → the wrapper's p
     assert.equal(chooseWatchdogParentPid({ read, parentPid: 500 }), 600);
 });
 
-test("chooseWatchdogParentPid: no host + non-transient/unreadable parent → legacy direct parent", () => {
-    // Interactive shell (manual run) — old behavior is the right behavior.
+test("chooseWatchdogParentPid: no host + non-transient/unreadable parent → undefined (#7482)", () => {
+    // #7482: the walk missed the claude host and the direct parent is a
+    // long-lived ancestor (interactive shell, session-holder, etc.). Returning
+    // the parent pid would pin the watcher to a process that outlives the
+    // session — the anti-orphan contract is voided. Return undefined so the
+    // watcher arms without a parent pid and relies on the MCP child.
+    // Interactive shell (manual run / session-holder ancestor).
     const interactive = procTable({
         [process.pid]: { argv: ["node", "hook"], ppid: 500 },
         500: { argv: ["/bin/zsh", "-i"], ppid: 1 },
     });
-    assert.equal(chooseWatchdogParentPid({ read: interactive, parentPid: 500 }), 500);
+    assert.equal(chooseWatchdogParentPid({ read: interactive, parentPid: 500 }), undefined);
     // Wrapper parent whose own parent is init (no grandparent to watch).
     const orphanSh = procTable({
         [process.pid]: { argv: ["node", "hook"], ppid: 500 },
         500: { argv: ["sh", "-c", "node hook"], ppid: 1 },
     });
-    assert.equal(chooseWatchdogParentPid({ read: orphanSh, parentPid: 500 }), 500);
-    // Process table unreadable (hidepid / missing ps) — strictly no worse.
+    assert.equal(chooseWatchdogParentPid({ read: orphanSh, parentPid: 500 }), undefined);
+    // Process table unreadable (hidepid / missing ps) — no better than blind.
     const blind = procTable({ [process.pid]: { argv: ["node", "hook"], ppid: 800 } });
-    assert.equal(chooseWatchdogParentPid({ read: blind, parentPid: 800 }), 800);
+    assert.equal(chooseWatchdogParentPid({ read: blind, parentPid: 800 }), undefined);
 });
 
 test("isClaudeHostArgv: exact matches only — never the hook itself or lookalikes", () => {

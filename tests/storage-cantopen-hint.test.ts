@@ -51,6 +51,29 @@ test("hint: win32 + CANTOPEN carries the OS-level suspects", () => {
     }
 });
 
+// #5155: evidence order — the runtime's integrity label (the reproducible
+// A/B switch) must rank BEFORE antivirus in both win32 hints (#3617).
+test("hint: win32 ranks the runtime's integrity label before antivirus (#5155/#5154)", () => {
+    const restore = stubPlatform("win32");
+    try {
+        const cantopen = sqliteOpenFailureHint(CANT_OPEN);
+        assert.ok(cantopen.includes("integrity label"), "CANTOPEN names the integrity label");
+        assert.ok(
+            cantopen.indexOf("integrity") < cantopen.indexOf("antivirus"),
+            "CANTOPEN ranks integrity before antivirus",
+        );
+        const readonly = sqliteOpenFailureHint(READONLY);
+        assert.ok(readonly.includes("integrity"), "READONLY names Windows integrity control");
+        assert.ok(
+            readonly.indexOf("integrity") < readonly.indexOf("antivirus"),
+            "READONLY ranks integrity before antivirus",
+        );
+        assert.ok(readonly.includes("/setintegritylevel Medium"), "READONLY carries the fix command");
+    } finally {
+        restore();
+    }
+});
+
 test("hint: win32 + readonly-write points at integrity control with the CORRECT fix direction (#5103/#5154)", () => {
     const restore = stubPlatform("win32");
     try {
@@ -76,12 +99,24 @@ test("hint: non-CANTOPEN errors stay silent even on win32", () => {
     const restore = stubPlatform("win32");
     try {
         assert.equal(sqliteOpenFailureHint("Error: [storage:node:sqlite] file is not a database"), "");
-        assert.equal(
-            sqliteOpenFailureHint("no SQLite engine available (node:sqlite missing, better-sqlite3 not installed)"),
-            "",
-        );
     } finally {
         restore();
+    }
+});
+
+// owner 2026-10-31: the no-engine failure needs exactly one actionable line
+// ("requires Node.js 22+") — platform-independent, because node:sqlite is
+// missing on every OS below v22.
+test("hint: no-engine says Node.js 22+ on every platform", () => {
+    for (const p of ["win32", "linux", "darwin"]) {
+        const restore = stubPlatform(p);
+        try {
+            const hint = sqliteOpenFailureHint("no SQLite engine available (node:sqlite missing, better-sqlite3 not installed)");
+            assert.ok(hint.includes("Node.js 22"), `expected a Node.js 22+ hint on ${p}, got: ${JSON.stringify(hint)}`);
+            assert.match(hint, /requires Node\.js 22 or newer/, `owner-minimal wording on ${p}`);
+        } finally {
+            restore();
+        }
     }
 });
 

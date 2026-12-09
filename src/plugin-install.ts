@@ -6,7 +6,14 @@
 //   pi       ~/.pi/agent/settings.json   packages: [<abs package root>]
 //   omp      ~/.omp/agent/config.yml     extensions: [<abs>/dist/agent/omp-native.js]
 //   claude   `claude mcp add` (user scope; writes ~/.claude.json)
-//   codex    ~/.codex/config.toml        [mcp_servers.bili]
+//   codex    ~/.codex/config.toml  [mcp_servers.bili] (stdio MCP) + the
+//            bili-owned model route (top-level `openai_base_url`, or the active
+//            provider's `base_url` under CC Switch Direct; sidecar-recorded
+//            ownership), + a [hooks.SessionStart] entry running
+//            dist/codex/bootstrap-hook.js (#ticket 08), + the ACP skill written
+//            to ~/.codex/skills/bili/SKILL.md. MCP, route, hook and skill are
+//            reported SEPARATELY: MCP proves tools, never that model traffic is
+//            compressed.
 //   opencode <cfg>/opencode.json{c}|config.json (highest-precedence existing; #927)
 //            mcp.bili + native plugin dir + compaction.auto=false
 //          (plugin entry #925: bare "billion-context" for npm installs — opencode
@@ -38,18 +45,23 @@ import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { applyEdits, modify as jsoncModify, parse as jsoncParse, type ParseError } from "jsonc-parser";
-import { resolveDshHome, resolveHermesHome, resolveKimiHome, resolvePiHome, readClaudeSettings } from "./client-config.js";
+import { parseCodexToml, readClaudeSettings, resolveDshHome, resolveHermesHome, resolveKimiHome, resolvePiHome } from "./client-config.js";
 import { stripBiliWrappers, vertexBaseUrlForLocation } from "./vertex.js";
 import { resolveClaudeNativePort } from "./config.js";
 import { isPidAlive, isProxyInstanceFile, lanePreferredPort, readProxyInstanceFile } from "./instance.js";
-import { DSH_PACKAGE, dshBundleInstalled, dshHasLegacyManagedBlock, dshProfileDependsOnBili, dshProfileDepSpec, dshProfileDirs, isRegistryDepSpec, planDshSpawn, refreshDshProfileBundles, runDshPlugin, stripLegacyManagedBlock } from "./dsh-channel.js";
+import { DSH_DESKTOP_PROFILE, DSH_PACKAGE, dshBundleInstalled, dshCopyDeclaresBundle, dshHasLegacyManagedBlock, dshProfileDependsOnBili, dshProfileDepSpec, dshProfileDirs, isRegistryDepSpec, planDshSpawn, refreshDshProfileBundles, runDshPlugin, stripLegacyManagedBlock } from "./dsh-channel.js";
 import { piNpmCopyRoot } from "./pi-channel.js";
 import { clearOwnerLaneBackoff, fetchRegistryVersion } from "./update.js";
+import { detectCcSwitch } from "./codex-integration/cc-switch.js";
+import { assertCodexConfigLoads, codexHooksEnabledNote, findBiliCodexHook, planCodexHook, stripCodexHook } from "./codex-integration/hooks.js";
+import { codexSkillFile, codexSkillStatus, installCodexSkill, removeCodexSkill } from "./codex-integration/skill.js";
+import { codexRouteOrigin, desiredCodexRoute, planCodexRoute, readCodexRoute, readCodexRouteRecord, removeCodexRouteRecord, restoreCodexRoute, codexRouteRecordPath, writeCodexRouteRecord } from "./codex-integration/route.js";
 import { restoreKimiBackup, unrouteKimi } from "./kimi/native.js";
 import { inspectZcodeRouting, resolveZcodeDataDir } from "./zcode/json-edit.js";
 import { restoreZcodeBackup, unrouteZcode } from "./zcode/native.js";
+import { installProxyService, removeProxyService } from "./proxy-service/service.js";
 
 /** Build a SessionStart hook command line that parses in every shell the
  *  supported agents run hooks through. Two Windows traps, both measured on
@@ -948,7 +960,7 @@ function defaultWhereRunner(name: string): { stdout: string | null } {
 // checkouts and pnpm stores rename the package dir) counts as ours; anything
 // else keeps the name and is never touched. An unreadable .claude.json falls
 // back to the legacy behavior (plain add; the CLI owns its own file errors).
-function claudeMcpFaceAction(entryJs: string, stableOrigin: string):
+function claudeMcpFaceAction(entryJs: string, explicitPin: string | undefined):
     { kind: "current" } | { kind: "fresh" } | { kind: "replace"; reason: string } | { kind: "foreign" } {
     let data: Record<string, unknown>;
     try {
@@ -966,8 +978,13 @@ function claudeMcpFaceAction(entryJs: string, stableOrigin: string):
     const legacy = isNodeCommand && args.some((a) => /dist[\\/]mcp\.(?:js|mjs)$/.test(a));
     if (!ours && !legacy) return { kind: "foreign" };
     if (!ours) return { kind: "replace", reason: "migrated from dist/mcp.js" };
+    // #5128: canonical form since the lane port drifts (#1660) — our script +
+    // (the user's explicit install-time pin, else NO pin: dist/claude-mcp-entry.js
+    // resolves the live lane proxy per session). A stale baked pin is healed away.
     const pin = typeof entry.env === "object" && entry.env !== null ? (entry.env as Record<string, unknown>).BILI_MCP_PROXY : undefined;
-    if (pin === stableOrigin && args.includes(entryJs)) return { kind: "current" };
+    const pinMatches = (pin === undefined && explicitPin === undefined) || (pin !== undefined && pin === explicitPin);
+    if (pinMatches && args.includes(entryJs)) return { kind: "current" };
+    if (pin !== undefined && explicitPin === undefined) return { kind: "replace", reason: "removed stale BILI_MCP_PROXY pin (the entry resolves the live lane proxy per session)" };
     return { kind: "replace", reason: "re-pinned" };
 }
 
@@ -991,7 +1008,6 @@ function claudeInstall(): string {
     // can no longer desync from the hook: both resolve through
     // resolveClaudeNativePort(), and the SessionStart hook's repin pass
     // rewrites the baked URL to the live origin anyway (#1660).
-    const nativePort = resolveClaudeNativePort() ?? lanePreferredPort("claude");
     const file = claudeSettingsFile();
     const settings = readJson(file);
     // #1902: bare `node`, PATH-resolved by whichever client shell runs the hook.
@@ -1011,30 +1027,37 @@ function claudeInstall(): string {
     });
     writeJson(file, data);
 
-    // MCP face: pinned to the STABLE port the hook brings up — never
-    // proxyOriginForInstall() (an ephemeral launcher proxy would go stale in
-    // this static config). #1821: the entry now carries the mid-session
-    // watchdog that respawns the lane proxy when it dies; pre-watchdog
-    // installs registered plain dist/mcp.js and are swapped in place below so
-    // an upgrade lands the self-heal without a manual reinstall dance.
-    const stableOrigin = `http://127.0.0.1:${nativePort}`;
+    // MCP face. #5128 (same class as #926, fixed for opencode in #936): no
+    // origin pin by default — the lane port drifts +1 on collision (#1660), so
+    // baking BILI_MCP_PROXY to the install-time base froze it stale once the
+    // lane hopped while model traffic rode the repinned URL. The entry resolves
+    // the live proxy per session; a pin lands only from an explicit BILI_MCP_PROXY
+    // env at install time. Never proxyOriginForInstall() (ephemeral → goes stale).
+    // #1821: the entry carries the mid-session watchdog that respawns the lane
+    // proxy when it dies; pre-watchdog installs registered plain dist/mcp.js,
+    // swapped in place below so an upgrade lands the self-heal without a reinstall.
+    const rawPin = process.env.BILI_MCP_PROXY?.trim();
+    const hasPin = rawPin !== undefined && rawPin.length > 0;
     const claude = resolveClaudeCli(process.env.CLAUDE?.trim() || "claude");
-    const mcpAdd = ["mcp", "add", "bili", "--scope", "user", "-e", `BILI_MCP_PROXY=${stableOrigin}`, "--", process.execPath, mcpEntryJs];
+    const mcpAdd = hasPin
+        ? ["mcp", "add", "bili", "--scope", "user", "-e", `BILI_MCP_PROXY=${rawPin}`, "--", process.execPath, mcpEntryJs]
+        : ["mcp", "add", "bili", "--scope", "user", "--", process.execPath, mcpEntryJs];
+    const pinSuffix = hasPin ? `pinned ${rawPin}` : "no origin pin — resolves the live lane proxy per session";
     let mcpNote: string;
     try {
-        const action = claudeMcpFaceAction(mcpEntryJs, stableOrigin);
+        const action = claudeMcpFaceAction(mcpEntryJs, hasPin ? rawPin : undefined);
         switch (action.kind) {
             case "current":
-                mcpNote = `MCP face current (${claudeMcpJson()}, pinned ${stableOrigin})`;
+                mcpNote = `MCP face current (${claudeMcpJson()}, ${pinSuffix})`;
                 break;
             case "fresh":
                 runClaudeCli(claude, mcpAdd);
-                mcpNote = `MCP face -> ${claudeMcpJson()} (pinned ${stableOrigin})`;
+                mcpNote = `MCP face -> ${claudeMcpJson()} (${pinSuffix})`;
                 break;
             case "replace":
                 runClaudeCli(claude, ["mcp", "remove", "bili", "--scope", "user"]);
                 runClaudeCli(claude, mcpAdd);
-                mcpNote = `MCP face -> ${claudeMcpJson()} (pinned ${stableOrigin}, ${action.reason})`;
+                mcpNote = `MCP face -> ${claudeMcpJson()} (${action.reason}${hasPin ? `, pinned ${rawPin}` : ""})`;
                 break;
             case "foreign":
                 mcpNote = `MCP face left untouched (foreign bili server at ${claudeMcpJson()})`;
@@ -1159,10 +1182,159 @@ function malformedCodexArgs(block: string): boolean {
     return /^[ \t]*args[ \t]*=[ \t]*["']/m.test(block);
 }
 
+/** Force every line ending in `text` to the convention `reference` already
+ *  uses. The individual renderers (codexBlock, codexHookTable) emit `\n`, so
+ *  without this a CRLF config — the norm on Windows — would come back with a
+ *  mixed-ending bili block spliced into it. Follows the repo convention
+ *  (src/kimi/toml-edit.ts:21, src/launcher.ts:2466): never convert the user's
+ *  file, never mix endings into it. */
+function normalizeCodexEol(text: string, reference: string): string {
+    const lf = text.replace(/\r\n/g, "\n");
+    return reference.includes("\r\n") ? lf.replace(/\n/g, "\r\n") : lf;
+}
+
+/** The model-route face of the codex lane (ticket 01). Distinct from the MCP
+ *  face above and reported separately: `[mcp_servers.bili]` proves TOOLS,
+ *  never that model traffic reaches bili. Ownership is content-based
+ *  (codex-integration/route.ts) so a user- or CC-Switch-owned
+ *  `openai_base_url` is never overwritten — a conflict is REPORTED instead. */
+function codexRouteSync(
+    text: string,
+    file: string,
+): {
+    text: string;
+    note: string;
+    conflicted: boolean;
+    record?: ReturnType<typeof readCodexRouteRecord>;
+} {
+    const recordPath = codexRouteRecordPath(file);
+    const previous = readCodexRouteRecord(recordPath);
+    const defaultHomeConfig = path.resolve(file).toLowerCase() === path.resolve(path.join(os.homedir(), ".codex", "config.toml")).toLowerCase();
+    const ccSwitchMode = defaultHomeConfig ? detectCcSwitch().mode : "unknown";
+    const plan = planCodexRoute(text, {
+        origin: codexRouteOrigin(process.env),
+        ownedValue: previous?.writtenValue,
+        ownedRecord: previous,
+        ccSwitchMode,
+    });
+    if (plan.action === "keep") return { text, note: `model route: ${plan.note}`, conflicted: false, record: previous };
+    if (plan.action === "conflict") return { text, note: `model route: ${plan.note}`, conflicted: true, record: previous };
+    const value = plan.value!;
+    const route = value.slice(value.indexOf("/bili/") + "/bili/".length);
+    const target = plan.target ?? { kind: "top-level" as const };
+    const previousTarget = previous?.target ?? { kind: "top-level" as const };
+    const targetMatches = previousTarget.kind === target.kind && (target.kind === "top-level" || (previousTarget.kind === "provider" && previousTarget.provider === target.provider));
+    const previousValue = targetMatches ? (previous?.previousValue ?? null) : target.kind === "provider" ? (parseCodexToml(text).providers?.[target.provider]?.baseUrl ?? null) : (parseCodexToml(text).openaiBaseUrl ?? null);
+    return {
+        text: plan.text,
+        note: `model route: ${plan.note}`,
+        conflicted: false,
+        record: { schemaVersion: 1, writtenValue: value, previousValue, upstream: route, target },
+    };
+}
+
+/** The SessionStart-hook face of the codex lane (ticket 08). Codex reads
+ *  `[[hooks.SessionStart]]` entries from config.toml and gates them behind
+ *  `[features] hooks`; bili owns exactly one entry identified by its command
+ *  (codex-integration/hooks.ts). A foreign hook table is REPORTED, never
+ *  rewritten — same ownership rule as the model route. */
+function codexHookSync(
+    text: string,
+    warn: (message: string) => void,
+): { text: string; note: string; changed: boolean } {
+    const root = selfPackageRoot();
+    const hookScript = path.join(root, "dist", "codex", "bootstrap-hook.js");
+    if (!fs.existsSync(hookScript)) {
+        warn(`codex: hook script missing at ${hookScript} — skipping the SessionStart hook face (rebuild bili)`);
+        return { text, note: "hook: skipped (dist/codex/bootstrap-hook.js missing)", changed: false };
+    }
+    const command = portableHookCommand("node", [hookScript]);
+    const plan = planCodexHook(text, command);
+    const shape = assertCodexConfigLoads(plan.text);
+    if (shape !== undefined) {
+        warn(`codex: ${shape} — SessionStart hook NOT written`);
+        return { text, note: `hook: skipped (${shape})`, changed: false };
+    }
+    const featureNote = codexHooksEnabledNote(plan.text);
+    if (featureNote !== "" && plan.action !== "keep")
+        warn(`codex: SessionStart hook written, but hook execution is not enabled — ${featureNote}`);
+    const note = featureNote === "" ? `hook: ${plan.note}` : `hook: ${plan.note} — ${featureNote}`;
+    return { text: plan.text, note, changed: plan.action !== "keep" };
+}
+
+/** The ACP-skill face of the codex lane (ticket 08): `<CODEX_HOME>/skills/bili/
+ *  SKILL.md`, Codex's own discovered-skill extension point. Reported as a
+ *  THIRD face next to mcp/hook, because a skill changes what the model does,
+ *  not whether traffic is compressed. */
+function codexSkillSync(warn: (message: string) => void): { note: string; changed: boolean } {
+    const result = installCodexSkill(process.env);
+    if (result.state === "foreign") warn(`codex: ${result.note}`);
+    return { note: `skill: ${result.note}`, changed: result.written };
+}
+
+/** Best-effort service hook for `bili plugin install|remove <agent>`.
+ *
+ *  "Installed" must mean USABLE: the MCP face only DISCOVERS a proxy
+ *  (resolveProxyOrigin in src/mcp.ts) and never starts one, so an install that
+ *  leaves no proxy running produces `bili proxy unreachable` on the first tool
+ *  call. Registering the per-user service (Windows Task Scheduler task /
+ *  Linux systemd user unit) closes that gap.
+ *
+ *  Deliberately FAIL-SOFT and never throwing: a host that cannot register a
+ *  service (no systemd user bus, an unprivileged/container session, a policy
+ *  that bans scheduled tasks) must still have a complete, working config — the
+ *  caller degrades to a printed hint and the user starts the proxy by hand.
+ *  That keeps this hook from turning a successful config install into a
+ *  reported failure. */
+async function serviceSync(action: "install" | "remove"): Promise<{ note: string; warning?: string }> {
+    try {
+        const result = action === "install" ? await installProxyService() : await removeProxyService();
+        if (result.ok)
+            return {
+                note:
+                    result.action === "already-installed"
+                        ? "service: already registered"
+                        : action === "install"
+                            ? "service: registered for logon + started"
+                            : "service: removed",
+            };
+        if (result.action === "already-absent") return { note: "service: none registered" };
+        if (result.action === "unsupported")
+            return { note: "service: not applicable", warning: `${result.message}; start the proxy yourself with \`bili start\`` };
+        return { note: "service: NOT registered", warning: `${result.message}; start the proxy yourself with \`bili start\`` };
+    } catch (error) {
+        return { note: "service: NOT registered", warning: `service registration failed (${error instanceof Error ? error.message : String(error)}); start the proxy yourself with \`bili start\`` };
+    }
+}
+
+/** `bili plugin install codex`: the config faces PLUS the service face.
+ *  Kept as a wrapper so the synchronous config writers above stay synchronous
+ *  (and unit-testable without a live scheduler/bus); the CLI layer awaits this
+ *  one and prints a single line. */
+export async function codexInstallWithService(): Promise<string> {
+    const base = codexInstall();
+    const service = await serviceSync("install");
+    return service.warning !== undefined ? `${base}; ${service.note}\n  ! ${service.warning}` : `${base}; ${service.note}`;
+}
+
+/** `bili plugin remove codex`: config faces plus service teardown, so an
+ *  uninstall does not leave a proxy running behind the user's back. */
+export async function codexRemoveWithService(): Promise<string> {
+    const base = codexRemove();
+    const service = await serviceSync("remove");
+    return service.warning !== undefined ? `${base}; ${service.note}\n  ! ${service.warning}` : `${base}; ${service.note}`;
+}
+
 function codexInstall(): string {
     const file = codexToml();
     const text = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+    const warnings: string[] = [];
+    const warn = (message: string): void => {
+        warnings.push(message);
+    };
     const existing = /^[ \t]*\[mcp_servers\.bili\][ \t]*$/m.exec(text);
+    let next = text;
+    let mcpNote: string;
     if (existing !== null) {
         // End the block at the next TABLE header line (optional indent + `[`),
         // matching codexRemove. A plain indexOf("\n[") misses an indented next
@@ -1173,43 +1345,83 @@ function codexInstall(): string {
         const blockEnd = nextTable >= 0 ? existing.index + firstNewline + 1 + nextTable : text.length;
         const block = text.slice(existing.index, blockEnd);
         const canonical = codexBlock().replace(/^\n/, "");
-        if (block.trimEnd() === canonical.trimEnd()) return `codex: already installed (${file})`;
-        const refreshed = text.slice(0, existing.index) + canonical + text.slice(existing.index + block.length);
-        writeConfigText(file, refreshed);
-        const healed = malformedCodexArgs(block) ? " (repaired args: was not an array)" : "";
-        return `codex: refreshed [mcp_servers.bili] -> ${file}${healed}`;
+        if (block.trimEnd() === canonical.trimEnd()) {
+            mcpNote = "mcp: already installed";
+        } else {
+            next = text.slice(0, existing.index) + canonical + text.slice(existing.index + block.length);
+            mcpNote = `mcp: refreshed [mcp_servers.bili]${malformedCodexArgs(block) ? " (repaired args: was not an array)" : ""}`;
+        }
+    } else {
+        next = text + (text.endsWith("\n") || text.length === 0 ? "" : "\n") + codexBlock();
+        mcpNote = "mcp: installed [mcp_servers.bili]";
     }
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    backupBeforeWrite(file);
-    fs.writeFileSync(file, text + (text.endsWith("\n") || text.length === 0 ? "" : "\n") + codexBlock());
-    try {
-        fs.writeFileSync(`${file}.bili-last`, `${hashText(fs.readFileSync(file, "utf8"))}\n`);
-    } catch {}
-    return `codex: installed -> ${file} [mcp_servers.bili]`;
+    const route = codexRouteSync(next, file);
+    next = route.text;
+    const hook = codexHookSync(next, warn);
+    next = hook.text;
+    const skill = codexSkillSync(warn);
+    // Single write exit: every renderer above emits "\n", so normalize once
+    // against the file we started from. Without this a CRLF config (the norm on
+    // Windows) came back with a mixed-ending bili block spliced in.
+    const finalText = normalizeCodexEol(next, text);
+    if (finalText === text && existing !== null && mcpNote === "mcp: already installed" && !hook.changed && !skill.changed) {
+        return `codex: already installed (${file}) — ${mcpNote}; ${route.note}; ${hook.note}; ${skill.note}`;
+    }
+    writeConfigText(file, finalText);
+    if (route.record !== undefined) writeCodexRouteRecord(codexRouteRecordPath(file), route.record);
+    const conflictNote = route.conflicted ? " (NOT routed — see note)" : "";
+    const detail = `${mcpNote}; ${route.note}${conflictNote}; ${hook.note}; ${skill.note}`;
+    const tail = warnings.length > 0 ? `\n${warnings.map((w) => `  ! ${w}`).join("\n")}` : "";
+    if (mcpNote.startsWith("mcp: refreshed")) return `codex: refreshed [mcp_servers.bili] -> ${file} — ${detail}${tail}`;
+    if (mcpNote.startsWith("mcp: installed")) return `codex: installed -> ${file} — ${detail}${tail}`;
+    return `codex: refreshed -> ${file} — ${detail}${tail}`;
 }
 
 function codexRemove(): string {
     const file = codexToml();
-    if (!fs.existsSync(file)) return `codex: not installed (${file})`;
+    const skill = removeCodexSkill(process.env);
+    if (!fs.existsSync(file)) return `codex: not installed (${file}) — skill: ${skill.note}`;
     const text = fs.readFileSync(file, "utf8");
+    const routeRecordPath = codexRouteRecordPath(file);
+    const routeRecord = readCodexRouteRecord(routeRecordPath);
+    const restoredRoute = restoreCodexRoute(text, routeRecord);
+    const hook = stripCodexHook(restoredRoute.text);
+    const stripped = hook.text;
     const start = (() => {
-        const m = /^[ \t]*\[mcp_servers\.bili\][ \t]*$/m.exec(text);
+        const m = /^[ \t]*\[mcp_servers\.bili\][ \t]*$/m.exec(stripped);
         return m === null ? -1 : m.index;
     })();
-    if (start < 0) return `codex: not installed (${file})`;
-    const lineStart = text.lastIndexOf("\n", start - 1) + 1;
-    const after = text.slice(start);
+    const faces = [hook.removed ? "hook removed" : "no hook", `skill: ${skill.removed ? "removed" : skill.note}`];
+    if (start < 0) {
+        if (stripped === text) return `codex: not installed (${file}) — ${faces.join("; ")}`;
+        writeConfigText(file, stripped);
+        removeCodexRouteRecord(routeRecordPath);
+        return `codex: model route restored from ${file} (no MCP block present) — ${faces.join("; ")}`;
+    }
+    const lineStart = stripped.lastIndexOf("\n", start - 1) + 1;
+    const after = stripped.slice(start);
     const firstNewline = after.indexOf("\n");
     const nextTable = firstNewline < 0 ? -1 : after.slice(firstNewline + 1).search(/^[ \t]*\[/m);
-    const end = nextTable >= 0 ? start + firstNewline + 1 + nextTable : text.length;
-    const cleaned = (text.slice(0, lineStart).replace(/\n+$/, "\n") + text.slice(end)).replace(/^\n+/, "");
+    const end = nextTable >= 0 ? start + firstNewline + 1 + nextTable : stripped.length;
+    const cleaned = (stripped.slice(0, lineStart).replace(/\n+$/, "\n") + stripped.slice(end)).replace(/^\n+/, "");
     writeConfigText(file, cleaned);
-    return `codex: removed from ${file}`;
+    removeCodexRouteRecord(routeRecordPath);
+    return `codex: removed from ${file} — ${faces.join("; ")}`;
 }
 
 function codexStatus(): string {
-    const text = fs.existsSync(codexToml()) ? fs.readFileSync(codexToml(), "utf8") : "";
-    return /^\[mcp_servers\.bili\]\s*$/m.test(text) ? "installed" : "not installed";
+    const file = codexToml();
+    const text = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+    const mcp = /^\[mcp_servers\.bili\]\s*$/m.test(text);
+    const owned = readCodexRouteRecord(codexRouteRecordPath(file));
+    const route = readCodexRoute(text, owned);
+    const routeText = route.conflict !== undefined ? `route blocked (${route.conflict.kind})` : route.routed ? (route.value === desiredCodexRoute(text, codexRouteOrigin(process.env)) ? "route installed" : `route drifted (${route.value})`) : "route not installed";
+    const hookInstalled = findBiliCodexHook(text) !== undefined;
+    const hookText = hookInstalled ? (codexHooksEnabledNote(text) === "" ? "hook installed" : `hook installed but disabled (${codexHooksEnabledNote(text)})`) : "hook not installed";
+    const skillState = codexSkillStatus(process.env);
+    const skillText = skillState === "installed" ? "skill installed" : skillState === "outdated" ? "skill outdated (rerun install)" : skillState === "foreign" ? "skill not ours (left untouched)" : "skill not installed";
+    if (!mcp && !route.routed && !hookInstalled && skillState !== "installed") return "not installed";
+    return `${mcp ? "mcp installed" : "mcp missing"}; ${routeText}; ${hookText}; ${skillText}`;
 }
 
 // — opencode ————————————————————————————————————————————————————————————
@@ -1834,6 +2046,21 @@ function opencodeStatus(): string {
 // bili was installed (#925 rule): npm form → bare package name (registry),
 // checkout/dev → absolute path (pnpm link:, tracks the live source).
 
+const DSH_DESKTOP_LEGACY_NOTE = "desktop: legacy managed block left in place — owned by the dsh desktop app";
+
+function isDshDesktopDir(dir: string): boolean {
+    return path.basename(dir) === DSH_DESKTOP_PROFILE;
+}
+
+function dshDesktopOwnershipNote(dir: string | undefined): string | undefined {
+    if (dir === undefined) return undefined;
+    if (dshHasLegacyManagedBlock(dir)) return DSH_DESKTOP_LEGACY_NOTE;
+    if (dshProfileDependsOnBili(dir) || dshBundleInstalled(dir)) {
+        return "desktop: left in place — owned by the dsh desktop app (its copy is kept in place by bili's auto-update, #1575)";
+    }
+    return undefined;
+}
+
 function dshInstall(spec?: LaneInstallSpec): string {
     const root = selfPackageRoot();
     requireDistFile(path.join(root, "dist", "agent", "dsh-native.js"));
@@ -1856,14 +2083,21 @@ function dshInstall(spec?: LaneInstallSpec): string {
         depSpec = isNpmInstallForm(root) ? DSH_PACKAGE : path.resolve(root);
     }
     const dirs = dshProfileDirs();
+    // #1575 owner decision: the desktop profile is owned by the dsh desktop
+    // app — the dsh CLI refuses `--profile desktop` by design, so the CLI
+    // install lane must skip it (its copy is kept in place by bili's
+    // auto-update, #1872). Spawning it here would throw and abort the whole
+    // loop, leaving the remaining profiles uninstalled (#7901).
+    const desktop = dirs.find(isDshDesktopDir);
+    const targets = dirs.filter((dir) => dir !== desktop);
     const notes: string[] = [];
-    for (const dir of dirs) {
+    for (const dir of targets) {
         if (stripLegacyManagedBlock(dir)) notes.push(`${path.basename(dir)}: legacy managed block stripped`);
     }
     // A spec change must REPLACE the previous dep (dsh has no in-place dep
     // update): remove the exact spec the profile currently declares first.
     const replacing = spec !== undefined;
-    for (const dir of dirs) {
+    for (const dir of targets) {
         const name = path.basename(dir);
         if (replacing) {
             const cur = dshProfileDepSpec(dir);
@@ -1874,13 +2108,29 @@ function dshInstall(spec?: LaneInstallSpec): string {
         }
         runDshPlugin(["plugin", "--profile", name, "add", depSpec]);
     }
-    return `installed ${DSH_PACKAGE} into ${dirs.length} dsh profile(s) under ${path.join(resolveDshHome(process.env), "profiles")} via 'dsh plugin --profile <name> add ${depSpec}'${specNote}${notes.length > 0 ? ` (${notes.join("; ")})` : ""} — restart dsh to load it`;
+    if (desktop !== undefined) {
+        notes.push(dshHasLegacyManagedBlock(desktop)
+            ? DSH_DESKTOP_LEGACY_NOTE
+            : "desktop: skipped — owned by the dsh desktop app (its copy is kept in place by bili's auto-update, #1575)");
+    }
+    if (targets.length === 0) {
+        return `no CLI-managed dsh profiles found — nothing to install${notes.length > 0 ? ` (${notes.join("; ")})` : ""}`;
+    }
+    return `installed ${DSH_PACKAGE} into ${targets.length} dsh profile(s) under ${path.join(resolveDshHome(process.env), "profiles")} via 'dsh plugin --profile <name> add ${depSpec}'${specNote}${notes.length > 0 ? ` (${notes.join("; ")})` : ""} — restart dsh to load it`;
 }
 
 function dshRemove(): string {
+    const dirs = dshProfileDirs();
+    // #1575 owner decision: the desktop profile is owned by the dsh desktop
+    // app — the dsh CLI refuses `--profile desktop` by design, so the CLI
+    // remove lane must skip it (its copy is kept in place by bili's
+    // auto-update, #1872). Spawning it here would throw and abort the whole
+    // loop, leaving the remaining profiles unremoved (#7901).
+    const desktop = dirs.find(isDshDesktopDir);
+    const targets = dirs.filter((dir) => dir !== desktop);
     const notes: string[] = [];
     const touched = new Set<string>();
-    for (const dir of dshProfileDirs()) {
+    for (const dir of targets) {
         const name = path.basename(dir);
         if (dshProfileDependsOnBili(dir)) {
             runDshPlugin(["plugin", "--profile", name, "remove", DSH_PACKAGE]);
@@ -1892,19 +2142,36 @@ function dshRemove(): string {
             notes.push(`${name}: legacy managed block stripped`);
         }
     }
-    if (touched.size === 0) return "nothing to remove — no dsh profile carries billion-context";
+    const desktopNote = dshDesktopOwnershipNote(desktop);
+    if (desktopNote !== undefined) notes.push(desktopNote);
+    if (touched.size === 0) {
+        if (notes.length > 0) {
+            return `nothing removed from CLI-managed dsh profiles (${notes.join("; ")})`;
+        }
+        return "nothing to remove — no dsh profile carries billion-context";
+    }
     return `removed bili from ${touched.size} dsh profile(s) under ${path.join(resolveDshHome(process.env), "profiles")} (${notes.join("; ")}) — restart dsh to finish`;
 }
 
 function dshStatus(): string {
     const dirs = dshProfileDirs();
-    const bundle = dirs.filter((dir) => dshBundleInstalled(dir));
-    const withBlock = dirs.filter((dir) => dshHasLegacyManagedBlock(dir));
-    if (bundle.length === dirs.length && dirs.length > 0) return `installed (dsh bundle in all ${dirs.length} profiles)`;
-    if (bundle.length > 0) return `installed as a dsh bundle in ${bundle.length}/${dirs.length} profiles`;
-    if (withBlock.length === dirs.length && dirs.length > 0) return "installed (legacy managed block — rerun 'bili plugin install dsh' to migrate to the dsh bundle channel)";
-    if (withBlock.length > 0) return `legacy managed block in ${withBlock.length}/${dirs.length} profiles — rerun 'bili plugin install dsh' to migrate`;
-    return "not installed";
+    const bundles = dirs.filter(dshBundleInstalled);
+    const blocks = dirs.filter(dshHasLegacyManagedBlock);
+    const migratable = blocks.filter((dir) => !isDshDesktopDir(dir));
+    const notes: string[] = [];
+    if (bundles.length > 0) {
+        notes.push(bundles.length === dirs.length
+            ? `installed (dsh bundle in all ${dirs.length} profiles)`
+            : `installed as a dsh bundle in ${bundles.length}/${dirs.length} profiles`);
+    }
+    if (migratable.length === dirs.length && dirs.length > 0) {
+        notes.push("installed (legacy managed block — rerun 'bili plugin install dsh' to migrate to the dsh bundle channel)");
+    } else if (migratable.length > 0) {
+        const names = migratable.map((dir) => path.basename(dir)).join(", ");
+        notes.push(`legacy managed block in ${migratable.length}/${dirs.length} profiles — rerun 'bili plugin install dsh' to migrate ${names}`);
+    }
+    if (blocks.some(isDshDesktopDir)) notes.push(DSH_DESKTOP_LEGACY_NOTE);
+    return notes.join("; ") || "not installed";
 }
 
 /** True when the given profile (or, with no profile, ANY profile) carries the
@@ -1976,7 +2243,12 @@ function readKimiInstalledRegistry(file: string): { version: number; plugins: Ki
         if ((err as { code?: string }).code === "ENOENT") return { version: 1, plugins: [] };
         throw err;
     }
-    const parsed = JSON.parse(text) as { version?: unknown; plugins?: unknown };
+    let parsed: { version?: unknown; plugins?: unknown };
+    try {
+        parsed = JSON.parse(text) as { version?: unknown; plugins?: unknown };
+    } catch (err) {
+        throw new Error(`${file} is corrupt (invalid JSON) — fix or remove it, then retry`, { cause: err });
+    }
     if (!Array.isArray(parsed.plugins)) throw new Error(`${file} is corrupt (no plugins array) — fix or remove it, then retry`);
     return { version: typeof parsed.version === "number" ? parsed.version : 1, plugins: parsed.plugins as KimiInstalledRecord[] };
 }
@@ -2029,24 +2301,74 @@ function selfVersion(): string {
     }
 }
 
-function kimiPluginManifest(root: string): Record<string, unknown> {
+// #8126: Kimi Code >= 2.8 refuses any plugin node entry that resolves outside
+// KIMI_PLUGIN_ROOT (the managed copy) — an absolute path into the global
+// package's dist is exactly that escape, so the stdio MCP server died at spawn
+// on every session (a silent dead lane: the install "succeeds", the lane never
+// loads). The manifest therefore names root-local SHIMS; each shim imports THIS
+// install's dist entry, so the "one authoritative copy" contract (#963) holds —
+// a global self-update moves the dist the shims point at. The shims keep the
+// dist entries' basenames ON PURPOSE: the dist entries run their main logic only
+// when process.argv[1] matches their own basename (native-mcp.ts /
+// bootstrap-hook.ts), and argv[1] is the shim's path — a differently-named shim
+// would import the entry but never start it.
+const KIMI_MCP_SHIM = "native-mcp.js";
+const KIMI_HOOK_SHIM = "bootstrap-hook.js";
+
+/** Source of a root-local shim that imports one installed dist entry.
+ *  Dual-format on purpose (no require, no exports, no top-level await): the
+ *  managed plugin dir normally has no package.json (→ CJS), but an ancestor
+ *  package.json with "type":"module" would load the shim as ESM and a CJS
+ *  `require` would crash it — the async-IIFE + dynamic-import form is valid in
+ *  both. Silent on stdout (the MCP stdio protocol is the child's), loud on
+ *  stderr + exit(1) on failure. */
+export function kimiShimSource(distEntry: string): string {
+    return `"use strict";
+(async () => {
+    const { pathToFileURL } = await import("node:url");
+    await import(pathToFileURL(${JSON.stringify(distEntry)}).href);
+})().catch((err) => {
+    console.error(err);
+    process.exit(1);
+});
+`;
+}
+
+export interface KimiManifest {
+    name: string;
+    version: string;
+    description: string;
+    mcpServers: { bili: { command: string; args: string[]; cwd?: string } };
+    hooks: Array<{ event: string; command: string; timeout: number }>;
+}
+
+export function kimiPluginManifest(): KimiManifest {
     return {
         name: KIMI_PLUGIN_ID,
         version: selfVersion(),
         description: "billion-context: ACP context-compression proxy (native mode)",
-        mcpServers: { bili: { command: "node", args: [path.join(root, "dist", "kimi", "native-mcp.js")], cwd: "./" } },
-        hooks: [{ event: "SessionStart", command: portableHookCommand("node", [path.join(root, "dist", "kimi", "bootstrap-hook.js")]), timeout: 30 }],
+        // cwd omitted on purpose: Kimi's withPluginMcpRuntime then defaults the
+        // child's cwd to the plugin root (config.cwd ?? pluginRoot), so the
+        // relative shim arg resolves inside KIMI_PLUGIN_ROOT. An explicit
+        // cwd: "./" is truthy, survives that fallback, and is resolved against
+        // the SESSION cwd — the entry would ENOENT in the user's project dir.
+        mcpServers: { bili: { command: "node", args: [`./${KIMI_MCP_SHIM}`] } },
+        hooks: [{ event: "SessionStart", command: portableHookCommand("node", [`./${KIMI_HOOK_SHIM}`]), timeout: 30 }],
     };
 }
 
 function kimiInstall(): string {
     const root = selfPackageRoot();
-    requireDistFile(path.join(root, "dist", "kimi", "native-mcp.js"));
-    requireDistFile(path.join(root, "dist", "kimi", "bootstrap-hook.js"));
+    const mcpEntry = path.join(root, "dist", "kimi", KIMI_MCP_SHIM);
+    const hookEntry = path.join(root, "dist", "kimi", KIMI_HOOK_SHIM);
+    requireDistFile(mcpEntry);
+    requireDistFile(hookEntry);
     const version = detectKimiVersion();
     const dir = kimiManagedDir();
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, "kimi.plugin.json"), `${JSON.stringify(kimiPluginManifest(root), null, 2)}\n`);
+    fs.writeFileSync(path.join(dir, KIMI_MCP_SHIM), kimiShimSource(mcpEntry));
+    fs.writeFileSync(path.join(dir, KIMI_HOOK_SHIM), kimiShimSource(hookEntry));
+    fs.writeFileSync(path.join(dir, "kimi.plugin.json"), `${JSON.stringify(kimiPluginManifest(), null, 2)}\n`);
     const file = kimiRegistryFile();
     backupBeforeWrite(file);
     const reg = readKimiInstalledRegistry(file);
@@ -2077,13 +2399,63 @@ function kimiRemove(): string {
     return removed ? `removed the billion-context plugin${notes.length > 0 ? ` (${notes.join("; ")})` : ""} — start a new Kimi Code session to finish` : "not installed";
 }
 
+/** #8133: true when the on-disk manifest no longer matches the shape the
+ *  CURRENT installer writes — an older bili left the pre-#8126 absolute dist/
+ *  entry (dead on Kimi >= 2.8, #8128) or the root-local shims are missing.
+ *  Comparing against kimiPluginManifest() (not a hardcoded entry string) keeps
+ *  the check correct if the manifest shape ever changes again; the
+ *  version/description fields are deliberately NOT compared (they move every
+ *  release and are not shape). */
+export function kimiManifestStale(manifestFile: string): boolean {
+    let existing: Record<string, unknown>;
+    try {
+        existing = JSON.parse(fs.readFileSync(manifestFile, "utf8")) as Record<string, unknown>;
+    } catch {
+        return true; // unparseable manifest = broken lane
+    }
+    const expected = kimiPluginManifest();
+    const gotMcp = (existing.mcpServers as Record<string, unknown> | undefined)?.bili as Record<string, unknown> | undefined;
+    if (!gotMcp) return true;
+    if (gotMcp.command !== expected.mcpServers.bili.command) return true;
+    const gotArgs = Array.isArray(gotMcp.args) ? (gotMcp.args as unknown[]) : null;
+    if (!gotArgs || gotArgs.length !== expected.mcpServers.bili.args.length) return true;
+    for (let i = 0; i < expected.mcpServers.bili.args.length; i++) {
+        if (gotArgs[i] !== expected.mcpServers.bili.args[i]) return true;
+    }
+    if (gotMcp.cwd !== expected.mcpServers.bili.cwd) return true;
+    const gotHooks = Array.isArray(existing.hooks) ? (existing.hooks as Array<Record<string, unknown>>) : null;
+    if (!gotHooks || gotHooks.length !== expected.hooks.length) return true;
+    for (let i = 0; i < expected.hooks.length; i++) {
+        if (gotHooks[i]?.command !== expected.hooks[i].command) return true;
+        if (gotHooks[i]?.timeout !== expected.hooks[i].timeout) return true;
+    }
+    // The relative shim args only resolve if the shim files exist in the
+    // managed dir — a manifest with the new shape but missing shims is still a
+    // dead lane (deleted by hand, or a half-finished install).
+    const dir = kimiManagedDir();
+    if (!fs.existsSync(path.join(dir, KIMI_MCP_SHIM))) return true;
+    if (!fs.existsSync(path.join(dir, KIMI_HOOK_SHIM))) return true;
+    return false;
+}
+
 function kimiStatus(): string {
-    const manifestOk = fs.existsSync(path.join(kimiManagedDir(), "kimi.plugin.json"));
+    const manifestFile = path.join(kimiManagedDir(), "kimi.plugin.json");
+    const manifestOk = fs.existsSync(manifestFile);
     let registered = false;
     try {
         registered = readKimiInstalledRegistry(kimiRegistryFile()).plugins.some((p) => p.id === KIMI_PLUGIN_ID);
     } catch {}
-    if (manifestOk && registered) return "installed";
+    if (manifestOk && registered) {
+        // #8133: manifest + registry both present, but the manifest SHAPE may
+        // be stale — an older bili wrote the pre-#8126 absolute dist/ entry
+        // (dead on Kimi >= 2.8) or the root-local shims were removed. The
+        // exists+registered check above can't see that, so the user would get
+        // "installed" with a dead lane and no hint to re-run install.
+        if (kimiManifestStale(manifestFile)) {
+            return "installed (stale manifest — rerun 'bili plugin install kimi')";
+        }
+        return "installed";
+    }
     if (manifestOk || registered) return "partially installed — rerun 'bili plugin install kimi' to fix";
     return "not installed";
 }
@@ -2207,8 +2579,13 @@ function isOursZcodeMcpServer(server: unknown): boolean {
 /** Managed-block apply for ~/.zcode/cli/config.json (#1145). Pure over the
  *  parsed doc: enables hooks, upserts our SessionStart entry, and owns ONLY
  *  mcp.servers.bili when it already points at our dist — a user's own "bili"
- *  server throws instead of being clobbered (§7.3). */
-function applyZcodeManagedConfig(doc: Record<string, unknown>, opts: { hookEntry: string; mcpEntry: string }): { data: Record<string, unknown>; notes: string[] } {
+ *  server throws instead of being clobbered (§7.3).
+ *
+ *  nodeCommand is the ABSOLUTE node path (#6891): the ZCode binary spawns this
+ *  JSON command directly — no shell — so a bare `node` only resolves through
+ *  the client process's own PATH, which need not include node. The #1902
+ *  bare-node rule is for the shell-string hooks (claude/kimi) only. */
+function applyZcodeManagedConfig(doc: Record<string, unknown>, opts: { hookEntry: string; mcpEntry: string; nodeCommand: string }): { data: Record<string, unknown>; notes: string[] } {
     const data = structuredClone(doc);
     const notes: string[] = [];
     const hooks = zcodeAsPlain(data.hooks) ?? {};
@@ -2220,7 +2597,7 @@ function applyZcodeManagedConfig(doc: Record<string, unknown>, opts: { hookEntry
     const sessionStart = Array.isArray(events.SessionStart) ? [...(events.SessionStart as unknown[])] : [];
     const kept = sessionStart.filter((e) => !isOursZcodeHookEntry(e));
     if (kept.length !== sessionStart.length) notes.push("replaced a previous bili SessionStart entry");
-    kept.push({ hooks: [{ type: "process", command: "node", args: [opts.hookEntry] }] });
+    kept.push({ hooks: [{ type: "process", command: opts.nodeCommand, args: [opts.hookEntry] }] });
     events.SessionStart = kept;
     hooks.events = events;
     data.hooks = hooks;
@@ -2229,7 +2606,7 @@ function applyZcodeManagedConfig(doc: Record<string, unknown>, opts: { hookEntry
     if (servers.bili !== undefined && !isOursZcodeMcpServer(servers.bili)) {
         throw new Error(`${zcodeUserConfigFile()} already defines mcp.servers.bili owned by something else — rename or remove it first; refusing to overwrite`);
     }
-    servers.bili = { type: "stdio", command: "node", args: [opts.mcpEntry] };
+    servers.bili = { type: "stdio", command: opts.nodeCommand, args: [opts.mcpEntry] };
     mcp.servers = servers;
     data.mcp = mcp;
     return { data, notes };
@@ -2272,7 +2649,7 @@ function zcodeInstall(): string {
     requireDistFile(hookEntry);
     requireDistFile(mcpEntry);
     const file = zcodeUserConfigFile();
-    const { data, notes } = applyZcodeManagedConfig(readJson(file), { hookEntry, mcpEntry });
+    const { data, notes } = applyZcodeManagedConfig(readJson(file), { hookEntry, mcpEntry, nodeCommand: process.execPath });
     writeJson(file, data);
     return `wrote the billion-context hook+MCP into ${file}${notes.length > 0 ? ` (${notes.join("; ")})` : ""} — start a new ZCode session to activate`;
 }
@@ -2509,7 +2886,11 @@ interface LanePresence {
     targets: string[];
     form: "npm" | "local-path" | "managed-block" | "none";
     copyVersion?: string;
-    profiles?: Array<{ name: string; spec?: string; pinned: boolean; bundleInstalled: boolean; copyVersion?: string }>;
+    profiles?: Array<{ name: string; spec?: string; pinned: boolean; bundleInstalled: boolean; copyVersion?: string; bundleDeclared?: boolean }>;
+    /** Advisory spawn-command notes (e.g. a bare PATH-resolved token the
+     *  client may not resolve, #6891) — surfaced as doctor warnings; they
+     *  never change the verdict. */
+    spawnWarnings?: string[];
 }
 
 function laneAbsent(): LanePresence {
@@ -2707,13 +3088,27 @@ export function inspectLanePresence(agent: PluginAgent): LanePresence {
         }
         const targets = args.filter((a) => path.isAbsolute(a) && /\.js$/.test(a));
         const first = targets[0];
-        return {
+        const out: LanePresence = {
             installed: true,
             pointers: [`[mcp_servers.bili] command=${command || "?"} args=[${args.join(", ")}]`],
             targets,
             form: "managed-block",
             copyVersion: first !== undefined ? pkgVersionAt(rootFromDistFile(first)) : undefined,
         };
+        // Ticket 08 faces, reported next to (never instead of) the MCP block: a
+        // session hook and the ACP skill are separate integration surfaces, so a
+        // lane missing only one of them must not read as fully installed.
+        const hookCommand = findBiliCodexHook(text);
+        if (hookCommand !== undefined) {
+            out.pointers.push(`hooks.SessionStart: ${hookCommand}`);
+            const hookDisabled = codexHooksEnabledNote(text);
+            if (hookDisabled !== "") out.pointers.push(`hooks disabled — ${hookDisabled}`);
+        } else {
+            out.pointers.push("hooks.SessionStart: not installed");
+        }
+        const skillState = codexSkillStatus(process.env);
+        out.pointers.push(skillState === "installed" ? `skill: ${codexSkillFile(process.env)}` : skillState === "outdated" ? "skill: outdated (rerun install)" : skillState === "foreign" ? "skill: not owned by bili (left untouched)" : "skill: not installed");
+        return out;
     }
     if (agent === "opencode") {
         const file = opencodeTargetFile();
@@ -2748,16 +3143,25 @@ export function inspectLanePresence(agent: PluginAgent): LanePresence {
         } catch {
             return laneAbsent();
         }
+        // #7643: dsh resolves bare bundle names installation-anchor-first — the
+        // DSH_HOME launcher shim ($DSH_HOME/node_modules/billion-context) shadows
+        // the profile-local copy when present, so the copy whose dsh.bundle
+        // declaration decides the lane is the shim, not the profile copy.
+        const shimRoot = path.join(resolveDshHome(process.env), "node_modules", DSH_PACKAGE);
+        const shimPresent = fs.existsSync(shimRoot);
         const profiles = dirs.flatMap((dir) => {
             const spec = dshProfileDepSpec(dir);
             const bundled = dshBundleInstalled(dir);
             if (spec === undefined && !bundled) return [];
+            const copyRoot = path.join(dir, "node_modules", DSH_PACKAGE);
+            const declRoot = shimPresent ? shimRoot : copyRoot;
             return [{
                 name: path.basename(dir),
                 spec,
                 pinned: spec !== undefined && !isRegistryDepSpec(spec),
                 bundleInstalled: bundled,
-                copyVersion: bundled ? pkgVersionAt(path.join(dir, "node_modules", DSH_PACKAGE)) : undefined,
+                copyVersion: bundled ? pkgVersionAt(copyRoot) : undefined,
+                bundleDeclared: bundled ? dshCopyDeclaresBundle(declRoot) : undefined,
             }];
         });
         if (profiles.length === 0) return laneAbsent();
@@ -2834,14 +3238,41 @@ export function inspectLanePresence(agent: PluginAgent): LanePresence {
             if (path.isAbsolute(a) && /\.(js|ts)$/.test(a)) out.targets.push(a);
         }
     };
+    // #6891: the entry's spawn command is what the ZCode binary executes.
+    // Absolute → existence-checked target (node binary gone → broken verdict);
+    // bare token → resolved through the CLIENT process's PATH, which we cannot
+    // inspect — advisory warning only, the lane still works when node IS on
+    // that PATH, so the verdict must not flip.
+    const checkCommand = (face: string, command: unknown): void => {
+        if (typeof command !== "string" || command.length === 0) return;
+        if (path.isAbsolute(command)) {
+            if (!out.targets.includes(command)) out.targets.push(command);
+        } else {
+            out.spawnWarnings = [...(out.spawnWarnings ?? []), `${face} command "${command}" is a bare PATH-resolved token — if node is not on the ZCode process's PATH the spawn dies silently and compression never activates; rerun 'bili plugin install zcode' to pin the absolute node path (#6891)`];
+        }
+    };
+    // dist args first (targets[0] must stay a dist entry — rootFromDistFile
+    // derives the install root from it), node commands after.
+    const commands: Array<[string, unknown]> = [];
     if (Array.isArray(sessionStart)) {
         for (const e of sessionStart as unknown[]) {
             if (!isOursZcodeHookEntry(e)) continue;
             const hooks = zcodeAsPlain(e)?.hooks;
-            if (Array.isArray(hooks)) for (const h of hooks as unknown[]) collectArgs(zcodeAsPlain(h)?.args);
+            if (Array.isArray(hooks)) {
+                for (const h of hooks as unknown[]) {
+                    const hh = zcodeAsPlain(h);
+                    collectArgs(hh?.args);
+                    commands.push(["SessionStart hook", hh?.command]);
+                }
+            }
         }
     }
-    if (hasMcp) collectArgs(zcodeAsPlain(mcpBili)?.args);
+    if (hasMcp) {
+        const s = zcodeAsPlain(mcpBili);
+        collectArgs(s?.args);
+        commands.push(["MCP server", s?.command]);
+    }
+    for (const [face, command] of commands) checkCommand(face, command);
     const first = out.targets[0];
     if (first !== undefined) out.copyVersion = pkgVersionAt(rootFromDistFile(first));
     return out;
@@ -3093,11 +3524,17 @@ async function updateLane(agent: PluginAgent, opts: PluginUpdateOpts, log: (leve
         } catch {
             return ["dsh: never initialized on this machine — nothing to update"];
         }
-        const targets = dirs.filter((dir) => dshProfileDependsOnBili(dir));
-        if (targets.length === 0) return ["dsh: no profile depends on billion-context — nothing to update"];
+        const desktop = dirs.find(isDshDesktopDir);
+        const desktopNote = dshDesktopOwnershipNote(desktop);
+        const targets = dirs.filter((dir) => dir !== desktop && dshProfileDependsOnBili(dir));
+        if (targets.length === 0) {
+            return [desktopNote === undefined
+                ? "dsh: no profile depends on billion-context — nothing to update"
+                : `dsh: nothing to update in CLI-managed profiles (${desktopNote})`];
+        }
+        const suffix = desktopNote === undefined ? "" : ` (${desktopNote})`;
         const latest = await fetchRegistryVersion(opts, opts.packageName);
-        if (!latest) return ["dsh: could not resolve the latest version from npm — leaving profile bundles alone"];
-        const before = targets.length;
+        if (!latest) return [`dsh: could not resolve the latest version from npm — leaving profile bundles alone${suffix}`];
         const { refreshed, failed } = await refreshDshProfileBundles(latest, log);
         if (failed === 0) {
             // #2192: a clean manual run is evidence the lane works — disarm
@@ -3105,7 +3542,7 @@ async function updateLane(agent: PluginAgent, opts: PluginUpdateOpts, log: (leve
             // wait out the window (up to 6 h).
             await clearOwnerLaneBackoff("dsh-profile", latest);
         }
-        return [`dsh: ${refreshed}/${before} profile bundle(s) refreshed to ${latest} through dsh's plugin channel${failed > 0 ? ` (${failed} failed)` : ""} (see log for per-profile results)`];
+        return [`dsh: ${refreshed}/${targets.length} profile bundle(s) refreshed to ${latest} through dsh's plugin channel${failed > 0 ? ` (${failed} failed)` : ""} (see log for per-profile results)${suffix}`];
     }
     if (agent === "hermes") {
         if (hermesStatus() !== "installed") return ["hermes: not installed — nothing to update"];

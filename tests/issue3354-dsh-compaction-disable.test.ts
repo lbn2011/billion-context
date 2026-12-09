@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { BILI_COMPACTION_DISABLE_SERVICE, compactionDisablePatchRows, declareDshCompactionActive, detectCompactionOverlayGap, disableBasicCompaction, registerCompactionDisable, _resetDshCompactionVerdictForTest } from "../src/agent/dsh-compaction-disable.ts";
+import { BILI_COMPACTION_DISABLE_SERVICE, declareDshCompactionActive, detectCompactionOverlayGap, disableBasicCompaction, dshCompactionGateTelemetry, registerCompactionDisable, _resetDshCompactionVerdictForTest, _resetDshCompactionGateTelemetryForTest } from "../src/agent/dsh-compaction-disable.ts";
 import { writeDshAcpPatch } from "../src/launcher.ts";
 
 // #3354: the vendored dsh basic-compaction disable overlay (deshark42/
@@ -13,11 +13,13 @@ import { writeDshAcpPatch } from "../src/launcher.ts";
 // The apply-level wiring is covered in tests/dsh-native.test.ts.
 
 const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
-const PRESET_ROWS = compactionDisablePatchRows();
 // #3662: both carriers must mount the always-on gate entry alongside
 // bili-native — without it the preset inject rows pend forever whenever
-// bili-native does not run.
-const GATE_INSERT = `- insert:\n    - id: bili-native\n      name: billion-context\n    - id: bili-compaction-gate\n      name: billion-context/dsh-compaction-gate\n`;
+// bili-native does not run. #4627: the two carriers now target different-but-
+// equivalent gate packages (bundle subpath vs own bare package), so they can
+// no longer share one byte-exact constant.
+const BUNDLE_GATE_INSERT = `- insert:\n    - id: bili-native\n      name: billion-context\n    - id: bili-compaction-gate\n      name: billion-context/dsh-gate\n`;
+const LAUNCHER_BARE_GATE_INSERT = `- insert:\n    - id: bili-native\n      name: billion-context\n    - id: bili-compaction-gate\n      name: billion-context-dsh-gate\n`;
 
 test("#3354 disableBasicCompaction: marks both compaction rows at any depth", () => {
     const rows = [
@@ -87,16 +89,20 @@ test("#3354 registerCompactionDisable: degrades per layer without throwing", () 
 });
 
 test("#3806 detectCompactionOverlayGap: latched when both capabilities are present", () => {
-    assert.equal(detectCompactionOverlayGap({ on: () => {}, reflect: { provide: () => {} } }), null);
+    assert.equal(detectCompactionOverlayGap({ on: () => {}, reflect: { provide: () => {} }, inject: () => {} }), null);
 });
 
 test("#3806 detectCompactionOverlayGap: missing internal/config hook -> no-config-hook", () => {
-    assert.equal(detectCompactionOverlayGap({ reflect: { provide: () => {} } }), "no-config-hook");
+    assert.equal(detectCompactionOverlayGap({ reflect: { provide: () => {} }, inject: () => {} }), "no-config-hook");
     assert.equal(detectCompactionOverlayGap({}), "no-config-hook");
 });
 
 test("#3806 detectCompactionOverlayGap: missing service provide -> no-service-provide", () => {
-    assert.equal(detectCompactionOverlayGap({ on: () => {} }), "no-service-provide");
+    assert.equal(detectCompactionOverlayGap({ on: () => {}, inject: () => {} }), "no-service-provide");
+});
+
+test("#7169 detectCompactionOverlayGap: missing inject is NOT a gap — the loader-path overlay still latches without it, so the boot alarm must not over-claim", () => {
+    assert.equal(detectCompactionOverlayGap({ on: () => {}, reflect: { provide: () => {} } }), null);
 });
 
 test("#3354 registerCompactionDisable: transform honors the entry predicate and preserves siblings", () => {
@@ -135,7 +141,7 @@ test("#3354 registerCompactionDisable: transform honors the entry predicate and 
         assert.equal(customOut.plugins?.[0]?.disabled, true);
         const untouched: Record<string, unknown> = { plugins: [{ name: "@deepseek-ai/dsh-other" }] };
         assert.equal(mw?.call(null, { entry: { options: { name: "other-entry" } } }, () => untouched), untouched);
-        assert.equal(mw?.call(undefined, null, () => untouched), untouched);
+        assert.equal(mw?.call(null, undefined, () => untouched), untouched);
         // next() returning nothing → verbatim passthrough
         assert.equal(mw?.call(null, presetFiber, () => undefined), undefined);
     } finally {
@@ -143,28 +149,184 @@ test("#3354 registerCompactionDisable: transform honors the entry predicate and 
     }
 });
 
-test("#3354 patch carriers agree: root bundle yml and launcher overlay carry the identical preset gate rows", () => {
+test("#3354/#7111 patch carriers agree: both mount the gate entry and neither gates the presets", () => {
     // #2631: normalize CRLF checkouts before the byte-exact includes
     const bundle = fs.readFileSync(path.join(TESTS_DIR, "..", "dsh.bundle.patch.yml"), "utf8").replaceAll("\r\n", "\n");
     for (const id of ["preset-standard", "preset-ptc", "preset-minimal", "preset-cordis"]) {
         const row = `- id: ${id}\n  inject: [${BILI_COMPACTION_DISABLE_SERVICE}]\n`;
-        assert.ok(bundle.includes(row), `bundle yml must carry the ${id} gate row`);
+        assert.ok(!bundle.includes(row), `bundle yml must NOT gate ${id} on the gate service (#7111)`);
     }
-    assert.ok(bundle.includes(PRESET_ROWS), "bundle yml must carry the gate rows contiguously");
-    assert.ok(bundle.includes(GATE_INSERT), "bundle yml must mount the always-on gate entry (#3662)");
+    assert.ok(bundle.includes(BUNDLE_GATE_INSERT), "bundle yml must mount the always-on gate entry (#3662)");
 
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-cd-patch-"));
     try {
         const file = writeDshAcpPatch(home, "billion-context");
         assert.ok(file, "overlay patch must be written");
         const overlay = fs.readFileSync(file!, "utf8").replaceAll("\r\n", "\n");
-        assert.ok(overlay.includes(PRESET_ROWS), "launcher overlay must carry the same gate rows");
-        assert.ok(overlay.includes(GATE_INSERT), "launcher overlay must mount the same gate entry (#3662)");
+        assert.ok(!overlay.includes(`inject: [${BILI_COMPACTION_DISABLE_SERVICE}]`), "launcher overlay must NOT gate the presets (#7111)");
+        assert.ok(overlay.includes(LAUNCHER_BARE_GATE_INSERT), "launcher overlay must mount the same gate entry (#3662)");
         // the overlay still stands down the host plane and keeps the #2605 retries
         assert.ok(overlay.includes("- id: compaction-basic\n  config:\n    auto: false\n"));
         assert.match(overlay, /retryableCodes: \[EMPTY_RESPONSE, RATE_LIMIT, SERVER, TIMEOUT, TRANSPORT, MALFORMED_RESPONSE\]/);
     } finally {
         fs.rmSync(home, { recursive: true, force: true });
         fs.rmSync(`${home}-bili`, { recursive: true, force: true });
+    }
+});
+
+test("#7169 registerCompactionDisable: wraps agentPresets.register() for runtime presets", async () => {
+    _resetDshCompactionVerdictForTest();
+    _resetDshCompactionGateTelemetryForTest();
+    declareDshCompactionActive();
+    try {
+        type RegLike = { register?: (d: unknown) => unknown };
+        let injectCallback: ((sub: { agentPresets?: RegLike }) => void) | undefined;
+        registerCompactionDisable({
+            on: () => {},
+            reflect: { provide: () => {} },
+            inject: (_deps: readonly string[], callback: (sub: { agentPresets?: RegLike }) => void) => {
+                injectCallback = callback;
+            },
+        });
+        assert.equal(typeof injectCallback, "function");
+
+        // Simulate the agentPresets service becoming available.
+        const fakeRegistry: RegLike = {
+            register: (definition: unknown) => Promise.resolve(definition),
+        };
+        injectCallback!({ agentPresets: fakeRegistry });
+        assert.equal(typeof fakeRegistry.register, "function");
+
+        // Calling the wrapped register with a definition that nests compaction
+        // rows must disable them and preserve the async (Promise) return.
+        const definition = {
+            id: "my-runtime-preset",
+            plugins: [
+                { name: "@deepseek-ai/dsh-compaction-basic", config: { auto: true } },
+                { name: "@deepseek-ai/dsh-command-compact" },
+                { name: "@deepseek-ai/dsh-other" },
+            ],
+        };
+        const result = fakeRegistry.register!(definition);
+        assert.ok(result instanceof Promise);
+        const out = (await result) as { plugins?: Array<Record<string, unknown>> };
+        assert.equal(out.plugins?.[0]?.disabled, true);
+        assert.equal(out.plugins?.[1]?.disabled, true);
+        assert.equal(out.plugins?.[2]?.disabled, undefined);
+
+        // Telemetry records the runtime-preset coverage + hook-installed flag.
+        const telemetry = dshCompactionGateTelemetry();
+        assert.ok(telemetry);
+        assert.equal(telemetry?.runtimePresetHookInstalled, true);
+        const entry = telemetry?.runtime?.find((c) => c.entry === "my-runtime-preset");
+        assert.ok(entry);
+        assert.equal(entry?.rows, 2);
+    } finally {
+        _resetDshCompactionVerdictForTest();
+        _resetDshCompactionGateTelemetryForTest();
+    }
+});
+
+test("#7169 registerCompactionDisable: runtime preset without compaction rows passes through unchanged", async () => {
+    _resetDshCompactionVerdictForTest();
+    _resetDshCompactionGateTelemetryForTest();
+    declareDshCompactionActive();
+    try {
+        type RegLike = { register?: (d: unknown) => unknown };
+        let injectCallback: ((sub: { agentPresets?: RegLike }) => void) | undefined;
+        registerCompactionDisable({
+            on: () => {},
+            reflect: { provide: () => {} },
+            inject: (_deps: readonly string[], callback: (sub: { agentPresets?: RegLike }) => void) => {
+                injectCallback = callback;
+            },
+        });
+        const fakeRegistry: RegLike = {
+            register: (definition: unknown) => Promise.resolve(definition),
+        };
+        injectCallback!({ agentPresets: fakeRegistry });
+
+        // A definition with no compaction rows keeps its object identity.
+        const definition = { id: "plain-preset", plugins: [{ name: "@deepseek-ai/dsh-other" }] };
+        const result = fakeRegistry.register!(definition);
+        assert.ok(result instanceof Promise);
+        const out = await result;
+        assert.equal(out, definition);
+    } finally {
+        _resetDshCompactionVerdictForTest();
+        _resetDshCompactionGateTelemetryForTest();
+    }
+});
+
+test("#7169 registerCompactionDisable: runtime preset wrapper is skipped when verdict is inactive", async () => {
+    _resetDshCompactionVerdictForTest();
+    _resetDshCompactionGateTelemetryForTest();
+    // No declareDshCompactionActive() — bili-native never ran.
+    try {
+        type RegLike = { register?: (d: unknown) => unknown };
+        let injectCallback: ((sub: { agentPresets?: RegLike }) => void) | undefined;
+        registerCompactionDisable({
+            on: () => {},
+            reflect: { provide: () => {} },
+            inject: (_deps: readonly string[], callback: (sub: { agentPresets?: RegLike }) => void) => {
+                injectCallback = callback;
+            },
+        });
+        const fakeRegistry: RegLike = {
+            register: (definition: unknown) => Promise.resolve(definition),
+        };
+        injectCallback!({ agentPresets: fakeRegistry });
+
+        // Without an active verdict the wrapper passes through unchanged.
+        const definition = {
+            id: "inactive-preset",
+            plugins: [{ name: "@deepseek-ai/dsh-compaction-basic" }],
+        };
+        const result = fakeRegistry.register!(definition);
+        assert.ok(result instanceof Promise);
+        const out = (await result) as { plugins?: Array<Record<string, unknown>> };
+        assert.equal(out.plugins?.[0]?.disabled, undefined);
+    } finally {
+        _resetDshCompactionVerdictForTest();
+        _resetDshCompactionGateTelemetryForTest();
+    }
+});
+
+test("#7169 registerCompactionDisable: a re-fired inject callback does not double-wrap register()", async () => {
+    _resetDshCompactionVerdictForTest();
+    _resetDshCompactionGateTelemetryForTest();
+    declareDshCompactionActive();
+    try {
+        type RegLike = { register?: (d: unknown) => unknown };
+        let injectCallback: ((sub: { agentPresets?: RegLike }) => void) | undefined;
+        registerCompactionDisable({
+            on: () => {},
+            reflect: { provide: () => {} },
+            inject: (_deps: readonly string[], callback: (sub: { agentPresets?: RegLike }) => void) => {
+                injectCallback = callback;
+            },
+        });
+        let calls = 0;
+        const fakeRegistry: RegLike = {
+            register: (definition: unknown) => { calls++; return Promise.resolve(definition); },
+        };
+        injectCallback!({ agentPresets: fakeRegistry });
+        const wrappedOnce = fakeRegistry.register;
+        // The host re-fires the inject callback (service re-provisioned): the
+        // guard must see the marker on the function that now sits at
+        // registry.register and skip.
+        injectCallback!({ agentPresets: fakeRegistry });
+        assert.equal(fakeRegistry.register, wrappedOnce, "second callback must skip — the marker sits on the replacement, not the original");
+
+        // The single wrapper still rewrites and forwards exactly once.
+        const out = (await fakeRegistry.register!({
+            id: "double-wrap-preset",
+            plugins: [{ name: "@deepseek-ai/dsh-compaction-basic" }],
+        })) as { plugins?: Array<Record<string, unknown>> };
+        assert.equal(out.plugins?.[0]?.disabled, true);
+        assert.equal(calls, 1);
+    } finally {
+        _resetDshCompactionVerdictForTest();
+        _resetDshCompactionGateTelemetryForTest();
     }
 });

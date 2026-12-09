@@ -1,7 +1,8 @@
-import { createInitialState, defaultConfig, highestUsedIndex, indexToRef, type CompressionState, type Config, type CoreMessage, type MessageContentStore, type NudgeDecision } from "acp-kernel";
+import { createInitialState, defaultConfig, highestUsedIndex, indexToRef, type CompressionBlock, type CompressionState, type Config, type CoreMessage, type MessageContentStore, type NudgeDecision } from "acp-kernel";
 import { createHash } from "node:crypto";
+import { deriveCanonicalMessageId, type BiliMessage } from "acp-kernel/wire";
 import { log as loggerLog } from "./logger.js";
-import { getStore, effectiveFileStorageMode } from "./persist.js";
+import { getStore, effectiveFileStorageMode, type SessionStore } from "./persist.js";
 import { VERSION } from "./version.js";
 import { maxSessions as knobMaxSessions, sessionWarmMax, sessionWarmMaxBytes, sessionResidentMaxBytes } from "./knobs.js";
 import { configFileEpoch, loadConfigFile, loadNamedProviders } from "./config.js";
@@ -12,10 +13,26 @@ import type { AnonymousProvenance } from "./anon-provenance.js";
 import type { WireProtocol } from "./util.js";
 import type { InboundSlot, SeamSlot } from "./cache-ledger.js";
 import { isResponsesTurnSeparatorId } from "./turn-separator.js";
+import {
+    HISTORY_GENERATIONS_KEY,
+    buildHistoryGeneration,
+    generationContentStore,
+    historyIndex,
+    maxBlockIdNumber,
+    metaOf,
+    type HistoryArchive,
+    type HistoryGeneration,
+    type HistoryGenerationMeta,
+} from "./history-generations.js";
 import type { FoldReconcileResult } from "./fold-reconcile.js";
 import type { UnpromptedGateState } from "./unprompted-gate.js";
 
-export type BlockView = { text: string; count: number };
+export type BlockView = {
+    text: string;
+    count: number;
+    /** The full view's source order when repeated originals cannot be told apart by their bytes. */
+    citationOrder?: string[];
+};
 
 /** Original content of a compressed block, captured at compress time. `full`
  *  (all original messages) is always stored. `one` (one-level: direct messages
@@ -461,10 +478,9 @@ export type Session = {
          *  it. Cleared by the next real usage report (settleUsageReport). */
         emergencyShrinkAt?: number;
         emergencyShrinkEstimate?: number;
-        /** #3148: most recent outgoing output-budget clamp event — the #2490
-         *  planning-floor clamps were previously visible only in log lines.
-         *  Display-only: no decision path reads it. */
-        lastOutputClamp?: { raw: number; capped: number; window: number; planningInput: number; ledgerFloor: number; at: number };
+        /** #3148: most recent outgoing output-budget clamp event — previously
+         *  visible only in log lines. Display-only: no decision path reads it. */
+        lastOutputClamp?: { raw: number; capped: number; window: number; planningInput: number; at: number };
         /** #1110: one-shot emergency ceiling armed by an upstream context-
          *  overflow 400 (server.ts overflow handler) — live evidence this
          *  session cannot exceed that size. Kept SEPARATE from lastInputTokens
@@ -576,13 +592,20 @@ export type Session = {
          *  provider says nothing about whether another accepts the payload.
          *  Absent on legacy session files → baseline keeps legacy behavior. */
         lastInputTokensOrigin?: string;
-         /** Identity-fast-path: the REQUEST MODEL that measured lastInputTokens
-          *  — stamped at usage settlement (settleUsageReport / applyUsageSample)
-          *  and at overflow arming, alongside lastInputTokensOrigin. Acceptance
-          *  evidence on one model says nothing about another model's wall on
-          *  the same origin (#2189: 300k billed on claude-big does not bind
-          *  claude-small). Absent on legacy session files → the gate demotes
-          *  conservatively and the protection chain judges. */
+        /** #6430 / identity-fast-path: the REQUEST MODEL that measured
+         *  lastInputTokens — stamped at usage settlement (settleUsageReport /
+         *  applyUsageSample) and at overflow arming, alongside
+         *  lastInputTokensOrigin. Two gates demote on model mismatch: the
+         *  preflight baseline floor (tokenizers bill differently across
+         *  models, so a cross-model baseline — e.g. a 282K opus reading on a
+         *  fable lane — is not authoritative for this request's size; the k̂
+         *  read gate (currentCalibrationFactor) already demotes on model
+         *  mismatch and the baseline floor must match it) and the identity
+         *  fast path (acceptance evidence on one model says nothing about
+         *  another model's wall on the same origin, #2189: 300k billed on
+         *  claude-big does not bind claude-small). Absent on legacy session
+         *  files → the baseline keeps legacy behavior and the fast path
+         *  demotes conservatively. */
         lastInputTokensModel?: string;
          /** #1933 F1: calibrated scale factor k̂ = mean of up to 3 recent
           *  consistent same-route samples of (upstream-billed input ÷ local
@@ -638,7 +661,7 @@ export type Session = {
           *  published factor's provenance is "text-only-v1" only when every
           *  value in the window carries it; one legacy sample in the window
           *  keeps the factor inert until the window flushes it out. */
-         calibrationRing?: { origin: string; model?: string; values: number[]; provenances?: (string | undefined)[] };
+         calibrationRing?: { origin: string; model?: string; values: number[]; provenances?: (string | undefined)[]; peakEstimate?: number };
         /** #1933 F1: pending pairing input — local estimate of the LAST
          *  prepared outbound in BILLED caliber (estimateCoreMessages +
          *  system/tools overhead + image reserve, defaultCountTokens rate;
@@ -697,6 +720,8 @@ export type Session = {
      *  the message that now owns the number). A fresh process that never
      *  re-stamped has no map and every ref behaves normally. */
     restampSuperseded?: Map<string, string>;
+    /** Known historical collisions stay diagnostic; never rewrite their owners. */
+    refLedgerConflict?: RefHistoryCollision[];
     /** #5608-D: set when a fold commits on a not-yet-aligned session. The
      *  #4316 citation-space alignment used to run at cold load — every
      *  restart renumbered ALL refs and burned ONE full-prefix provider
@@ -828,6 +853,12 @@ export type Session = {
      *  sessions are deliberately NOT stamped — their staleness is real and they
      *  must stay first in line to go. */
     coldLoadedAt?: number;
+    /** In-memory only (NOT persisted): on-disk savedAt / updated_at captured at
+     *  cold-load before stampExisting/adoptOrCreate bumps lastSeen (#8206). */
+    persistedSavedAt?: number;
+    /** In-memory only (NOT persisted): true once the one-shot orphaned pre-#7525
+     *  legacy fork-lane check has run for this cold-loaded session (#8206). */
+    legacyForkChecked?: boolean;
     /** In-memory only (NOT persisted — buildRecord omits it): the most recent
      *  successful compress, set by applyRanges and read by the replay/preflight
      *  retry callbacks to correlate a transient upstream rejection with the
@@ -1347,6 +1378,7 @@ function deepSizeOf(value: unknown): number {
         if (Buffer.isBuffer(v)) return 64 + v.byteLength;
         if (v instanceof LazyBlockContents && v.isDropped) return 64; // #3050 R3 ②b: folded away — measuring must not re-materialize it
         if (droppedMetadataProxies.has(v)) return 64; // #3050 R3 ②c: same for folded metadata records
+        if (droppedContentStoreProxies.has(v)) return 64;
         let bytes = 64;
         if (v instanceof Map) {
             for (const [key, item] of v) bytes += size(key) + size(item) + 32;
@@ -1372,6 +1404,10 @@ export function sessionWeight(session: Session): number {
     const bytes = deepSizeOf(session);
     residentWeights.set(session, { revision, bytes });
     return bytes;
+}
+
+export function invalidateResidentWeight(session: Session): void {
+    residentWeights.delete(session);
 }
 
 /** Per-field resident bytes for one session (#R3 diagnostics). The `total` leg
@@ -1634,13 +1670,13 @@ const publishingForks = new Set<string>();
 
 // #4942: async — the existence probe must reach the DB on network storage
 // backends, or a fork could silently clobber a DB-only child row.
-export async function publishForkSession(session: Session, parentId: string): Promise<void> {
+export async function publishForkSession(session: Session, parentId: string, throughSeq?: number): Promise<void> {
     if (publishingForks.has(session.id)) throw new Error("child fork publication in progress");
     if (sessions.has(session.id) || (await getStore().loadAsync(session.id))) throw new Error("child session already exists");
     publishingForks.add(session.id);
     try {
         makeResidentRoom(sessionWeight(session));
-        await getStore().persistForkSession(parentId, session);
+        await getStore().persistForkSession(parentId, session, throughSeq);
         session.persisted = getStore().enabled;
         sessions.set(session.id, session);
     } finally {
@@ -1735,6 +1771,31 @@ export function splitSessionWarnings(sessions: Session[], now: number = Date.now
         }
     }
     return out;
+}
+
+// #4776: splitSessionWarnings is the #2165 stolen-anchor canary — it only fires
+// when several sessions SHARE one id base (`|sub:` children), so it is structurally
+// blind to anonymous prefix-affinity forks: every pfa-* fork owns a unique id, and an
+// anonymous-heavy deployment reads [] while one conversation split dozens of times.
+// This reports what bili actually knows from session metadata: how many in-memory
+// sessions carry no client-provided identity, and how many were born as a fork
+// (diverged shared prefix) or truncated replay (compaction/resume dropped the head)
+// of another anonymous session's history.
+interface AnonymousIdentitySummary {
+    total: number;
+    forkBorn: number;
+    truncatedBorn: number;
+}
+export function anonymousIdentitySummary(sessions: Session[]): AnonymousIdentitySummary {
+    let total = 0, forkBorn = 0, truncatedBorn = 0;
+    for (const s of sessions) {
+        const apa = s.metadata?.anonymousPrefixAffinity as { lineage?: { reason?: string } } | undefined;
+        if (!apa) continue;
+        total++;
+        if (apa.lineage?.reason === "forked") forkBorn++;
+        else if (apa.lineage?.reason === "truncated") truncatedBorn++;
+    }
+    return { total, forkBorn, truncatedBorn };
 }
 
 /** Read-only in-memory lookup. Unlike getSession, never creates or reloads a
@@ -1837,13 +1898,31 @@ export function markDirty(session: Session): void {
 }
 
 /** Record original block content at compress time. */
-export function cacheBlockContent(session: Session, blockId: string, content: BlockContent): void {
+export function cacheBlockContent(session: Session, blockId: string, content: BlockContent, source?: { messages: CoreMessage[]; ids: string[] }): void {
+    if (source) {
+        const ids = new Set(source.ids);
+        const members = source.messages.filter(m => ids.has(m.id));
+        const seen = new Map<string, CoreMessage>();
+        for (const m of members) {
+            const text = m.text ?? "";
+            const tag = text.startsWith("\x3cacp ") ? blockRefTag.exec(text.slice(0, text.indexOf("\n") + 1)) : null;
+            const body = tag && tag[2] === session.state.messageRefs.byRaw[m.id] ? text.slice(tag[0].length) : text;
+            const original = blockMessageHeader(m) + body;
+            const previous = seen.get(original);
+            if (previous && !orderedTextOccurrences(previous, m, body)) {
+                content.full.citationOrder = members.map(member => member.id);
+                break;
+            }
+            seen.set(original, m);
+        }
+    }
     session.blockContents.set(blockId, content);
 }
 
 export function resetSessionCompression(session: Session): void {
     session.state = createInitialState();
     session.blockContents.clear();
+    delete session.metadata.foldedCitationsPreserved;
     // The kernel contract ties the store to the state ('host resets the store
     // with the state'): a full rebase restarts refs at m00001, so old entries
     // would misattribute under reused numbers. contentStoreDirty + markDirty
@@ -1885,6 +1964,7 @@ export function resetSessionCompression(session: Session): void {
     // learned against the pre-compaction content class, and the baseline's
     // measuring route no longer bounds this rebuilt session.
     delete session.stats.lastInputTokensOrigin;
+    // #6430: the baseline's model provenance dies with the baseline.
     delete session.stats.lastInputTokensModel;
     delete session.stats.calibratedEstimate;
     delete session.stats.calibratedEstimateOrigin;
@@ -1909,6 +1989,99 @@ export function resetSessionCompression(session: Session): void {
     markDirty(session);
 }
 
+/** Durable, read-only archive of the live history. Payloads go to the
+ *  session's generation sidecar first (atomic, encrypted); the metadata index
+ *  is the cheap gate that keeps tool-call lookups off the disk. */
+function closeHistoryGeneration(
+    session: Session,
+    input: { cause: string; source?: string; checkpointId?: string; messages?: readonly unknown[] },
+): HistoryGeneration | null {
+    const messages = input.messages ?? session.lastMessages ?? [];
+    if (session.state.blocks.length === 0 && messages.length === 0) return null;
+    let store: ReturnType<typeof generationContentStore>;
+    try {
+        let live: MessageContentStore | null = null;
+        try {
+            live = getStore().unifiedCcrFor(session.id) ?? session.contentStore ?? getStore().loadContentStore(session);
+        } catch (err) {
+            loggerLog("warn", `[${session.id}] history generation: live CCR store unreadable (${err instanceof Error ? err.message : String(err)})`);
+        }
+        store = generationContentStore(
+            live,
+            session.state.messageRefs,
+            highestUsedIndex(session.state.messageRefs),
+        );
+    } catch (err) {
+        loggerLog("warn", `[${session.id}] history generation: CCR slice unavailable (${err instanceof Error ? err.message : String(err)})`);
+        store = undefined;
+    }
+    let gen: HistoryGeneration | null = null;
+    try {
+        gen = buildHistoryGeneration(session, {
+            cause: input.cause,
+            source: input.source,
+            checkpointId: input.checkpointId,
+            messages,
+            contentStore: store ?? null,
+        });
+    } catch (err) {
+        loggerLog("warn", `[${session.id}] history generation: snapshot failed (${err instanceof Error ? err.message : String(err)}); live state left untouched`);
+        return null;
+    }
+    if (!gen) return null;
+    const top = maxBlockIdNumber(session.state.blocks);
+    if (top >= session.state.nextBlockId) session.state.nextBlockId = top + 1;
+    const archive = getStore().loadHistoryGenerations(session) ?? memoryHistoryArchive(session.id) ?? { version: 1 as const, sessionId: session.id, generations: [] };
+    archive.generations = [...archive.generations.filter((g) => g.generation !== gen.generation), gen];
+    if (!getStore().saveHistoryGenerations(session, archive)) {
+        if (getStore().enabled) {
+            loggerLog("warn", `[${session.id}] history generation ${gen.generation} could not be persisted; live state left untouched`);
+            return null;
+        }
+        // Persistence off (ephemeral/persist=0 sessions): keep the generation in
+        // process memory. It dies with the process, exactly like the session.
+        rememberMemoryHistory(session.id, archive);
+    }
+    session.metadata[HISTORY_GENERATIONS_KEY] = archive.generations.map(metaOf);
+    markDirty(session);
+    return gen;
+}
+
+// Sessions running with persistence OFF still need a generation to survive the
+// rebase (otherwise the reset would delete the only copy of the history). Keep
+// a bounded, process-local archive for them; the sidecar stays authoritative
+// whenever the store is enabled.
+const MEMORY_HISTORY_SESSIONS = 32;
+const memoryHistory = new Map<string, HistoryArchive>();
+
+function memoryHistoryArchive(sessionId: string): HistoryArchive | null {
+    return memoryHistory.get(sessionId) ?? null;
+}
+
+function rememberMemoryHistory(sessionId: string, archive: HistoryArchive): void {
+    memoryHistory.delete(sessionId);
+    memoryHistory.set(sessionId, archive);
+    while (memoryHistory.size > MEMORY_HISTORY_SESSIONS) {
+        const oldest = memoryHistory.keys().next().value;
+        if (oldest === undefined) break;
+        memoryHistory.delete(oldest);
+    }
+}
+
+/** One-entry cache for the last decoded archive. A turn touches the same
+ *  session's generations several times (search + decompress + retrieve), and
+ *  re-reading/decrypting a multi-megabyte sidecar for each is pure waste. The
+ *  signature is the metadata index, so a newly closed generation invalidates
+ *  it; a different session replaces it. */
+let generationCache: { sessionId: string; signature: string; archive: HistoryArchive } | null = null;
+
+function generationSignature(session: Session, index: readonly HistoryGenerationMeta[]): string {
+    const last = index[index.length - 1];
+    const stat = getStore().historyGenerationsStat(session);
+    const sidecar = stat ? `${stat.size}:${stat.mtimeMs}` : "none";
+    return `${index.length}:${last?.generation ?? 0}:${last?.at ?? 0}:${sidecar}`;
+}
+
 export function markNativeCompactionBoundary(session: Session): void {
     session.metadata.nativeCompactionBoundary = {
         at: Date.now(),
@@ -1917,7 +2090,20 @@ export function markNativeCompactionBoundary(session: Session): void {
     markDirty(session);
 }
 
-export function reconcileNativeCompactionBoundary(session: Session): boolean {
+type NativeCompactionArchiveInput = {
+    messages?: readonly unknown[];
+    cause?: string;
+    source?: string;
+    checkpointId?: string;
+};
+
+/** Close the live history into a read-only generation, then rebase.
+ *
+ *  Ordering is load-bearing: the archive snapshots state, block contents, the
+ *  ref maps and the CCR slice BEFORE resetSessionCompression clears them; the
+ *  ref floor and the block-id counter are raised so neither numbers nor block
+ *  ids are ever re-issued onto different content. */
+export function reconcileNativeCompactionBoundary(session: Session, opts: NativeCompactionArchiveInput = {}): boolean {
     const boundary = session.metadata.nativeCompactionBoundary;
     if (!boundary || typeof boundary !== "object" || !(boundary as Record<string, unknown>).pendingRebase) {
         return false;
@@ -1929,7 +2115,33 @@ export function reconcileNativeCompactionBoundary(session: Session): boolean {
     // raw content (silent misattribution; refs are never reused within a
     // session, same pin as applyCompactionArchive / fork adoption).
     const highestBefore = highestUsedIndex(session.state.messageRefs);
+    const highestBlockBefore = maxBlockIdNumber(session.state.blocks);
+    const messagesBefore = opts.messages ?? session.lastMessages ?? [];
+    const generation = closeHistoryGeneration(session, {
+        cause: opts.cause ?? "client-native-compaction",
+        source: opts.source,
+        checkpointId: opts.checkpointId,
+        messages: messagesBefore,
+    });
+    // Availability over destruction: if this session HAD history and it could
+    // not be closed into a durable generation, leave the live state intact and
+    // let the next request retry. Resetting anyway would delete the only copy.
+    if (!generation && (session.state.blocks.length > 0 || messagesBefore.length > 0)) {
+        session.metadata.nativeCompactionBoundary = {
+            ...(boundary as Record<string, unknown>),
+            pendingRebase: true,
+            archiveFailedAt: Date.now(),
+        };
+        markDirty(session);
+        loggerLog("warn", `[${session.id}] native compaction boundary NOT rebased: history generation could not be persisted`);
+        return false;
+    }
     resetSessionCompression(session);
+    // Block ids restart at b1 in the fresh state; pin the cursor above every
+    // id this session ever issued so a new bN never aliases an archived bN.
+    if (highestBlockBefore > 0) {
+        session.state.nextBlockId = Math.max(session.state.nextBlockId, highestBlockBefore + 1);
+    }
     if (highestBefore > 0 && reserveRefsThrough(session, highestBefore)) {
         markDirty(session);
     }
@@ -1947,10 +2159,16 @@ export function reconcileNativeCompactionBoundary(session: Session): boolean {
  *  reuses the same key with stale state. Consumed by the NEXT processTurn via
  *  applyCompactionArchive (#395). Distinct from nativeCompactionBoundary
  *  (Responses/codex, which rebases by resetting state). */
-export function markCompactionBoundary(session: Session): void {
+export function markCompactionBoundary(
+    session: Session,
+    info: { cause?: string; source?: string; checkpointId?: string } = {},
+): void {
     session.metadata.compactionBoundary = {
         at: Date.now(),
         pending: true,
+        ...(info.cause ? { cause: info.cause } : {}),
+        ...(info.source ? { source: info.source } : {}),
+        ...(info.checkpointId ? { checkpointId: info.checkpointId } : {}),
     };
     markDirty(session);
 }
@@ -2003,6 +2221,18 @@ export function applyCompactionArchive(
     }
     const activeAfter = new Set(session.state.blocks.filter((b) => b.active).map((b) => b.blockId));
     const deactivated = [...activeBefore].filter((id) => !activeAfter.has(id));
+    closeHistoryGeneration(session, {
+        cause: typeof (boundary as Record<string, unknown>).cause === "string"
+            ? (boundary as Record<string, unknown>).cause as string
+            : "client-native-compaction",
+        source: typeof (boundary as Record<string, unknown>).source === "string"
+            ? (boundary as Record<string, unknown>).source as string
+            : undefined,
+        checkpointId: typeof (boundary as Record<string, unknown>).checkpointId === "string"
+            ? (boundary as Record<string, unknown>).checkpointId as string
+            : undefined,
+        messages: session.lastMessages ?? [],
+    });
     if (deactivated.length > 0) {
         const archive = readPreCompactionArchive(session);
         const at = Date.now();
@@ -2258,6 +2488,7 @@ function evictOldest(opts?: { overrideGrace?: boolean }): boolean {
     if (!oldestId) return false;
     const s = sessions.get(oldestId)!;
     const graceOverride = isColdLoadGraced(s);
+    const liveWeight = sessionWeight(s);
     const ok = getStore().flushSync(s);
     if (!ok) {
         // A prior save does not contain the latest mutations. Keep newer
@@ -2265,12 +2496,12 @@ function evictOldest(opts?: { overrideGrace?: boolean }): boolean {
         return false;
     }
     sessions.delete(oldestId);
-    stampEvictedWeight(oldestId, sessionWeight(s));
+    stampEvictedWeight(oldestId, liveWeight);
     // #3126: eviction is the trigger for the empty-view compress window (the
     // session's message bytes live only here; state reloads from disk but the
     // view self-heals only on the next model request). Log it so operators can
     // correlate ctx=0 receipts with the exact moment a session left memory.
-    loggerLog("info", `[session] evicted ${oldestId} from resident pool (weight ${sessionWeight(s)} bytes, ${sessions.size} session(s) remain, budget ${MAX_RESIDENT_BYTES} bytes${graceOverride ? ", cold-load grace overridden for count-cap admission" : ""})`);
+    loggerLog("info", `[session] evicted ${oldestId} from resident pool (weight ${liveWeight} bytes, ${sessions.size} session(s) remain, budget ${MAX_RESIDENT_BYTES} bytes${graceOverride ? ", cold-load grace overridden for count-cap admission" : ""})`);
     return true;
 }
 
@@ -2294,4 +2525,286 @@ export function _resetSessionsForTest(max?: number, maxBytes?: number): void {
 
 export function _sessionsSizeForTest(): number {
     return sessions.size;
+}
+
+// #4920: last observed fold-coverage drift, surfaced by acp_status — the
+// [acp-drift] warn lands in logs users never open; the panel is the surface
+// agents actually look at (same reasoning as the #1206 conflict section).
+const METADATA_LAST_FOLD_DRIFT = "lastFoldDrift";
+
+export function noteFoldDrift(session: Pick<Session, "metadata">, gap: { expected: number; matched: number }): void {
+    if (!(gap.expected > gap.matched)) return;
+    // Epoch ms like savedAt/lastSeen — canonicalize masks wall-clock numbers
+    // (__TS__) so storage digests stay stable across saves (#2671).
+    session.metadata[METADATA_LAST_FOLD_DRIFT] = { matched: gap.matched, expected: gap.expected, at: Date.now() };
+}
+
+export function foldDriftOf(session: Pick<Session, "metadata">): { matched: number; expected: number; at: string } | undefined {
+    const v = session.metadata?.[METADATA_LAST_FOLD_DRIFT];
+    if (!v || typeof v !== "object") return undefined;
+    const d = v as Record<string, unknown>;
+    if (typeof d.matched !== "number" || typeof d.expected !== "number" || typeof d.at !== "number") return undefined;
+    if (!(d.expected > d.matched)) return undefined;
+    return { matched: d.matched, expected: d.expected, at: new Date(d.at).toISOString() };
+}
+
+export function clearFoldDrift(session: Pick<Session, "metadata">): void {
+    delete session.metadata[METADATA_LAST_FOLD_DRIFT];
+}
+
+
+const blockRefTag = /^(\x3cacp tokens="[^"\n]+" type="[^"\n]+"(?: time="[^"\n]+")?\x3e)(m\d+)\x3c\/acp\x3e\n$/;
+const blockHasRef = /^\[(?:user|assistant|system|tool)(?: • [^\n]+)?\]\n\x3cacp tokens="/m;
+
+function blockMessageHeader(m: CoreMessage): string {
+    return m.toolName && m.contentType !== "text" ? "[" + m.role + " • " + m.toolName + "]\n" : "[" + m.role + "]\n";
+}
+
+/** The wire codec's ClusterCounter already numbers occurrences of the same
+ *  canonical text. Opaque host IDs have no such ordering guarantee. */
+function orderedTextOccurrences(first: CoreMessage, second: CoreMessage, body: string): boolean {
+    if (first.contentType !== "text" || second.contentType !== "text" || first.toolName || second.toolName) return false;
+    const occurrence = /^(h_[0-9a-f]{16})(?:_([1-9]\d*))?$/;
+    const a = occurrence.exec(first.id);
+    const b = occurrence.exec(second.id);
+    return !!a && !!b && a[1] === b[1] && Number(a[2] ?? 0) < Number(b[2] ?? 0)
+        && a[1] === deriveCanonicalMessageId(first.role, "text", body);
+}
+
+/** Match whole originals backwards from the end of the kernel view. A role
+ *  heading, ref tag or entire quoted transcript inside an original is consumed
+ *  as data. Nested summaries occupy the prefix of the one-tier view. */
+function locateBlockCitations(view: BlockView, messages: CoreMessage[], summaries: number, captureOrder?: readonly string[]): BlockCitation[] | null {
+    if (messages.length + summaries !== view.count) return null;
+    if (captureOrder) {
+        if (!Array.isArray(captureOrder) || captureOrder.some(id => typeof id !== "string") || new Set(captureOrder).size !== captureOrder.length) return null;
+        const byId = new Map(messages.map(m => [m.id, m]));
+        // A one-tier view omits the members rendered inside child summaries.
+        const ordered = captureOrder.filter(id => byId.has(id));
+        if (ordered.length !== messages.length) return null;
+        messages = ordered.map(id => byId.get(id)!);
+    }
+    const found: BlockCitation[] = [];
+    const seen = new Map<string, CoreMessage>();
+    let end = view.text.length;
+    for (let i = messages.length - 1; i >= 0; i--) {
+        const m = messages[i]!;
+        const body = m.text ?? "";
+        const header = blockMessageHeader(m);
+        const original = header + body;
+        const next = seen.get(original);
+        if ((!captureOrder && next && !orderedTextOccurrences(m, next, body)) || !view.text.endsWith(body, end)) return null;
+        seen.set(original, m);
+        let headerEnd = end - body.length;
+        if (!view.text.endsWith(header, headerEnd)) {
+            if (view.text[headerEnd - 1] !== "\n") return null;
+            const start = view.text.lastIndexOf("\n", headerEnd - 2) + 1;
+            const tag = blockRefTag.exec(view.text.slice(start, headerEnd));
+            if (!tag || !view.text.endsWith(header, start)) return null;
+            found.push({ start, at: start + tag[1]!.length, end: headerEnd, raw: m.id, ref: tag[2]! });
+            headerEnd = start;
+        }
+        end = headerEnd - header.length;
+        if (i > 0 || summaries) {
+            if (!view.text.endsWith("\n\n", end)) return null;
+            end -= 2;
+        }
+    }
+    return summaries > 0 || end === 0 ? found.reverse() : null;
+}
+
+export function hasRefLedgerConflict(session: Session): boolean {
+    return session.metadata.refLedgerConflict === true || (session.refLedgerConflict?.length ?? 0) > 0;
+}
+
+
+/** Numbers can reach a caller in the frozen transcript or in the plugin
+ *  snapshot's ordered messages (including tool parts without inline tags).
+ *  Block coverage alone does not establish either kind of publication. */
+export function publishedBlockCitationOwners(session: Session, store: SessionStore): { owners: Set<string>; allVerified: boolean } {
+    const owners = new Set<string>();
+    let allVerified = true;
+    const { byRaw, byRef } = session.state.messageRefs;
+    const plugin = session.metadata.publicSnapshotTextComparable === false ? undefined : session.pluginSnapshot;
+    for (const block of session.state.blocks) {
+        const snapshot = blockContentSnapshot(session.blockContents, block);
+        if (!snapshot) continue;
+        let pluginCitations: BlockCitation[] | null = null;
+        if (plugin?.length) {
+            const ids = new Set(block.effectiveMessageIds);
+            const members = plugin.filter(m => ids.has(m.id));
+            if (members.length === ids.size && new Set(members.map(m => m.id)).size === ids.size) {
+                pluginCitations = locateBlockCitations(snapshot.full, members, 0, snapshot.full.citationOrder);
+                if (pluginCitations) {
+                    for (const { id } of members) {
+                        const ref = byRaw[id];
+                        if (ref && byRef[ref] === id) owners.add(id);
+                    }
+                }
+            }
+        }
+        for (const view of [snapshot.full, snapshot.one]) {
+            if (!view) continue;
+            const full = view === snapshot.full;
+            const citations = full && pluginCitations !== null ? pluginCitations : snapshotCitations(session, block, view, full, store);
+            if (!citations) {
+                allVerified = false;
+                continue;
+            }
+            for (const { raw, ref } of citations) {
+                if (byRaw[raw] === ref && byRef[ref] === raw) owners.add(raw);
+                else allVerified = false;
+            }
+        }
+    }
+    return { owners, allVerified };
+}
+
+export function currentBlockView(session: Session, block: CompressionBlock, view: BlockView, full: boolean): BlockView {
+    const citations = historicalBlockCitations(session, block, view, full);
+    if (!citations) return { count: view.count, text: "[Historical transcript: its message numbers could not be verified. Use the text here instead of copying its numbers for range restore.]\n" + view.text };
+    const { byRaw, byRef } = session.state.messageRefs;
+    const chunks: string[] = [];
+    let from = 0;
+    let example: string | undefined;
+    for (const { start, at, end, raw, ref } of citations) {
+        const live = byRaw[raw];
+        if (live === ref && byRef[live] === raw) continue;
+        if (!live || !/^m\d+$/.test(live) || byRef[live] !== raw) {
+            chunks.push(view.text.slice(from, start));
+            from = end;
+            continue;
+        }
+        example ??= live;
+        chunks.push(view.text.slice(from, at), live);
+        from = at + ref.length;
+    }
+    if (!chunks.length) return view;
+    const note = example ? "[Historical message numbers changed. In the owning session, prefix the displayed number with current: for retrieval (for example current:" + example + "). For a range, prefix both endpoints.]\n" : "";
+    return { text: note + chunks.join("") + view.text.slice(from), count: view.count };
+}
+
+
+export function historicalBlockCitations(session: Session, block: CompressionBlock, view: BlockView, full: boolean): BlockCitation[] | null {
+    return mayHaveHistoricalCitations(session) ? snapshotCitations(session, block, view, full) : [];
+}
+
+
+export function mayHaveHistoricalCitations(session: Session): boolean {
+    return session.state.refLedgerAligned === true && session.metadata.foldedCitationsPreserved !== true;
+}
+
+
+export interface RefHistoryCollision {
+    ref: string;
+    refNum: number;
+    oldRawId: string;
+    currentRawId: string;
+}
+
+
+// integration/final: restored from the merged branch that owned it.
+export function historyGenerationsOf(session: Session): HistoryGeneration[] {
+    const inMemory = memoryHistoryArchive(session.id);
+    if (inMemory) return inMemory.generations;
+    const index = historyIndex(session);
+    if (index.length === 0) {
+        // Crash between the sidecar write and the session-record write leaves
+        // the payload on disk but the index missing — recover it instead of
+        // hiding the archive. The stat is the only cost for sessions that
+        // never compacted.
+        if (!getStore().hasHistoryGenerations(session)) return [];
+        const recovered = getStore().loadHistoryGenerations(session);
+        if (!recovered) return [];
+        session.metadata[HISTORY_GENERATIONS_KEY] = recovered.generations.map(metaOf);
+        markDirty(session);
+        return recovered.generations;
+    }
+    const signature = generationSignature(session, index);
+    if (generationCache && generationCache.sessionId === session.id && generationCache.signature === signature) {
+        return generationCache.archive.generations;
+    }
+    const archive = getStore().loadHistoryGenerations(session);
+    if (!archive) return [];
+    generationCache = { sessionId: session.id, signature, archive };
+    const byNumber = new Map(archive.generations.map((g) => [g.generation, g]));
+    const out: HistoryGeneration[] = [];
+    for (const meta of index) {
+        const gen = byNumber.get(meta.generation);
+        if (gen) out.push(gen);
+    }
+    return out;
+}
+// integration/final: restored from the merged branch that owned it.
+export function isCompressionDisabled(session: Session): boolean {
+    return session.metadata.compressionDisabled === true;
+}
+// integration/final: restored from the merged branch that owned it.
+type BlockCitation = { start: number; at: number; end: number; raw: string; ref: string };
+// integration/final: restored from the merged branch that owned it.
+function snapshotCitations(session: Session, block: CompressionBlock, view: BlockView, full: boolean, store?: SessionStore): BlockCitation[] | null {
+    if (!blockHasRef.test(view.text)) return [];
+    const captureOrder = (full ? view : session.blockContents.get(block.blockId)?.full)?.citationOrder;
+    const ids = new Set(block.effectiveMessageIds ?? []);
+    let summaries = 0;
+    if (!full) {
+        for (const id of block.directBlockIds ?? []) {
+            const child = session.state.blocks.find(b => b.blockId === id);
+            if (!child?.active) continue;
+            summaries++;
+            for (const raw of child.effectiveMessageIds) ids.delete(raw);
+        }
+    }
+    const byId = new Map<string, BiliMessage>();
+    for (const source of [session.lastMessages, session.pluginSnapshot]) {
+        if (!source?.length) continue;
+        const members = source.filter(m => ids.has(m.id));
+        for (const m of members) byId.set(m.id, m);
+        if (members.length === ids.size && new Set(members.map(m => m.id)).size === ids.size) {
+            const result = locateBlockCitations(view, members, summaries, captureOrder);
+            if (result) return result;
+        }
+    }
+    for (const row of (store ?? getStore()).unifiedMessageContentByIds(session.id, [...ids]) ?? []) {
+        try {
+            const m: BiliMessage = JSON.parse(row.content);
+            if (m?.id === row.msgId && m.role === row.role && (m.text === undefined || typeof m.text === "string")) byId.set(m.id, m);
+        } catch { /* A corrupt historical row cannot prove a citation. */ }
+    }
+    if (byId.size !== ids.size) return null;
+    const rows = [...ids].map(id => byId.get(id)!);
+    const matches = locateBlockCitations(view, rows, summaries, captureOrder);
+    if (matches || captureOrder || !rows.every(m => Number.isSafeInteger(m.wireIndex))) return matches;
+    return locateBlockCitations(view, rows.sort((a, b) => a.wireIndex! - b.wireIndex!), summaries);
+}
+// integration/final: restored from the merged branch that owned it.
+export function applyPostRebuildBaselineAnchor(session: Session, rebuiltTextSize: number): void {
+    if (session.stats.lastInputTokensSource === "overflow-arm") return;
+    if (rebuiltTextSize > session.stats.lastInputTokens) {
+        session.stats.lastInputTokens = rebuiltTextSize;
+        session.stats.lastInputTokensSource = "estimate";
+    }
+}
+// integration/final: restored from the merged branch that owned it.
+export function applyProbeBaselineAnchor(session: Session, probeTextSize: number): void {
+    if (session.stats.lastInputTokensSource === "overflow-arm") return;
+    if (probeTextSize > session.stats.lastInputTokens) {
+        session.stats.lastInputTokens = probeTextSize;
+        session.stats.lastInputTokensSource = "estimate";
+    }
+}
+// integration/final: restored from the merged branch that owned it.
+export function removeOrphanSession(id: string): boolean {
+    const s = sessions.get(id);
+    if (!s) return false;
+    sessions.delete(id);
+    return true;
+}
+// integration/final: restored from the merged branch that owned it.
+export function calibratedLocalInputEstimate(stats: Session["stats"]): number {
+    const anchored = stats.lastInputTokensSource === "usage" || (stats.lastUsageGradeTokens ?? 0) > 0;
+    if (anchored && stats.contextEstimateCalibrated === true && (stats.contextEstimateTokens ?? 0) > 0) {
+        return stats.contextEstimateTokens!;
+    }
+    return stats.localInputEstimate ?? 0;
 }

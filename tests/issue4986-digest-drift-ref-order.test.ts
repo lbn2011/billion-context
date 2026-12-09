@@ -8,11 +8,10 @@ import { SessionStore } from "../src/persist.ts";
 /**
  * #4986: the sampled ingest read-back verify must not report DIGEST DRIFT
  * when the in-memory messageRefs key order diverges from the stored
- * refs-row order. The golden corpora are exactly that shape: byRef sits in
- * ref-number order while byRaw — which finishPlan freezes into row ord at
- * full ingest — sits in a different key order, so the row-rebuilt leg's
- * byRef starts at m00041 while the live leg's starts at m00001. Identical
- * content, different key insertion order. Pre-fix, every such save logged
+ * refs-row order. The fixture reorders byRef without changing any binding;
+ * byRaw — which finishPlan freezes into row ord at full ingest — keeps its
+ * original order. Identical content, different key insertion order.
+ * Pre-fix, every such save logged
  * an error-level DIGEST DRIFT and dropped the ingest watermark (full-tail
  * re-ingest next save); post-fix the parity digest compares contents, not
  * key insertion order (#3407/#3113 philosophy).

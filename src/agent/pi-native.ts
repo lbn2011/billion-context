@@ -82,10 +82,17 @@ export function planNativePi(env: NodeJS.ProcessEnv, fileInline: boolean | undef
     // Explicit choices keep the historical precedence — an explicit env OFF
     // still suppresses a file-true value (env > file, #3278 contract):
     if (!inlineEnvOff && (inlineEnvOn || fileInline === true)) return { mode: "inline" };
-    const attachOrigin = nativeAttachOrigin(env) ?? proxyEnvOrigin(env);
-    // An ANNOUNCED attach target beats the #5428 inline default: `bili pi`
-    // sets BILLION_CONTEXT_PROXY before the child starts, and its launcher
-    // proxy must keep serving that child.
+    // #5645: an inherited INLINE_ORIGIN is not an announced attach target. The
+    // inline placeholder (src/inline-engine.ts) only means something to the
+    // process that booted the in-process engine. It appears in a process's
+    // INITIAL env ONLY when that process is a nested child (e.g. a pi-subagents
+    // acp_delegate session spawned with {...process.env}) of an inline parent.
+    // Such a child must run ITS OWN in-process engine (#5428 default) rather than
+    // attach to a host that never listens — so discount the placeholder and let
+    // the child resolve its own posture below. A REAL launcher origin (`bili pi`
+    // sets a live proxy) is untouched and still beats the default.
+    const rawAttach = nativeAttachOrigin(env) ?? proxyEnvOrigin(env);
+    const attachOrigin = rawAttach === INLINE_ORIGIN ? undefined : rawAttach;
     if (attachOrigin !== undefined) return { mode: "attach", attachOrigin };
     // #5428 default flip (supersedes #4687): with NO explicit choice anywhere
     // (env unset/blank AND file unset) the lane runs INLINE in-process. Reach
@@ -235,6 +242,8 @@ export async function verifyAttachAndRecover(attachOrigin: string): Promise<stri
     state.origin = undefined;
     const start = singleFlight(_spawnForTest ?? bootstrap);
     state.respawn = start;
+    // #5507: same in-flight-spawn hold as the plan-time arm below (#4516).
+    state.spawnWaitMs = SPAWN_BUDGET_MS + 10_000;
     // Publish whatever origin lands on BOTH the shared state and the env —
     // env readers (compaction reporter, /acp status) must never disagree with
     // what the route resolves, whoever produced the origin.
@@ -372,6 +381,18 @@ export function _stateRespawnForTest(): (() => Promise<string | undefined>) | un
 /** Test hook (#4894): the armed direct-send window reader, if any. */
 export function _declaredWindowHookForTest(): (() => number | undefined) | undefined {
     return state.declaredWindowForDirect;
+}
+
+/** Test hook (#5507): expose the in-flight-respawn hold budget armed by the
+ *  launcher-spawn transitions (undefined = generic readiness cap applies). */
+export function _spawnWaitMsForTest(): number | undefined {
+    return state.spawnWaitMs;
+}
+
+/** Test hook (#5507): expose the shared intercept state so a suite can await
+ *  readiness and observe which origin attached. */
+export function _nativeStateForTest(): NativeInterceptState {
+    return state;
 }
 
 /** Test hook (#1365): record routed-channel evidence without the fetch patch. */

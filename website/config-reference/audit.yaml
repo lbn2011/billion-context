@@ -1,0 +1,14 @@
+# Config reference seed — audit block.
+domain: audit
+entries:
+  - key: audit.offline.enabled
+    type: boolean
+    default: "false"
+    group: audit
+    id: au.off
+    render: compress-row
+    desc_en: "Offline audit mode: count-only accounting with no alerts and no model calls (env BILI_AUDIT_OFFLINE_ENABLED overrides)."
+    desc_zh: "离线审计模式：只计数，不发告警、不调模型（环境变量 BILI_AUDIT_OFFLINE_ENABLED 可覆盖）。"
+    desc_ja: "オフライン監査モード：カウントのみで、アラートもモデル呼び出しも行わない（環境変数 BILI_AUDIT_OFFLINE_ENABLED が優先）。"
+    site_en: "Offline audit mode (default false): count-only, no alerts, no model calls."
+    site_zh: "离线审计模式（默认关）：只计数，不告警、不调模型。"

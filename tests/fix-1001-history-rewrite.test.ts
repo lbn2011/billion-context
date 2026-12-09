@@ -7,7 +7,7 @@ process.env.NODE_ENV = "test";
 
 import { createCore, createInitialState, defaultConfig, type CoreMessage } from "acp-kernel";
 import type { Session } from "../src/session.ts";
-import { applyCompactionArchive, detectUnannouncedHistoryRewrite, listSessions, markCompactionBoundary, preCompactionArchiveOf } from "../src/session.ts";
+import { zeroStats, applyCompactionArchive, detectUnannouncedHistoryRewrite, listSessions, markCompactionBoundary, preCompactionArchiveOf } from "../src/session.ts";
 import { normalizeRangeOrder, applyRanges } from "../src/stream.ts";
 import { parseCompressInput } from "../src/compress-tool.ts";
 import { startServer } from "../src/server.ts";
@@ -26,7 +26,7 @@ function makeSession(): Session {
     return {
         id: `test-${Math.random().toString(36).slice(2)}`,
         meta: {},
-        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+        stats: { ...zeroStats(), requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, rangeRestores: 0 },
         metadata: {},
         state: createInitialState(),
         createdAt: Date.now(),

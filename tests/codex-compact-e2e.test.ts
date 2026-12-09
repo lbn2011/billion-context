@@ -5,12 +5,13 @@ import test from "node:test";
 
 process.env.NODE_ENV = "test";
 
-import { defaultConfig } from "acp-kernel";
+import { defaultConfig, type CompressionBlock } from "acp-kernel";
 import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { listSessions, _resetSessionsForTest } from "../src/session.ts";
+import { getCacheLedger } from "../src/cache-ledger.ts";
 import { buildTriggerForgeBody } from "../src/codex-compact.ts";
 import { noteOutboundContextEstimates } from "../src/cache-ledger.ts";
 
@@ -148,7 +149,7 @@ async function withHarness(opts: { mode?: string; firstTurnTokens: number; stric
         upstream: "http://127.0.0.1",
         routes: { [`http://127.0.0.1:${upstreamPort}`]: { models: { "gpt-resp": { context: 15_000 } } } },
         modelContextLimit: 15_000,
-        kernelConfig: defaultConfig(15_000),
+        kernelConfig: { ...defaultConfig(15_000), minFoldBenefitTokens: 0 },
         compress: { injectTool: true, injectNudge: true },
         promptCache: { routing: "auto" },
         sessionHeader: "x-acp-session",
@@ -285,6 +286,45 @@ test("e2e E2 (trigger form): kill-switch off (BILI_CODEX_COMPACT=pass) → forwa
     });
 });
 
+test("e2e E2 (trigger form): tag-free prepared body carries no rt flag even with the renderNone knob off (#4397 rt precision)", async () => {
+    const prevEnv = process.env.ACP_RENDER_NONE;
+    try {
+        delete process.env.ACP_RENDER_NONE; // knob OFF — a global-knob stamp would have set rt=1 here
+        await withHarness({ firstTurnTokens: 1000 }, async (h) => {
+            const afterSetup = await setupCompressedSession(h);
+            const s = listSessions().find((x) => x.meta.label === SESSION)!;
+            const linesBefore = getCacheLedger(s).lines.length;
+            // Non-codex UA: no codex early-dispatch (handle.ts forwards those
+            // verbatim with prepared:null, never touching the seam slot), so
+            // bili prepares the trigger body itself — renderTags forced "none"
+            // by prepare-responses regardless of the knob. The ONLY shape where
+            // per-request strategy diverges from the global knob.
+            const r2 = await fetch(h.url, {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ model: "gpt-resp", stream: true, session_id: SESSION, instructions: "You are the test coding agent.", input: [...conversation(), { type: "compaction_trigger" }] }),
+            });
+            assert.equal(r2.status, 200);
+            await r2.text();
+            assert.equal(h.bodies.length, afterSetup + 1, "compact request forwarded to upstream");
+            // The stamp lives on the seam slot until settle consumes it into the
+            // ledger line; a trigger-form turn may end unsettled (stream-truncation
+            // frame), so accept EITHER carrier — neither may carry the #2483 flag.
+            const led = getCacheLedger(s);
+            const slotRt = s.transient?.sentBody?.rt;
+            // Attribute the line to THIS turn: an unsettled turn leaves the
+            // previous turn's (legitimately tagged) line as the last one.
+            const lineRt = led.lines.length > linesBefore ? led.lines[led.lines.length - 1]?.rt : undefined;
+            assert.ok(s.transient?.sentBody !== undefined || led.lines.length > linesBefore, "compact turn was seam-observed");
+            assert.notEqual(slotRt, 1, "seam slot carries no rt flag on a tag-free body");
+            assert.notEqual(lineRt, 1, "settled line carries no rt flag on a tag-free body");
+        });
+    } finally {
+        if (prevEnv === undefined) delete process.env.ACP_RENDER_NONE;
+        else process.env.ACP_RENDER_NONE = prevEnv;
+    }
+});
+
 test("e2e E2 (trigger form): intercept + ACP not keeping up (≥90%) → forwarded (native backstop)", async () => {
     await withHarness({ mode: "intercept", firstTurnTokens: 15000 }, async (h) => {
         const afterSetup = await setupCompressedSession(h);
@@ -346,9 +386,9 @@ test("e2e E2 (trigger form): post-forge turn — echo replaced by a history-born
         assert.equal(h.bodies.length, afterSetup + 1, "post-forge turn forwarded to upstream exactly once");
 
         const s = listSessions().find((x) => x.meta.label === SESSION)!;
-        const captured = s.metadata.codexForgedSummaries as string[] | undefined;
+        const captured = s.metadata.codexForgedSummaries as Array<{ text: string }> | undefined;
         assert.ok(Array.isArray(captured) && captured.length > 0, "forge captured the active block summaries");
-        assert.ok(captured.some((t) => t.includes("MAIN-SUMMARY-SETUP")), "captured summary is the setup block's");
+        assert.ok(captured.some((t) => t.text.includes("MAIN-SUMMARY-SETUP")), "captured summary is the setup block's");
 
         const fwd = h.bodies[h.bodies.length - 1];
         assert.ok(!fwd.includes("fc_bili_"), "echoed bili compaction item replaced before forwarding");
@@ -391,8 +431,8 @@ test("e2e E2 (trigger form): drop-only legacy marker echo still re-injects forge
         await r2.text();
 
         const s = listSessions().find((x) => x.meta.label === SESSION)!;
-        const captured = s.metadata.codexForgedSummaries as string[] | undefined;
-        assert.ok(Array.isArray(captured) && captured.some((t) => t.includes("MAIN-SUMMARY-SETUP")), "forge captured the active block summaries");
+        const captured = s.metadata.codexForgedSummaries as Array<{ text: string }> | undefined;
+        assert.ok(Array.isArray(captured) && captured.some((t) => t.text.includes("MAIN-SUMMARY-SETUP")), "forge captured the active block summaries");
 
         // Turn 3: codex echoes back a LEGACY compaction item — id-prefix only,
         // no sentinel blob (older build) — so nothing is extractable and the
@@ -416,6 +456,90 @@ test("e2e E2 (trigger form): drop-only legacy marker echo still re-injects forge
         const dev = fwdBody.input.find((i) => i.type === "message" && i.role === "developer");
         assert.ok(dev, "developer message present on the drop-only turn");
         assert.ok(JSON.stringify(dev).includes("MAIN-SUMMARY-SETUP"), "drop-only echo must not suppress the forge-time summary re-injection");
+    });
+});
+
+// #4600: the ledger is debt with a lifecycle. Two directions must hold in a
+// real processTurn: (A) requests that replay no conversation pay nothing —
+// the accumulated list used to be injected into every echo-less request,
+// which failed context-only probes with 413 once it outgrew the window;
+// (B) forge-time capture prunes entries whose block's summary was folded
+// into an already-represented newer block, so the persisted debt stops
+// accumulating.
+
+test("e2e E2 (#4600): request replaying no conversation gets no forged-summary re-injection", async () => {
+    await withHarness({ mode: "intercept", firstTurnTokens: 1000 }, async (h) => {
+        const afterSetup = await setupCompressedSession(h);
+
+        // Turn 2: native auto-compact trigger → intercepted + forged.
+        const r2 = await fetch(h.url, {
+            method: "POST",
+            headers: { "content-type": "application/json", "user-agent": CODEX_UA },
+            body: JSON.stringify({ model: "gpt-resp", stream: true, session_id: SESSION, instructions: "You are the test coding agent.", input: [...conversation(), { type: "compaction_trigger" }] }),
+        });
+        assert.equal(r2.status, 200);
+        await r2.text();
+
+        const s = listSessions().find((x) => x.meta.label === SESSION)!;
+        const before = s.metadata.codexForgedSummaries as Array<{ text: string }> | undefined;
+        assert.ok(Array.isArray(before) && before.some((e) => e.text.includes("MAIN-SUMMARY-SETUP")), "forge captured the ledger");
+
+        // Turn 3: context-only auxiliary traffic (title-gen shape — user
+        // context, no completed turns). It replays no conversation, so the
+        // accumulated ledger must NOT be re-injected into it.
+        const r3 = await fetch(h.url, {
+            method: "POST",
+            headers: { "content-type": "application/json", "user-agent": CODEX_UA },
+            body: JSON.stringify({ model: "gpt-resp", stream: true, session_id: SESSION, instructions: "You are the test coding agent.", input: [{ type: "message", role: "user", content: "Create a short title for this session" }] }),
+        });
+        assert.equal(r3.status, 200);
+        await r3.text();
+        assert.equal(h.bodies.length, afterSetup + 1, "probe forwarded to upstream exactly once");
+        const fwd = h.bodies[h.bodies.length - 1];
+        assert.ok(!fwd.includes("MAIN-SUMMARY-SETUP"), "no re-injection into a request that replays no conversation");
+        assert.deepEqual(s.metadata.codexForgedSummaries, before, "the view-only gate leaves the persisted ledger untouched");
+    });
+});
+
+test("e2e E2 (#4600): forge-time capture prunes superseded ledger entries before persisting", async () => {
+    await withHarness({ mode: "intercept", firstTurnTokens: 1000 }, async (h) => {
+        const afterSetup = await setupCompressedSession(h);
+        const s = listSessions().find((x) => x.meta.label === SESSION)!;
+        const liveBlock = (s.state.blocks ?? []).find((b) => b.active);
+        assert.ok(liveBlock, "setup left an active block");
+
+        // Stale reality: two older-generation blocks whose summary messages
+        // the live block has folded into its own effective span, plus their
+        // ledger entries from an earlier forge.
+        const stale = (blockId: string): CompressionBlock => ({
+            blockId, runId: `r_${blockId}`, tier: 1, summary: `STALE-${blockId}-SUMMARY-BODY`,
+            directMessageIds: [], effectiveMessageIds: [`orig_${blockId}`], directBlockIds: [],
+            compressedTokens: 10, createdAt: 0, survivedCount: 0, generation: "old", active: false,
+        });
+        s.state.blocks = [...(s.state.blocks ?? []), stale("b_stale_1"), stale("b_stale_2")];
+        liveBlock.effectiveMessageIds.push("acp_summary_b_stale_1", "acp_summary_b_stale_2");
+        s.metadata.codexForgedSummaries = [
+            { text: "[Compressed conversation section]\nSTALE-b_stale_1-SUMMARY-BODY", blockId: "b_stale_1" },
+            { text: "[Compressed conversation section]\nSTALE-b_stale_2-SUMMARY-BODY", blockId: "b_stale_2" },
+        ];
+
+        // Trigger-form compact over the FULL conversation: the live block
+        // survives syncBlocks, the forge branch runs, and both stale entries
+        // must be pruned from the persisted ledger.
+        const r2 = await fetch(h.url, {
+            method: "POST",
+            headers: { "content-type": "application/json", "user-agent": CODEX_UA },
+            body: JSON.stringify({ model: "gpt-resp", stream: true, session_id: SESSION, instructions: "You are the test coding agent.", input: [...conversation(), { type: "compaction_trigger" }] }),
+        });
+        assert.equal(r2.status, 200);
+        const text = await r2.text();
+        assert.ok(text.includes("fc_bili_"), "compact forged");
+        assert.equal(h.bodies.length, afterSetup, "upstream untouched");
+
+        const after = s.metadata.codexForgedSummaries as Array<{ text: string; blockId?: string }> | undefined;
+        assert.ok(Array.isArray(after), "ledger persisted as entries");
+        assert.ok(after.every((e) => !e.text.includes("STALE-")), "superseded entries pruned at forge time");
+        assert.ok(after.some((e) => e.text.includes("MAIN-SUMMARY-SETUP")), "current forge's own capture kept");
     });
 });
 
@@ -531,6 +655,74 @@ test("e2e (trigger form): upper bound from a send without usage cannot veto inte
     });
 });
 
+// Issue #4036: a preceding short/side request legitimately deactivates every
+// block (its tiny view carries none of their carriers — reap needs 3 passes,
+// so one short view only flips active=false), and the trigger that follows
+// IMMEDIATELY — before any full-history recovery turn — must be judged against
+// its OWN view (the full history) instead of the stale stored active flags.
+// Stale flags → gate false → the oversized trigger forwarded verbatim → the
+// field event's upstream 400.
+
+test("e2e #4036 (trigger form): short side request deactivates blocks → immediate full-history trigger still intercepted", async () => {
+    await withHarness({ mode: "intercept", firstTurnTokens: 1000 }, async (h) => {
+        const afterSetup = await setupCompressedSession(h);
+        // Field-equivalent short request on the SAME session, no recovery turn:
+        // its one-message view carries no block carrier → syncBlocks deactivates all.
+        const rs = await fetch(h.url, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ model: "gpt-resp", stream: true, session_id: SESSION, instructions: "You are the test coding agent.", input: [{ type: "message", role: "user", content: "Create a title" }] }),
+        });
+        assert.equal(rs.status, 200);
+        await rs.text();
+        const sDeact = listSessions().find((x) => x.meta.label === SESSION)!;
+        assert.ok(sDeact.state.blocks.length > 0, "blocks retained after the short view");
+        assert.ok(sDeact.state.blocks.every((b) => !b.active), "short view deactivated every block");
+
+        // Immediate trigger carrying the FULL history — before any recovery turn.
+        const r2 = await fetch(h.url, {
+            method: "POST",
+            headers: { "content-type": "application/json", "user-agent": CODEX_UA },
+            body: JSON.stringify({ model: "gpt-resp", stream: true, session_id: SESSION, instructions: "You are the test coding agent.", input: [...conversation(), { type: "compaction_trigger" }] }),
+        });
+        assert.equal(r2.status, 200);
+        assert.equal(r2.headers.get("content-type"), "text/event-stream", "forged SSE");
+        const text = await r2.text();
+        assert.ok(text.includes("fc_bili_"), "forged compaction item despite stale deactivation");
+        assert.ok(text.includes("resp_bili_"), "forged response id");
+        assert.equal(h.bodies.length, afterSetup + 1, "trigger never reached upstream");
+        const sAfter = listSessions().find((x) => x.meta.label === SESSION)!;
+        assert.ok(sAfter.state.blocks.some((b) => b.active), "the trigger's own view re-activated the fold");
+    });
+});
+
+test("e2e #4036 (negative): trigger whose OWN view carries no fold is not intercepted and mutates no state", async () => {
+    await withHarness({ mode: "intercept", firstTurnTokens: 1000 }, async (h) => {
+        const afterSetup = await setupCompressedSession(h);
+        const s = listSessions().find((x) => x.meta.label === SESSION)!;
+        assert.ok(s.state.blocks.some((b) => b.active), "stored flags say active pre-trigger");
+        const stateBefore = JSON.stringify(s.state);
+        // Fresh unrelated history + trigger: the folded messages are absent from
+        // this view, so forging would hand off a summary the client's payload
+        // does not contain — the gate must stay honest and forward verbatim.
+        const fresh = Array.from({ length: 3 }, (_, i) => ({ type: "message", role: i % 2 === 0 ? "user" : "assistant", content: `Fresh unrelated history ${i}. ` + `FRESH_${i}_content_`.repeat(100) }));
+        const rawBody = JSON.stringify({ model: "gpt-resp", stream: true, session_id: SESSION, instructions: "You are the test coding agent.", input: [...fresh, { type: "compaction_trigger" }] });
+        const r = await fetch(h.url, {
+            method: "POST",
+            headers: { "content-type": "application/json", "user-agent": CODEX_UA },
+            body: rawBody,
+        });
+        assert.equal(r.status, 200);
+        await r.text();
+        assert.equal(h.bodies.length, afterSetup + 1, "forwarded to upstream, not forged");
+        assert.equal(h.bodies[h.bodies.length - 1], rawBody, "upstream received the exact bytes codex sent");
+        const fwd = JSON.parse(h.bodies[afterSetup]) as { input: { type: string }[] };
+        assert.equal(fwd.input[fwd.input.length - 1].type, "compaction_trigger", "trigger stays final");
+        const after = listSessions().find((x) => x.meta.label === SESSION)!;
+        assert.equal(JSON.stringify(after.state), stateBefore, "no prepare ran on the rejected trigger (state untouched)");
+    });
+});
+
 test("e2e #332 (endpoint form): intercept + gate preconditions fail → raw body forwarded, no state mutation", async () => {
     await withHarness({ mode: "intercept", firstTurnTokens: 15000 }, async (h) => {
         const afterSetup = await setupCompressedSession(h);
@@ -631,7 +823,7 @@ test("prompt-form auto-compact is intercepted and forged locally (#3008)", async
         assert.equal(h.bodies.length, after, "upstream not contacted for the intercepted auto-compact");
         const s = listSessions().find((x) => x.meta.label === SESSION);
         assert.ok(s, "session tracked");
-        const captured = s!.metadata.codexForgedSummaries as string[] | undefined;
+        const captured = s!.metadata.codexForgedSummaries as Array<{ text: string }> | undefined;
         assert.ok(captured && captured.length > 0, "summaries captured for post-compaction re-injection");
     });
 });
@@ -674,5 +866,122 @@ test("prompt-form detection is codex-only: same template from a non-codex client
         assert.equal(response.status, 200);
         await response.text();
         assert.ok(await reachesUpstreamRequests(h, 1, 2_000), "non-codex UA → ordinary turn");
+    });
+});
+
+// ---------------------------------------------------------------------------
+// Issue #4035: the trigger/prompt forge handed off ONLY the active-block
+// summaries. The recent work between the last fold and compaction time (here:
+// conversation messages 2..6 — assistant progress / drafts not yet folded) sat
+// in neither the summaries nor codex's retention (remote v2 keeps USER
+// messages only; inline adopts a prose summary), so after a local forge
+// compaction it vanished from the model's view — the model regressed to older
+// progress. A real upstream compaction summarizes the WHOLE input; the local
+// forge must be coverage-complete. The forged blob now carries the uncovered
+// tail (v2 envelope); on echo it expands back in place, deduping copies codex
+// itself still retains.
+// ---------------------------------------------------------------------------
+
+import { FORGED_TAIL_HEADER } from "../src/codex-compact.ts";
+
+const V2_PREFIX = "bili:acp:v2:";
+
+test("e2e #4035 (trigger form): forged handoff carries the uncovered recent tail end-to-end", async () => {
+    await withHarness({ mode: "intercept", firstTurnTokens: 1000 }, async (h) => {
+        const afterSetup = await setupCompressedSession(h);
+
+        // Turn 2: native auto-compact trigger → intercepted + forged.
+        const r2 = await fetch(h.url, {
+            method: "POST",
+            headers: { "content-type": "application/json", "user-agent": CODEX_UA },
+            body: JSON.stringify({ model: "gpt-resp", stream: true, session_id: SESSION, instructions: "You are the test coding agent.", input: [...conversation(), { type: "compaction_trigger" }] }),
+        });
+        assert.equal(r2.status, 200);
+        const frames = (await r2.text()).split("\n\n").filter((f) => f.startsWith("data: "));
+        const e1 = JSON.parse(frames[0]!.slice("data: ".length)) as { item: { type: string; id: string; encrypted_content: string } };
+        assert.equal(e1.item.type, "compaction");
+        assert.ok(e1.item.encrypted_content.startsWith(V2_PREFIX), "uncovered tail present → v2 envelope");
+        const payload = JSON.parse(e1.item.encrypted_content.slice(V2_PREFIX.length)) as { v: number; summaries: string[]; tail: unknown[] };
+        assert.equal(payload.v, 2);
+        assert.ok(payload.summaries.some((s) => s.includes("MAIN-SUMMARY-SETUP")), "fold summary in the payload");
+        const tailJson = JSON.stringify(payload.tail);
+        for (let i = 2; i <= 6; i++) assert.ok(tailJson.includes(`WORK_${i}_content_`), `uncovered message ${i} carried in the forged blob`);
+        assert.ok(!tailJson.includes("WORK_0_content_") && !tailJson.includes("WORK_1_content_"), "covered messages are NOT re-carried (already summarized by the active block)");
+        assert.equal(h.bodies.length, afterSetup, "upstream untouched (zero-egress contract holds)");
+
+        // Turn 3: codex replays [forged item, retained recent user msgs, new
+        // turn]. The echo must expand into the summary handoff PLUS the
+        // previously-lost tail — in wire order — while deduping the retained
+        // copies (messages 5 & 6 ride once, at codex's position).
+        const r3 = await fetch(h.url, {
+            method: "POST",
+            headers: { "content-type": "application/json", "user-agent": CODEX_UA },
+            body: JSON.stringify({ model: "gpt-resp", stream: true, session_id: SESSION, instructions: "You are the test coding agent.", input: [e1.item, ...conversation().slice(-2), { type: "message", role: "user", content: "continue the work" }] }),
+        });
+        assert.equal(r3.status, 200);
+        await r3.text();
+        assert.equal(h.bodies.length, afterSetup + 1, "post-forge turn forwarded exactly once");
+
+        const fwd = h.bodies[h.bodies.length - 1];
+        assert.ok(!fwd.includes("fc_bili_"), "echoed bili compaction item replaced before forwarding");
+        const idx = (marker: string) => fwd.indexOf(marker);
+        const handoffIdx = idx("[bili] context summary after compaction");
+        assert.ok(handoffIdx >= 0, "summary handoff present");
+        let prev = handoffIdx;
+        for (let i = 2; i <= 6; i++) {
+            const at = idx(`WORK_${i}_content_`);
+            assert.ok(at >= 0, `previously-lost message ${i} rides back in the forwarded input`);
+            assert.ok(at > prev, `message ${i} keeps wire order behind the handoff`);
+            prev = at;
+        }
+        // Count ITEMS carrying the marker (each marker text repeats inside its
+        // message body), not raw occurrences: a doubled message would show two.
+        const fwdItems = (JSON.parse(fwd) as { input: unknown[] }).input;
+        const carriers = (marker: string) => fwdItems.filter((i) => JSON.stringify(i).includes(marker)).length;
+        assert.equal(carriers("WORK_5_content_"), 1, "codex-retained message 5 rides exactly once (tail copy deduped)");
+        assert.equal(carriers("WORK_6_content_"), 1, "codex-retained message 6 rides exactly once (tail copy deduped)");
+        assert.ok(!fwd.includes("WORK_0_content_") && !fwd.includes("WORK_1_content_"), "covered content stays summarized, not re-sent raw");
+    });
+});
+
+test("e2e #4035 (trigger form): no uncovered tail → legacy plain blob (byte-stable no-regression case)", async () => {
+    await withHarness({ mode: "intercept", firstTurnTokens: 1000 }, async (h) => {
+        const afterSetup = await setupCompressedSession(h);
+        // Every message is covered by an active block only if the fold spans
+        // them all — instead, send a compact whose history IS fully covered:
+        // replay just the two folded messages + trigger. Their ids are covered
+        // by the setup block, so the tail collection must come up empty.
+        const r2 = await fetch(h.url, {
+            method: "POST",
+            headers: { "content-type": "application/json", "user-agent": CODEX_UA },
+            body: JSON.stringify({ model: "gpt-resp", stream: true, session_id: SESSION, instructions: "You are the test coding agent.", input: [...conversation().slice(0, 2), { type: "compaction_trigger" }] }),
+        });
+        assert.equal(r2.status, 200);
+        const frames = (await r2.text()).split("\n\n").filter((f) => f.startsWith("data: "));
+        const e1 = JSON.parse(frames[0]!.slice("data: ".length)) as { item: { type: string; id: string; encrypted_content: string } };
+        assert.equal(e1.item.type, "compaction", "still forged (active block to hand off)");
+        assert.ok(!e1.item.encrypted_content.startsWith(V2_PREFIX), "empty tail → legacy plain-sentinel shape");
+        assert.ok(e1.item.encrypted_content.startsWith("bili:acp:"), "sentinel intact");
+        assert.ok(e1.item.encrypted_content.includes("MAIN-SUMMARY-SETUP"), "summary still carried");
+    });
+});
+
+test("e2e #4035 (prompt form): forged assistant text appends the rendered uncovered tail", async () => {
+    await withHarness({ firstTurnTokens: 100, mode: "intercept" }, async (h) => {
+        const after = await setupCompressedSession(h);
+        const response = await fetch(h.url, {
+            method: "POST",
+            headers: { "content-type": "application/json", "user-agent": CODEX_UA },
+            body: JSON.stringify(promptFormBody(SESSION)),
+        });
+        assert.equal(response.status, 200);
+        const text = await response.text();
+        assert.match(response.headers.get("content-type")!, /text\/event-stream/);
+        assert.ok(text.includes("MAIN-SUMMARY-SETUP-CONTEXT-FOLDED"), "block summary present");
+        assert.ok(text.includes(FORGED_TAIL_HEADER), "rendered tail section header present");
+        assert.ok(text.includes("WORK_6_content_"), "newest uncovered draft rendered into the adopted summary text");
+        assert.ok(!text.includes(CODEX_COMPACT_PROMPT_ANCHOR), "the prompt template itself is excluded from the handoff");
+        await new Promise((r) => setTimeout(r, 60));
+        assert.equal(h.bodies.length, after, "upstream untouched");
     });
 });

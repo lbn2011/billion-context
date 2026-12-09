@@ -8,7 +8,7 @@ process.env.NODE_ENV = "test";
 
 import { createInitialState } from "acp-kernel";
 import type { Session } from "../src/session.ts";
-import { clearScanCache, conflictScanEnabled, isDesignBenign, isDisplayOnlyConflictDetail, isKnownDisplayOnlyPlugin, isDshLiveCompactEntry, isDshMnemeEntry, isOpencodeAcpEntry, isSiblingConflictDetail, parsePluginConflictDetail, scanClientPlugins, sniffScanClient, type ThirdPartyFinding } from "../src/thirdparty-scan.js";
+import { clearScanCache, conflictScanEnabled, isAntigravityClient, isDesignBenign, isDisplayOnlyConflictDetail, isKnownDisplayOnlyPlugin, isDshLiveCompactEntry, isDshMnemeEntry, isOpencodeAcpEntry, isSiblingConflictDetail, parsePluginConflictDetail, scanClientPlugins, sniffScanClient, type ThirdPartyFinding } from "../src/thirdparty-scan.js";
 import { CONFLICT_LEDGER_MAX, conflictEventsOf, formatConflictSection, recordConflict, summarizeConflicts } from "../src/conflict-watch.js";
 import { resolveHermesHome, resolveKimiHome, resolveOmpHome, resolvePiHome } from "../src/client-config.js";
 import { SessionStore, _setStoreForTest } from "../src/persist.js";
@@ -26,7 +26,7 @@ function makeSession(): Session {
     return {
         id: `test-${Math.random().toString(36).slice(2)}`,
         meta: {},
-        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+        stats: { retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, rangeRestores: 0 },
         pendingRetrievals: [],
         metadata: {},
         state: createInitialState(),
@@ -70,10 +70,20 @@ test("sniffScanClient identifies clients from wire headers", () => {
     assert.equal(sniffScanClient({ "x-claude-code-session-id": "abc" }), "claude");
     assert.equal(sniffScanClient({ "user-agent": "codex_cli_rs/0.50.0" }), undefined);
     assert.equal(sniffScanClient({ "user-agent": "codex desktop/1.0" }), undefined);
+    // antigravity: recognized but no scannable registry — same contract as codex (#4688)
+    assert.equal(sniffScanClient({ "user-agent": "antigravity/hub/2.26.0 (aidev_client; os_type=windows)" }), undefined);
     assert.equal(sniffScanClient({ "x-opencode-session": "ses_123" }), "opencode");
     assert.equal(sniffScanClient({ "x-session-affinity": "ses_abc" }), "opencode");
     assert.equal(sniffScanClient({ "x-session-affinity": "not-a-session" }), undefined);
     assert.equal(sniffScanClient({}), undefined);
+});
+
+test("isAntigravityClient matches the antigravity/hub/ UA prefix only (#4688)", () => {
+    assert.equal(isAntigravityClient({ "user-agent": "antigravity/hub/2.26.0 (aidev_client; os_type=windows; arch=amd64; cl=1005016104)" }), true);
+    assert.equal(isAntigravityClient({ "user-agent": "Antigravity/hub/1.0" }), true);
+    assert.equal(isAntigravityClient({ "user-agent": "my-antigravity-tool/2.0" }), false);
+    assert.equal(isAntigravityClient({}), false);
+    assert.equal(isAntigravityClient({ "user-agent": [] }), false);
 });
 
 test("opencode scan: known conflict + keyword entries, self/context7 skipped", () => {
@@ -446,6 +456,101 @@ test("dsh scan: dsh-mneme lookalike is not in the known tier (#7379)", () => {
     const f = res.findings.find((x) => x.entry === "dsh-mneme-compactor");
     assert.equal(f?.match, "keyword");
     assert.equal(f?.knownId, undefined);
+});
+
+test("dsh scan: dsh-mneme >= 0.17.2 is NOT flagged (upstream fixed purpose=compaction, #8038)", () => {
+    clearScanCache();
+    const root = tmp("bili-1206-dsh-mneme-fixed-");
+    const env: NodeJS.ProcessEnv = { ...hermeticEnv(root), DSH_HOME: path.join(root, "dsh") };
+    const file = path.join(root, "dsh", "profiles", "main", "package.json");
+    assertTestOwned(file, root);
+    writeFile(file, JSON.stringify({ dependencies: { "dsh-mneme": "^0.17.2" } }));
+    // Write the installed package.json so the version check can read 0.17.2
+    const nmFile = path.join(root, "dsh", "profiles", "main", "node_modules", "dsh-mneme", "package.json");
+    assertTestOwned(nmFile, root);
+    writeFile(nmFile, JSON.stringify({ name: "dsh-mneme", version: "0.17.2" }));
+    const res = scanClientPlugins("dsh", { env, cwd: root });
+    const f = res.findings.find((x) => x.entry === "dsh-mneme");
+    assert.ok(!f, "dsh-mneme >= 0.17.2 must NOT be flagged");
+});
+
+test("dsh scan: dsh-mneme 0.17.3 is NOT flagged (patch version >= 0.17.2, #8038)", () => {
+    clearScanCache();
+    const root = tmp("bili-1206-dsh-mneme-patch-");
+    const env: NodeJS.ProcessEnv = { ...hermeticEnv(root), DSH_HOME: path.join(root, "dsh") };
+    const file = path.join(root, "dsh", "profiles", "main", "package.json");
+    assertTestOwned(file, root);
+    writeFile(file, JSON.stringify({ dependencies: { "dsh-mneme": "^0.17.0" } }));
+    const nmFile = path.join(root, "dsh", "profiles", "main", "node_modules", "dsh-mneme", "package.json");
+    assertTestOwned(nmFile, root);
+    writeFile(nmFile, JSON.stringify({ name: "dsh-mneme", version: "0.17.3" }));
+    const res = scanClientPlugins("dsh", { env, cwd: root });
+    const f = res.findings.find((x) => x.entry === "dsh-mneme");
+    assert.ok(!f, "dsh-mneme 0.17.3 must NOT be flagged");
+});
+
+test("dsh scan: dsh-mneme < 0.17.2 IS flagged as KNOWN conflict (#8038)", () => {
+    clearScanCache();
+    const root = tmp("bili-1206-dsh-mneme-old-");
+    const env: NodeJS.ProcessEnv = { ...hermeticEnv(root), DSH_HOME: path.join(root, "dsh") };
+    const file = path.join(root, "dsh", "profiles", "main", "package.json");
+    assertTestOwned(file, root);
+    writeFile(file, JSON.stringify({ dependencies: { "dsh-mneme": "^0.16.0" } }));
+    const nmFile = path.join(root, "dsh", "profiles", "main", "node_modules", "dsh-mneme", "package.json");
+    assertTestOwned(nmFile, root);
+    writeFile(nmFile, JSON.stringify({ name: "dsh-mneme", version: "0.17.1" }));
+    const res = scanClientPlugins("dsh", { env, cwd: root });
+    const f = res.findings.find((x) => x.entry === "dsh-mneme");
+    assert.ok(f, "dsh-mneme < 0.17.2 must be flagged");
+    assert.equal(f.match, "known");
+    assert.equal(f.knownId, "dsh-mneme");
+});
+
+test("dsh scan: dsh-mneme with no node_modules IS flagged (version unreadable → conservative, #8038)", () => {
+    clearScanCache();
+    const root = tmp("bili-1206-dsh-mneme-nomod-");
+    const env: NodeJS.ProcessEnv = { ...hermeticEnv(root), DSH_HOME: path.join(root, "dsh") };
+    const file = path.join(root, "dsh", "profiles", "main", "package.json");
+    assertTestOwned(file, root);
+    writeFile(file, JSON.stringify({ dependencies: { "dsh-mneme": "^0.17.0" } }));
+    // No node_modules/dsh-mneme/package.json — version unreadable
+    const res = scanClientPlugins("dsh", { env, cwd: root });
+    const f = res.findings.find((x) => x.entry === "dsh-mneme");
+    assert.ok(f, "dsh-mneme with unreadable version must be flagged (conservative)");
+    assert.equal(f.match, "known");
+    assert.equal(f.knownId, "dsh-mneme");
+});
+
+test("dsh scan: dsh-mneme lookalike is NOT flagged (bounded segment match, #8038)", () => {
+    clearScanCache();
+    const root = tmp("bili-1206-dsh-mneme-lookalike-");
+    const env: NodeJS.ProcessEnv = { ...hermeticEnv(root), DSH_HOME: path.join(root, "dsh") };
+    const file = path.join(root, "dsh", "profiles", "main", "package.json");
+    assertTestOwned(file, root);
+    writeFile(file, JSON.stringify({ dependencies: { "dsh-mneme-viewer": "^0.1.0" } }));
+    const res = scanClientPlugins("dsh", { env, cwd: root });
+    const f = res.findings.find((x) => x.entry === "dsh-mneme-viewer");
+    assert.ok(!f, "dsh-mneme-viewer must NOT be flagged (lookalike stays out of the known tier)");
+    assert.equal(isDshMnemeEntry("dsh-mneme-viewer"), false);
+    assert.equal(isDshMnemeEntry("dsh-mneme"), true);
+    assert.equal(isDshMnemeEntry("/home/u/dsh/profiles/main/node_modules/dsh-mneme"), true);
+});
+
+test("dsh scan: scoped @modusensus/dsh-mneme >= 0.17.2 is NOT flagged (real-world spec from #8038)", () => {
+    clearScanCache();
+    const root = tmp("bili-1206-dsh-mneme-scoped-");
+    const env: NodeJS.ProcessEnv = { ...hermeticEnv(root), DSH_HOME: path.join(root, "dsh") };
+    const file = path.join(root, "dsh", "profiles", "main", "package.json");
+    assertTestOwned(file, root);
+    writeFile(file, JSON.stringify({ dependencies: { "@modusensus/dsh-mneme": "^0.17.2" } }));
+    // Scoped packages install under node_modules/@scope/name — the version
+    // read must follow that layout.
+    const nmFile = path.join(root, "dsh", "profiles", "main", "node_modules", "@modusensus", "dsh-mneme", "package.json");
+    assertTestOwned(nmFile, root);
+    writeFile(nmFile, JSON.stringify({ name: "@modusensus/dsh-mneme", version: "0.17.2" }));
+    const res = scanClientPlugins("dsh", { env, cwd: root });
+    const f = res.findings.find((x) => x.entry === "@modusensus/dsh-mneme");
+    assert.ok(!f, "scoped @modusensus/dsh-mneme >= 0.17.2 must NOT be flagged");
 });
 
 test("claude scan: enabledPlugins keys + plugins dir scanned", () => {

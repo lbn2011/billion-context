@@ -9,6 +9,7 @@
  *     "sinceSeq": 0,                    // canonical length the client has acked
  *     "resync": false,                  // true → messages[] is a full replacement
  *     "system": "..." | [blocks],       // latest system text (sticky when omitted)
+ *     "instanceId": "<uuid>",           // OPTIONAL per-process client fingerprint (#4868 dual-writer alert)
  *     "path": "/v1/messages",           // optional forward path: bare relative (default, rides the lane's default upstream) or /bili/<upstream>/… embedded
  *     "request": { model, max_tokens, tools, stream, ... },  // anthropic params (allowlist)
  *     "messages": [ ...anthropic wire messages... ]
@@ -62,11 +63,16 @@ import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
 import { anthropicToCore, coreToAnthropic, type BiliMessage } from "acp-kernel/wire";
 import { getStore } from "./persist.js";
+import { markFirstSeenRequest, isFirstSeenCommitted, forgetSettledFirstSeen } from "./incremental-first-seen.js";
 import { peekSession } from "./session.js";
 import { pluginAgentHeader, pluginReportedModel } from "./plugin.js";
 import { headerValue, readBody } from "./server.js";
 import { featureEnabled } from "./rollout.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, applyMsgIdPin, validateMsgIds } from "./msgid-pin.js";
+import { handleResponsesInputTurn, resetResponsesInputLane } from "./responses-lane.js";
+import { hasRegisteredOmpChild } from "./plugin.js";
+import { isCompressionDisabled } from "./session.js";
+import { snapshotMessages } from "./session.js";
 
 export const INCREMENTAL_TURN_PATH = "/__bili/plugin/turn";
 
@@ -168,6 +174,42 @@ function warnDroppedRequestParams(conversationId: string, request: Record<string
     log("warn", `[incremental] ${conversationId}: request parameter(s) not in the forward allowlist were dropped: ${unwarned.join(", ")} — extend REQUEST_PARAM_KEYS (src/incremental-lane.ts) if they must reach the upstream (#3406)`);
 }
 
+// #4868: last canonical REPLACEMENT per conversation — the client-stamped
+// source fingerprint plus when it landed. Two DISTINCT sources replacing the
+// same canonical inside DUAL_WRITER_WINDOW_MS means two hosts share one
+// conversation id: each resync invalidates the other's acks, so both burn
+// consecutive 409s into the client-side REJECTION_CIRCUIT=3 sticky full-
+// resend degradation — and nothing else on the wire distinguishes that race
+// from ordinary drift. Warn once per cooldown so the log names the actual
+// cause instead of three mystery 409s per host. An empty instanceId (older
+// client / malformed value) cannot be fingerprinted: it records the event but
+// never triggers the alarm (no false alarms by design).
+const DUAL_WRITER_WINDOW_MS = 60_000;
+const DUAL_WRITER_WARN_COOLDOWN_MS = 5 * 60_000;
+const RESYNC_SOURCE_BUDGET = 4096;
+interface ResyncSource {
+    instanceId: string;
+    at: number;
+    warnedAt: number;
+}
+const resyncSources = new Map<string, ResyncSource>();
+const INSTANCE_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+
+function noteResyncSource(conversationId: string, raw: unknown, log: (level: string, msg: string) => void): void {
+    const now = Date.now();
+    const instanceId = typeof raw === "string" && INSTANCE_ID_PATTERN.test(raw) ? raw : "";
+    const prev = resyncSources.get(conversationId);
+    // Same bounded discipline as droppedParamWarned: past the budget, drop the
+    // oldest epoch rather than grow without bound.
+    if (resyncSources.size >= RESYNC_SOURCE_BUDGET && prev === undefined) resyncSources.clear();
+    const entry: ResyncSource = { instanceId, at: now, warnedAt: prev?.warnedAt ?? 0 };
+    resyncSources.set(conversationId, entry);
+    const distinct = prev !== undefined && instanceId !== "" && prev.instanceId !== "" && prev.instanceId !== instanceId;
+    if (!distinct || now - prev.at > DUAL_WRITER_WINDOW_MS || now - entry.warnedAt < DUAL_WRITER_WARN_COOLDOWN_MS) return;
+    entry.warnedAt = now;
+    log("warn", `[incremental] ${conversationId}: suspected dual writers — distinct sources "${prev.instanceId}" and "${instanceId}" replaced this canonical ${Math.round((now - prev.at) / 1000)}s apart; each resync invalidates the other's acks, so both hosts will burn 3 consecutive 409s into the sticky full-resend fallback unless they stop sharing the conversation id (#4868)`);
+}
+
 /** Canonical prefix per conversation, in memory. Bounded LRU: cold entries
  *  rebuild from the unified messages table on demand (see loadCanonical). */
 const CANONICAL_LIMIT = 16;
@@ -198,6 +240,7 @@ export interface Canonical {
      *  rebuild (the unified rows carry no wire boundaries), where a retouch
      *  answers 409 and the client resyncs once. */
     wireSpans?: string[][] | null;
+    receiptReady?: boolean;
 }
 const canonicalCache = new Map<string, Canonical>();
 const inFlight = new Set<string>();
@@ -449,10 +492,18 @@ export function recordCanonicalPointers(sessionId: string, msgs: BiliMessage[], 
         // key and hand out settled rows in seq order: same stripped key means
         // identical role/contentType/text/media, so any of the clustered rows
         // materializes that canonical message byte-identically.
+        const rowTimestamps = new Map(rows.map(row => [row.seq, row.ts]));
+        const confirmed: { id: string; ts: number }[] = [];
         const byStable = new Map<string, number[]>();
         for (const r of rows) {
             try {
-                const key = stableMessageKey(JSON.parse(r.content) as Record<string, unknown>).replace(CLUSTER_ID_SUFFIX_RE, "$1");
+                const raw = JSON.parse(r.content) as Record<string, unknown>;
+                // The journal uses kernel identities; lane IDs may instead
+                // be client pins when kernel pinning is disabled. Confirm
+                // against the actual committed raw row, independently of
+                // whether this row can serve as a lane pointer.
+                if (typeof raw.id === 'string' && typeof r.ts === 'number') confirmed.push({ id: raw.id, ts: r.ts });
+                const key = stableMessageKey(raw).replace(CLUSTER_ID_SUFFIX_RE, "$1");
                 const bucket = byStable.get(key);
                 if (bucket === undefined) byStable.set(key, [r.seq]);
                 else bucket.push(r.seq);
@@ -483,7 +534,12 @@ export function recordCanonicalPointers(sessionId: string, msgs: BiliMessage[], 
             // assembly (store seq is 0-based; the ledger display space is
             // 1-based, same convention as parseCanonicalRows).
             m.ledgerSeq = seq + 1;
+            const timestamp = rowTimestamps.get(seq);
+            if (typeof timestamp === "number") {
+                m.ts = timestamp;
+            }
         }
+        forgetSettledFirstSeen(store, sessionId, confirmed);
         if (ptrs.length === 0) {
             log("debug", `[incremental] canonical pointers not recorded for ${sessionId}: no message rows settled yet (debounced save) — retrying on the next flush`);
             return;
@@ -574,6 +630,28 @@ function hashWireBoundary(m: { role: string; content: unknown }): string {
     return createHash("sha256").update(`${m.role}\u0000${JSON.stringify(m.content)}`).digest("hex").slice(0, 16);
 }
 
+/** #6776: content with block-level cache_control removed. Byte-identical to
+ *  the client-side contentWithoutCacheControl (src/agent/incremental-client.ts)
+ *  — the two formulas must never diverge or the compact-retouch hash check
+ *  degrades into permanent false mismatches. */
+function contentWithoutCacheControl(content: unknown): unknown {
+    if (!Array.isArray(content)) return content;
+    let changed = false;
+    const out = content.map((b: unknown) => {
+        if (b === null || typeof b !== "object" || !("cache_control" in b)) return b;
+        changed = true;
+        const { cache_control: _drop, ...rest } = b as Record<string, unknown>;
+        return rest;
+    });
+    return changed ? out : content;
+}
+
+/** #6776: alignment hash — the wire hash with cache_control decorations
+ *  stripped. Byte-identical to the client-side alignHash formula. */
+function alignHashWireBoundary(m: { role: string; content: unknown }): string {
+    return createHash("sha256").update(`${m.role}\u0000${JSON.stringify(contentWithoutCacheControl(m.content))}`).digest("hex").slice(0, 16);
+}
+
 const CONTENT_ID = /^(h_[0-9a-f]{16})(?:_([1-9]\d*))?$/;
 
 /** Continue separately converted content-ID clusters without rewriting any
@@ -606,6 +684,22 @@ export function continueContentClusters(
     return { msgs, cacheControls: new Map([...delta.cacheControls].map(([id, mark]) => [renamed.get(id) ?? id, mark])) };
 }
 
+/** #7321: which canonical rows the kernel records a cache_control mark for
+ *  (anthropicToCore's cacheControls map). Only these rows belong in
+ *  entry.marks — sidecar rows (image / redacted_thinking / unknown) and
+ *  thinking rows render their raw block verbatim and never read the marks
+ *  map, so a compact retouch must not write them there. The full path
+ *  derives marks from the kernel's map and already excludes them; the
+ *  compact path (which maps a per-block mark list) must apply the same
+ *  filter or it pollutes entry.marks with rows the full path would never
+ *  set. */
+function isKernelRecordedRow(m: BiliMessage): boolean {
+    return m.role === "system"
+        || m.contentType === "tool-call"
+        || m.contentType === "tool-result"
+        || (m.contentType === "text" && m.rawAnthropicBlock === undefined);
+}
+
 function applyTurn(
     entry: Canonical,
     sinceSeq: number,
@@ -618,13 +712,20 @@ function applyTurn(
      *  malformed or already-claimed id hard-fails the turn (400) — an id
      *  collision in the ledger would misattribute decompress lookups. */
     deltaIds?: string[],
-    /** Acked wire messages whose cache_control decoration changed (see Canonical.wireSpans). */
-    retouch: { index: number; message: { role: string; content: unknown } }[] = [],
+    /** Acked wire messages whose cache_control decoration changed (see Canonical.wireSpans).
+     *  Two wire shapes: full ({index, message} — legacy) and compact
+     *  ({index, hash, marks} — #6776: the client sends only the align-hash
+     *  and the per-block mark list instead of the whole message). */
+    retouch: { index: number; message?: { role: string; content: unknown }; hash?: string; marks?: unknown[] }[] = [],
 ): { ok: true; appliedSeq: number; marks: Map<string, unknown> } | { ok: false; status: 400 | 409; error: string; serverSeq: number; detail?: string } {
     const serverSeq = entry.msgs.length;
     if (resync) {
         // Full replacement: the client is the source of truth for the whole
-        // history (edit / branch reset / recovery). Marks and system survive.
+        // history (edit / branch reset / recovery). System survives (sticky
+        // state, never positional); marks are pruned below to the live set —
+        // ids are unique so a surviving mark can only attach to a live
+        // message, but a replaced branch's marks would otherwise linger in
+        // the map (and its ext key) forever (#4868).
     } else if (sinceSeq !== serverSeq) {
         // Strict ack contract — including sinceSeq 0 against a populated
         // canonical: a client that believes it is seeding a fresh server must
@@ -638,26 +739,67 @@ function applyTurn(
     // must map onto known wire spans with identical content (only the
     // cache_control decoration may differ); anything else is drift → 409 and
     // the client recovers with a full resync.
-    const retouchMarks: { ids: string[]; marks: Map<string, unknown>; rawBlocks: { message: BiliMessage; block: unknown }[] }[] = [];
+    // #7321: two mark channels per retouch. `marks` feeds entry.marks (render
+    // + persist) and holds ONLY kernel-recorded rows; `rawMarks` is the
+    // complete per-block mark list (incl. sidecar/thinking rows) that the
+    // compact apply phase uses to set/delete the raw block's cache_control.
+    // The full path replaces whole raw blocks, so its rawMarks stays empty.
+    const retouchMarks: { ids: string[]; marks: Map<string, unknown>; rawMarks: Map<string, unknown>; rawBlocks: { message: BiliMessage; block: unknown }[]; compact: boolean }[] = [];
     if (!resync && retouch.length > 0) {
         const spans = entry.wireSpans;
         if (spans === null || spans === undefined) return { ok: false, status: 409, error: "seq-mismatch", serverSeq, detail: "retouch without wire spans (cold canonical)" };
+        // Validate the complete index set before any per-entry work, so a
+        // small envelope cannot request repeated work on the same message.
+        const touched = new Set<number>();
+        for (const update of retouch) {
+            if (touched.has(update.index)) return { ok: false, status: 400, error: "duplicate retouch index", serverSeq };
+            touched.add(update.index);
+        }
         const byId = new Map(entry.msgs.map((m) => [m.id, m] as const));
         for (const r of retouch) {
             const ids = Number.isInteger(r.index) && r.index >= 0 && r.index < spans.length ? spans[r.index] : undefined;
             if (ids === undefined) return { ok: false, status: 409, error: "seq-mismatch", serverSeq, detail: `retouch index ${String(r.index)} outside ${String(spans.length)} wire spans` };
-            const conv = anthropicToCore({ messages: [r.message] } as never);
-            if (conv.msgs.length !== ids.length) return { ok: false, status: 409, error: "seq-mismatch", serverSeq, detail: `retouch index ${String(r.index)} span ${String(ids.length)} != ${String(conv.msgs.length)}` };
             const marks = new Map<string, unknown>();
             const rawBlocks: { message: BiliMessage; block: unknown }[] = [];
-            for (let k = 0; k < ids.length; k++) {
-                const have = byId.get(ids[k]);
-                if (have === undefined || !sameWireContent(have, conv.msgs[k])) return { ok: false, status: 409, error: "seq-mismatch", serverSeq, detail: `retouch index ${String(r.index)} content differs` };
-                const mark = conv.cacheControls.get(conv.msgs[k].id);
-                if (mark !== undefined) marks.set(ids[k], mark);
-                if (conv.msgs[k].rawAnthropicBlock !== undefined) rawBlocks.push({ message: have, block: conv.msgs[k].rawAnthropicBlock });
+            if (r.message !== undefined) {
+                // Legacy full-message retouch: re-parse and compare content.
+                const conv = anthropicToCore({ messages: [r.message] } as never);
+                if (conv.msgs.length !== ids.length) return { ok: false, status: 409, error: "seq-mismatch", serverSeq, detail: `retouch index ${String(r.index)} span ${String(ids.length)} != ${String(conv.msgs.length)}` };
+                for (let k = 0; k < ids.length; k++) {
+                    const have = byId.get(ids[k]);
+                    if (have === undefined || !sameWireContent(have, conv.msgs[k])) return { ok: false, status: 409, error: "seq-mismatch", serverSeq, detail: `retouch index ${String(r.index)} content differs` };
+                    const mark = conv.cacheControls.get(conv.msgs[k].id);
+                    if (mark !== undefined) marks.set(ids[k], mark);
+                    if (conv.msgs[k].rawAnthropicBlock !== undefined) rawBlocks.push({ message: have, block: conv.msgs[k].rawAnthropicBlock });
+                }
+                retouchMarks.push({ ids, marks, rawMarks: new Map(), rawBlocks, compact: false });
+            } else if (r.hash !== undefined && Array.isArray(r.marks)) {
+                // #6776 compact retouch: verify content-unchanged by hash, map
+                // the per-block mark list to core ids via the wire span.
+                const alignHashes = entry.wireAlignHashes;
+                if (alignHashes === null || alignHashes === undefined) return { ok: false, status: 409, error: "seq-mismatch", serverSeq, detail: "compact retouch without align hashes (cold canonical)" };
+                if (alignHashes[r.index] !== r.hash) return { ok: false, status: 409, error: "seq-mismatch", serverSeq, detail: `retouch index ${String(r.index)} hash mismatch (content changed)` };
+                if (r.marks.length !== ids.length) return { ok: false, status: 409, error: "seq-mismatch", serverSeq, detail: `retouch index ${String(r.index)} marks length ${String(r.marks.length)} != span ${String(ids.length)}` };
+                const rawMarks = new Map<string, unknown>();
+                for (let k = 0; k < ids.length; k++) {
+                    const have = byId.get(ids[k]);
+                    const mark = r.marks[k];
+                    if (mark !== null && mark !== undefined) {
+                        // Complete per-block list: the compact apply phase
+                        // reads this (not entry.marks) to set/delete the raw
+                        // block's cache_control, so sidecar/thinking rows keep
+                        // their mark even though it never reaches entry.marks
+                        // (#7321). entry.marks takes only kernel-recorded rows,
+                        // matching the full path's kernel-map derivation.
+                        rawMarks.set(ids[k], mark);
+                        if (have !== undefined && isKernelRecordedRow(have)) marks.set(ids[k], mark);
+                    }
+                    if (have !== undefined && have.rawAnthropicBlock !== undefined) rawBlocks.push({ message: have, block: have.rawAnthropicBlock });
+                }
+                retouchMarks.push({ ids, marks, rawMarks, rawBlocks, compact: true });
+            } else {
+                return { ok: false, status: 400, error: "retouch entry must carry either message or (hash+marks)", serverSeq };
             }
-            retouchMarks.push({ ids, marks, rawBlocks });
         }
     }
     const converted = deltaWire.length === 0 ? { msgs: [], cacheControls: new Map<string, unknown>() } : anthropicToCore({ messages: deltaWire as never } as never);
@@ -703,18 +845,38 @@ function applyTurn(
         if (typeof wi === "number" && wi >= 0 && wi < deltaSpans.length) deltaSpans[wi].push(m.id);
     }
     entry.wireSpans = resync ? deltaSpans : entry.wireSpans === null || entry.wireSpans === undefined ? null : [...entry.wireSpans, ...deltaSpans];
+    // #6776: align-hash per applied wire message (parallel to wireSpans).
+    const deltaAlignHashes = deltaWire.map((m) => alignHashWireBoundary(m));
+    entry.wireAlignHashes = resync ? deltaAlignHashes : entry.wireAlignHashes === null || entry.wireAlignHashes === undefined ? null : [...entry.wireAlignHashes, ...deltaAlignHashes];
     // Marks follow the CLIENT's current decoration: a resync re-derives the
     // marks of every message it carries, and a retouch replaces the marks of
     // exactly the retouched wire message — so a host's rolling breakpoints
     // never accumulate past Anthropic's 4-breakpoint limit.
     let marksTouched = flat.cacheControls.size > 0;
-    if (resync) {
-        for (const m of deltaMsgs) if (entry.marks.delete(m.id)) marksTouched = true;
+    if (resync && entry.marks.size > 0) {
+        // The replacement re-derives every live mark below. Clear dead-branch
+        // marks too, otherwise inc:cache-marks grows across every branch reset.
+        entry.marks.clear();
+        marksTouched = true;
     }
     for (const r of retouchMarks) {
-        // Opaque blocks render verbatim, so their validated decoration must
-        // change along with the separate marks map, after all checks pass.
-        for (const { message, block } of r.rawBlocks) message.rawAnthropicBlock = block;
+        if (r.compact) {
+            // #6776 compact retouch: update the existing raw blocks'
+            // cache_control in place (the client did not send new blocks).
+            // #7321: read the COMPLETE per-block list (rawMarks), not
+            // entry.marks — sidecar/thinking rows carry their mark here even
+            // though it never reaches entry.marks.
+            for (const { message } of r.rawBlocks) {
+                const raw = message.rawAnthropicBlock as Record<string, unknown>;
+                const mark = r.rawMarks.get(message.id);
+                if (mark === undefined) delete raw.cache_control;
+                else raw.cache_control = mark;
+            }
+        } else {
+            // Opaque blocks render verbatim, so their validated decoration must
+            // change along with the separate marks map, after all checks pass.
+            for (const { message, block } of r.rawBlocks) message.rawAnthropicBlock = block;
+        }
         for (const id of r.ids) entry.marks.delete(id);
         for (const [id, mark] of r.marks) entry.marks.set(id, mark);
         marksTouched = true;
@@ -749,11 +911,13 @@ export function __incrementalPtrChainForTests(conversationId: string): Promise<v
 }
 
 export function __resetIncrementalLaneForTests(): void {
+    resetResponsesInputLane();
     canonicalCache.clear();
     inFlight.clear();
     pendingPtrWork.clear();
     droppedParamWarned.clear();
     droppedParamWarnPairs = 0;
+    resyncSources.clear();
 }
 
 /** Marker header native extensions stamp on an ordinary model request to
@@ -771,6 +935,17 @@ export function incrementalTurnsEnabled(): boolean {
     } catch {
         return false;
     }
+}
+
+/** #7689 M1: safe gate — is this session egress-on (the messages table is
+ *  frozen, so the lane's rebuild source is stale)? egress-on = the session
+ *  has latched egressAuthority AND the egress plane is live. When true, the
+ *  lane must refuse the incremental path (the host falls back to full
+ *  resend per the existing contract). */
+function isEgressFrozen(sessionId: string): boolean {
+    if (!featureEnabled("egressPlane")) return false;
+    const session = peekSession(sessionId) ?? getStore().loadSync(sessionId);
+    return session?.metadata?.["egressAuthority"] === true;
 }
 
 /** GET probe on the turn path: capabilities for native extensions. A 404 on
@@ -793,20 +968,27 @@ export function handleIncrementalProbe(res: http.ServerResponse, conversationId?
     if (conversationId !== undefined && conversationId.length > 0) {
         const entry = canonicalCache.get(conversationId);
         conversation = {
-            appliedSeq: entry !== undefined && entry.sessionId === laneSessionId(conversationId) ? entry.msgs.length : 0,
-            boundary: entry !== undefined && entry.sessionId === laneSessionId(conversationId) ? entry.boundary : null,
+            appliedSeq: entry !== undefined && entry.receiptReady !== false && entry.sessionId === laneSessionId(conversationId) ? entry.msgs.length : 0,
+            boundary: entry !== undefined && entry.receiptReady !== false && entry.sessionId === laneSessionId(conversationId) ? entry.boundary : null,
         };
     }
+    // #7689 M1: safe gate — egress-on conversations have a frozen messages
+    // table. Report enabled: false so the host falls back to full resend.
+    const egressFrozen = conversationId !== undefined && conversationId.length > 0 && isEgressFrozen(conversationId);
     jsonReply(res, 200, {
         ok: true,
         protocol: 1,
         feature: "pluginIncrementalTurns",
-        enabled: featureEnabled("pluginIncrementalTurns") && sidecar,
+        enabled: featureEnabled("pluginIncrementalTurns") && sidecar && !egressFrozen,
         storage: sidecar ? "unified" : "legacy-only",
         // #4491: server-owned history for plugin lanes (msgid pinning + the
         // /__bili/plugin/render endpoint). Shims gate their splice on this.
         serverHistory: featureEnabled("pluginLaneServerHistory"),
         cacheControlRetouch: true,
+        responsesInput: true,
+        // #6776 compact retouch: the client may send {index, hash, marks}
+        // instead of {index, message}. Gated by rollout + sidecar.
+        compactRetouch: featureEnabled("pluginIncrementalCompactRetouch") && sidecar,
         ...(conversation !== undefined ? { conversation } : {}),
     });
 }
@@ -831,6 +1013,12 @@ export async function handleIncrementalTurn(
     }
     const conversationId = typeof payload.conversationId === "string" ? payload.conversationId.trim() : "";
     if (!conversationId || conversationId.length > 512) return jsonReply(res, 400, { error: "conversationId must be a non-empty string (≤512 chars)" });
+    // Legacy native deltas copied the PCK into both ids. A shared parent
+    // cannot accept one of those deltas before the host identifies its owner.
+    if (agent === "omp" && originalPath !== undefined && (req.headers["x-bili-plugin-conversation"] !== conversationId
+        || (payload.biliOmpSessionId !== undefined ? payload.biliOmpSessionId !== conversationId : hasRegisteredOmpChild(conversationId)))) {
+        return jsonReply(res, 409, { error: "OMP incremental turn requires matching host session proof; resend full history" });
+    }
     const sinceSeq = typeof payload.sinceSeq === "number" && Number.isInteger(payload.sinceSeq) && payload.sinceSeq >= 0 ? payload.sinceSeq : -1;
     if (sinceSeq === -1) return jsonReply(res, 400, { error: "sinceSeq must be a non-negative integer" });
     const resync = payload.resync === true;
@@ -845,6 +1033,9 @@ export async function handleIncrementalTurn(
         ? originalPath
         : typeof payload.path === "string" && payload.path.length > 0 ? payload.path : "/v1/messages";
     if (!path.startsWith("/") || path.length > 2048) return jsonReply(res, 400, { error: "path must be a relative HTTP path (/v1/messages or /bili/<upstream>/…)" });
+    if (payload.wireFormat === "responses") return handleResponsesInputTurn(req, res, payload, conversationId, path, inFlight, forward);
+    if (payload.wireFormat !== undefined && payload.wireFormat !== "anthropic")
+        return jsonReply(res, 400, { error: "unsupported incremental wire format" });
     const request = payload.request && typeof payload.request === "object" && !Array.isArray(payload.request) ? payload.request as Record<string, unknown> : {};
     const model = typeof payload.model === "string" && payload.model.length > 0 ? payload.model : pluginReportedModel(req.headers);
     const forwarded: Record<string, unknown> = {};
@@ -872,13 +1063,23 @@ export async function handleIncrementalTurn(
         }
     }
 
-    let retouch: { index: number; message: { role: string; content: unknown } }[] = [];
+    let retouch: { index: number; message?: { role: string; content: unknown }; hash?: string; marks?: unknown[] }[] = [];
     if (payload.retouch !== undefined) {
-        if (!Array.isArray(payload.retouch)) return jsonReply(res, 400, { error: "retouch must be an array of { index, message }" });
+        if (!Array.isArray(payload.retouch)) return jsonReply(res, 400, { error: "retouch must be an array of { index, message } or { index, hash, marks }" });
         for (const r of payload.retouch as unknown[]) {
-            const ok = r !== null && typeof r === "object" && Number.isInteger((r as { index?: unknown }).index)
-                && laneMessagesLookAnthropic([(r as { message?: unknown }).message]);
-            if (!ok) return jsonReply(res, 400, { error: "retouch entries must be { index: integer, message: anthropic wire message }", conversationId });
+            const obj = r as { index?: unknown; message?: unknown; hash?: unknown; marks?: unknown };
+            if (r === null || typeof r !== "object" || !Number.isInteger(obj.index)) return jsonReply(res, 400, { error: "retouch entries must be { index: integer, message } or { index: integer, hash: string, marks: array }", conversationId });
+            const hasMessage = obj.message !== undefined;
+            const hasCompact = obj.hash !== undefined && Array.isArray(obj.marks);
+            if (hasMessage) {
+                if (!laneMessagesLookAnthropic([obj.message])) return jsonReply(res, 400, { error: "retouch entries with message must carry an anthropic wire message", conversationId });
+            } else if (!hasCompact) {
+                return jsonReply(res, 400, { error: "retouch entries must carry either message or (hash + marks)", conversationId });
+            } else if (typeof obj.hash !== "string") {
+                return jsonReply(res, 400, { error: "retouch compact entries must carry hash: string", conversationId });
+            } else if (!(obj.marks as unknown[]).every((mark) => mark === null || (mark !== null && typeof mark === "object" && !Array.isArray(mark)))) {
+                return jsonReply(res, 400, { error: "retouch compact marks must be null or objects", conversationId });
+            }
         }
         retouch = payload.retouch as typeof retouch;
     }
@@ -904,6 +1105,12 @@ export async function handleIncrementalTurn(
     pendingPtrWork.set(conversationId, chain);
     try {
         const sessionId = laneSessionId(conversationId);
+        // #7689 M1: safe gate — egress-on sessions have a frozen messages
+        // table (the lane's rebuild source is stale). Refuse the incremental
+        // path; the host falls back to full resend per the existing contract.
+        if (isEgressFrozen(sessionId)) {
+            return jsonReply(res, 503, { error: "incremental lane unavailable for egress-on sessions (messages table frozen; use full resend)", conversationId });
+        }
         let entry = canonicalCache.get(conversationId);
         if (!entry || entry.sessionId !== sessionId) {
             // Warm cache is per-process; after a restart (or LRU eviction) the
@@ -921,6 +1128,13 @@ export async function handleIncrementalTurn(
             entry = { sessionId, msgs: rebuilt.msgs, marks: loadMarks(sessionId), system: loadSystem(sessionId), systemSet: false, boundary: null, renderPrefix: null, marksVersion: 0, wireSpans: null };
         }
         const msgsBefore = entry.msgs.length;
+        // #4867: pre-turn snapshot for the rollback below. `msgs` keeps the old
+        // array reference (applyTurn assigns a NEW array); `marks` must be
+        // CLONED — applyTurn mutates the map in place. `renderPrefix`/
+        // `marksVersion` (#5155) ride along too: the turn refreshes the prefix
+        // cache over the NEW history, and a rollback that left it would let a
+        // later turn splice rejected-branch bytes into an accepted body.
+        const preTurn = { msgs: entry.msgs, marks: new Map(entry.marks), boundary: entry.boundary, system: entry.system, systemSet: entry.systemSet, renderPrefix: entry.renderPrefix, marksVersion: entry.marksVersion };
         const applied = applyTurn(entry, sinceSeq, resync, deltaWire as never, "system" in payload, deltaIds, retouch);
         if (!applied.ok) {
             touchCache(conversationId, entry);
@@ -931,12 +1145,17 @@ export async function handleIncrementalTurn(
             entry.system = system;
             entry.systemSet = true;
         }
+        entry.receiptReady = false;
         touchCache(conversationId, entry);
         // Record the epoch BEFORE the forward lands the new branch's rows.
-        if (resync) await recordResyncBaseSeq(sessionId, log);
+        if (resync) {
+            await recordResyncBaseSeq(sessionId, log);
+            noteResyncSource(conversationId, payload.instanceId, log);
+        }
         persistLaneState(sessionId, entry.system, entry.systemSet, entry.marks, log);
 
         const body: Record<string, unknown> = { ...forwarded };
+        if (agent === "omp" && payload.biliOmpSessionId === conversationId) body.biliOmpSessionId = conversationId;
         // #5155: the messages array is spliced from the pre-serialized prefix
         // (#5155 laneItemsForTurn) — only the delta rides the renderer.
         const itemsStr = laneItemsForTurn(entry, resync ? 0 : msgsBefore);
@@ -965,21 +1184,28 @@ export async function handleIncrementalTurn(
             // (parseCanonicalRows); this turn's delta tail has no rows yet,
             // but the wrap-up appends them at maxSeq+1 in order (#5155:
             // asynchronously — the stamps may not have landed yet when the
-            // next turn assembles). Stamps always form a prefix of
-            // entry.msgs, so projecting the unstamped suffix from the last
-            // stamped seq (+1 from 0 when nothing is stamped yet — the first
-            // resync's rows settle in message order) is exact.
+            // next turn assembles), so projecting the unstamped suffix from
+            // the last stamped seq is exact — but ONLY once real pointers
+            // exist. A from-1 projection (nothing stamped yet) is exact for a
+            // FRESH table only: a resync onto a non-empty append-only table
+            // lands the new branch ABOVE the old branch's rows, so 1..N
+            // collides live messages with existing folds' seq intervals and
+            // the seq-coverage channel prunes them from the wire (#5228).
+            // Abstain until the post-flush pointer recording lands real seqs;
+            // the kernel keeps its id-based behavior meanwhile.
             let maxSeq = -1; // 0-based store seq of the last stamped message
             for (const m of entry.msgs) if (typeof m.ledgerSeq === "number") maxSeq = Math.max(maxSeq, m.ledgerSeq - 1);
-            let next = maxSeq + 1;
-            for (const m of entry.msgs) {
-                if (typeof m.ledgerSeq !== "number") {
-                    m.ledgerSeq = next + 1;
-                    next++;
+            if (maxSeq >= 0) {
+                let next = maxSeq + 1;
+                for (const m of entry.msgs) {
+                    if (typeof m.ledgerSeq !== "number") {
+                        m.ledgerSeq = next + 1;
+                        next++;
+                    }
                 }
             }
             const seqs = entry.msgs.map((m) => m.ledgerSeq);
-            body[MSG_SEQS_BODY_FIELD] = seqs;
+            if (seqs.every((s) => typeof s === "number")) body[MSG_SEQS_BODY_FIELD] = seqs;
         }
         const bodyBuf = laneBodyBuffer(body, itemsStr);
 
@@ -1032,20 +1258,27 @@ export async function handleIncrementalTurn(
             socket: req.socket,
         });
 
+        markFirstSeenRequest(synthetic);
         // Ack header: stamped ONLY on 2xx — a non-2xx response means the turn
         // did not land, and a host trusting the ack unconditionally would skip
         // its resend and lose the user's message (#3344). In-repo clients gate
         // on 200 already, so this tightens the contract rather than changing
         // any live behavior.
         const appliedSeq = applied.appliedSeq;
+        let headStatus: number | undefined;
         const originalWriteHead = res.writeHead.bind(res) as (...args: never[]) => ReturnType<typeof res.writeHead>;
         (res as { writeHead?: unknown }).writeHead = (...args: unknown[]) => {
             const status = typeof args[0] === "number" ? args[0] : 200;
+            headStatus = status;
             if (status >= 200 && status < 300) {
                 try {
+                    if (!isFirstSeenCommitted(synthetic)) throw new Error("Incremental timestamp journal not committed");
+                    entry.receiptReady = true;
                     res.setHeader("x-bili-applied-seq", String(appliedSeq));
-                } catch {
-                    // header injection is best-effort; the seq is also in the log line
+                } catch (error) {
+                    // Withhold the acknowledgement when recovery metadata did
+                    // not commit. The client must reseed on its next request.
+                    log("warn", `[incremental] first-seen acknowledgement withheld for ${sessionId}: ${String(error)}`);
                 }
             }
             return (originalWriteHead as (...a: unknown[]) => ReturnType<typeof res.writeHead>)(...args);
@@ -1053,12 +1286,55 @@ export async function handleIncrementalTurn(
         const releaseWriteHead = (): void => {
             (res as { writeHead?: unknown }).writeHead = originalWriteHead as unknown as never;
         };
+        // #4867: applyTurn moved the canonical ahead of the client's ack — if
+        // the forward does not land (throw, or a completed non-2xx: #3344
+        // stamps the ack on 2xx only), restore the pre-turn state so the
+        // client's plain retry of the SAME delta hits instead of a 409
+        // seq-mismatch forcing a full resync. Append turns truncate back;
+        // resync turns restore the replaced prefix whole. Rows of the rejected
+        // branch stay in the append-only table — the existing 409→resync path
+        // owns them.
+        const rollbackCanonical = (): void => {
+            entry.msgs = preTurn.msgs;
+            entry.marks = preTurn.marks;
+            entry.boundary = preTurn.boundary;
+            entry.system = preTurn.system;
+            entry.systemSet = preTurn.systemSet;
+            entry.renderPrefix = preTurn.renderPrefix;
+            entry.marksVersion = preTurn.marksVersion;
+            touchCache(conversationId, entry);
+            log("warn", `[incremental] ${conversationId}: forward did not land — canonical rolled back from ${String(appliedSeq)} to ${String(preTurn.msgs.length)}; the client can retry the same delta (#4867)`);
+        };
         log("info", `[incremental] turn ${conversationId} since=${String(sinceSeq)} applied=${String(appliedSeq)} agent=${agent} model=${String(model)} → forward ${path}`);
+        // #5300: the pipeline gate forwards excluded sessions verbatim, which
+        // skips prepare-anthropic — the one place rawTail durability gets
+        // armed. Arm it here from the lane's authoritative core view so the
+        // post-forward scheduleSave ingests THIS turn; without it the canonical
+        // table would miss excluded turns and a cold rebuild would 409-resync
+        // against history the client already pruned past its acked seq.
+        const liveSession = peekSession(sessionId);
+        if (liveSession && isCompressionDisabled(liveSession)) {
+            snapshotMessages(liveSession, entry.msgs);
+        }
         // Best-effort durability close-out: flush the session once the
         // response has fully left so the canonical table catches up with the
         // ack before the client can act on the next turn.
-        await forward(synthetic, res);
+        try {
+            await forward(synthetic, res);
+        } catch (err) {
+            releaseWriteHead();
+            // Roll back only while the ack cannot have reached the client: a
+            // 2xx head already flushed means the client advanced on it, and
+            // rolling back would desync the OTHER way (its next sinceSeq would
+            // outrun the server again).
+            if (!(res.headersSent && headStatus !== undefined && headStatus >= 200 && headStatus < 300)) rollbackCanonical();
+            throw err;
+        }
         releaseWriteHead();
+        // The ack was stamped ⇔ the head was 2xx. Any other outcome (non-2xx
+        // head, or a response that ended without one) left the client
+        // unacknowledged — roll it back.
+        if (headStatus === undefined || !(headStatus >= 200 && headStatus < 300)) rollbackCanonical();
         // #3798: forward() completing means the response phase is over — the
         // holder leaves inFlight here, and the wrap-up chain (rows + pointer
         // durability) floats behind the ack; the next turn awaits it at
@@ -1100,9 +1376,12 @@ export async function handleIncrementalTurn(
         // pointer freshness, and a crash in the window costs a 409 resync.
         void getStore()
             .afterNextFlush(sessionId)
-            .then(() => {
+            .then((landed) => {
+                if (!landed) return;
                 const live = canonicalCache.get(conversationId);
-                if (live && live.sessionId === sessionId) recordCanonicalPointers(sessionId, live.msgs, log);
+                // Settled SQL timestamps release the journal even after the
+                // warm canonical was evicted; pointer publication stays gated.
+                recordCanonicalPointers(sessionId, live?.sessionId === sessionId ? live.msgs : [], log);
             })
             .catch(() => undefined);
         releaseChain?.();
@@ -1110,6 +1389,19 @@ export async function handleIncrementalTurn(
     } finally {
         // Exception path (never entered the wrap-up): release everything.
         if (!settled) {
+            // Journal failure can happen after prepare has scheduled a SQL
+            // save. Its independently committed rows still settle retries,
+            // even when forward never completes and no next turn arrives.
+            try {
+                const failedSessionId = laneSessionId(conversationId);
+                const failedSession = peekSession(failedSessionId);
+                if (failedSession) getStore().scheduleSave(failedSession);
+                void getStore().afterNextFlush(failedSessionId).then(landed => {
+                    if (!landed) return;
+                    const live = canonicalCache.get(conversationId);
+                    recordCanonicalPointers(failedSessionId, live?.sessionId === failedSessionId ? live.msgs : [], log);
+                }).catch(() => undefined);
+            } catch { /* Unconfirmed retries remain protected. */ }
             releaseChain?.();
             inFlight.delete(conversationId);
             if (pendingPtrWork.get(conversationId) === chain) pendingPtrWork.delete(conversationId);

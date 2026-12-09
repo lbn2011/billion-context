@@ -48,15 +48,20 @@
 | `BILI_CHAIN_STAMP` | egress stamp | stripped-middlebox 场景的出口戳（默认 off） | 同上 | 默认 off |
 | `BILI_STABLE_SYSTEM_ANCHOR` | stable-system-anchor 实验 | 每会话 system 锚点实验（默认 OFF） | 稳定性评估后转正或删 | opt-in（默认 OFF） |
 | `BILI_FORK_ADOPTION` | fork-adoption 特性 | fork 继承实验（opt-in；禁用时提示从零开始，fork-adoption.ts:300） | 稳定后转正或退役 | opt-in（默认 off） |
+| `BILI_DEGENERATE_RETRY` | #5897 | 空轮续跑 opt-in：开启后轮次零可见输出时自动带中性续跑提示重发一次（loop 车道与 plugin 管道都受管；默认关 = 空轮原样透传，不重发不注入） | 空轮续跑行为定型后转正或退役 | opt-in（默认 off） |
 | `BILI_ALLOW_DSH_COMPACTION` | dsh compaction | dsh compaction opt-in（env 语义同 BILI_PERSIST 家族） | 转正后移 §2 | opt-in（`=1`） |
 | `BILI_SNAPSHOT_SHADOW` | #3756 | snapshot-render 影子观测：每个 armed turn 计算快照视图但**不使用**（出站仍走 legacy 路径），与实际发送对比记 per-session 计数（面板 + `snapshot-shadow` 诊断话题）——render 引擎在 rollout 翻转前用真实流量证明健康（dry-run-then-flip，同存储 #2815 shadow→#3818 full 纪律） | render 车道转正（rollout 100% 且影子计数归稳）后退役 | 默认 on（render lane 本身 rollout 0%，纯观测） |
 | `BILI_DSH_AUTHORED_COMPACTION` | #3733 | dsh 原生 compaction summarize 调用由 #1729 guard 拒绝改为**本地应答折叠快照**（零出账；dsh 记 checkpoint、会话文件收缩） | adoption 后按 #2028 模式转 file/web 开关，env 退役（file 键 `dsh.authoredCompaction` 已镜像） | 0.1.203 dogfood 站稳后默认 on；`=0` 回 #1729 拒绝路径 |
+| `BILI_DSH_KEEP_COMMAND_COMPACT` | #4872（PR #4883） | #3354 加载期 overlay 的作用域收窄开关：ON 时 overlay 只禁 compaction-basic、保留显式 /compact 命令包（command-compact），恢复经 DSH 官方 `ctx.commands.find(agent, "compact")` 桥接的第三方插件；env > file 键 `dsh.keepCommandCompact` > 默认 false（零漂移）；bili-native 激活时一次性解析，下次 dsh/宿主重启生效 | 下一期服务端压缩转正、自动压缩约束彻底放开后（owner 方向，#4872），command-compact 默认保留、本开关失去意义，随 overlay 作用域重做一并退役 | opt-in（默认 OFF = 现状两包同禁规则） |
 | `BILI_PI_INLINE` | #3278（#4669 默认翻转，#4687 收回） | pi inline 模式（需手动开启，默认保持旧行为，owner 禁改默认值）：不起 proxy 进程，fetch 链在 intercept 之下的一个环节把伪 origin 流量路由进进程内引擎（inline-engine.ts，跑同 startServer 的每请求管线）；`=1/on/yes/TRUE` 或 file 家 `"pi": {"inline": true}` 显式开启（显式开启压过 attach 目标）；`bili pi-inline` 一键车道预置该变量 | inline 车道稳定一个版本周期后转 §2 常设 | opt-in（不设置时 attach/spawn 行为与旧版完全一致） |
 | `BILI_OPENCODE_INLINE` | #3278 opencode 移植（#4687） | opencode inline 模式（需手动开启，默认保持旧行为 spawn，owner 决定不改默认）：与 pi 同构——不起 proxy 进程，模型 URL 被 V2 route/intercept 改写成伪 origin 后由进程内引擎接住（bun 宿主已验：引擎 boot/dispatch 全绿）；`=1/on/yes/TRUE` 或 file 家 `"opencode": {"inline": true}` 显式开启（显式开启压过 attach 目标）；`bili opencode-inline` 一键车道 | 同 pi inline 车道节奏 | opt-in（不设置时 attach/spawn 行为与旧版完全一致） |
 | `BILI_INLINE_DEBUG` | #4669 | 仅 inline 车道：引擎 stderr 日志腿默认静默（stderr 是 pi 的交互终端，日志会挤掉输入框；默认只写 bili.log），设 1 恢复 stderr 输出用于排查 | 随 inline 车道（#3278）走 | 排查逃生口 |
 | 测试钩子：`BILI_DSH_RECOVERY_INTERVAL_MS` / `BILI_DSH_RETRY_INTERVAL_MS` / `BILI_MODEL_INFO_RETRY_MS` | #2082 等 | 缩短测试/运维节奏（dsh-native.ts；NODE_TEST_CONTEXT 感知，避免生产误缩） | 永久测试设施，随宿主代码走 | 测试钩子 |
+| 测试钩子：`BILI_CODEX_HOOK_ORIGIN` | #3176 | 显式覆盖 codex SessionStart bootstrap hook 的探测目标 origin（默认 = bili 写入 `config.toml` 的路由 origin，其次粘性 lane 端口发现）；attach-only、fail-open，探测不健康时静默退出 | 永久测试设施，随 codex hook 代码走 | 测试钩子 |
 | `BILI_PF_RENDER_WINDOW` / `BILI_PF_RENDER_AUDIT_EVERY` | #5664 v6 render-snapshot plane | 实验性渲染快照车道可调项（默认 OFF，嵌套于 watermarkV6MsgId cohort）：W = 稳态轮回放的冻结核数（默认 8）；N = 计划全量审计节奏（默认 8）；读点 src/server/fastpath-v6-render.ts:50-60 | render 平面转正（rollout 100% 且审计计数归稳）后移 §2 常设面，或随车道退役删除 | opt-in（默认 OFF；仅由显式 rollout 开启） |
 | `BILI_PREFLIGHT_EMERGENCY_DIGEST` | PR #7549 | #2383 emergency digest regime（超窗 >19.2× 的确定性摘要折叠 = 模型可见的硬截断）默认关（owner decision 2026-11-22）；`=1` 或 file `network.emergencyDigest: true` 恢复旧行为（读点 src/knobs.ts preflightEmergencyDigestEnabled） | default-off dogfood 站稳后随 regime 一起退役（或转 §2 常设） | 默认 off（opt-in 恢复） |
+| `BILI_SESSION_CONTENT_STORE_PIN` | permanent | Pin the session content store backend (sqlite column vs sidecar) when both are available; unset = auto. |
+| `BILI_AUDIT_OFFLINE_ENABLED` | #2504（owner-approved 2026-10-09） | 离线审计启动扫描的 opt-in 开关；只报告持久化会话与折叠原文的数量，不记录对话内容，扫描失败不影响代理启动 | 离线审计稳定后转为常设配置项，或移除审计扫描及该变量 | opt-in（默认 off） |
 | `BILI_IDENTITY_HARVEST` | #5825 / PR #5842 | 身份信道采集 kill/scope 开关（src/identity-harvest.ts）：缺省=OFF（接线以惰性状态出厂）；`1`/`all`=全部已登记来源；逗号列表=按 roster 名圈定；须与 rollout `pluginLaneServerHistory` 及仅回环来源同时放行才生效 | harvest 车道（claude-code/codebuddy/mcode）站稳后按 #2028 模式退役 env（转 file 键）或移 §2 | opt-in（默认 off；rollout 0% 起灰度） |
 
 ## 2. 常设面全量登记表（src/ 实际读取的其余 BILI_* 环境变量）
@@ -65,7 +70,8 @@
 
 | 变量 | 一句话用途 |
 |------|-----------|
-| `BILI_NATIVE_CLAUDE` / `BILI_NATIVE_DSH` / `BILI_NATIVE_KIMI` / `BILI_NATIVE_OMP` / `BILI_NATIVE_OPENCODE` / `BILI_NATIVE_PI` / `BILI_NATIVE_ZCODE` | 对应宿主 native 车道 `=0` 整体退出（bootstrap 各文件入口判断） |
+| `BILI_NATIVE_CLAUDE` | claude native 车道 `=0` → **passthrough**（lane 仍拉起、压缩关；不阻止 lane 启动）（claude-native-bootstrap.ts 入口判断） |
+| `BILI_NATIVE_DSH` / `BILI_NATIVE_KIMI` / `BILI_NATIVE_OMP` / `BILI_NATIVE_OPENCODE` / `BILI_NATIVE_PI` / `BILI_NATIVE_ZCODE` | 对应宿主 native 车道 `=0` 整体退出（mode: off，lane 不拉起；bootstrap 各文件入口判断） |
 | `BILI_NATIVE_ATTACH_POLICY` | native attach 策略（env > 文件 native.attachPolicy） |
 
 ### 2.2 内部 spawn 通道（launcher→子进程，非用户面）
@@ -76,7 +82,7 @@
 | `BILI_PARENT_PID` | owner-pid 看门狗（会话生命周期归属） |
 | `BILI_STRICT_PORT` | `=1` claude SessionStart hook 退出端口重试（#964） |
 | `BILI_OPENCODE_ACP_SPEC` | 剥离版 ACP spec 临时配置**文件路径**提示 |
-| `BILI_LAUNCHER_LANE` | lane 身份戳（attach 时比对归属） |
+| `BILI_LAUNCHER_LANE` | lane 身份戳（attach 时比对归属）；手动实例可用 `bili start --lane <name>` 声明（#4368） |
 | `BILI_LAUNCHER_MODEL_WINDOWS` / `BILI_LAUNCHER_MODEL_MAX_OUTPUTS` | 模型窗口/输出上限 JSON，传给子进程对齐 nudge 分母与输出预留 |
 | `BILI_INHERITED_HTTP_PROXY` / `BILI_INHERITED_HTTPS_PROXY` / `BILI_INHERITED_ALL_PROXY` / `BILI_INHERITED_NO_PROXY` | 继承调用方代理设置转发给 proxy 子进程 |
 | `BILI_MITM_HOSTS` / `BILI_MITM_DOMAINS` | MITM 主机/域名单传给子进程 |
@@ -100,10 +106,8 @@
 | `BILI_THROTTLE_429` / `BILI_THROTTLE_429_MAX_CONSECUTIVE` / `BILI_THROTTLE_429_BASE_DELAY_MS` / `BILI_THROTTLE_429_MAX_DELAY_MS` / `BILI_THROTTLE_429_SCOPE` | true / 5 / 2000 / 30000 / credential（#4204 出站 429 治理器：同一 origin+凭据连续上游 429 后本地 hold、零出站，退避×抖动、尊重 Retry-After；达上限转终局 424（不在各 SDK 重试集合内），每窗口一次探测自动恢复，任何非 429 响应即清除；`false` 恢复旧的总是转发行为。#5199：scope=`model` 时无标记 429 按请求模型分桶 hold——单凭据多模型独立限流网关（LiteLLM/one-api 类）一个模型的 RPM 耗尽不再冻结兄弟模型；无法识别模型的请求仍按凭据级） |
 | `BILI_STREAM_KEEPALIVE_MS` | 15000（0 禁用 hold） |
 | `BILI_PREFLIGHT_HOLD_MS` | 30000 |
-| `BILI_PREFLIGHT_DEAD_END_COOLDOWN_MS` | 300000 |
 | `BILI_POST_RESPONSE_LINGER_MS` | 5000（#1982，曾为纯 env） |
 | `BILI_PROXY_KEEPALIVE_MAX_MS` | 55000（0 = 一次性连接） |
-| `BILI_CCR_RETRIEVAL_TTL_MS` | 600000 |
 | `BILI_DECOMPRESS_TMP_CAP` | 50 |
 | `BILI_PUBLIC_SNAPSHOT_CAP_BYTES` | 100 MiB（#2017；0 完全禁用留存） |
 | `BILI_MITM_HANDSHAKE_TIMEOUT_MS` | 10000 |
@@ -111,7 +115,13 @@
 | `BILI_CA_FILE` | network.caFile，默认无——附加 PEM 根证书与内置根 **MERGE**（企业 MITM/DLP 重签上游证书被拒 SELF_SIGNED_CERT_IN_CHAIN 时，#3776；不替换内置根） |
 | `BILI_RECEIVE_BODY_BYTES` / `BILI_DECODED_BODY_BYTES` | network.receive/decodedBodyBytes，5 GiB / 10 GiB——单请求入站/解码后内存上限（#3128：曾硬编码 100 MiB，多 GB 单请求被 reset） |
 | `BILI_OUTBOUND_BODY_BYTES` | network.outboundBodyBytes，5 GiB——重建后转发上游的硬上限（#3128） |
+| `BILI_MAX_LARGE_DECODED_REQUESTS` | network.maxLargeDecodedRequests，2——超带解码请求的并发准入槽位上限（503 request_body_busy 预算；#5794 分带机制，#7277 起可配置；0 = 拒绝一切超带体） |
+| `BILI_LARGE_DECODED_ADMISSION_BYTES` | network.largeDecodedAdmissionBytes，32 MiB——解码字节数超过此值才占用一个准入槽位的成本带（原硬编码，#7277 起可配置；与 BILI_RECEIVE_BODY_BYTES 取小） |
+| `BILI_WS_OUTBOUND_BYTES` | network.wsOutboundBytes，10 MiB——WS 车道出站软预算：超限先把旧的非保护图归档/降采样再发送（#3701：网关对大帧 close 1009；0 关闭预发送削减；HTTP 车道不受影响） |
+| `BILI_HTTP_OUTBOUND_BYTES` | network.httpOutboundBytes，10 MiB——普通/代理/pi 原生 HTTP 中继车道出站软预算：超限先把旧的非保护图归档/降采样再发送（#3909：图片密集会话按字节/像素解码 CPU 被上游拒收、token 折叠不触发；仅在无受管传输时生效，受管 HTTP/dsh-inline 从不裁减 #3701 Finding 1；0 关闭） |
 | `BILI_INGEST_BODY_BYTES` | network.ingestBodyBytes，0（#7426 起默认对所有车道关闭；重发车道原始入站字节≠上下文）——解码后进入 JSON.parse+归一化清扫的成本带（#5794：51.2 MiB 体每轮吞 5.5–7.2s 事件循环 → 747s FATAL；超带的**文本为主**体即 413，因为任何可解析的 32 MiB+ 文本体 ≥ ~8M token、超过一切真实窗口；带图片的体豁免——像素按设计不进 token 计量，由槽位预算/收件上限治理（#496；过大帧现在直接面对上游字节判定，代理按真实尺寸报告诊断，#3909 / #3701）；0 关闭） |
+| `BILI_MAX_LARGE_DECODED_REQUESTS` | network.maxLargeDecodedRequests，默认 2——大解码准入槽位数（#7277：曾硬编码 2；拒绝时日志/503 报告在途条数/上限/最早一条时长） |
+| `BILI_LARGE_DECODED_ADMISSION_BYTES` | network.largeDecodedAdmissionBytes，32 MiB——超过该解码字节带即占用一个准入槽位（#7277：曾硬编码；调用点与 receiveBodyBytes 取 min，更小的收件上限仍严格生效） |
 | `BILI_MAX_MESSAGES` | network.maxMessages，默认 0（关闭）——单上游 messages[] 数组长度硬限（COUNT 维度，任何字节/token 估算都表达不了；#5000：26,903 条消息体清掉所有尺寸闸仍在上游死掉；超限 413 提示 restart/rewind，不做折叠；按上游各自设置） |
 | `BILI_CACHE_KEEPALIVE`（#3376） | unset（false；同 `cacheKeepalive.enabled` 层级 env 覆盖） |
 | `BILI_CACHE_KEEPALIVE_ASSUME_TTL` | unset（从 body cache_control 断点探测） |
@@ -130,7 +140,6 @@
 | `BILI_SESSION_GC_INTERVAL_MS` / `BILI_SESSION_GC_MAX_AGE_DAYS` / `BILI_SESSION_GC_MAX_TOKENS` | 会话 GC 参数（默认 1h / 7d / 1M tokens） |
 | `BILI_SESSION_RESIDENT_MAX_BYTES` | sessions.residentMaxBytes，4 GiB 软上限（#2803；#5779 从 512 MiB 提高） |
 | `BILI_SESSION_RESIDENT_HARD_MAX_BYTES` | sessions.hardMaxBytes，单会话驻留字节硬上限（#4788 D1-A）；默认同 residentMaxBytes（4 GiB），设 0 关闭——补软上限对唯一活跃会话的盲区 |
-| `BILI_SESSION_CONTENT_STORE_PIN` | `=1/true` 保持单会话 CCR 内容存储（byRef/byHash 原文）常驻内存不折叠（#4788 phase 2 / #3916-E；首次触摸时从 unified ccr 镜像或 .content-store.json 侧车重建）；缺省/0/false = 落盘后折叠（默认） |
 | `BILI_SESSION_WARM_MAX_BYTES` | warm 解码字节上限，64 MiB（#2803） |
 | `BILI_PERSIST` | `=0` 关闭持久化（ephemeral/test） |
 | `BILI_PERSIST_DEBOUNCE_MS` | persist.debounceMs，500 |
@@ -149,6 +158,7 @@
 | `BILI_CACHE_LEDGER_LINES_MAX` | compress.cacheLedgerLinesMax，默认 0＝不限——metadata_json 内 cache-ledger `lines` 窗口上限；账本仍是完整诊断历史（#6256），需要限制单次保存体积时才开启 |
 | `BILI_MYSQL_DSN` | storage.mysql.dsn——mysql 引擎连接串（env > 文件 > ""；空 = mysql 不可用走 sqlite，#3388/#3931） |
 | `BILI_TEST_FORCE_FULL_DDL` | 测试专用逃生口（KDD #25，#7735）：`egressPlane` 开启时**新建**库默认只建 7 表（核心三件套 sessions/session_ext/kv_store + 四张 egress 表）、12 张 legacy 表不建；断言门禁前 legacy 表形状的测试套件设 `=1` 强制建全表、模拟门禁前的库；生产永不设置（读点 src/storage/shadow.ts:429 `UnifiedShadow.maybeOpen`） |
+| `BILI_PERF_TELEMETRY` | `=0/false` 关闭 #5460 实时性能采集（缺省开）。DB 存储模式（sqlite/mysql）下每请求一行 + 30s 内存采样 → sessions 目录旁 `perf.sqlite`；纯 JSON 存储模式冻结不采集；写失败一次性降级停采，绝不影响服务 |
 
 ### 2.5 诊断
 
@@ -175,6 +185,7 @@
 | `BILI_MCP_PROXY` | codex MCP shell 用的 proxy origin（含发现回退） |
 | `BILI_MCP_DEFAULT_ORIGIN` | zcode MCP entry 默认 origin（http://127.0.0.1:8787） |
 | `BILI_MCP_NO_ORPHAN_ADOPT` | `=1` 多宿主共享一个 proxy 时禁用孤儿 adopt |
+| `BILI_MCP_NO_STALE_ADOPT` | `=1` 禁用 #4661 证据型过期绑定自动换绑（代理证明所绑会话近期无模型流量时 shim 换绑到活跃会话） |
 | `BILI_UPSTREAM_PROXY` / `BILI_UPSTREAM_PROXY_MODE` | 上游出口代理及 manual/auto 模式（默认直连是有意设计，#346/#357） |
 | `BILI_TUNNEL_ALLOWED_HOSTS` | 远端隧道允许清单（host / host:port） |
 | `BILI_ZONE_PORT` | USER zone 基址覆盖（#1660） |
@@ -206,7 +217,7 @@
 | `BILI_RELEASE_NOTES_CHECK` | 发布说明检查（#1870，默认 ON） |
 | `BILI_RELEASE_NOTES_URL` | 发布说明 URL 覆盖 |
 | `BILI_UPDATE_POLICY_URL` | update.policyUrl——更新策略 URL 覆盖（**测试专用**：生产固定官方 repo，#3619 安全边界） |
-| `BILI_UPDATE_STAGGER_MIN_MS` / `BILI_UPDATE_STAGGER_MAX_MS` | update.staggerMin/MaxDelayMs——升级错峰窗口（env 为裸 ms；file 层另收 "15m"/"1d12h" 人读时长；0/0 = 本机回立即升级旧行为；默认上限窗 48h，#3619） |
+| `BILI_UPDATE_STAGGER_MIN_MS` / `BILI_UPDATE_STAGGER_MAX_MS` | update.staggerMin/MaxDelayMs——升级错峰窗口（env 为裸 ms；file 层另收 "15m"/"1d12h" 人读时长；0/0 = 本机回立即升级旧行为；默认上限窗 7d，#3619） |
 
 ### 2.8 图像计费 / zcode 兼容
 
@@ -228,7 +239,24 @@
 | `BILI_GUARDRAIL_TEXT_RUN_THRESHOLD` | guardrails.textRunThreshold，默认 200——输出端同字符连击熔断阈值（proxy 进程侧读，#3406 item 1；0 关闭） |
 | `BILI_AUTO_MODE_FORGE` | autoModeForge.enabled，默认 on——auto-mode 分类判定本地 forge，零出账/计费（`=0` 恢复纯透传，留给付真实判定费的用户，#2740 owner 决定） |
 | `BILI_DSH_CONTEXT_TAB` | dsh.contextTab 的 env 层（#4237）：`=0` 隐藏 DSH 顶栏「上下文」标签页（压缩及其余入口全部不受影响）；其他值强制开并覆盖文件层；缺省按文件层（默认 true）；下次页面加载 / dsh 重启生效 |
-| `BILI_DSH_MAX_TESTED_VERSION` | dsh native lane「高于已测最高版」启动提示的上限（#4545）：从注入包上方最近的 node_modules/@deepseek-ai/dsh/package.json 读运行中的构建，**严格高于**上限才弹一条启动提示，建议先回滚；默认 0.2.0-rc.2（CI e2e 锚点），新版本验证通过后抬高；空串 = 关闭检查；只提示不拦截 |
+| `BILI_DSH_MAX_TESTED_VERSION` | dsh native lane「高于已测最高版」启动提示的上限（#4545）：从注入包上方最近的 node_modules/@deepseek-ai/dsh/package.json 读运行中的构建，**严格高于**上限才弹一条启动提示，建议先回滚；默认 0.2.0-rc.2（CI e2e 锚点），新版本验证通过后抬高；空串 = 关闭检查；只提示不拦截；读不到宿主构建（布局探测不可见，如 asar 打包，#5302）弹显式「未能检测到」提示而非沉默 |
+
+### 2.9 合并期新增的常设面（integration branches）
+
+| 变量 | 一句话用途 |
+|------|-----------|
+| `BILI_CCR_RETRIEVAL_TTL_MS` | CCR 检索缓存条目的 TTL（毫秒） |
+| `BILI_DSH_AUTOREVIEW_BLOCK` | DSH 自动审查的阻断开关 |
+| `BILI_HANDOFF` | handoff 模式标志（交接/移交路径） |
+| `BILI_MEMORY_TOC` | 是否向系统上下文注入活动内存块的单行索引 |
+| `BILI_MEMORY_TOC_WINDOW` | 内存索引中渲染的最近活动块数量 |
+| `BILI_PI_INPROC` | pi 宿主走 in-process 运行时的开关 |
+| `BILI_STORAGE_EGRESS_CHECKPOINT_EVERY_OPS` | egress checkpoint 的触发间隔（操作数） |
+| `BILI_STORAGE_EGRESS_CHECKPOINT_KEEP` | 保留的 egress checkpoint 数量 |
+| `BILI_STORAGE_EGRESS_CHECKPOINT_ON_FOLD` | 折叠时是否写 egress checkpoint |
+| `BILI_WATCHDOG_FAILURE_LIMIT` | event-loop watchdog 连续失败上限 |
+| `BILI_WATCHDOG_INTERVAL_MS` | event-loop watchdog 采样间隔 |
+| `BILI_WS_IDLE_TIMEOUT_MS` | WebSocket 空闲超时 |
 
 ## 3. 非环境变量的 BILI_* 标识符（勿与上表混淆）
 

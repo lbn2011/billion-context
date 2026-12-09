@@ -28,10 +28,13 @@ on:
     # and release lanes fire on their own master-push triggers), so every
     # merge paid full-shard minutes for a signal nobody saw. Master coverage
     # does not lapse: the :03/:33 schedule cron below re-runs the FULL
-    # matrix whenever master moved since the last green scheduled run
-    # (bounded ~30 min window), and PR-side blocking still gates everything
-    # pre-merge. Release/bugfix push arms stay — they exist because
-    # bot-authored PR checks sit in action_required (#772).
+    # matrix whenever master moved since the last green scheduled run.
+    # Schedule delivery is throttled under load: target 30 min, but measured
+    # 2026-11-06 ≈5 runs/day against the 48-tick spec (median gap ≈4.8h,
+    # worst ≈10.6h over 107 runs) — treat post-merge coverage as a
+    # multi-hour backstop, not a 30-minute one. PR-side blocking still
+    # gates everything pre-merge. Release/bugfix push arms stay — they
+    # exist because bot-authored PR checks sit in action_required (#772).
     branches: ["*_release-v*", "bugfix-release/**", "bugfix-v*", bugfix]
   pull_request:
     # agent-relay: #3468 agent PRs target the relay branch.
@@ -51,8 +54,11 @@ on:
   # Three-layer CI (#3295): PRs pay for the CORE matrix only (master pushes
   # stopped paying in 2026-11-01 — see the push arm above;
   # this cron is now master's standing verifier).
-  # Every 30 minutes this cron asks the plan job whether master moved
+  # Every 30 minutes (spec) this cron ASKS the plan job whether master moved
   # since the last green scheduled run; only then does the FULL matrix run.
+  # Observed delivery is far sparser than the spec (measured 2026-11-06:
+  # ≈5 runs/day vs 48 ticks, median gap ≈4.8h, worst ≈10.6h) — see the
+  # push-arm note above.
   # Lane workflows (e2e/registry/image/theorem/zcode) follow the same gated
   # cron pattern on their own offsets.
   schedule:
@@ -365,7 +371,7 @@ jobs:
   # #3388 step 2: the MySQL contract lane. The storage-backend contract
   # suite runs against a real mysql:8.0 service (BILI_MYSQL_TEST_DSN) in
   # addition to the always-on sqlite lane inside the main test job. Cheap
-  # (two files, ~1min) so it rides the core scope — every PR proves the
+  # (three files, ~1min) so it rides the core scope — every PR proves the
   # mysql backend still satisfies the operation contract.
   mysql-contract:
     needs: [plan]
@@ -403,7 +409,7 @@ jobs:
       # storage-backend-mysql-e2e.test.ts is deliberately NOT listed: its hot-
       # path test fails deterministically on real MySQL (pre-existing defect,
       # not caused by any PR in flight) — tracked in #4926; re-add it there.
-      - run: node --import tsx --test --test-concurrency=1 tests/storage-backend-contract.test.ts tests/storage-backend-knob.test.ts tests/issue4666-migration-dedup.test.ts
+      - run: node --import tsx --test --test-concurrency=1 tests/storage-backend-contract.test.ts tests/storage-backend-knob.test.ts tests/issue4666-migration-dedup.test.ts tests/storage-migrate-script.test.ts
         env:
           BILI_MYSQL_TEST_DSN: mysql://root:bili-test-root@127.0.0.1:3306/bili
 
@@ -660,6 +666,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - name: Verify kernel boundary rules (#2092)
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
@@ -674,7 +683,13 @@ jobs:
             echo "✓ kernel release branch ($BRANCH) — kernel version changes allowed"
             exit 0
           fi
-          # Rule 1: any PR touching kernel/** must declare 'kernel-change:' in its body.
+          # Rule 1: any PR touching kernel/** must declare a STANDALONE
+          # 'kernel-change: <reason>' line in its body. The match is anchored to
+          # a declaration-shaped line (scripts/kernel-guard-declare.mjs), not a
+          # substring grep — a body that merely MENTIONS the marker (a
+          # pending-authorization note, a quote, docs) must NOT satisfy the gate
+          # (#7542: the old substring grep let PR #7536's "intentionally NOT
+          # added" note through as a false green).
           # #4828: kernel/package-lock.json is GENERATED state, not kernel source —
           # agents' test-prep installs churn it without any intent to change the
           # kernel (8 PRs tripped this gate on lockfile-only diffs). The human gate
@@ -689,12 +704,12 @@ jobs:
             # human gate has already happened out-of-band; skip only the
             # body check there. Version-discipline rules below still run.
             if [[ "${EVENT_NAME:-pull_request}" != "workflow_dispatch" ]] \
-              && ! printf '%s' "$PR_BODY" | grep -q 'kernel-change:'; then
-              echo "::error::This PR modifies kernel/ ($KERNEL_TOUCHED) but does not declare 'kernel-change: <reason>' in its body."
+              && ! printf '%s' "$PR_BODY" | node scripts/kernel-guard-declare.mjs; then
+              echo "::error::This PR modifies kernel/ ($KERNEL_TOUCHED) but does not declare a standalone 'kernel-change: <reason>' line in its body."
               echo "Kernel changes are human-gated: owner approval plus explicit declaration required. See AGENTS.md 'Kernel Boundary'."
               exit 1
             fi
-            echo "✓ kernel-change marker present"
+            echo "✓ kernel-change declaration present"
           fi
           # Rule 2: version discipline — kernel source/build-config changes require a
           # kernel/package.json version bump, and a bump requires source changes.
@@ -834,6 +849,18 @@ jobs:
           node-version: 22
       - run: node scripts/lifecycle-ledger-guard.mjs
 
+  # PR-time payload guard: the same contract and error messages used by the publisher.
+  release-notes-guard:
+    if: ${{ !contains(github.event.head_commit.message, '[ework:ci-held]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node scripts/release-notes-guard.mjs
+
   # #2170 lane guard: the side-lane decision (#388 passthrough — src/server/
   # side-request.ts + the lane region of src/server/handle.ts, extracted from
   # src/server.ts by #1440) is regression-critical
@@ -848,6 +875,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Lane-guard shell regression
+        run: node scripts/check-lane-guard.mjs
       - name: Side-lane test discipline (#2170)
         run: |
           set -euo pipefail
@@ -857,13 +889,18 @@ jobs:
           # lane region into handle.ts — #2554 review closed that blind spot).
           LANE_DIFF=""
           LANE_SYMBOLS='demotedSide|sideIntent|sideRequestLike|demoteGate|resolveSideLane|SIDE_REQUEST_MAX_TOKENS|isSideRequest|isDshTitleRequest|DSH_TITLE_SYSTEM_PREFIX|stripLeakedBiliTools|side request|side passthrough|sidePassthrough|side-lane'
-          if git diff origin/master...HEAD -- src/server/side-request.ts | grep -qE '^[+-]'; then
+          # Materialize diffs before grep: an early match otherwise closes the
+          # pipe and makes git's SIGPIPE look like no match under pipefail.
+          git diff origin/master...HEAD -- src/server/side-request.ts > "$RUNNER_TEMP/lane-side-request.diff"
+          git diff origin/master...HEAD -- src/server.ts > "$RUNNER_TEMP/lane-server.diff"
+          git diff origin/master...HEAD -- src/server/handle.ts > "$RUNNER_TEMP/lane-handle.diff"
+          if grep -qE '^[+-]' "$RUNNER_TEMP/lane-side-request.diff"; then
             LANE_DIFF="src/server/side-request.ts"
           fi
-          if git diff origin/master...HEAD -- src/server.ts | grep -Eq "^[+-].*($LANE_SYMBOLS)"; then
+          if grep -Eq "^[+-].*($LANE_SYMBOLS)" "$RUNNER_TEMP/lane-server.diff"; then
             LANE_DIFF="${LANE_DIFF:+$LANE_DIFF, }src/server.ts (lane symbols)"
           fi
-          if git diff origin/master...HEAD -- src/server/handle.ts | grep -Eq "^[+-].*($LANE_SYMBOLS)"; then
+          if grep -Eq "^[+-].*($LANE_SYMBOLS)" "$RUNNER_TEMP/lane-handle.diff"; then
             LANE_DIFF="${LANE_DIFF:+$LANE_DIFF, }src/server/handle.ts (lane symbols)"
           fi
           if [[ -z "$LANE_DIFF" ]]; then
@@ -871,7 +908,11 @@ jobs:
             exit 0
           fi
           echo "side-lane logic changed: $LANE_DIFF"
-          if git diff --name-only origin/master...HEAD | grep -Eq "$LANE_SUITE_RE"; then
+          # Write the diff first: `git diff | grep -q` can die with SIGPIPE under
+          # `set -o pipefail` when the change set is large, which made this gate
+          # report a false negative on wide integration branches.
+          git diff --name-only origin/master...HEAD > "$RUNNER_TEMP/lane-changed-files.txt"
+          if grep -Eq "$LANE_SUITE_RE" "$RUNNER_TEMP/lane-changed-files.txt"; then
             echo "✓ side-lane suites updated alongside lane logic"
             exit 0
           fi

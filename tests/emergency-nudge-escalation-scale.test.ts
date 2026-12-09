@@ -58,6 +58,11 @@ function makeSession(): Session {
         persisted: false,
         pendingRetrievals: [],
         stats: {
+            retrieveCalls: 0,
+            retrieveHits: 0,
+            retrieveMisses: 0,
+            storedBytes: 0,
+            storeBytesSaved: 0,
             requests: 0,
             tokensSaved: 0,
             inputTokens: 0,
@@ -67,11 +72,6 @@ function makeSession(): Session {
             lastInputTokens: 0,
             compressCreditTokens: 0,
             contextTokens: 0,
-            retrieveCalls: 0,
-            retrieveHits: 0,
-            retrieveMisses: 0,
-            storedBytes: 0,
-            storeBytesSaved: 0,
             rangeRestores: 0,
         },
     };
@@ -91,8 +91,8 @@ test("emergencyNudgeForConfig and emergencyNudgeArmed honor raised maxContextLim
     const at81 = makeNudge(0.81);
 
     assert.equal(emergencyNudgeForConfig(at74, cfg), false);
-    assert.equal(emergencyNudgeArmed(makeSession(), at74, 1000, 74_000, undefined, 0.85), false);
+    assert.equal(emergencyNudgeArmed(makeSession(), at74, 1000, 74_000, undefined, cfg), false);
 
     assert.equal(emergencyNudgeForConfig(at81, cfg), true);
-    assert.equal(emergencyNudgeArmed(makeSession(), at81, 1000, 81_000, undefined, 0.85), true);
+    assert.equal(emergencyNudgeArmed(makeSession(), at81, 1000, 81_000, undefined, cfg), true);
 });

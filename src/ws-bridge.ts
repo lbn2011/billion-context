@@ -50,6 +50,9 @@ export interface WsBridgeContext {
      *  handshake — probe and turns alike — so a chained bili sees one
      *  consistent processor marker instead of marker-less probes. */
     instanceId?: string;
+    /** The upstream proxy the relay's egress uses for a destination (undefined = direct).
+     *  Codec traffic that egresses outside the relay (the prewarm probe) resolves the same route. */
+    egressProxyFor?: (destinationUrl: string) => string | undefined;
 }
 
 export interface WsBridgeCodec {
@@ -86,12 +89,18 @@ export function installWebSocketBridge(
     dispatch: (req: http.IncomingMessage, res: http.ServerResponse) => Promise<void>,
     log: (level: string, message: string) => void,
     codecs: readonly WsBridgeCodec[],
-    /** #2124: whether a WS-upstream destination's egress leaves through an upstream proxy (its hostname is then resolved remotely by that proxy, not the local resolver). */
-    isEgressProxied?: (destinationUrl: string) => boolean,
+    /** #2124: the upstream proxy a WS-upstream destination's egress leaves through, if any (a proxied hostname is resolved remotely by that proxy, not the local resolver). */
+    egressProxyFor?: (destinationUrl: string) => string | undefined,
     /** #300/#3073: this server's per-instance identity for the x-bili-hop chain stamp (see WsBridgeContext.instanceId). */
     instanceId?: string,
 ): (req: http.IncomingMessage, socket: Duplex, head: Buffer) => boolean {
-    const wss = new WebSocketServer({ noServer: true, maxPayload: limitsReceiveBytes(), perMessageDeflate: false });
+    // #7047: `wss` is re-created lazily by the upgrade handler when it detects
+    // the wss was closed by a ladder re-listen (see `wssDead` below) — the
+    // #2941 post-bind ladder re-listens the SAME server object, and the 'close'
+    // backstop kills the wss (the ws library never reopens a closed
+    // WebSocketServer), so a fresh wss on the next upgrade keeps the lane alive.
+    let wss = new WebSocketServer({ noServer: true, maxPayload: limitsReceiveBytes(), perMessageDeflate: false });
+    let wssDead = false;
     const sessions = new Set<{ session: WsBridgeSession; peer: WebSocket }>();
     const pendingUpgrades = new Set<Duplex>();
     let closing = false;
@@ -115,6 +124,7 @@ export function installWebSocketBridge(
         for (const { session } of sessions) session.shutdown("server-close");
         for (const peer of wss.clients) peer.terminate();
         wss.close();
+        wssDead = true;
     });
     return (source, socket, head) => {
         const admitted = isLoopbackAddress(source.socket.remoteAddress);
@@ -127,6 +137,22 @@ export function installWebSocketBridge(
             return upstream === undefined ? [] : [{ codec: candidate, upstream, conversationId }];
         })[0] : undefined;
         if (!claim) return false;
+        // #7047: the #2941 post-bind ladder closes the bound port and
+        // re-listens the SAME server object. The 'close' backstop has run
+        // (wssDead) and an upgrade can only arrive after that backstop if the
+        // server re-listened ('close' fires only once every connection is
+        // gone; server.listening flips back to true on the re-listen and is
+        // still false while a real shutdown close is in flight) — so the
+        // shutdown latch no longer applies: reset it and re-arm the wss (the
+        // ws library never reopens a closed WebSocketServer; without this
+        // every later upgrade would 503, completeUpgrade: _state > RUNNING).
+        // The 'listening' event can't be used: attemptListen (server.ts)
+        // strips all 'listening' listeners before each listen.
+        if (wssDead && server.listening) {
+            wssDead = false;
+            closing = false;
+            wss = new WebSocketServer({ noServer: true, maxPayload: limitsReceiveBytes(), perMessageDeflate: false });
+        }
         if (closing) { socket.destroy(); return true; }
         const { codec, upstream, conversationId } = claim;
         // HTTP has already handed this socket to the upgrade listener, but it
@@ -143,7 +169,7 @@ export function installWebSocketBridge(
         // side requests are identified by the #1699 persona header instead).
         source.headers["x-bili-ws-lane"] = codec.name;
         void (async () => {
-            const verdict = await checkTunnelDestination(upstream, { selfPort: source.socket.localPort, clientLoopback: true, allowlist: tunnelAllowlistFromEnv(), egressProxied: isEgressProxied?.(upstream) });
+            const verdict = await checkTunnelDestination(upstream, { selfPort: source.socket.localPort, clientLoopback: true, allowlist: tunnelAllowlistFromEnv(), egressProxied: egressProxyFor?.(upstream) !== undefined });
             if (closing || socket.destroyed) return;
             if (!verdict.ok) {
                 socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
@@ -152,7 +178,7 @@ export function installWebSocketBridge(
             wss.handleUpgrade(source, socket, head, peer => {
                 const label = `[${codec.name}] [conn=${++connectionId}] [session=${JSON.stringify(conversationId.slice(0, 128))}]`;
                 const trace: WsBridgeLog = (level, message) => log(level, `${label} ${message}`);
-                const session = codec.createSession({ log: trace, peer, source, upstreamUrl: upstream, dispatch, codec, instanceId });
+                const session = codec.createSession({ log: trace, peer, source, upstreamUrl: upstream, dispatch, codec, instanceId, egressProxyFor });
                 const entry = { session, peer };
                 sessions.add(entry);
                 peer.on("error", () => {});

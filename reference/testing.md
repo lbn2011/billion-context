@@ -10,41 +10,27 @@
 ```bash
 npm run build          # tsup bundle (inlines acp-kernel)
 npm run typecheck      # tsc --noEmit --project tsconfig.json (src + tests)
-npm test               # scripts/test-suite-lock.mjs run → node --import <preloads> --test tests/*.test.ts
+npm test               # suite lock + preload chain over tests/*.test.ts (see Targeted runs)
 ```
 
-## Test-runner preload: storage baseline + dir sandbox
+## Targeted runs (single file / subset) — always with the preload (#5116)
 
-Every suite entry point (`npm test` via `scripts/test-suite-lock.mjs`, CI via
-`scripts/run-ci-tests.mjs`) loads `tests/preload-storage-baseline.mjs` before
-the tests. It does two things:
-
-1. `BILI_STORAGE_UNIFIED ??= "legacy"` — keeps the broad wire/e2e corpus on
-   the legacy storage baseline (the storage family pins and overrides its own
-   modes; see the preload header, #2815).
-2. **Default-dir sandbox** — `XDG_DATA_HOME` / `XDG_STATE_HOME` /
-   `XDG_CACHE_HOME` are pointed at a per-run temp tree (`$TMPDIR/bili-test-dirs-*`)
-   unless already set. A suite that builds a store or server without pinning a
-   directory otherwise resolves through the XDG defaults straight into your
-   REAL `~/.local/{share,state,cache}/billion-context` — envelopes, index.db
-   rows, and state bookkeeping land beside production data (found while
-   triaging #5082: a local run of `tests/anthropic-cache-control.test.ts`
-   wrote `sess-1639-*` rows and `sessions/anthropic/127.0.0.1_*` envelopes
-   into the live sessions dir). Tests that pin their own `XDG_*` are
-   unaffected (`||=` — empty counts as unset, matching the lock script's XDG
-   handling); set the three vars yourself to deliberately run against real
-   machine state. The contract is pinned by `tests/preload-sandbox-dirs.test.ts`.
-
-Targeted runs inherit the same protection when you include the preload in the
-loader chain (recommended form for local single-file runs):
+A bare `node --import tsx --test tests/foo.test.ts` skips the suite preload:
+every path a suite forgets to pin resolves through your REAL $HOME, so test
+sessions land in `~/.local/share/billion-context` (index.db + envelopes),
+state files in `~/.local/state/billion-context`, and the live
+`~/.config/billion-context` gets read. Always use the same preload chain
+`npm test` uses:
 
 ```bash
-node --import ./tests/preload-storage-baseline.mjs --import tsx --test tests/<area>.test.ts
+node --import ./tests/preload-storage-baseline.mjs --import tsx --test tests/<file>.test.ts
 ```
 
-A bare `node --import tsx --test ...` still works (the storage family pins its
-own dirs), but any suite that relies on DEFAULT path resolution will write
-into your real machine state — prefer the preload chain.
+The preload pins `BILI_STORAGE_UNIFIED=legacy` AND sandboxes the four XDG base
+dirs into a per-process temp root (`BILI_TEST_XDG_ROOT`, reported for
+post-mortems): unset/empty values only — an explicitly set XDG var still wins,
+and suites that pin their own mkdtemp homes keep working untouched. Pinned by
+`tests/test-sandbox-env.test.ts`.
 
 ## CI: test schedule (#2816)
 
@@ -142,14 +128,14 @@ mechanics: `tests/e2e/README.md`.
 
 ```bash
 # zero-token preflight (codex binary + dist + upstream reachable)
-E2E_CHECK=1 node --import tsx --test tests/e2e/e2e-codex.test.ts
+E2E_CHECK=1 node --import ./tests/preload-storage-baseline.mjs --import tsx --test tests/e2e/e2e-codex.test.ts
 
 # full run (defaults to local sglang at http://127.0.0.1:8199/v1, zero cost)
 npm run build
-ACP_TEST_E2E=1 node --import tsx --test tests/e2e/e2e-codex.test.ts
+ACP_TEST_E2E=1 node --import ./tests/preload-storage-baseline.mjs --import tsx --test tests/e2e/e2e-codex.test.ts
 
 # + native-compact interception phase
-ACP_TEST_E2E=1 E2E_FORGE=1 node --import tsx --test tests/e2e/e2e-codex.test.ts
+ACP_TEST_E2E=1 E2E_FORGE=1 node --import ./tests/preload-storage-baseline.mjs --import tsx --test tests/e2e/e2e-codex.test.ts
 ```
 
 Rules:
@@ -232,7 +218,7 @@ to the older target + persistent restart banner, no ping-pong across cycles
 
 ```bash
 npm run build
-ACP_TEST_REGISTRY=1 node --import tsx --test \
+ACP_TEST_REGISTRY=1 node --import ./tests/preload-storage-baseline.mjs --import tsx --test \
   tests/e2e/e2e-registry.test.ts tests/e2e/e2e-advisory-rollback.test.ts
 ```
 

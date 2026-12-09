@@ -10,8 +10,9 @@ import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { classifyIp, checkTunnelDestination, tunnelAllowlistFromEnv, parseIpLiteral, normalizeIpLiteral, type ResolveHost } from "../src/tunnel-guard.ts";
+import { classifyIp, checkTunnelDestination, tunnelAllowlistFromEnv, parseIpLiteral, normalizeIpLiteral, createAdmissionResolver, createUnicastPreferringBase, type ResolveHost } from "../src/tunnel-guard.ts";
 import { rmrf } from "./tmp-rm.ts";
+import { isLoopbackHostHeader } from "../src/tunnel-guard.js";
 
 /** #409: the /bili/<absolute-url> tunnel must not reach the proxy's own
  *  management plane, link-local metadata, or (for remote clients) any
@@ -57,6 +58,32 @@ test("classifyIp: range matrix", () => {
     assert.equal(classifyIp("::ffff:a9fe:a9fe"), "linkLocal", "hex-mapped metadata is not public");
     assert.equal(classifyIp("::ffff:a00:1"), "private", "hex-mapped RFC1918 is not public");
     assert.equal(classifyIp("::ffff:808:808"), "public", "hex-mapped public stays public");
+});
+
+test("isLoopbackHostHeader: loopback names yes, rebinding domains no (#6334)", () => {
+    // Loopback names (the legitimate inter-instance probe shape) — with or
+    // without a port, v4 / v6 / localhost.
+    assert.equal(isLoopbackHostHeader("127.0.0.1"), true);
+    assert.equal(isLoopbackHostHeader("127.0.0.1:8787"), true);
+    assert.equal(isLoopbackHostHeader("127.5.5.5:1"), true, "whole 127/8 is loopback");
+    assert.equal(isLoopbackHostHeader("localhost:8787"), true);
+    assert.equal(isLoopbackHostHeader("localhost"), true);
+    assert.equal(isLoopbackHostHeader("[::1]:8787"), true, "bracketed v6 loopback");
+    assert.equal(isLoopbackHostHeader("::1"), true, "bare v6 loopback");
+    assert.equal(isLoopbackHostHeader("127.0.0.1:8787 ".trim()), true, "whitespace tolerated");
+    // The DNS-rebinding signature: a non-loopback name, with or without port.
+    assert.equal(isLoopbackHostHeader("evil.com"), false);
+    assert.equal(isLoopbackHostHeader("evil.com:8787"), false);
+    assert.equal(isLoopbackHostHeader("MYHOST.local:8787"), false, "case-insensitive, non-loopback name");
+    // Non-loopback addresses are not loopback names either.
+    assert.equal(isLoopbackHostHeader("10.0.0.1:8787"), false, "private is not loopback");
+    assert.equal(isLoopbackHostHeader("192.168.1.1"), false);
+    assert.equal(isLoopbackHostHeader("169.254.169.254"), false, "link-local is not loopback");
+    assert.equal(isLoopbackHostHeader("8.8.8.8"), false, "public is not loopback");
+    // Degenerate input never throws.
+    assert.equal(isLoopbackHostHeader(""), false);
+    assert.equal(isLoopbackHostHeader(undefined), false);
+    assert.equal(isLoopbackHostHeader(["127.0.0.1"]), false, "array Host is not a single name");
 });
 
 const localIps = () => new Set(["127.0.0.1", "::1", "192.168.1.5", "127.0.0.2"]);
@@ -312,13 +339,193 @@ test("checkTunnelDestination: unresolvable surfaces the raw resolver code + reme
     assert.match(v.message, /\(EAI_AGAIN\)/, "raw resolver error code is surfaced");
     assert.match(v.message, /local name resolution failed/, "diagnostic hint points at a poisoned/unreachable resolver");
     assert.match(v.message, /upstream proxy/, "hint offers the proxy remediation");
-    assert.match(v.message, /restart the bili proxy process/, "#5224: hint offers the stale-resolver restart remedy");
+    assert.match(v.message, /never resolved no-such-host\.invalid/, "#7747: never-green host → restart remedy withheld (a fresh process would hit the same resolver)");
+    assert.doesNotMatch(v.message, /restart the bili proxy process/, "cold-start must not promise a restart that cannot help");
+});
+
+test("checkTunnelDestination: previously-green host keeps the restart remedy (#5224)", async () => {
+    let green = true;
+    const ok = await checkTunnelDestination("https://wedge.host/v1", {
+        selfPort: 8787, clientLoopback: true, allowlist: [], localIps, resolveBackoffMs: 1,
+        workerFallback: false,
+        resolveHost: async () => { if (green) return ["93.184.216.34"]; throw Object.assign(new Error("EAI_AGAIN"), { code: "EAI_AGAIN" }); },
+    });
+    assert.equal(ok.ok, true, "first resolution is green");
+    green = false;
+    const v = await checkTunnelDestination("https://wedge.host/v1", {
+        selfPort: 8787, clientLoopback: true, allowlist: [], localIps, resolveBackoffMs: 1,
+        workerFallback: false,
+        resolveHost: async () => { throw Object.assign(new Error("EAI_AGAIN"), { code: "EAI_AGAIN" }); },
+    });
+    assert.equal(v.ok, false);
+    assert.equal(v.code, "unresolvable");
+    assert.match(v.message, /restart the bili proxy process/, "#5224: previously-green host → the stale-resolver restart remedy is offered");
 });
 
 test("tunnelAllowlistFromEnv: comma parsing, case normalization, blanks dropped", () => {
     assert.deepEqual(tunnelAllowlistFromEnv({ BILI_TUNNEL_ALLOWED_HOSTS: "127.0.0.1:8199, LANRELAY.EXAMPLE , ,10.0.0.5" }), ["127.0.0.1:8199", "lanrelay.example", "10.0.0.5"]);
     assert.deepEqual(tunnelAllowlistFromEnv({}), []);
     assert.deepEqual(tunnelAllowlistFromEnv({ BILI_TUNNEL_ALLOWED_HOSTS: "  " }), []);
+});
+
+// ---------------------------------------------------------------------------
+// #4973: admission-resolution cache + unicast-first base.
+
+test("admissionResolver: fresh hits skip the base resolver", async () => {
+    let calls = 0;
+    const base: ResolveHost = async () => { calls++; return ["93.184.216.34"]; };
+    let t = 0;
+    const r = createAdmissionResolver(base, { now: () => t });
+    assert.deepEqual(await r.resolve("api.example.com"), ["93.184.216.34"]);
+    assert.equal(calls, 1);
+    for (let i = 0; i < 5; i++) { t += 5_000; await r.resolve("api.example.com"); }
+    assert.equal(calls, 1, "within TTL the base resolver is never called again");
+    const s = r.stats();
+    assert.equal(s.hits, 5);
+    assert.equal(s.misses, 1);
+    assert.equal(s.entries, 1);
+});
+
+test("admissionResolver: expired entries re-resolve, case-insensitive keys", async () => {
+    let calls = 0;
+    const base: ResolveHost = async () => { calls++; return [`93.184.216.${calls}`]; };
+    let t = 0;
+    const r = createAdmissionResolver(base, { ttlMs: 60_000, now: () => t });
+    await r.resolve("H.Example.com");
+    t += 59_999;
+    await r.resolve("h.example.com");
+    assert.equal(calls, 1, "just under TTL (and across case variants) still served from cache");
+    t += 1;
+    assert.deepEqual(await r.resolve("h.example.com"), ["93.184.216.2"], "one tick past TTL re-resolves");
+    assert.equal(calls, 2);
+});
+
+test("admissionResolver: ttlMs=0 disables the cache entirely", async () => {
+    let calls = 0;
+    const base: ResolveHost = async () => { calls++; return ["93.184.216.34"]; };
+    const r = createAdmissionResolver(base, { ttlMs: 0 });
+    await r.resolve("h");
+    await r.resolve("h");
+    assert.equal(calls, 2, "disabled cache passes every call through");
+    const s = r.stats();
+    assert.equal(s.hits, 0);
+    assert.equal(s.staleHits, 0);
+    assert.equal(s.entries, 0);
+    assert.equal(s.misses, 2);
+});
+
+test("admissionResolver: concurrent misses coalesce into one flight", async () => {
+    let calls = 0;
+    const base: ResolveHost = () => new Promise((res) => {
+        calls++;
+        setTimeout(() => res(["93.184.216.34"]), 20);
+    });
+    const r = createAdmissionResolver(base);
+    const results = await Promise.all([r.resolve("h"), r.resolve("H"), r.resolve("h")]);
+    for (const ips of results) assert.equal(ips.length, 1);
+    assert.equal(calls, 1, "three concurrent requests, one live resolution");
+    const s = r.stats();
+    assert.equal(s.coalesced, 2);
+    assert.equal(s.misses, 1);
+});
+
+test("admissionResolver: stale-while-error serves the last good answer, then gives up", async () => {
+    let dead = false;
+    const base: ResolveHost = async () => {
+        if (dead) throw Object.assign(new Error("EAI_AGAIN"), { code: "EAI_AGAIN" });
+        return ["93.184.216.34"];
+    };
+    let t = 0;
+    const r = createAdmissionResolver(base, { ttlMs: 60_000, staleMs: 600_000, now: () => t });
+    await r.resolve("h");
+    t += 61_000;      // past TTL
+    dead = true;      // resolver dies
+    assert.deepEqual(await r.resolve("h"), ["93.184.216.34"], "within the stale window the last success carries");
+    assert.equal(r.stats().staleHits, 1);
+    t += 600_001;     // past the stale window
+    await assert.rejects(r.resolve("h"), /EAI_AGAIN/, "outside the window failures propagate again — no silent pass-through");
+});
+
+test("admissionResolver: empty answers are never cached (#1686 semantics kept)", async () => {
+    let calls = 0;
+    const base: ResolveHost = async () => { calls++; return []; };
+    const r = createAdmissionResolver(base);
+    assert.deepEqual(await r.resolve("empty.example.com"), []);
+    assert.deepEqual(await r.resolve("empty.example.com"), []);
+    assert.equal(calls, 2, "'the name exists but has no addresses' must not be pinned by the cache");
+    assert.equal(r.stats().entries, 0);
+});
+
+test("admissionResolver: LRU cap evicts least-recently-used beyond the bound", async () => {
+    const hits: string[] = [];
+    const base: ResolveHost = async (h) => { hits.push(h); return ["93.184.216.34"]; };
+    let t = 0;
+    const r = createAdmissionResolver(base, { ttlMs: 60_000, maxEntries: 3, now: () => t });
+    for (const h of ["a", "b", "c"]) await r.resolve(h);
+    assert.equal(r.stats().entries, 3);
+    t += 1_000;
+    await r.resolve("a");  // a becomes most recently used
+    await r.resolve("d");  // over cap → evicts b
+    assert.equal(r.stats().entries, 3);
+    t += 2_000;
+    await r.resolve("b");  // b was evicted → live resolve again
+    assert.equal(hits.filter((x) => x === "b").length, 2, "evicted host resolves live again");
+    await r.resolve("a");  // a survived the eviction (the fresh hit above refreshed its recency)
+    assert.equal(hits.filter((x) => x === "a").length, 1, "recently used entry survived eviction — still served from cache");
+});
+
+test("unicast-first base: .local goes c-ares first, others untouched, fallback on miss", async () => {
+    let osCalls = 0;
+    const inner: ResolveHost = async (h) => { osCalls++; return [`${h}.os`]; };
+    let unicastCalls = 0;
+    let answered = 0;
+    const fakeUnicast = async (h: string): Promise<string[]> => {
+        unicastCalls++;
+        if (h === "gw.jd.local") return ["10.1.1.1"];
+        throw Object.assign(new Error("ENOTFOUND"), { code: "ENOTFOUND" });
+    };
+    const resolve = createUnicastPreferringBase(inner, () => { answered++; }, fakeUnicast);
+    assert.deepEqual(await resolve("gw.jd.local"), ["10.1.1.1"]);
+    assert.equal(osCalls, 0, "unicast answer means the OS resolver is never consulted");
+    assert.equal(answered, 1);
+    assert.deepEqual(await resolve("plain.example.com"), ["plain.example.com.os"]);
+    assert.equal(unicastCalls, 1, "non-.local names skip the unicast fast path");
+    assert.deepEqual(await resolve("mdns-only.local"), ["mdns-only.local.os"]);
+    assert.equal(osCalls, 2, "no unicast answer falls back to the system resolver (mDNS still reachable there)");
+    assert.equal(answered, 1, "fallback is not counted as a unicast answer");
+});
+
+test("regression: hot cache passes while the resolver is dead — the #4973 502 cluster cannot recur", async () => {
+    let dead = false;
+    const base: ResolveHost = async () => {
+        if (dead) throw Object.assign(new Error("ETIMEDOUT"), { code: "ETIMEDOUT" });
+        return ["93.184.216.34"];
+    };
+    let t = 0;
+    const admission = createAdmissionResolver(base, { now: () => t });
+    const ctx = { selfPort: 8787, clientLoopback: false, allowlist: [], localIps, resolveHost: admission.resolve, resolveBackoffMs: 1 };
+    const warm = await checkTunnelDestination("https://gw.example.com/v1", ctx);
+    assert.equal(warm.ok, true);
+    dead = true;                       // resolver outage begins
+    for (let i = 1; i <= 10; i++) {
+        t += 60_000;                   // walk through ten TTL expirations
+        const v = await checkTunnelDestination("https://gw.example.com/v1", ctx);
+        assert.equal(v.ok, true, `request ${i}: the stale answer must carry through the outage`);
+    }
+    assert.ok(admission.stats().staleHits >= 1, "at least one request rode the stale window");
+});
+
+test("regression: cold-cache resolution failure still denies — no silent pass-through", async () => {
+    const dead: ResolveHost = async () => { throw Object.assign(new Error("EAI_AGAIN"), { code: "EAI_AGAIN" }); };
+    const admission = createAdmissionResolver(dead);
+    const v = await checkTunnelDestination("https://never-seen.example.com/v1", {
+        selfPort: 8787, clientLoopback: false, allowlist: [], localIps,
+        resolveHost: admission.resolve, resolveBackoffMs: 1,
+    });
+    assert.equal(v.ok, false);
+    assert.equal(v.code, "unresolvable");
+    assert.match(v.message, /EAI_AGAIN/);
+    assert.equal(admission.stats().staleHits, 0, "nothing was ever cached, so nothing can be served stale");
 });
 
 // ---------------------------------------------------------------------------
@@ -504,6 +711,16 @@ test("integration: unresolvable /bili/ destination answers 502 transport-class, 
         const r = await get(selfPort, "/bili/http://no-such-host.invalid/v1/chat/completions");
         assert.equal(r.status, 502, `resolution failure must be transport-class (got ${r.status}: ${r.body})`);
         assert.match(r.body, /"detail":"unresolvable"/);
+        // #4973: the admission-resolution counters are part of the health
+        // contract — an operator must be able to tell cache-serving from a
+        // genuinely dead resolver on the spot.
+        const health = await get(selfPort, "/__bili/health");
+        assert.equal(health.status, 200);
+        const hj = JSON.parse(health.body) as { dnsResolve?: Record<string, unknown> };
+        assert.ok(hj.dnsResolve && typeof hj.dnsResolve === "object", "health exposes dnsResolve");
+        for (const k of ["hits", "misses", "staleHits", "coalesced", "unicast", "entries"]) {
+            assert.equal(typeof hj.dnsResolve[k], "number", `health exposes dnsResolve.${k}`);
+        }
     } finally {
         process.env.BILI_CONFIG_FILE = prevConfig;
         proxy.closeAllConnections?.();

@@ -7,7 +7,8 @@ import { log as loggerLog } from "./logger.js";
 import { maskHostInText, maskHostPortForDisplay, maskUrlForLog, maskIpsInText, maskUrlsInText, redactSecretsInText } from "./log-mask.js";
 import { autoSelectFamilyAttemptTimeoutMs, upstreamTimeoutMs } from "./fetch-util.js";
 import { classifyUpstreamFailure, hintWithSkippedProxy, isTlsTrustCode, redactProxyUrl, tlsTrustRemediation, type SkippedProxyInfo, type UpstreamFailureDetail } from "./upstream-fail.js";
-import { upstreamCaIdentity, upstreamExtraCa } from "./upstream-ca.js";
+import { presentedCertOf } from "./upstream-cert-probe.js";
+import { extraCaConfigured, upstreamCaIdentity, upstreamExtraCa } from "./upstream-ca.js";
 import { proxyKeepAliveMaxMs as knobProxyKeepAliveMaxMs } from "./knobs.js";
 
 type ParsedHttpProxy = {
@@ -45,6 +46,10 @@ export type UpstreamProxyDecision = {
      *  WOULD have picked a proxy for this host. Diagnostic-only — never read
      *  by egress decisions, only by failure renderers (log/502/alert). */
     skippedProxy?: SkippedProxyInfo;
+    /** #8230: the provider route key (longest URL-prefix match) that won when
+     *  source is "provider"/"provider-direct". Diagnostic-only — failure
+     *  renderers name WHICH config entry picked the proxy. */
+    routeKey?: string;
 };
 
 type WindowsSystemProxy = {
@@ -295,10 +300,10 @@ export function resolveProxyDecision(
     if (bestKey) {
         const routeProxy = routes[bestKey].proxy;
         if (routeProxy !== undefined) {
-            if (!routeProxy.trim()) return { source: "provider-direct" };
+            if (!routeProxy.trim()) return { source: "provider-direct", routeKey: bestKey };
             const parsed = parseHttpProxy(routeProxy, fallback.biliPort);
             if (!parsed) throw new Error(`invalid per-URL upstream proxy for ${bestKey}: ${redactProxyUrl(routeProxy)}`);
-            return { proxy: parsed.url, source: "provider" };
+            return { proxy: parsed.url, source: "provider", routeKey: bestKey };
         }
     }
     if (globalProxy === "" && fallback.explicitDirect) {
@@ -354,6 +359,42 @@ export function resolveProxy(
     fallback: ProxyFallbackOptions = {},
 ): string | undefined {
     return resolveProxyDecision(routes, globalProxy, upstreamUrl, fallback).proxy;
+}
+
+type EgressSummary = {
+    /** "proxied" when the request path would route through an upstream proxy, "direct" otherwise. */
+    mode: "direct" | "proxied";
+    /** The proxy address with credentials masked (redactProxyUrl) when proxied; null when direct. */
+    proxy: string | null;
+    /** Where the decision came from (global source name / "provider" / env var name / "windows-system" / "direct" / …). */
+    source: string;
+    /** The upstream this decision applies to. */
+    upstream: string;
+};
+
+/** #7750: the effective egress path for a model upstream — the SAME decision
+ *  the request path makes (resolveProxyDecision), summarized for the display
+ *  surfaces (/__bili/status + the startup log) so "am I already on the
+ *  upstream proxy?" is answerable at a glance. Purely diagnostic: never read
+ *  by egress decisions. Proxy credentials are masked. A decision error
+ *  degrades to a direct/null summary rather than failing the surface. */
+export function egressSummary(
+    routes: ProviderRoutes,
+    globalProxy: string | undefined,
+    upstream: string | undefined,
+    fallback: ProxyFallbackOptions = {},
+): EgressSummary {
+    try {
+        const decision = resolveProxyDecision(routes, globalProxy, upstream, fallback);
+        return {
+            mode: decision.proxy !== undefined ? "proxied" : "direct",
+            proxy: decision.proxy !== undefined ? (redactProxyUrl(decision.proxy) ?? null) : null,
+            source: decision.source,
+            upstream: upstream ?? "",
+        };
+    } catch {
+        return { mode: "direct", proxy: null, source: "error", upstream: upstream ?? "" };
+    }
 }
 
 /** Keep-alive reuse ceiling for PROXIED dispatchers (#1263): common proxies
@@ -625,6 +666,31 @@ function errorChain(error: unknown): Array<Record<string, unknown>> {
     return chain;
 }
 
+// #4403 P0-1: enterprise-interception signals available IN-PROCESS. A trust-code
+// TLS failure is ambiguous between "scanner/corporate MITM re-signed it" and
+// "hijacked DNS presented a forged cert"; these are the two in-process facts
+// that tilt toward the former — a proxy in the path sitting on loopback/private
+// space (corporate inspection proxies live there) or extra CA material already
+// configured (the user is already on the trust-the-vendor-root path). When
+// neither holds, the remediation must say "verify DNS first", not "install it".
+export function tlsEnterpriseSignal(proxyUrl: string | undefined): boolean {
+    if (extraCaConfigured()) return true;
+    if (!proxyUrl) return false;
+    try {
+        return isLocalProxyTarget(new URL(proxyUrl).hostname);
+    } catch {
+        return false;
+    }
+}
+
+function isLocalProxyTarget(host: string): boolean {
+    if (host === "localhost" || host === "127.0.0.1" || host === "::1") return true;
+    if (/^10\./.test(host) || /^192\.168\./.test(host) || /^169\.254\./.test(host)) return true;
+    if (/^172\.(1[6-9]|2\d|3[01])\./.test(host)) return true;
+    if (/^f[cd][0-9a-f]{2}:?/i.test(host) || /^fe80:/i.test(host)) return true;
+    return false;
+}
+
 interface UpstreamFailureParts {
     /** Formatted one-line failure string (log line / 502 `detail` / circuit banner). */
     message: string;
@@ -632,9 +698,12 @@ interface UpstreamFailureParts {
     detail: UpstreamFailureDetail;
 }
 
-export function describeUpstreamFailure(error: unknown, url: string, proxyUrl?: string, skipped?: SkippedProxyInfo): UpstreamFailureParts {
+export function describeUpstreamFailure(error: unknown, url: string, proxyUrl?: string, skipped?: SkippedProxyInfo, proxySource?: string, proxyRouteKey?: string): UpstreamFailureParts {
     const chain = errorChain(error);
-    const kind = classifyUpstreamFailure(error, { viaProxy: proxyUrl !== undefined });
+    // #5598: the caller's external (client-disconnect) signal state decides the
+    // attribution — without it an AbortError is billed to the upstream's idle
+    // budget ("check upstream health") when the user simply hit stop.
+    const kind = classifyUpstreamFailure(error, { viaProxy: proxyUrl !== undefined, externalAborted });
     const fields = ["code", "errno", "syscall", "address", "port"];
     const parts: string[] = [`kind=${kind}`];
     // Error text from undici/OS layers embeds the endpoint identity
@@ -670,27 +739,49 @@ export function describeUpstreamFailure(error: unknown, url: string, proxyUrl?: 
     }
     parts.push(`url=${maskUrlForLog(url)}`);
     parts.push(`proxy=${redactProxyUrl(proxyUrl) ?? "direct"}`);
+    // #8230: name the winning config tier + provider route so a stale explicit
+    // per-provider proxy is actionable in the client-facing error without
+    // reading the server log. Diagnostic text only — egress never reads it.
+    if (proxySource !== undefined) parts.push(`source=${proxySource}`);
+    if (proxyRouteKey !== undefined) parts.push(`route=${proxyRouteKey}`);
     let hint = hintWithSkippedProxy(kind, skipped);
-    // #3776: only TRUST-code TLS failures (interception/MITM) get the detailed
-    // remediation naming security-software HTTPS scanning — a plain protocol
-    // break (EPROTO) does not. Flows to log line, 502 body, circuit banner.
-    if (kind === "tls" && chain.some((entry) => isTlsTrustCode(entry.code))) {
-        hint = `${hint}; ${tlsTrustRemediation()}`;
+    // #3776/#4403: only TRUST-code TLS failures (interception/MITM) get the
+    // detailed remediation — a plain protocol break (EPROTO) does not. The text
+    // is branch-selected on the fired code + probe-captured cert + enterprise
+    // signal so it never leads with "install the presented CA" under hijacking.
+    // Flows to log line, 502 body, circuit banner.
+    const trustCodeEntry = kind === "tls" ? chain.find((entry) => isTlsTrustCode(entry.code)) : undefined;
+    const cert = trustCodeEntry !== undefined ? presentedCertOf(url) : undefined;
+    if (trustCodeEntry !== undefined) {
+        const trustCode = String(trustCodeEntry.code);
+        let hostname: string | undefined;
+        try { hostname = new URL(url).hostname; } catch { /* not a URL — nothing to cross-check */ }
+        hint = `${hint}; ${tlsTrustRemediation({ code: trustCode, hostname, enterpriseSignal: tlsEnterpriseSignal(proxyUrl), ...(cert ? { cert } : {}) })}`;
+        // #4403 P0-2: forensic certificate fields ride the free-text line AND
+        // the structured 502 slice — the operator can tell "enterprise scanner"
+        // from "link injection" in the log without reaching for openssl s_client.
+        if (cert) {
+            if (cert.remoteAddress !== undefined) parts.push(`probeRemote=${maskHostIn(cert.remoteAddress)}`);
+            if (cert.subject !== undefined) parts.push(`certSubject="${maskHostIn(cert.subject)}"`);
+            if (cert.issuer !== undefined) parts.push(`certIssuer="${maskHostIn(cert.issuer)}"`);
+            if (cert.san !== undefined) parts.push(`certSan=[${maskHostIn(cert.san.join(", "))}]`);
+            if (cert.fingerprint256 !== undefined) parts.push(`certFp256=${cert.fingerprint256}`);
+        }
     }
     parts.push(`hint=${hint}`);
-    return { message: parts.join(" "), detail: { kind, ...(codeValue !== undefined ? { code: String(codeValue) } : {}), ...(targetHostPort !== "" ? { host: maskHostPortForDisplay(targetHostPort) } : {}), hint } };
+    return { message: parts.join(" "), detail: { kind, ...(codeValue !== undefined ? { code: String(codeValue) } : {}), ...(targetHostPort !== "" ? { host: maskHostPortForDisplay(targetHostPort) } : {}), ...(proxySource !== undefined ? { proxySource } : {}), ...(proxyRouteKey !== undefined ? { proxyRouteKey } : {}), hint } };
 }
 
-export function formatUpstreamError(error: unknown, url: string, proxyUrl?: string, skipped?: SkippedProxyInfo): string {
-    return describeUpstreamFailure(error, url, proxyUrl, skipped).message;
+export function formatUpstreamError(error: unknown, url: string, proxyUrl?: string, skipped?: SkippedProxyInfo, proxySource?: string, proxyRouteKey?: string): string {
+    return describeUpstreamFailure(error, url, proxyUrl, skipped, proxySource, proxyRouteKey).message;
 }
 
-export function recordUpstreamConnection(url: string, proxyUrl: string | undefined, error?: unknown, skipped?: SkippedProxyInfo): void {
+export function recordUpstreamConnection(url: string, proxyUrl: string | undefined, error?: unknown, skipped?: SkippedProxyInfo, externalAborted?: boolean): void {
     lastConnection = {
         url,
         proxy: redactProxyUrl(proxyUrl),
         connected: error === undefined,
-        ...(error === undefined ? {} : { error: formatUpstreamError(error, url, proxyUrl, skipped) }),
+        ...(error === undefined ? {} : { error: formatUpstreamError(error, url, proxyUrl, skipped, externalAborted) }),
         checkedAt: new Date().toISOString(),
     };
 }

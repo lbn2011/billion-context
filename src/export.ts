@@ -262,8 +262,19 @@ function blockSummariesSection(s: Session, includeOriginals: boolean, priorDoc: 
     return lines.join("\n");
 }
 
-function matchSession(sessions: Session[], selector: string): Session[] {
-    return matchSessionKernel(sessions, selector, (s) => s.meta.label);
+/** Canonical selector resolution shared by the summary-row leg and the legacy
+ *  walk leg (#5062): one definition keeps both legs' error surfaces
+ *  byte-identical (no-match message, ambiguous-prefix message). */
+function selectSession<T extends { id: string }>(candidates: T[], selector: string, labelOf: (c: T) => string | undefined): T {
+    const matches = matchSessionKernel(candidates, selector, labelOf);
+    if (matches.length === 0) {
+        throw new Error(`no session matches "${selector}" (run "bili export" to list sessions)`);
+    }
+    if (matches.length > 1) {
+        const ids = matches.map((m) => m.id).join(", ");
+        throw new Error(`selector "${selector}" matches ${matches.length} sessions (${ids}); use the full session id`);
+    }
+    return matches[0]!;
 }
 
 function safeJson(raw: string | null | undefined): unknown {
@@ -425,6 +436,15 @@ export function renderSessionJsonlFromSession(s: Session, full: boolean, content
     return `${lines.join("\n")}\n`;
 }
 
+const EMPTY_STORE_MESSAGE = "No persisted sessions found. Sessions are written under the sessions directory once the proxy has served a request (compression state, compressed originals, and a bounded folded-view snapshot of the recent conversation).";
+
+function renderSessionListing(list: SessionSummary[]): string {
+    const rows = list.map((s) =>
+        `${s.id}${s.label ? `  label=${s.label}` : ""}${s.protocol ? `  [${s.protocol}]` : ""}  blocks=${s.blocks}${s.contextTokens ? `  ctx~${s.contextTokens}` : ""}  ${s.title ?? ""}`
+    );
+    return ["Persisted sessions:", "", ...rows.map((r) => `  ${r}`), "", "Usage: bili export <session-id|label> [--output handoff.md] [--full]"].join("\n");
+}
+
 async function renderSelectedSessionJsonl(store: SessionStore, session: Session, full: boolean): Promise<string> {
     // Backend-aware open (#3388 step 2): storage.backend="mysql" + a DSN
     // exports straight from MySQL; everything else (and every fallback)
@@ -500,31 +520,36 @@ async function renderSelectedSessionJsonl(store: SessionStore, session: Session,
     return renderSessionJsonlFromSession(session, full, store.loadContentStore(session));
 }
 
+/** #5062 (found while analyzing #5026): resolve a selector without decoding
+ *  every session. Unified summary rows select one id to hydrate; unavailable
+ *  or empty rows and a winner that will not hydrate retain the legacy scan. */
+async function resolveSingleSession(store: SessionStore, selector: string): Promise<Session | "empty"> {
+    const sums = store.unifiedSessionSummaries();
+    if (sums && sums.length > 0) {
+        const cands = sums.map((r) => ({ id: r.sessionId, label: r.label, protocol: r.protocol, origin: r.origin }));
+        const hit = selectSession(cands, selector, (c) => c.label);
+        const loaded = store.loadSync(hit.id, { protocol: hit.protocol, upstreamOrigin: hit.origin });
+        if (loaded) return loaded;
+        process.stderr.write(`[export] unified row for ${hit.id} did not hydrate — falling back to a full scan\n`);
+    }
+    const all = [...(await store.loadAll()).values()];
+    if (all.length === 0) return "empty";
+    return selectSession(all, selector, (s) => s.meta.label);
+}
+
 export async function exportSession(selector: string | undefined, opts: ExportOptions = {}): Promise<string> {
     const store = new SessionStore({ dir: opts.dir, enabled: true });
     try {
-    const all = [...(await store.loadAll()).values()];
-    if (all.length === 0) {
-        return "No persisted sessions found. Sessions are written under the sessions directory once the proxy has served a request (compression state, compressed originals, and a bounded folded-view snapshot of the recent conversation).";
-    }
     if (!selector) {
         const list = await listSessions(opts);
-        const rows = list.map((s) =>
-            `${s.id}${s.label ? `  label=${s.label}` : ""}${s.protocol ? `  [${s.protocol}]` : ""}  blocks=${s.blocks}${s.contextTokens ? `  ctx~${s.contextTokens}` : ""}  ${s.title ?? ""}`
-        );
-        return ["Persisted sessions:", "", ...rows.map((r) => `  ${r}`), "", "Usage: bili export <session-id|label> [--output handoff.md] [--full]"].join("\n");
+        if (list.length === 0) return EMPTY_STORE_MESSAGE;
+        return renderSessionListing(list);
     }
-    const matches = matchSession(all, selector);
-    if (matches.length === 0) {
-        throw new Error(`no session matches "${selector}" (run "bili export" to list sessions)`);
-    }
-    if (matches.length > 1) {
-        const ids = matches.map((s) => s.id).join(", ");
-        throw new Error(`selector "${selector}" matches ${matches.length} sessions (${ids}); use the full session id`);
-    }
+    const target = await resolveSingleSession(store, selector);
+    if (target === "empty") return EMPTY_STORE_MESSAGE;
     const content = opts.jsonl
-        ? await renderSelectedSessionJsonl(store, matches[0]!, opts.full ?? false)
-        : renderHandoff(matches[0]!, opts.full ?? false);
+        ? await renderSelectedSessionJsonl(store, target, opts.full ?? false)
+        : renderHandoff(target, opts.full ?? false);
     if (opts.output) {
         mkdirSync(path.dirname(path.resolve(opts.output)), { recursive: true });
         writeFileSync(opts.output, content, "utf8");

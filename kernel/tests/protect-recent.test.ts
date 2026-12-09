@@ -354,35 +354,49 @@ test("warnings accumulate across multiple ranges in one batch", () => {
   const state = seededState(messages);
   const cfg = config({ preserveRecentMessages: 3 });
 
-  // Two ranges: the second now ends inside the recent zone, which under the
-  // #3939 all-or-nothing contract would reject the whole batch (a fully-
-  // protected range is a fatal apply error, pinned in issue3939-fold-boundary-
-  // pins.test.ts), so it instead OVERLAPS the first range's span — overlap
-  // warn+skip keeps the batch valid while still exercising multi-range
-  // warning accumulation.
-  const result = core.applyCompression({
+  // Pre-fold the head so one batch range is already consumed (skip-with-
+  // warning) while the other stays live and gets clipped by the recent zone
+  // (exclusion warning): two distinct per-range warnings in one valid batch.
+  // Overlapping ranges can no longer play this role — since #5541 an overlap
+  // rejects the whole batch atomically (pinned in regression-bugfixes.test.ts).
+  const setup = core.applyCompression({
     ranges: [
       {
-        startRef: "m00004",
-        endRef: "m00009",
-        summary: "first partial range summary",
-        topic: "a",
-      },
-      {
-        startRef: "m00008",
-        endRef: "m00010",
-        summary: "second range overlaps the first",
-        topic: "b",
+        startRef: "m00001",
+        endRef: "m00003",
+        summary: "head fold",
+        topic: "h",
       },
     ],
     messages,
     state,
     config: cfg,
   });
+  assert.equal(setup.result.blocksCreated, 1, "setup fold lands");
+
+  const result = core.applyCompression({
+    ranges: [
+      {
+        startRef: "m00001",
+        endRef: "m00003",
+        summary: "already folded head",
+        topic: "h2",
+      },
+      {
+        startRef: "m00004",
+        endRef: "m00009",
+        summary: "live range clipped by the recent zone",
+        topic: "a",
+      },
+    ],
+    messages,
+    state: setup.state,
+    config: cfg,
+  });
 
   assert.ok(
     result.result.blocksCreated >= 1,
-    "at least the unprotected head compresses",
+    "the live range still compresses",
   );
   assert.ok(result.result.warnings.length >= 2, "warnings surfaced");
 });
@@ -390,7 +404,7 @@ test("warnings accumulate across multiple ranges in one batch", () => {
 // --- neverPreserveRecentTools is configurable (billion-context#1277) ---
 
 test("isNeverPreserveRecent defaults to the built-in list when patterns is omitted", () => {
-  for (const name of ["decompress", "search_context", "read", "bash"]) {
+  for (const name of ["decompress", "search_context", "read", "read_file", "bash"]) {
     assert.equal(
       isNeverPreserveRecent(toolResult("x", name, "body")),
       true,
@@ -406,6 +420,34 @@ test("isNeverPreserveRecent defaults to the built-in list when patterns is omitt
     isNeverPreserveRecent(msg("z", "plain text")),
     false,
     "non-tool messages never excluded",
+  );
+});
+
+test("read_file is excluded from the recent zone by default (#7726)", async () => {
+  // Regression: Hermes names its file-read tool `read_file`, not `read`.
+  // Before the fix, a ~10 KB read_file result stayed in `visible` and ate
+  // the 5000-token budget, pinning the protected zone back over older
+  // ranges on every turn → compress was a permanent no-op.
+  const { computeProtectedRefs } = await import("../src/recommend.js");
+  const fileBody = "x".repeat(10000); // ~2500 tokens
+  const messages: CoreMessage[] = [
+    msg("a", "old alpha", "user"),
+    msg("b", "old beta", "assistant"),
+    toolResult("c", "read_file", fileBody),
+    msg("d", "newer user intent", "user"),
+    msg("e", "newer assistant reply", "assistant"),
+    msg("f", "latest user intent", "user"),
+  ];
+  const state = seededState(messages);
+  const refs = computeProtectedRefs(
+    messages,
+    state,
+    config({ preserveRecentTokens: 5000 }),
+  );
+  // The read_file result (m00003) must NOT be in the protected zone.
+  assert.ok(
+    !refs.has("m00003"),
+    "read_file result is excluded from the protected zone by default",
   );
 });
 

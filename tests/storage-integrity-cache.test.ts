@@ -19,7 +19,8 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, existsSync, readFileSync, statSync, writeFileSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { spawn } from "node:child_process";
+import { Worker } from "node:worker_threads";
+import { ChildProcess, spawn } from "node:child_process";
 import { UnifiedStore, StorageIntegrityError } from "../src/storage/store.js";
 import { setLogCapture } from "../src/logger.ts";
 import {
@@ -29,6 +30,10 @@ import {
     integrityCheckRunsForTests,
     setIntegritySyncThresholdForTests,
     backgroundIntegrityInflightForTests,
+    scheduleBackgroundIntegrityCheck,
+    unrefIntegrityWorkers,
+    integrityWorkerForTests,
+    integrityCheckPidForTests,
 } from "../src/storage/integrity-check.js";
 import { DatabaseSync } from "node:sqlite";
 
@@ -224,6 +229,43 @@ test("a damaged verdict cache cannot prevent a healthy store from reopening", ()
         }
         assert.equal(readIntegrityCache(dbPath)?.ok, true);
     } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("shutdown unrefs in-flight background quick_check handles so exit is not held hostage (#6987)", async () => {
+    resetIntegrityCheckStateForTests();
+    const dir = tmpDir();
+    // Observe the real Bun Worker or Node child before schedule can unref it.
+    const origWorkerUnref = Worker.prototype.unref;
+    const origChildUnref = ChildProcess.prototype.unref;
+    const unrefed = new Set<Worker | ChildProcess>();
+    Worker.prototype.unref = function (this: Worker) {
+        unrefed.add(this);
+        return origWorkerUnref.call(this);
+    };
+    ChildProcess.prototype.unref = function (this: ChildProcess) {
+        unrefed.add(this);
+        return origChildUnref.call(this);
+    };
+    try {
+        const dbPath = join(dir, "index.db");
+        const seed = UnifiedStore.open(dbPath);
+        seed.close();
+        scheduleBackgroundIntegrityCheck(dbPath);
+        const handle = integrityWorkerForTests(dbPath);
+        const pid = integrityCheckPidForTests(dbPath);
+        assert.ok(handle, "a scheduled background check has an in-flight handle");
+        const wasUnrefed = (): boolean => [...unrefed].some((active) => active === handle
+            || (typeof pid === "number" && active instanceof ChildProcess && active.pid === pid));
+        // Completion cannot run in this event-loop turn: observe shutdown itself.
+        assert.ok(!wasUnrefed(), "the freshly scheduled check is still ref'd");
+        unrefIntegrityWorkers();
+        assert.ok(wasUnrefed(), "shutdown unrefs the in-flight check");
+        assert.ok(await waitFor(() => !backgroundIntegrityInflightForTests(dbPath), 5000), "the check completes before fixture cleanup");
+    } finally {
+        Worker.prototype.unref = origWorkerUnref;
+        ChildProcess.prototype.unref = origChildUnref;
         rmSync(dir, { recursive: true, force: true });
     }
 });

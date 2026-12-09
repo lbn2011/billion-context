@@ -5,6 +5,8 @@
 // source of truth), (3) forwards tool executes, (4) reads status. Same
 // package as the proxy ⇒ same version ⇒ no kernel-skew bug class.
 
+import { readFileSync } from "node:fs";
+import { configFile } from "../paths.js";
 import { envMillis } from "./native-bootstrap.js";
 import { parseBlocksCreated, parseToolOutcome, partialOutcomeNote } from "../proxy-tool-result.js";
 import type { ToolOutcomeKind } from "../proxy-tool-result.js";
@@ -105,6 +107,26 @@ export function nonHttpProvidersFromEnv(env: NodeJS.ProcessEnv = process.env): S
     return out;
 }
 
+/** pi-claude-code's provider id. Its models carry baseUrl `process://claude-code`:
+ *  each turn runs Claude Code, whose loopback turn relay forwards the Messages
+ *  request upstream with node:https — outside the fetch intercept. */
+const PI_CLAUDE_CODE_PROVIDER = "claude-code";
+
+/** True iff pi-claude-code's turn relay is pointed at THIS proxy: its upstream
+ *  override (PI_CLAUDE_CODE_UPSTREAM_URL) is a /bili/ lane on `proxyBase`'s
+ *  origin. Then the bridge's traffic provably reaches bili, so the provider is
+ *  opted in without BILI_NON_HTTP_PROVIDERS. Like that opt-in, this only widens
+ *  the candidate set: carriage evidence still decides compaction ownership. */
+function piClaudeCodeRoutedTo(proxyBase: string, env: NodeJS.ProcessEnv = process.env): boolean {
+    const upstream = proxyBaseFromUrl(env.PI_CLAUDE_CODE_UPSTREAM_URL?.trim());
+    if (upstream === undefined) return false;
+    try {
+        return new URL(upstream).origin === new URL(proxyBase).origin;
+    } catch {
+        return false;
+    }
+}
+
 /** True iff requests to baseUrl will be SEEN by the bili proxy (and thus its
  *  stamped prompt_cache_key consumed + stripped): a /bili/-wrapped URL, the
  *  BILLION_CONTEXT_PROXY origin itself, or a host on the exported MITM
@@ -133,13 +155,16 @@ export function destinationRoutedThroughProxy(baseUrl: string | undefined): bool
     return false;
 }
 
-async function fetchJson(url: string, init: RequestInit | undefined, timeoutMs: number, externalSignal?: AbortSignal): Promise<{ ok: boolean; status: number; json: unknown }> {
+async function fetchJson(url: string, init: RequestInit | undefined, timeoutMs: number, externalSignal?: AbortSignal, timeoutLabel?: string): Promise<{ ok: boolean; status: number; json: unknown }> {
     const ac = new AbortController();
     // An already-aborted external signal never fires its "abort" event, so
     // forward the state directly — otherwise only the timeout could stop
     // the request, turning an instant cancel into a timeout wait.
     if (externalSignal?.aborted) ac.abort();
-    const timer = setTimeout(() => ac.abort(), timeoutMs);
+    // #2524: timeoutMs <= 0 = no hard cap (explicitly disabled); the external
+    // signal remains the only abort source, and clearTimeout(undefined) below
+    // is a safe no-op.
+    const timer = timeoutMs > 0 ? setTimeout(() => ac.abort(), timeoutMs) : undefined;
     const onExternalAbort = () => ac.abort();
     externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
     try {
@@ -147,7 +172,7 @@ async function fetchJson(url: string, init: RequestInit | undefined, timeoutMs: 
         try {
             res = await fetch(url, { ...init, signal: ac.signal });
         } catch (err) {
-            if (ac.signal.aborted && !externalSignal?.aborted) throw new Error(`timeout after ${timeoutMs}ms: ${url}`);
+            if (ac.signal.aborted && !externalSignal?.aborted) throw new Error(`timeout after ${timeoutMs}ms${timeoutLabel ? ` (${timeoutLabel})` : ""}: ${url}`);
             throw err;
         }
         const text = await res.text();
@@ -186,10 +211,12 @@ export function effectiveToolTimeoutMs(proxyBase: string, tool: string): number 
     return Math.max(TOOL_TIMEOUT_MS, advertised + TOOL_TIMEOUT_OVERHEAD_MARGIN_MS);
 }
 
-export async function fetchManifest(proxyBase: string, format: "anthropic" | "openai" = "anthropic"): Promise<ManifestTool[]> {
+export async function fetchManifest(proxyBase: string, format: "anthropic" | "openai" = "anthropic", onHeaders?: (headers: Record<string, unknown>) => void): Promise<ManifestTool[]> {
     const { ok, status, json } = await fetchJson(`${proxyBase}/__bili/plugin/manifest`, undefined, MANIFEST_TIMEOUT_MS);
     if (!ok || !json || typeof json !== "object") throw new Error(`manifest fetch failed: ${status}`);
     recordManifestToolDuration(proxyBase, json);
+    const headers = (json as { headers?: Record<string, unknown> }).headers;
+    if (headers && typeof headers === "object") onHeaders?.(headers);
     if (format === "openai") {
         // The proxy serves OpenAI entries NESTED — {type:"function",
         // function:{name,description,parameters}} — mirroring the wire injector
@@ -225,6 +252,25 @@ export async function reportCompactionBoundary(proxyBase: string, conversationId
     }, COMPACT_TIMEOUT_MS);
 }
 
+// The fold before a host compaction runs summarization rounds upstream; the
+// host shows its own compaction indicator meanwhile and can abort it.
+const PRE_COMPACT_FOLD_TIMEOUT_MS = 300_000;
+
+/** #6199: ask the proxy to fold the conversation now, before the host's own
+ *  auto-compaction is cancelled (pi session_before_compact). Resolves the
+ *  proxy's answer when it said ok, undefined otherwise; throws on timeout,
+ *  abort or a network error. Callers fail open: the cancel goes ahead. */
+async function requestPreCompactFold(proxyBase: string, conversationId: string, signal?: AbortSignal): Promise<{ folded?: boolean; skipped?: string } | undefined> {
+    const { ok, json } = await fetchJson(`${proxyBase}/__bili/plugin/compress`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ conversationId }),
+    }, PRE_COMPACT_FOLD_TIMEOUT_MS, signal);
+    if (!ok || !json || typeof json !== "object" || (json as { ok?: unknown }).ok !== true) return undefined;
+    const answer = json as { folded?: unknown; skipped?: unknown };
+    return { ...(typeof answer.folded === "boolean" ? { folded: answer.folded } : {}), ...(typeof answer.skipped === "string" ? { skipped: answer.skipped } : {}) };
+}
+
 /** Identity register (#162/#1333/#1362): tell the proxy which conversation
  *  this host session is (identity: true), optionally declaring the
  *  conversation it was derived from (parentConversationId). The proxy binds
@@ -236,7 +282,7 @@ export async function postIdentityRegister(proxyBase: string, conversationId: st
     const res = await fetch(`${proxyBase}/__bili/plugin/register`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ conversationId, agent, identity: true, ...(parentConversationId ? { parentConversationId } : {}) }),
+        body: JSON.stringify({ conversationId, agent, identity: true, ...(parentConversationId ? { parentConversationId } : {}), cwd: process.cwd() }),
         signal: AbortSignal.timeout(COMPACT_TIMEOUT_MS),
     });
     if (!res.ok) throw new Error(`register HTTP ${res.status}`);
@@ -347,6 +393,11 @@ type AttributionHealthReport = {
     error?: string;
     /** #3651: masked endpoint (origin+pathname) of the last refused request. */
     endpoint?: string;
+    /** #5066: the episode contains a LOCAL oversize refusal — host attribution
+     *  dead AND body provably over the model window, so every retry stays
+     *  refused until the host restarts (the session is wedged). Sticky until
+     *  recovery resets the episode. */
+    wedged?: boolean;
 };
 
 /** Takeover-attribution health report (#3581, contract reworked by #3651):
@@ -368,6 +419,35 @@ export async function reportAttributionHealth(proxyBase: string, health: Attribu
     if (!ok) throw new Error(`attribution report failed (${status})`);
 }
 
+type UnroutedEndpointsReport = { agent: string; paths: string[] };
+
+/** #3714: custom-wire visibility — the host reports model-shaped URLs its fetch
+ *  gate sent DIRECT (never reaching the proxy), so the server-side stat stays
+ *  blind to them. Fire-and-forget on first sighting of each distinct endpoint;
+ *  a missed report delays visibility, never touches the request path. */
+async function reportUnroutedEndpoints(proxyBase: string, report: UnroutedEndpointsReport): Promise<void> {
+    const { ok, status } = await fetchJson(`${proxyBase}/__bili/plugin/unrouted`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(report),
+    }, STATUS_TIMEOUT_MS);
+    if (!ok) throw new Error(`unrouted report failed (${status})`);
+}
+
+/** #6641: client-side bypass report — a host plugin (dsh lane) detected a
+ *  model request whose URL is not a recognized model endpoint and sent it
+ *  DIRECT (uncompressed), so the proxy never saw it. Fire-and-forget: a missed
+ *  report delays visibility, never touches the request path. The host reports
+ *  each distinct endpoint once per process (bounded at the call site). */
+async function reportUnroutedModelEndpoint(proxyBase: string, url: string): Promise<void> {
+    const { ok, status } = await fetchJson(`${proxyBase}/__bili/plugin/bypass`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ url }),
+    }, STATUS_TIMEOUT_MS);
+    if (!ok) throw new Error(`bypass report failed (${status})`);
+}
+
 /** #2204: business outcome of a forwarded tool call. ok:true means the tool
  *  RAN; whether it achieved its effect rides the endpoint's machine-readable
  *  `outcome` field (#1875). `failed` mirrors mcp.ts's mapping so every host
@@ -376,6 +456,30 @@ export async function reportAttributionHealth(proxyBase: string, health: Attribu
  *  (pi `details`, MCP `structuredContent`); string-only lanes read the appended
  *  partial note in `text`. Absent on legacy envelopes without the fields. */
 export type ForwardedToolResult = { text: string; failed: boolean; outcome?: ToolOutcomeKind; blocksCreated?: number };
+
+/** #2524: configured hard timeout (seconds) for the compress tool call, read
+ *  live from `compress.timeoutSeconds` in the global config file — so an edit
+ *  applies from the next call without a restart. Tri-state: undefined = unset
+ *  (the advertised budget / built-in TOOL_TIMEOUT_MS floor applies); null or 0 = explicitly
+ *  disabled (no hard cap, host turn-abort still works); >0 = cap in seconds.
+ *  Read raw instead of through config.js on purpose: this module is a pure
+ *  protocol client and config.js drags acp-kernel into light agent bundles
+ *  (dsh-acp et al.); validation mirrors parseCompressSettings. Any failure
+ *  degrades to the built-in backstop — never breaks the tool call. */
+export function configuredCompressTimeoutSeconds(): number | null | undefined {
+    try {
+        const raw = readFileSync(configFile(), "utf8").replace(/^\uFEFF/, "");
+        const root = JSON.parse(raw) as { compress?: unknown };
+        const c = root?.compress;
+        if (!c || typeof c !== "object" || Array.isArray(c)) return undefined;
+        const v = (c as Record<string, unknown>).timeoutSeconds;
+        if (v === null) return null;
+        if (typeof v === "number" && Number.isFinite(v) && v >= 0) return v;
+        return undefined;
+    } catch {
+        return undefined;
+    }
+}
 
 export async function forwardTool(proxyBase: string, conversationId: string, tool: string, args: unknown, signal?: AbortSignal, nativeCaller: boolean = false, toolCallId?: string): Promise<ForwardedToolResult> {
     const body: { conversationId: string; tool: string; args: unknown; nativeCaller?: boolean; toolCallId?: string } = { conversationId, tool, args: args ?? {} };
@@ -386,11 +490,27 @@ export async function forwardTool(proxyBase: string, conversationId: string, too
     // Truthiness guard (not .length): a host passing a non-string id degrades to
     // the legacy id-less wire instead of throwing (same shape as src/mcp.ts).
     if (nativeCaller && conversationId) body.nativeCaller = true;
+    // Base wait comes from the proxy-advertised budget (#2652) — the fixed floor
+    // when nothing is advertised. An explicit compress.timeoutSeconds (#2524)
+    // overrides it: 0/null disables the cap entirely, >0 sets a hard cap in seconds.
+    // Non-compress tools (and an unset compress value) keep the advertised/floor base.
+    let timeoutMs = effectiveToolTimeoutMs(proxyBase, tool);
+    let timeoutLabel: string | undefined;
+    if (tool === "compress") {
+        const secs = configuredCompressTimeoutSeconds();
+        if (secs === null || secs === 0) {
+            timeoutMs = 0;
+            timeoutLabel = "compress.timeoutSeconds";
+        } else if (secs !== undefined) {
+            timeoutMs = Math.max(1, Math.round(secs * 1000));
+            timeoutLabel = "compress.timeoutSeconds";
+        }
+    }
     const { ok, status, json } = await fetchJson(`${proxyBase}/__bili/plugin/tool`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(body),
-    }, effectiveToolTimeoutMs(proxyBase, tool), signal);
+    }, timeoutMs, signal, timeoutLabel);
     const data = json as { ok?: boolean; result?: string; error?: string; outcome?: unknown; blocksCreated?: unknown } | undefined;
     if (!ok || !data?.ok) {
         throw new Error(`bili proxy tool ${tool} failed (${status}): ${data?.error ?? "unknown error"}`);
@@ -408,12 +528,25 @@ export async function forwardTool(proxyBase: string, conversationId: string, too
     return out;
 }
 
+/** #7757: fetchJson throws on a transport error (ECONNREFUSED, a reset
+ *  mid-flight, the status timeout). Callers of the status/manifest probes
+ *  document a soft-fail contract ("undefined means no data"), and a proxy
+ *  respawn window of ~1.4 s made those raw undici errors surface in /acp.
+ *  Swallow transport failures HERE so the contract holds for every lane. */
+async function softFetchJson(url: string, init: RequestInit | undefined, timeoutMs: number): Promise<{ ok: boolean; status: number; json: unknown } | undefined> {
+    try {
+        return await fetchJson(url, init, timeoutMs);
+    } catch {
+        return undefined;
+    }
+}
+
 /** Soft-fail by design: the status read is best-effort UI data; undefined
  *  means "no data" whether the proxy is down or the session is unknown. */
 export async function fetchStatus(proxyBase: string, conversationId: string): Promise<Record<string, unknown> | undefined> {
-    const { ok, json } = await fetchJson(`${proxyBase}/__bili/plugin/status?conversationId=${encodeURIComponent(conversationId)}`, undefined, STATUS_TIMEOUT_MS);
-    if (!ok || !json || typeof json !== "object") return undefined;
-    return json as Record<string, unknown>;
+    const res = await softFetchJson(`${proxyBase}/__bili/plugin/status?conversationId=${encodeURIComponent(conversationId)}`, undefined, STATUS_TIMEOUT_MS);
+    if (!res || !res.ok || !res.json || typeof res.json !== "object") return undefined;
+    return res.json as Record<string, unknown>;
 }
 
 /** Wire-mode status read (dsh): those clients carry no per-conversation id
@@ -423,9 +556,9 @@ export async function fetchStatusLatest(proxyBase: string): Promise<Record<strin
     // conversationId must be non-empty (server rejects the empty string), but
     // any unknown id is fine: fallback=latest then resolves the most recently
     // active session.
-    const { ok, json } = await fetchJson(`${proxyBase}/__bili/plugin/status?conversationId=dsh&fallback=latest`, undefined, STATUS_TIMEOUT_MS);
-    if (!ok || !json || typeof json !== "object") return undefined;
-    return json as Record<string, unknown>;
+    const res = await softFetchJson(`${proxyBase}/__bili/plugin/status?conversationId=dsh&fallback=latest`, undefined, STATUS_TIMEOUT_MS);
+    if (!res || !res.ok || !res.json || typeof res.json !== "object") return undefined;
+    return res.json as Record<string, unknown>;
 }
 
 /** Manifest version probe: the raw `{ version, commit }` behind
@@ -435,9 +568,9 @@ export async function fetchStatusLatest(proxyBase: string): Promise<Record<strin
  *  on the display string. Same soft-fail contract as fetchProxyVersion:
  *  undefined when the manifest is unreachable or carries no version. */
 export async function fetchProxyManifestVersion(proxyBase: string, init?: RequestInit): Promise<{ version: string; commit?: string } | undefined> {
-    const { ok, json } = await fetchJson(`${proxyBase}/__bili/plugin/manifest`, init, STATUS_TIMEOUT_MS);
-    if (!ok || !json || typeof json !== "object") return undefined;
-    const m = json as { version?: unknown; commit?: unknown };
+    const res = await softFetchJson(`${proxyBase}/__bili/plugin/manifest`, init, STATUS_TIMEOUT_MS);
+    if (!res || !res.ok || !res.json || typeof res.json !== "object") return undefined;
+    const m = res.json as { version?: unknown; commit?: unknown };
     const version = m.version;
     if (typeof version !== "string" || version.length === 0) return undefined;
     const commit = m.commit;
@@ -463,6 +596,53 @@ export async function fetchProxyVersion(proxyBase: string, init?: RequestInit): 
     // on the clean `version` field.
     return manifest.commit !== undefined ? `${manifest.version} (${manifest.commit})` : manifest.version;
 }
+
+// Connection-level failure codes — the "the proxy socket is dead right now" class
+// (ECONNREFUSED on a fast respawn, ECONNRESET on a mid-flight drop). Distinct from timeouts
+// (which carry no code, or UND_ERR_HEADERS_TIMEOUT / ABORT_ERR) and from HTTP !ok (which
+// fetchJson turns into a normal undefined return, never a throw).
+const CONNECTION_ERROR_CODES = new Set([
+    "ECONNREFUSED", "ECONNRESET", "ECONNABORTED", "EPIPE",
+    "EHOSTUNREACH", "ENETUNREACH", "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT",
+]);
+
+function fetchErrCode(err: unknown): string | undefined {
+    const e = err as { cause?: { code?: unknown }; code?: unknown } | null;
+    const code = e?.cause?.code ?? e?.code;
+    return typeof code === "string" && code.length > 0 ? code : undefined;
+}
+
+/** True when `err` is a transient connection failure (socket refused/reset/etc.), i.e. the
+ *  proxy is momentarily unreachable and likely to recover on its own — NOT a timeout and NOT
+ *  an HTTP-level error. Used by the /acp & /acp-cache command paths to retry briefly and then
+ *  show a friendly "temporarily unreachable" notice instead of a bare `fetch failed` (#7758). */
+export function isTransientConnectionError(err: unknown): boolean {
+    const code = fetchErrCode(err);
+    if (code !== undefined) return CONNECTION_ERROR_CODES.has(code);
+    return err instanceof Error && err.message === "fetch failed";
+}
+
+// A fast proxy respawn (owner-gone → spawner re-listens the same port) opens a ~1.4s window
+// where a command-layer fetch hits a momentarily-dead port. Retry on connection errors only —
+// bounded so a genuinely-down proxy still returns promptly with the friendly notice (#7758).
+const CONN_RETRY_DELAY_MS = 400;
+const CONN_RETRY_MAX = 4; // retries after the initial attempt → 5 calls, ~1.6s of wait
+
+export async function withConnectionRetry<T>(fn: () => Promise<T>): Promise<T> {
+    for (let attempt = 0; ; attempt++) {
+        try {
+            return await fn();
+        } catch (err) {
+            if (attempt >= CONN_RETRY_MAX || !isTransientConnectionError(err)) throw err;
+            await new Promise((resolve) => setTimeout(resolve, CONN_RETRY_DELAY_MS));
+        }
+    }
+}
+
+/** Model-facing notice when the proxy port is momentarily dead (fast respawn window) — reuse
+ *  across the pi / dsh / opencode command lanes (#7758). dsh-native keeps its #3393 wording. */
+export const PROXY_TRANSIENT_UNREACHABLE_TEXT =
+    "bili: proxy temporarily unreachable — it was serving this session and the connection is likely to recover on its own. Try again in a moment, or check that the bili proxy is running.";
 
 /** #1603: one-line staleness warning for status UIs — the on-disk install is
  *  newer than the running process, so a host restart is needed to activate the

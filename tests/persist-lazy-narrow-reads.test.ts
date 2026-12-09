@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { createInitialState, type CompressionBlock } from "acp-kernel";
 import { SessionStore } from "../src/persist.ts";
-import { isDroppedMetadata, LazyBlockContents, type BlockContent, type Session } from "../src/session.ts";
+import { zeroStats, isDroppedMetadata, LazyBlockContents, type BlockContent, type Session } from "../src/session.ts";
 import type { UnifiedShadow } from "../src/storage/shadow.ts";
 import type { UnifiedStore } from "../src/storage/store.ts";
 import { rmrf } from "./tmp-rm.ts";
@@ -34,11 +34,11 @@ function makeBlock(blockId: string, active = true): CompressionBlock {
 function makeSession(id: string, source: string): Session {
     return {
         id, meta: { protocol: "openai", upstreamOrigin: "http://up:1", label: id },
-        stats: {
+        stats: { ...zeroStats(),
             requests: 5, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0,
             cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0,
-            retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0,
-            storeBytesSaved: 0, rangeRestores: 0,
+    
+ rangeRestores: 0,
         },
         metadata: { source }, state: createInitialState(),
         createdAt: 1, lastSeen: 2, inFlight: 0, persisted: false, pendingRetrievals: [],

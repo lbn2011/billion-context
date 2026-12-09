@@ -20,6 +20,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
+import { recordEgressTurn } from "../src/storage/egress-record.ts";
 import { UnifiedStore } from "../src/storage/store.ts";
 
 process.env.BILI_PERSIST_ZSTD = "0";
@@ -56,6 +57,20 @@ test("egressTsStamps derives the live view's msgid→ts map verbatim", () => {
             rawA: 1_730_000_000_000,
             rawB: 1_730_000_001_500,
         });
+    } finally { closeH(h); }
+});
+
+test("cold egress timestamp reconstruction keeps a carried event time on first insert (#6070)", () => {
+    const h = openStore();
+    try {
+        const sessionId = "dsh-cold";
+        const evening = 1700000000001;
+        const morning = evening + 8 * 60 * 60 * 1000;
+        const reply = { id: "reply", role: "assistant", text: "previous", ts: evening };
+        const user = { id: "user", role: "user", text: "next" };
+        const view = recordEgressTurn({ store: h.store, sessionId, prev: undefined, conversation: [reply, user], systemText: undefined, nowMs: morning });
+        recordEgressTurn({ store: h.store, sessionId, prev: view, conversation: [{ ...reply, ts: morning }, user], systemText: undefined, nowMs: morning + 1 });
+        assert.deepEqual(h.store.egressTsStamps(sessionId), { reply: evening, user: morning });
     } finally { closeH(h); }
 });
 
@@ -99,8 +114,8 @@ test("a corrupt egress log derives null — it never throws into the load path",
         // damage the log so the serving read goes to the rebuild path and
         // the rebuild replay meets the damaged row: a structurally stray
         // state row (pos density breaks) + an unreplayable flow payload
-        h.db.prepare(`INSERT INTO egress_state (session_id, rid, msgid, pos, tokens, type, role, ts, sys_in, bytes, created_at) VALUES (?, 99, 'ghost', 99, 0, 'text', 'user', 0, 0, 'x', 9)`).run(sid);
-        h.db.prepare(`UPDATE egress_flow SET payload = 'not-json' WHERE session_id = ? AND row_type = 'I'`).run(sid);
+        h.db.prepare(`INSERT INTO eg_state (session_id, rid, msgid, pos, tokens, type, role, ts, sys_in, bytes, created_at) VALUES (?, 99, 'ghost', 99, 0, 'text', 'user', 0, 0, 'x', 9)`).run(sid);
+        h.db.prepare(`UPDATE eg_flow SET payload = 'not-json' WHERE session_id = ? AND row_type = 'I'`).run(sid);
         assert.equal(h.store.egressTsStamps(sid), null);
     } finally { closeH(h); }
 });

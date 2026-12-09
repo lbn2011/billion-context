@@ -73,7 +73,13 @@ test("lookupContextLimit returns known windows", () => {
     assert.equal(lookupContextLimit("gpt-4o"), 128_000);
     assert.equal(lookupContextLimit("gpt-5"), 400_000);
     assert.equal(lookupContextLimit("o1-preview"), 200_000);
+    assert.equal(lookupContextLimit("gemini-4-hydrogen-high"), 1_048_576);
+    assert.equal(lookupContextLimit("gemini-4-hydrogen"), 1_048_576);
+    assert.equal(lookupContextLimit("gemini-3-pro-preview"), 1_048_576);
     assert.equal(lookupContextLimit("gemini-2.5-pro"), 1_000_000);
+    assert.equal(lookupContextLimit("gemini-3-pro"), 1_048_576);
+    assert.equal(lookupContextLimit("gemini-4-neon-xhigh"), 1_048_576);
+    assert.equal(lookupContextLimit("gemini-4-hydrogen-xhigh"), 1_048_576);
     assert.equal(lookupContextLimit("glm-4.6"), 128_000);
     assert.equal(lookupContextLimit("glm-4.5-air"), 200_000);
     assert.equal(lookupContextLimit("deepseek-chat"), 1_000_000);
@@ -82,6 +88,27 @@ test("lookupContextLimit returns known windows", () => {
     assert.equal(lookupContextLimit("minimax-m2"), 204_800);
     assert.equal(lookupContextLimit("qwen-max"), 200_000);
     assert.equal(lookupContextLimit("kimi-k2"), 200_000);
+});
+
+test("lookupContextLimit covers the Antigravity (CloudCode) Gemini line at 1M (#6963)", () => {
+    // The Antigravity CLI (agy) serves the Gemini 4 line plus the role-suffixed
+    // subagent models; none of these matched a table entry before #6963, so
+    // they fell to the anonymous 200K default and 502'd at ~227K input.
+    assert.equal(lookupContextLimit("gemini-4-carbon-low"), 1_048_576);
+    assert.equal(lookupContextLimit("gemini-4-argon-medium"), 1_048_576);
+    assert.equal(lookupContextLimit("gemini-4-hydrogen-high"), 1_048_576);
+    assert.equal(lookupContextLimit("gemini-4-carbon-xhigh"), 1_048_576);
+    assert.equal(lookupContextLimit("gemini-pro-orchestrator"), 1_048_576);
+    assert.equal(lookupContextLimit("gemini-pro-orchestrator-argon"), 1_048_576);
+    assert.equal(lookupContextLimit("gemini-pro-agent"), 1_048_576);
+    assert.equal(lookupContextLimit("gemini-flash-worker-agy"), 1_048_576);
+    assert.equal(lookupContextLimit("gemini-pro-latest"), 1_048_576);
+    assert.equal(lookupContextLimit("gemini-flash-latest"), 1_048_576);
+    assert.equal(lookupContextLimit("gemini-flash-lite-latest"), 1_048_576);
+    // Controls — the pre-existing Gemini entries are untouched.
+    assert.equal(lookupContextLimit("gemini-3.8-flash"), 1_048_576);
+    assert.equal(lookupContextLimit("gemini-2.5-pro"), 1_000_000);
+    assert.equal(lookupContextLimit("gemini-1.5-pro"), 1_000_000);
 });
 
 test("lookupContextLimit keeps DeepSeek flagship at 1M and legacy r1/v3/ocr at 128k (#852)", () => {
@@ -93,6 +120,21 @@ test("lookupContextLimit keeps DeepSeek flagship at 1M and legacy r1/v3/ocr at 1
     assert.equal(lookupContextLimit("deepseek-v3"), 128_000);
     assert.equal(lookupContextLimit("deepseek-v3.2"), 128_000);
     assert.equal(lookupContextLimit("deepseek-ocr-2"), 128_000);
+});
+
+test("lookupContextLimit sizes the gemini-4 family at 1M (#6468)", () => {
+    // Antigravity ships gemini-4-hydrogen* (1M context, multimodal, thinking)
+    // under bare and namespaced ids; neither the models.dev snapshot nor the
+    // pre-#6468 table had a gemini-4 row, so it fell to the 200K anonymous
+    // default. The family rule must cover the bare id, the -high variant, the
+    // relay "vendor/model" form, and the colon-tail "vendor/region:model" form.
+    assert.equal(lookupContextLimit("gemini-4-hydrogen"), 1_048_576);
+    assert.equal(lookupContextLimit("gemini-4-hydrogen-high"), 1_048_576);
+    assert.equal(lookupContextLimit("antigravity/gemini-4-hydrogen-high"), 1_048_576);
+    assert.equal(lookupContextLimit("llmgateway-providers/google-vertex/gemini-4-hydrogen"), 1_048_576);
+    assert.equal(lookupContextLimit("acme/us:gemini-4-hydrogen-high"), 1_048_576);
+    // A different gemini major is untouched by the new row.
+    assert.equal(lookupContextLimit("gemini-2.5-flash"), 1_000_000);
 });
 
 test("lookupContextLimit matches relay/vLLM 'prefix/name' ids via the bare basename (#736)", () => {

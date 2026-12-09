@@ -1,7 +1,7 @@
 import net from "node:net";
 import { Agent } from "undici";
 import { currentFetchTransport } from "./fetch-transport.js";
-import { classifyUpstreamFailure, isFailFastUpstreamKind, UPSTREAM_FIRST_BYTE_TIMEOUT_CODE } from "./upstream-fail.js";
+import { classifyUpstreamFailure, isTransparentReplayableKind, UPSTREAM_FIRST_BYTE_TIMEOUT_CODE } from "./upstream-fail.js";
 import { _resetUpstreamCaForTest, upstreamCaIdentity, upstreamExtraCa } from "./upstream-ca.js";
 import {
     upstreamTimeoutMs as knobUpstreamTimeoutMs,
@@ -11,6 +11,7 @@ import {
     maxShrinkPerCompress as knobMaxShrinkPerCompress,
 } from "./knobs.js";
 import { log } from "./logger.js";
+import { parseContentRejection } from "./util.js";
 
 /** HTTP robustness helpers for the proxy.
 
@@ -437,12 +438,14 @@ export class UpstreamHttpError extends Error {
     readonly status: number;
     readonly body: string;
     readonly attempts: number;
-    constructor(status: number, body: string, attempts: number) {
+    readonly requestId?: string;
+    constructor(status: number, body: string, attempts: number, requestId?: string) {
         super(`upstream error ${status}`);
         this.name = "UpstreamHttpError";
         this.status = status;
         this.body = body;
         this.attempts = attempts;
+        this.requestId = requestId;
     }
 }
 
@@ -478,6 +481,7 @@ const DECLARATION_NODE_BUDGET = 4_096;
 export function isTransientUpstreamError(status: number, body: string): boolean {
     if (status === 429 || status >= 500) return true;
     if (status < 400) return false;
+    if (parseContentRejection(status, body)) return false;
     const lower = body.toLowerCase();
     if (TRANSIENT_BODY_MARKERS.some((marker) => lower.includes(marker))) return true;
     return bodyDeclaresRetryable(body);
@@ -611,7 +615,7 @@ export async function fetchWithRetry(
             result = await fetchWithTimeout(url, opts, timeoutMs, externalSignal);
         } catch (error) {
             const kind = classifyUpstreamFailure(error, { viaProxy: opts.dispatcher !== undefined, externalAborted: externalSignal?.aborted === true });
-            if (!isFailFastUpstreamKind(kind)) throw error;
+            if (!isTransparentReplayableKind(kind)) throw error;
             const lastAttempt = attempt >= maxAttempts;
             if (lastAttempt) throw error;
             const delayMs = replayBackoffMs(attempt);
@@ -633,7 +637,8 @@ export async function fetchWithRetry(
             await sleep(delayMs, externalSignal);
             continue;
         }
-        throw new UpstreamHttpError(result.response.status, errText, attempt);
+        throw new UpstreamHttpError(result.response.status, errText, attempt,
+            result.response.headers.get("x-request-id") ?? result.response.headers.get("request-id") ?? undefined);
     }
 }
 
@@ -641,7 +646,7 @@ export async function fetchWithRetry(
  *  (#1688): the main model-request path was single-attempt, so one millisecond
  *  DNS/reset/refused blip killed the whole round while acp-loop/preflight
  *  already replayed. Unlike fetchWithRetry this retries ONLY pre-response
- *  network deaths (isFailFastUpstreamKind — nothing reached the upstream, so a
+ *  network deaths (isTransparentReplayableKind — nothing reached the upstream, so a
  *  replay cannot double-deliver) under the same BILI_REPLAY_RETRY_MAX /
  *  BILI_REPLAY_RETRY_BASE_MS budget and backoff; it NEVER touches HTTP-level
  *  verdicts — any response (ok, 4xx, 5xx alike) is returned to the caller
@@ -662,7 +667,7 @@ export async function fetchWithTransportRetry(
             return await fetchWithTimeout(url, opts, timeoutMs, externalSignal);
         } catch (error) {
             const kind = classifyUpstreamFailure(error, { viaProxy: opts.dispatcher !== undefined, externalAborted: externalSignal?.aborted === true });
-            if (!isFailFastUpstreamKind(kind)) throw error;
+            if (!isTransparentReplayableKind(kind)) throw error;
             const lastAttempt = attempt >= maxAttempts;
             if (lastAttempt) throw error;
             const delayMs = replayBackoffMs(attempt);
