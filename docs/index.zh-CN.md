@@ -42,3 +42,4 @@
 | [egress 块流/状态](egress-block-flow.zh-CN.md) / [EN](egress-block-flow.md) | 块正史 + checkpoint 退役（#7577）：`eg_block_flow`/`eg_block_state` 表、kstate 边车、点位 fork、kstate 裁剪 |
 | [egress 平面（一站式）](egress-plane.zh-CN.md) / [EN](egress-plane.md) | egress 平面唯一入口：设计脉络（#7439→#7581→#7617）、双时钟、身份收拢、开关依赖与 on/off 解析序、操作手册 |
 | [退役登记表](deprecations.zh-CN.md) / [EN](deprecations.md) | l1 占位行、conversations 表、D-lane 退役触发条件、msgid 开关删除、物理 DROP 批次 |
+| [Nudge budget and role validation](validation/2026-12-08-nudge-budget-contract.md) | #5030/#7011 回归证据与验证边界。该文档保留字面断言、命令和原始日志引用的唯一英文记录；协议策略在中英文索引条目中同步说明。OpenAI-chat/Responses 使用尾部 developer；Anthropic/Google 保留尾部 user。单语言原因：避免翻译改变可复核的原始证据。 |

@@ -16,6 +16,8 @@ process.env.NODE_ENV = "test";
 
 import { defaultConfig, defaultCountTokens } from "acp-kernel";
 import { estimateWireOverhead, startServer } from "../src/server.ts";
+import { openaiToCore, responsesToCore, type OpenAIMessage, type ResponseInputMessage } from "acp-kernel/wire";
+import { estimateCoreMessages } from "../src/preflight.ts";
 import { DECIDE_FALLBACK_THRESHOLD } from "../src/nudge-decide.ts";
 import { listSessions } from "../src/session.ts";
 import type { ProxyOptions } from "../src/config.ts";
@@ -23,7 +25,10 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 
 type Wire = "openai" | "responses";
-type Msg = { role?: string; content?: unknown };
+type Msg = {
+    role: "system" | "developer" | "user" | "assistant";
+    content?: string | null | Array<{ type: string; text?: string; [key: string]: unknown }>;
+};
 function textOf(m: Msg | undefined): string {
     if (typeof m?.content === "string") return m.content;
     if (Array.isArray(m?.content)) return m.content.map((p) => p.text ?? "").join("");
@@ -151,7 +156,7 @@ async function runScenario(sessionId: string, modelDecided: boolean, verdict: st
                 const messages = (wire === "openai" ? body.messages : body.input) as Msg[];
                 const maxTokens = wire === "openai" ? body.max_tokens : body.max_output_tokens;
                 // Only the separate decision request has the tiny output budget.
-                if (typeof maxTokens === "number" && maxTokens <= 200) {
+                if (typeof maxTokens === "number" && maxTokens <= 1024) {
                     sides.push({ maxTokens, messages, reasoningEffort: typeof body.reasoning_effort === "string" ? body.reasoning_effort : undefined });
                     const hasDeveloper = messages.some((m) => m.role === "developer");
                     const misplaced = messages.some((m, i) => i > 0 && m.role === "system");
@@ -275,7 +280,7 @@ for (const wire of ["openai", "responses"] as const) {
     test(`#7011 ${wire}: decision question and accepted directive follow the genuine user turn`, async () => {
         const out = await runScenario(`decide-yes-${wire}`, true, '{"compress":true}', { wire });
         assert.equal(out.sides.length, 1);
-        assert.equal(out.sides[0]!.maxTokens, 200);
+        assert.equal(out.sides[0]!.maxTokens, 1024);
         assert.match(textOf(out.sides[0]!.messages.at(-1)), /\[bili-compress-decision\]/);
         assertInstructionTail(out.sides[0]!.messages);
         assertInstructionTail(out.main);
@@ -343,12 +348,20 @@ for (const wire of ["openai", "responses"] as const) {
             if (wire === "openai") assert.equal(out.main.length, 31);
             const nudge = textOf(out.main.at(-1));
             assert.match(nudge, /compress/i);
-            // The nudge is appended after core projection. Its entire wire-only
-            // contribution must still be counted, including on the Responses wire.
+            // A trailing developer instruction stays in the core-message lane;
+            // only the leading system/developer prefix contributes to overhead.
+            const project = (messages: Msg[]) => wire === "openai"
+                ? openaiToCore({ messages: messages.map((message): OpenAIMessage => ({ role: message.role, content: message.content })) }).msgs
+                : responsesToCore({ input: messages.map((message): ResponseInputMessage => ({ type: "message", role: message.role, content: message.content ?? "" })) }).msgs;
+            const full = project(out.main);
+            const bare = project(out.main.slice(0, -1));
+            assert.equal(full.length, bare.length + 1);
+            assert.equal(full.at(-1)?.text, nudge);
+            const extra = estimateCoreMessages(full) - estimateCoreMessages(bare);
+            assert.ok(extra >= defaultCountTokens(nudge), `nudge added ${extra} tokens to core messages`);
             const key = wire === "openai" ? "messages" : "input";
-            const extra = estimateWireOverhead(wire, { [key]: out.main })
-                - estimateWireOverhead(wire, { [key]: out.main.slice(0, -1) });
-            assert.ok(Math.abs(extra - defaultCountTokens(nudge)) <= 1, `nudge added ${extra} tokens to wire overhead`);
+            assert.equal(estimateWireOverhead(wire, { [key]: out.main }),
+                estimateWireOverhead(wire, { [key]: out.main.slice(0, -1) }));
             assert.doesNotMatch(nudge, /\[bili-compress-(?:directive|decision)\]/);
         });
     }

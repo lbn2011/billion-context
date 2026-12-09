@@ -979,10 +979,10 @@ export async function prepareOpenai(
         }
         // #4789: observe the FINAL outbound array — in plugin lanes the proxy injects nothing, so host-declared presence must be read off the artifact itself.
         if (!isTitleGen) noteBiliToolSurface(session, outboundBiliSurface(toolsOut, retrieveToolName(session)), { sessionId, log });
-        // Nudge as a separate trailing user message (cache-friendly). Injected
+        // Nudge as a separate trailing developer message (cache-friendly). Injected
         // in BOTH modes (#451): plugin agents supply the ACP tools but have no
         // nudge channel of their own, so this proxy-side nudge is the proactive
-        // trigger (preflight alone fires only at the hard limit). Ephemeral user
+        // trigger (preflight alone fires only at the hard limit). Ephemeral developer
         // message — not persisted, never enters the agent's re-sent history,
         // prefix-cache-anchor safe.
         if (willInjectNudge && turn.nudge) {
@@ -1001,7 +1001,7 @@ export async function prepareOpenai(
                     const renderedWithPayload = rendered.text;
                     if (rendered.text) {
                         const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMode !== "off"));
-                        rebuiltMessages = [...rebuiltMessages, { role: "user", content: wireText }];
+                        rebuiltMessages = [...rebuiltMessages, { role: "developer", content: wireText }];
                         nudgeOutcome = "injected";
                         emitNudgeInjected({ sessionId, protocol: "openai", kind: "fallback", text: wireText, ts: Date.now(), ...nudgeMeta });
                     } else {
@@ -1015,7 +1015,7 @@ export async function prepareOpenai(
                 // Mirror the post-try strict-echo repair on the stable prefix so
                 // the side call's bytes match the main request's cache line.
                 const stable = normalizeStrictEchoReasoning([...rebuiltMessages], isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed), strictEchoConfigured), log, sessionId);
-                const sideBody: Record<string, unknown> = { ...parsed, messages: [...stable, { role: "user", content: buildDecisionPrompt(ranges) }], tools: toolsOut as OpenAITool[] | undefined, stream: false };
+                const sideBody: Record<string, unknown> = { ...parsed, messages: [...stable, { role: "developer", content: buildDecisionPrompt(ranges) }], tools: toolsOut as OpenAITool[] | undefined, stream: false };
                 sideBody[typeof (parsed as Record<string, unknown>).max_completion_tokens === "number" ? "max_completion_tokens" : "max_tokens"] = decide.maxTokens;
                 delete sideBody.prompt_cache_retention;
                 stripDecisionReasoningFields("openai", sideBody);
@@ -1024,7 +1024,7 @@ export async function prepareOpenai(
                     const span = resolveDecisionRange(outcome, ranges);
                     if (span) {
                         const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMode !== "off"));
-                        rebuiltMessages = [...rebuiltMessages, { role: "user", content: wireText }];
+                        rebuiltMessages = [...rebuiltMessages, { role: "developer", content: wireText }];
                         nudgeOutcome = "injected";
                         emitNudgeInjected({ sessionId, protocol: "openai", kind: "directive", text: wireText, ts: Date.now(), ...nudgeMeta });
                     } else {
@@ -1044,7 +1044,7 @@ export async function prepareOpenai(
                     const renderedWithPayload = rendered.text;
                     if (rendered.text) {
                         const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMode !== "off"));
-                        rebuiltMessages = [...rebuiltMessages, { role: "user", content: wireText }];
+                        rebuiltMessages = [...rebuiltMessages, { role: "developer", content: wireText }];
                         nudgeOutcome = "injected";
                         emitNudgeInjected({ sessionId, protocol: "openai", kind: "advisory", text: wireText, ts: Date.now(), ...nudgeMeta });
                     } else {
