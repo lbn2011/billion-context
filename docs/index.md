@@ -37,6 +37,7 @@
 | Review | Evidence |
 |---|---|
 | [Independent async backup review](validation/2026-12-10-backup-review.md) | #7561: Standards/Spec PASS and historical owning8/helper4 acceptance. English-only to preserve one canonical literal evidence record; connected MySQL and current full CI remain unverified. |
+| [Billing system identity restoration](validation/2026-12-11-billing-system-identity.md) | #7714: actual 2/6 baseline to 6/6 HTTP controls, plus 3/3 original controls; independent Standards/Spec PASS. English-only to preserve literal commands, hashes and review evidence; full CI remains red. |
 
 | Doc | What it is |
 |---|---|

@@ -254,7 +254,7 @@ export type PreflightProtocol = "anthropic" | "openai" | "responses" | "google";
 // of index-0-only survives a host relocating the block.
 export const BILLING_ATTRIBUTION_PREFIX = "x-anthropic-billing-header:";
 
-function isBillingAttributionText(text: string): boolean {
+export function isBillingAttributionText(text: string): boolean {
     return text.trimStart().startsWith(BILLING_ATTRIBUTION_PREFIX);
 }
 
