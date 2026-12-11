@@ -51,7 +51,9 @@ test("describeUpstreamFailure: external-abort context attributes the AbortError 
     // legacy attribution must stay untouched.
     const withoutCtx = describeUpstreamFailure(abortError(), "http://upstream.example/v1/messages");
     assert.equal(withoutCtx.detail.kind, "upstream-timeout");
-    assert.match(withoutCtx.message, /check upstream health/);
+    assert.equal(withoutCtx.detail.hint, "transport timeout — inspect code/syscall and nested causes to identify the phase; not retried by design");
+    assert.match(withoutCtx.message, /hint=transport timeout — inspect code\/syscall and nested causes to identify the phase; not retried by design/);
+    assert.doesNotMatch(withoutCtx.message, /idle budget expired|kind=client-abort/);
 });
 
 test("formatUpstreamError + recordUpstreamConnection: status surface says kind=client-abort after a user cancel (#5598)", () => {

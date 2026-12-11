@@ -3403,6 +3403,8 @@ type ForwardTarget = {
     upstreamUrl: string;
     headers: Record<string, string>;
     proxyUrl: string | undefined;
+    proxySource?: string;
+    proxyRouteKey?: string;
     /** #2809: diagnostic-only — the proxy the auto chain would have picked
      *  while default-direct mode ran this request directly. Rendered into
      *  failure surfaces (log/502/alert/loop re-request), never used for egress. */
@@ -3513,7 +3515,7 @@ export function buildForwardTarget(
     }
     const decision = resolveProxyDecision(opts.routes, opts.proxy, route?.rewrittenUrl ?? upstreamUrl, opts.proxyFallback);
     logUpstreamProxyDecision(opts, upstreamUrl, decision);
-    return { upstreamUrl, headers, proxyUrl: decision.proxy, skippedProxy: decision.skippedProxy };
+    return { upstreamUrl, headers, proxyUrl: decision.proxy, skippedProxy: decision.skippedProxy, proxySource: decision.source, proxyRouteKey: decision.routeKey };
 }
 
 // #2228: model-decided nudge timing — the side-channel decision call. It

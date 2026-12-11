@@ -698,12 +698,15 @@ interface UpstreamFailureParts {
     detail: UpstreamFailureDetail;
 }
 
-export function describeUpstreamFailure(error: unknown, url: string, proxyUrl?: string, skipped?: SkippedProxyInfo, proxySource?: string, proxyRouteKey?: string): UpstreamFailureParts {
+// Fifth-slot booleans preserve #5598 callers; source/route retain #8230's slots.
+export function describeUpstreamFailure(error: unknown, url: string, proxyUrl?: string, skipped?: SkippedProxyInfo, proxySourceOrExternalAborted?: string | boolean, proxyRouteKey?: string, externalAborted?: boolean): UpstreamFailureParts {
+    const proxySource = typeof proxySourceOrExternalAborted === "string" ? proxySourceOrExternalAborted : undefined;
+    const clientAborted = typeof proxySourceOrExternalAborted === "boolean" ? proxySourceOrExternalAborted : externalAborted;
     const chain = errorChain(error);
     // #5598: the caller's external (client-disconnect) signal state decides the
     // attribution — without it an AbortError is billed to the upstream's idle
     // budget ("check upstream health") when the user simply hit stop.
-    const kind = classifyUpstreamFailure(error, { viaProxy: proxyUrl !== undefined, externalAborted });
+    const kind = classifyUpstreamFailure(error, { viaProxy: proxyUrl !== undefined, externalAborted: clientAborted });
     const fields = ["code", "errno", "syscall", "address", "port"];
     const parts: string[] = [`kind=${kind}`];
     // Error text from undici/OS layers embeds the endpoint identity
@@ -772,16 +775,16 @@ export function describeUpstreamFailure(error: unknown, url: string, proxyUrl?: 
     return { message: parts.join(" "), detail: { kind, ...(codeValue !== undefined ? { code: String(codeValue) } : {}), ...(targetHostPort !== "" ? { host: maskHostPortForDisplay(targetHostPort) } : {}), ...(proxySource !== undefined ? { proxySource } : {}), ...(proxyRouteKey !== undefined ? { proxyRouteKey } : {}), hint } };
 }
 
-export function formatUpstreamError(error: unknown, url: string, proxyUrl?: string, skipped?: SkippedProxyInfo, proxySource?: string, proxyRouteKey?: string): string {
-    return describeUpstreamFailure(error, url, proxyUrl, skipped, proxySource, proxyRouteKey).message;
+export function formatUpstreamError(error: unknown, url: string, proxyUrl?: string, skipped?: SkippedProxyInfo, proxySourceOrExternalAborted?: string | boolean, proxyRouteKey?: string, externalAborted?: boolean): string {
+    return describeUpstreamFailure(error, url, proxyUrl, skipped, proxySourceOrExternalAborted, proxyRouteKey, externalAborted).message;
 }
 
-export function recordUpstreamConnection(url: string, proxyUrl: string | undefined, error?: unknown, skipped?: SkippedProxyInfo, externalAborted?: boolean): void {
+export function recordUpstreamConnection(url: string, proxyUrl: string | undefined, error?: unknown, skipped?: SkippedProxyInfo, externalAborted?: boolean, proxySource?: string, proxyRouteKey?: string): void {
     lastConnection = {
         url,
         proxy: redactProxyUrl(proxyUrl),
         connected: error === undefined,
-        ...(error === undefined ? {} : { error: formatUpstreamError(error, url, proxyUrl, skipped, externalAborted) }),
+        ...(error === undefined ? {} : { error: formatUpstreamError(error, url, proxyUrl, skipped, proxySource, proxyRouteKey, externalAborted) }),
         checkedAt: new Date().toISOString(),
     };
 }

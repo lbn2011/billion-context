@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { describeUpstreamFailure, formatUpstreamError, resolveProxyDecision } from "../src/upstream-proxy.js";
+import { _resetUpstreamProxyForTest, describeUpstreamFailure, formatUpstreamError, getUpstreamConnectionStatus, recordUpstreamConnection, resolveProxyDecision } from "../src/upstream-proxy.js";
 import { buildProxyFailureResponse, withUpstreamFailure } from "../src/upstream-fail.js";
 
 // #8230: a stale EXPLICIT per-provider proxy (pointed at a stopped loopback
@@ -80,3 +80,58 @@ test("formatUpstreamError: passes the source through to the message (#8230)", ()
     assert.match(msg, /source=provider/);
     assert.match(msg, /route=https:\/\/api\.z\.ai/);
 });
+
+for (const externalAborted of [true, false]) {
+    const expectedKind = externalAborted ? "client-abort" : "upstream-timeout";
+
+    test(`describe/format: source and route survive externalAborted=${externalAborted} (#5598/#8230)`, () => {
+        const err = new DOMException("This operation was aborted", "AbortError");
+        const parts = describeUpstreamFailure(err, TARGET, PROVIDER_PROXY, undefined, "provider", PROVIDER_KEY, externalAborted);
+        assert.equal(parts.detail.kind, expectedKind);
+        assert.equal(parts.detail.proxySource, "provider");
+        assert.equal(parts.detail.proxyRouteKey, PROVIDER_KEY);
+        assert.match(parts.message, new RegExp(`kind=${expectedKind}(?: |$)`));
+        assert.match(parts.message, /source=provider(?: |$)/);
+        assert.match(parts.message, /route=https:\/\/api\.z\.ai(?: |$)/);
+        assert.equal(formatUpstreamError(err, TARGET, PROVIDER_PROXY, undefined, "provider", PROVIDER_KEY, externalAborted), parts.message);
+
+        const legacy = describeUpstreamFailure(err, TARGET, PROVIDER_PROXY, undefined, externalAborted);
+        assert.equal(legacy.detail.kind, expectedKind);
+        assert.equal(legacy.detail.proxySource, undefined);
+        assert.equal(legacy.detail.proxyRouteKey, undefined);
+        assert.doesNotMatch(legacy.message, /(?:^| )(?:source|route)=/);
+        assert.equal(parts.message.replace(/ source=provider route=https:\/\/api\.z\.ai/, ""), legacy.message);
+        assert.equal(formatUpstreamError(err, TARGET, PROVIDER_PROXY, undefined, externalAborted), legacy.message);
+
+        const response = buildProxyFailureResponse(parts.message, withUpstreamFailure(new Error(parts.message), parts.detail));
+        const body = JSON.parse(response.body) as { upstreamFailure?: Record<string, unknown> };
+        assert.equal(body.upstreamFailure?.kind, expectedKind);
+        assert.equal(body.upstreamFailure?.proxySource, "provider");
+        assert.equal(body.upstreamFailure?.proxyRouteKey, PROVIDER_KEY);
+    });
+
+    test(`recordUpstreamConnection: abort-first arguments preserve source and route for externalAborted=${externalAborted} (#5598/#8230)`, () => {
+        _resetUpstreamProxyForTest();
+        try {
+            const err = new DOMException("This operation was aborted", "AbortError");
+            recordUpstreamConnection(TARGET, PROVIDER_PROXY, err, undefined, externalAborted, "provider", PROVIDER_KEY);
+            const status = getUpstreamConnectionStatus();
+            assert.equal(status.connected, false);
+            assert.equal(status.url, TARGET);
+            assert.equal(status.error, formatUpstreamError(err, TARGET, PROVIDER_PROXY, undefined, "provider", PROVIDER_KEY, externalAborted));
+            assert.match(status.error ?? "", new RegExp(`kind=${expectedKind}(?: |$)`));
+            assert.match(status.error ?? "", /source=provider(?: |$)/);
+            assert.match(status.error ?? "", /route=https:\/\/api\.z\.ai(?: |$)/);
+            assert.doesNotMatch(status.error ?? "", /source=(?:true|false)(?: |$)/);
+
+            recordUpstreamConnection(TARGET, PROVIDER_PROXY, err, undefined, externalAborted);
+            const legacy = getUpstreamConnectionStatus();
+            assert.equal(legacy.connected, false);
+            assert.equal(legacy.error, formatUpstreamError(err, TARGET, PROVIDER_PROXY, undefined, externalAborted));
+            assert.match(legacy.error ?? "", new RegExp(`kind=${expectedKind}(?: |$)`));
+            assert.doesNotMatch(legacy.error ?? "", /(?:^| )(?:source|route)=/);
+        } finally {
+            _resetUpstreamProxyForTest();
+        }
+    });
+}

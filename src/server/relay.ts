@@ -430,7 +430,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // #1757 resolved drop list, shared with wireTransform below (re-sent
     // compress-retry bodies must carry the same drops as the initial forward).
     let compatDropPaths: string[] = [];
-    const { upstreamUrl, headers, proxyUrl, skippedProxy } = buildForwardTarget(req, opts, route, affinity, prepared !== null ? instanceId : undefined);
+    const { upstreamUrl, headers, proxyUrl, skippedProxy, proxySource, proxyRouteKey } = buildForwardTarget(req, opts, route, affinity, prepared !== null ? instanceId : undefined);
     // #3129: v1internal egress re-wrap — every outbound model body (initial send,
     // role-ladder retry, overflow refold, compress-loop round 2+) must go back to
     // Antigravity inside the CloudCode envelope it arrived in. String-level for
@@ -1375,9 +1375,9 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         const oversize = extractWsOversizeError(error);
         if (oversize === undefined) {
             releaseUpstreamThrottleProbe(throttleProbeToken);
-            recordUpstreamConnection(upstreamUrl, proxyUrl, error, skippedProxy);
+            recordUpstreamConnection(upstreamUrl, proxyUrl, error, skippedProxy, clientAbort.signal.aborted, proxySource, proxyRouteKey);
             recordUpstreamAlert(upstreamUrl, error, proxyUrl !== undefined, skippedProxy);
-            const failure = describeUpstreamFailure(error, upstreamUrl, proxyUrl, skippedProxy);
+            const failure = describeUpstreamFailure(error, upstreamUrl, proxyUrl, skippedProxy, proxySource, proxyRouteKey, clientAbort.signal.aborted);
             recordUpstreamCircuitFailure(upstreamUrl, error, proxyUrl !== undefined, failure.message, skippedProxy);
             // #604: a network-level failure (socket reset, timeout abort) also never
             // reports usage — arm the emergency shrink like the 5xx branch below.
@@ -1396,7 +1396,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         // endpoint over one oversized session). #7693: the byte-shrink resend is gone —
         // the proxy no longer rewrites the payload; arm the token-space shrink for
         // visibility and answer with the size diagnosis.
-        recordUpstreamConnection(upstreamUrl, proxyUrl, error, skippedProxy);
+        recordUpstreamConnection(upstreamUrl, proxyUrl, error, skippedProxy, clientAbort.signal.aborted, proxySource, proxyRouteKey);
 
         if (prepared && req.method !== "GET" && req.method !== "HEAD") armFailureShrink(prepared, log, "network failure", outboundPayloadBreakdown(prepared, opts, route, req.url ?? "").armEstimate);
         if (prepared && prepared.attachedRetrievals && prepared.attachedRetrievals.length > 0) dropRetrievals(prepared.session, prepared.attachedRetrievals.map((i) => i.ref), "upstream network failure");
@@ -2834,7 +2834,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             const firstContentDeadline = resolveFirstContentDeadlines(opts.routes, loopBillingUpstream, typeof parsedReq.model === "string" ? parsedReq.model : prepared.google?.model, loadConfigFile().network, readFcSamples(prepared.session, fcRouteKey));
             const loop = runCompressLoop(
                 responseBody,
-                { core, config, messages: prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages, compressMessages: prepared.originalMessages, session: prepared.session, reply, log: ctx.log, proxyUrl, skippedProxy, upstreamOrigin: targetOrigin, strictEchoConfigured: resolveStrictReasoningEcho(opts.routes, loopBillingUpstream, throttleModel), protocol: prepared.protocol, textProtocol, debug: opts.debug, refreshFolded, separatorSlots: () => loopSeparatorSlots, visibilityMode, dumpSse: loopDumpDir ? (name, stream) => dumpStreamToFile(stream, loopDumpDir, name) : undefined, imageLearn: { host: upstreamHost(loopBillingUpstream), fp: `${imageBillingFor(opts, loopBillingUpstream)}:${imageTokenCapFor(opts, loopBillingUpstream)}` }, firstContentDeadline, fcRouteKey },
+                { core, config, messages: prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages, compressMessages: prepared.originalMessages, session: prepared.session, reply, log: ctx.log, proxyUrl, skippedProxy, proxySource, proxyRouteKey, upstreamOrigin: targetOrigin, strictEchoConfigured: resolveStrictReasoningEcho(opts.routes, loopBillingUpstream, throttleModel), protocol: prepared.protocol, textProtocol, debug: opts.debug, refreshFolded, separatorSlots: () => loopSeparatorSlots, visibilityMode, dumpSse: loopDumpDir ? (name, stream) => dumpStreamToFile(stream, loopDumpDir, name) : undefined, imageLearn: { host: upstreamHost(loopBillingUpstream), fp: `${imageBillingFor(opts, loopBillingUpstream)}:${imageTokenCapFor(opts, loopBillingUpstream)}` }, firstContentDeadline, fcRouteKey },
                 parsedReq,
                 // #3280: egress goes out enveloped via wireTransform, so every
                 // round-2+ response comes back enveloped too — unwrap at the loop's

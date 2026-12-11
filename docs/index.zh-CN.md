@@ -36,6 +36,7 @@
 |---|---|
 | [异步备份独立审查](validation/2026-12-10-backup-review.md) | #7561：Standards/Spec PASS 及历史 owning8/helper4 验证。保留唯一英文原始证据记录以避免翻译改变可复核内容；联网 MySQL 和当前完整 CI 尚未验证。 |
 | [Billing 身份过滤恢复](validation/2026-12-11-billing-system-identity.md) | #7714：真实 HTTP 控制从 2/6 恢复到 6/6，另有原始控制 3/3；独立 Standards/Spec PASS。保留唯一英文记录，避免改变字面命令、哈希与审查证据；完整 CI 仍为红色。 |
+| [上游中止与代理来源契约](validation/2026-12-11-upstream-error-contract.md) | #5598/#8230：同时保留客户端中止归因与代理来源/路由，真实取消和组合控制 14/14；独立 Standards/Spec PASS。保留唯一英文原始历史与证据记录以防翻译失真；组装后完整 CI 尚未验证。 |
 
 | 文档 | 说明 |
 |---|---|
