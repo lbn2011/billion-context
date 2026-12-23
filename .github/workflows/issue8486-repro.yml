@@ -1,0 +1,74 @@
+name: Issue 8486 transport reproduction
+
+on:
+  push:
+    branches:
+      - '2026-12-23_issue8486-repro'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: issue8486-repro-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  reproduce:
+    if: github.repository == 'lbn2011/billion-context'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      NODE_ENV: test
+      npm_config_fetch_retries: '5'
+      npm_config_fetch_retry_mintimeout: '5000'
+      npm_config_fetch_retry_maxtimeout: '60000'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Record exact reproduction baseline
+        run: |
+          mkdir -p repro-logs
+          {
+            git rev-parse HEAD
+            node --version
+            npm --version
+          } | tee repro-logs/baseline.log
+      - name: Install locked dependencies without lifecycle scripts
+        timeout-minutes: 10
+        run: |
+          set -o pipefail
+          npm ci --ignore-scripts --no-fund --no-audit 2>&1 | tee repro-logs/install.log
+      - name: Build local file dependencies needed by source tests
+        timeout-minutes: 5
+        run: |
+          set -o pipefail
+          npm --prefix kernel run build 2>&1 | tee repro-logs/kernel-build.log
+          npm --prefix pi-subagents run build 2>&1 | tee repro-logs/pi-subagents-build.log
+      - name: Existing external summary HTTP controls
+        id: controls
+        timeout-minutes: 2
+        run: |
+          set -o pipefail
+          node --import ./tests/preload-storage-baseline.mjs --import tsx --test --test-concurrency=1 tests/external-summary-http.test.ts 2>&1 | tee repro-logs/external-summary-http.log
+      - name: Real WS ALS summary reproduction
+        if: ${{ !cancelled() && steps.controls.outcome != 'skipped' }}
+        timeout-minutes: 2
+        run: |
+          set -o pipefail
+          node --import ./tests/preload-storage-baseline.mjs --import tsx --test --test-concurrency=1 tests/issue8486-external-summary-ws-transport.test.ts 2>&1 | tee repro-logs/issue8486-reproduction.log
+      - name: Upload reproduction evidence including failures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: issue8486-repro-${{ github.sha }}
+          path: repro-logs/
+          if-no-files-found: warn
+          retention-days: 7
